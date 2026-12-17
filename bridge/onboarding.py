@@ -215,7 +215,10 @@ class SetupController:
 
     def _save_name(self, name: str) -> None:
         saved = self._load_config()
-        self._save_config(Config(name=name, mode=saved.mode if saved is not None else "direct"))
+        if saved is not None:
+            self._save_config(replace(saved, name=name))
+        else:
+            self._save_config(Config(name=name, mode="direct"))
 
     def _start_work(self, previous: SetupState, event: Event) -> None:
         current = self.state

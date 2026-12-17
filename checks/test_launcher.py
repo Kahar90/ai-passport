@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import io
+import json
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -47,12 +49,22 @@ class FakeBridge:
         self.failures_remaining = failures_remaining
         self.on_event = None
         self.on_dictation_status = None
+        self.on_dictation_event = None
+        self.last_args = None
 
     async def _run_bridge(
-        self, args, *, stop_event=None, on_event=None, on_dictation_status=None
+        self,
+        args,
+        *,
+        stop_event=None,
+        on_event=None,
+        on_dictation_status=None,
+        on_dictation_event=None,
     ):
         self.on_event = on_event
         self.on_dictation_status = on_dictation_status
+        self.on_dictation_event = on_dictation_event
+        self.last_args = args
         call = RecordedCall(args)
         call.stop_event = stop_event
         with self.lock:
@@ -227,6 +239,7 @@ def run_fake_tray(args, play, **kwargs):
     ui.play = lambda _icon: play(pystray.icons[-1], ui)
     kwargs.setdefault("sign_in", FakeSignIn())
     kwargs.setdefault("save_mode", lambda mode: None)
+    kwargs.setdefault("save_polish", lambda enabled: None)
     code = passport.run_tray(
         args, pystray_module=pystray, pil_module=FAKE_PIL, ui=ui, **kwargs
     )
@@ -244,6 +257,10 @@ class FakeMenuItem:
 
     def enabled(self):
         value = self.kwargs.get("enabled", True)
+        return bool(value(None)) if callable(value) else bool(value)
+
+    def checked(self):
+        value = self.kwargs.get("checked", False)
         return bool(value(None)) if callable(value) else bool(value)
 
     def visible(self):
@@ -344,6 +361,85 @@ class ConfigDefaultsTests(unittest.TestCase):
             args = passport.parse_tray_args(cli, [])
         self.assertEqual(args.mode, "direct")
         self.assertEqual(args.name, "Office")
+        self.assertFalse(args.polish)
+
+    def test_config_polish_defaults_off_and_saved_true_is_a_default(self):
+        off = passport.config.Config("Office", "direct")
+        with patch.object(passport.config, "load", return_value=off):
+            args = passport.parse_tray_args(cli, [])
+        self.assertFalse(args.polish)
+
+        on = passport.config.Config("Office", "direct", True)
+        with patch.object(passport.config, "load", return_value=on):
+            args = passport.parse_tray_args(cli, [])
+        self.assertTrue(args.polish)
+
+
+class ConfigPolishTests(unittest.TestCase):
+    def test_polish_defaults_off_and_round_trips_true_and_false(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            self.assertIsNone(passport.config.load(path))
+            passport.config.save(passport.config.Config("Office", "direct"), path)
+            loaded = passport.config.load(path)
+            self.assertFalse(loaded.polish)
+            self.assertFalse(json.loads(path.read_text(encoding="utf-8"))["polish"])
+
+            passport.config.save(
+                passport.config.Config("Office", "cable", True), path
+            )
+            loaded = passport.config.load(path)
+            self.assertTrue(loaded.polish)
+            self.assertEqual(loaded.mode, "cable")
+            self.assertTrue(json.loads(path.read_text(encoding="utf-8"))["polish"])
+
+            passport.config.save(
+                passport.config.Config("Office", "cable", False), path
+            )
+            loaded = passport.config.load(path)
+            self.assertFalse(loaded.polish)
+            self.assertFalse(json.loads(path.read_text(encoding="utf-8"))["polish"])
+
+    def test_save_mode_preserves_polish(self):
+        saved_config = passport.config.Config("Office", "direct", True)
+        with patch.object(
+            passport.config, "load", return_value=saved_config
+        ), patch.object(passport.config, "save") as save:
+            passport.save_mode("cable")
+        save.assert_called_once_with(
+            passport.config.Config("Office", "cable", True)
+        )
+
+    def test_onboarding_name_update_preserves_polish(self):
+        from bridge.onboarding import SetupController, SubmitName
+
+        saved = []
+        controller = SetupController(
+            post=lambda work: None,
+            on_change=lambda state: None,
+            on_paired=lambda: None,
+            find_minutes=lambda: "minutes.exe",
+            load_config=lambda: passport.config.Config("Old", "cable", True),
+            save_config=saved.append,
+            default_name=lambda: "Laptop",
+            spawn=lambda work: None,
+        )
+        self.addCleanup(controller.close)
+        controller.dispatch(SubmitName("Desk PC"))
+        self.assertEqual(
+            saved, [passport.config.Config("Desk PC", "cable", True)]
+        )
+
+    def test_invalid_saved_polish_value_is_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(
+                json.dumps({"name": "Office", "mode": "direct", "polish": "yes"}),
+                encoding="utf-8",
+            )
+            loaded = passport.config.load(path)
+            self.assertIsNotNone(loaded)
+            self.assertFalse(loaded.polish)
 
 
 class ArgumentForwardingTests(unittest.TestCase):
@@ -565,6 +661,27 @@ class LauncherTests(unittest.TestCase):
             launcher.switch_mode("bluetooth")
         self.assertEqual(len(fake.calls), 1)
 
+    def test_set_polish_updates_live_shared_args_without_restart_or_disk(self):
+        fake = FakeBridge()
+        launcher = self.make_launcher(fake)
+        args = passport.parse_tray_args(cli, [])
+        self.assertTrue(launcher.start(args))
+        fake.wait_call(0)
+        self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+        self.assertFalse(fake.last_args.polish)
+        self.assertFalse(cli._polish_enabled(fake.last_args))
+        with patch("bridge.config.load", side_effect=AssertionError("disk read")):
+            self.assertTrue(launcher.set_polish(True))
+            self.assertTrue(launcher.polish)
+            self.assertTrue(fake.last_args.polish)
+            self.assertTrue(cli._polish_enabled(fake.last_args))
+            self.assertTrue(launcher.set_polish(False))
+            self.assertFalse(launcher.polish)
+            self.assertFalse(fake.last_args.polish)
+            self.assertFalse(cli._polish_enabled(fake.last_args))
+        self.assertEqual(len(fake.calls), 1)
+        self.assertTrue(launcher.active)
+
 
 class TrayStatusTests(unittest.TestCase):
     def make_launcher(self, fake, **kwargs):
@@ -703,6 +820,26 @@ class TrayStatusTests(unittest.TestCase):
         stale(protocol.DictationStatus.FAILED(protocol.FAILED_TIMEOUT))
         self.assertEqual(launcher.status, "Ready")
 
+    def test_polishing_shows_and_duplicate_transcribing_does_not_overwrite(self):
+        fake = FakeBridge()
+        launcher, _notifications = self.start_ready(fake)
+        status_cb = fake.on_dictation_status
+        event_cb = fake.on_dictation_event
+        self.assertIsNotNone(event_cb)
+        status_cb(protocol.DictationStatus.TRANSCRIBING)
+        self.assertEqual(launcher.status, "Transcribing\u2026")
+        event_cb("polishing", 0)
+        self.assertEqual(launcher.status, "Polishing\u2026")
+        self.assertEqual(launcher.state, "transcribing")
+        status_cb(protocol.DictationStatus.TRANSCRIBING)
+        self.assertEqual(launcher.status, "Polishing\u2026")
+        event_cb("pasted", 5)
+        status_cb(protocol.DictationStatus.TYPED(5))
+        self.assertEqual(launcher.status, "Typed 5 characters")
+        event_cb("transcribing", 0)
+        status_cb(protocol.DictationStatus.TRANSCRIBING)
+        self.assertEqual(launcher.status, "Transcribing\u2026")
+
 
 class TrayIconTests(unittest.TestCase):
     def test_icon_image_uses_state_colour_and_rejects_bad_colours(self):
@@ -840,6 +977,101 @@ class RetryLastDictationTests(unittest.TestCase):
         self.assertEqual(
             notifications[-1], ("Text copied, paste with Ctrl+V", "Passport")
         )
+
+    def test_default_retry_uses_live_polish_setting(self):
+        from pathlib import Path
+
+        calls = {}
+        done = threading.Event()
+
+        class FakeTranscriber:
+            def __init__(self, exe, timeout=None):
+                calls["transcriber"] = (exe, timeout)
+
+            def transcribe(self, path):
+                return "bonjour Kubernetes"
+
+        class FakePolisher:
+            def __init__(self, exe):
+                calls["polisher"] = exe
+
+            def polish(self, text):
+                return "Bonjour, Kubernetes."
+
+        def fake_retry(transcriber, clipboard):
+            calls["text"] = transcriber.transcribe("saved.wav")
+            return True
+
+        with patch(
+            "bridge.direct.latest_failed_wav", return_value=Path("saved.wav")
+        ), patch("bridge.direct.find_minutes_exe", return_value="minutes.exe"), patch(
+            "bridge.direct.MinutesTranscriber", FakeTranscriber
+        ), patch("bridge.direct.MinutesPolisher", FakePolisher), patch(
+            "bridge.direct.WindowsClipboard", lambda: object()
+        ), patch(
+            "bridge.direct.retry_latest_failed_wav", side_effect=fake_retry
+        ):
+            fake = FakeBridge()
+            launcher = passport.TrayLauncher(
+                fake,
+                stop_timeout=3.0,
+                on_notify=lambda message, title: done.set(),
+            )
+            self.addCleanup(launcher.stop)
+            self.assertTrue(
+                launcher.start(passport.parse_tray_args(cli, ["--polish"]))
+            )
+            fake.wait_call(0)
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            self.assertTrue(launcher.retry_last_dictation())
+            self.assertTrue(done.wait(3.0))
+        self.assertEqual(calls["polisher"], "minutes.exe")
+        self.assertEqual(calls["text"], "Bonjour, Kubernetes.")
+
+    def test_default_retry_respects_live_polish_toggle_off(self):
+        from pathlib import Path
+
+        calls = {}
+        done = threading.Event()
+
+        class FakeTranscriber:
+            def __init__(self, exe, timeout=None):
+                calls["transcriber"] = (exe, timeout)
+
+            def transcribe(self, path):
+                return "hello"
+
+        def fake_retry(transcriber, clipboard):
+            calls["wrapped"] = isinstance(transcriber, passport._PolishingTranscriber)
+            return True
+
+        with patch(
+            "bridge.direct.latest_failed_wav", return_value=Path("saved.wav")
+        ), patch("bridge.direct.find_minutes_exe", return_value="minutes.exe"), patch(
+            "bridge.direct.MinutesTranscriber", FakeTranscriber
+        ), patch(
+            "bridge.direct.MinutesPolisher", lambda exe: object()
+        ), patch(
+            "bridge.direct.WindowsClipboard", lambda: object()
+        ), patch(
+            "bridge.direct.retry_latest_failed_wav", side_effect=fake_retry
+        ):
+            fake = FakeBridge()
+            launcher = passport.TrayLauncher(
+                fake,
+                stop_timeout=3.0,
+                on_notify=lambda message, title: done.set(),
+            )
+            self.addCleanup(launcher.stop)
+            self.assertTrue(
+                launcher.start(passport.parse_tray_args(cli, ["--polish"]))
+            )
+            fake.wait_call(0)
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            self.assertTrue(launcher.set_polish(False))
+            self.assertTrue(launcher.retry_last_dictation())
+            self.assertTrue(done.wait(3.0))
+        self.assertFalse(calls["wrapped"])
 
 
 class RunTrayTests(unittest.TestCase):
@@ -1041,6 +1273,159 @@ class RunTrayTests(unittest.TestCase):
         self.assertTrue(observed["cable_checked"])
         self.assertEqual(saved, ["cable"])
         self.assertEqual(fake.calls[-1].args.mode, "cable")
+
+
+class TrayPolishTests(unittest.TestCase):
+    def test_polish_item_is_checkable_below_open_and_toggles_live(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        saved = []
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(
+                wait_until(
+                    lambda: launcher.status == "Ready"
+                    and fake.on_dictation_event is not None
+                )
+            )
+            labels = [item.label() for item in icon.menu.items]
+            observed["below_open"] = labels.index(
+                "Polish dictation with AI"
+            ) > labels.index("Open Passport")
+            polish = icon.menu.find("Polish dictation with AI")
+            observed["visible_direct"] = polish.visible()
+            observed["checked_initial"] = polish.checked()
+            before = len(fake.calls)
+            polish.action(icon, polish)
+            observed["checked_on"] = polish.checked()
+            observed["live_on"] = fake.last_args.polish
+            observed["saved_on"] = list(saved)
+            observed["no_restart"] = (
+                len(fake.calls) == before and launcher.active
+            )
+            polish.action(icon, polish)
+            observed["checked_off"] = polish.checked()
+            observed["live_off"] = fake.last_args.polish
+            observed["saved_off"] = list(saved)
+
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+            save_polish=saved.append,
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(observed["below_open"])
+        self.assertTrue(observed["visible_direct"])
+        self.assertFalse(observed["checked_initial"])
+        self.assertTrue(observed["checked_on"])
+        self.assertTrue(observed["live_on"])
+        self.assertEqual(observed["saved_on"], [True])
+        self.assertTrue(observed["no_restart"])
+        self.assertFalse(observed["checked_off"])
+        self.assertFalse(observed["live_off"])
+        self.assertEqual(observed["saved_off"], [True, False])
+
+    def test_polish_save_failure_does_not_activate_and_notifies(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        observed = {}
+
+        def fail_save(enabled):
+            raise OSError("read only")
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            polish = icon.menu.find("Polish dictation with AI")
+            before = len(fake.calls)
+            polish.action(icon, polish)
+            observed["checked"] = polish.checked()
+            observed["live"] = fake.last_args.polish
+            observed["active"] = launcher.active
+            observed["no_restart"] = len(fake.calls) == before
+            observed["notifications"] = list(icon.notifications)
+
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+            save_polish=fail_save,
+        )
+        self.assertEqual(code, 0)
+        self.assertFalse(observed["checked"])
+        self.assertFalse(observed["live"])
+        self.assertTrue(observed["active"])
+        self.assertTrue(observed["no_restart"])
+        self.assertEqual(len(observed["notifications"]), 1)
+        message, title = observed["notifications"][0]
+        self.assertIn("Could not save", message)
+        self.assertEqual(title, "Passport")
+
+    def test_polish_save_failure_on_off_disables_session_and_says_restart_restores(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        observed = {}
+
+        def fail_save(enabled):
+            raise OSError("read only")
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            self.assertTrue(launcher.polish)
+            polish = icon.menu.find("Polish dictation with AI")
+            before = len(fake.calls)
+            polish.action(icon, polish)
+            observed["checked"] = polish.checked()
+            observed["live"] = fake.last_args.polish
+            observed["active"] = launcher.active
+            observed["no_restart"] = len(fake.calls) == before
+            observed["notifications"] = list(icon.notifications)
+
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(cli, ["--polish"]),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+            save_polish=fail_save,
+        )
+        self.assertEqual(code, 0)
+        self.assertFalse(observed["checked"])
+        self.assertFalse(observed["live"])
+        self.assertTrue(observed["active"])
+        self.assertTrue(observed["no_restart"])
+        self.assertEqual(len(observed["notifications"]), 1)
+        message, title = observed["notifications"][0]
+        self.assertIn("off for this session", message)
+        self.assertIn("Restart restores", message)
+        self.assertEqual(title, "Passport")
+
+    def test_polish_item_is_hidden_outside_direct_mode(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            observed["visible"] = icon.menu.find(
+                "Polish dictation with AI"
+            ).visible()
+
+        run_fake_tray(
+            passport.parse_tray_args(
+                cli, ["--mode", "cable", "--audio-device", "1"]
+            ),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+        )
+        self.assertFalse(observed["visible"])
 
 
 class SetupTests(unittest.TestCase):

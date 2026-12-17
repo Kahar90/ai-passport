@@ -107,6 +107,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicit path to Minutes.exe for direct mode",
     )
     parser.add_argument(
+        "--polish",
+        action="store_true",
+        help="direct mode: polish each dictation with Minutes --post-process",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=DEFAULT_TIMEOUT,
@@ -490,13 +495,23 @@ def _build_cable_runtime(
     return sink, control, output.close
 
 
+def _polish_enabled(args: argparse.Namespace) -> bool:
+    """Live polish flag read from the shared args; never reloads disk per dictation."""
+
+    return bool(getattr(args, "polish", False))
+
+
 def _build_direct_runtime(
-    args: argparse.Namespace, sender: Any, on_dictation_status: Any = None
+    args: argparse.Namespace,
+    sender: Any,
+    on_dictation_status: Any = None,
+    on_dictation_event: Any = None,
 ):
     from .direct import (
         DirectControl,
         DirectPipeline,
         DirectSink,
+        MinutesPolisher,
         MinutesTranscriber,
         WindowsClipboardPaster,
         WindowsForegroundTracker,
@@ -510,6 +525,7 @@ def _build_direct_runtime(
         raise DecoderUnavailable("Opus decoder is unavailable")
     exe = find_minutes_exe(args.minutes_exe)
     transcriber = MinutesTranscriber(exe, timeout=args.timeout)
+    polisher = MinutesPolisher(exe)
     key_sink = WindowsKeySink()
     paster = WindowsClipboardPaster(key_sink)
     focus = WindowsForegroundTracker()
@@ -525,14 +541,24 @@ def _build_direct_runtime(
             except Exception:
                 pass
 
+    def emit_status(event: str, number: int) -> None:
+        _event_printer(event, number)
+        if on_dictation_event is not None:
+            try:
+                on_dictation_event(event, number)
+            except Exception:
+                pass
+
     pipeline = DirectPipeline(
         decoder,
         transcriber,
         paster,
         focus,
-        on_status=_event_printer,
+        on_status=emit_status,
         on_dictation_status=send_dictation_status,
         failed_dir=failed_wav_dir(),
+        polisher=polisher,
+        polish_enabled=lambda: _polish_enabled(args),
     )
     sink = DirectSink(pipeline)
     control = DirectControl(sink, focus, sender, pipeline=pipeline)
@@ -569,6 +595,7 @@ async def _run_bridge(
     sender: Any = None,
     on_event: Optional[Callable[[str, int], None]] = None,
     on_dictation_status: Any = None,
+    on_dictation_event: Any = None,
     discover: Any = None,
     select: Any = None,
     local_address: Any = None,
@@ -610,9 +637,14 @@ async def _run_bridge(
         )
 
         def runtime_factory(a: Any, s: Any):
-            if on_dictation_status is None:
+            kwargs: dict = {}
+            if on_dictation_status is not None:
+                kwargs["on_dictation_status"] = on_dictation_status
+            if on_dictation_event is not None and builder is _build_direct_runtime:
+                kwargs["on_dictation_event"] = on_dictation_event
+            if not kwargs:
                 return builder(a, s)
-            return builder(a, s, on_dictation_status=on_dictation_status)
+            return builder(a, s, **kwargs)
 
     sink, control, close = runtime_factory(args, sender)
     receiver = Receiver(sink, control)

@@ -16,6 +16,7 @@ MODES = ("direct", "cable")
 class Config:
     name: str
     mode: str = "direct"
+    polish: bool = False
 
 
 def app_dir() -> Path:
@@ -52,7 +53,10 @@ def load(path: Optional[Path] = None) -> Optional[Config]:
     mode = raw.get("mode", "direct")
     if not name or mode not in MODES:
         return None
-    return Config(name=name, mode=mode)
+    polish = raw.get("polish", False)
+    if not isinstance(polish, bool):
+        polish = False
+    return Config(name=name, mode=mode, polish=polish)
 
 
 def save(config: Config, path: Optional[Path] = None) -> None:

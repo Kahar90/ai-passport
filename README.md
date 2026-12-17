@@ -6,7 +6,8 @@ Talk into a FoloToy AI Passport and your words are typed on your Windows
 computer, wherever the cursor is. The Passport records and sends the audio
 over Bluetooth LE. A small tray app receives it, and
 [Minutes](https://github.com/Kahar90/minutes) turns it into text on your
-computer. Nothing goes to the cloud.
+computer. Audio stays on your computer. If you turn on AI polishing,
+Minutes sends the transcript to your configured AI provider.
 
 <img src="assets/screens/ready.png" width="160" alt="The Passport ready to talk">
 <img src="assets/screens/menu-pair.png" width="160" alt="The Passport menu with Pair a computer selected">
@@ -104,6 +105,29 @@ Minutes:
 Start with **Type directly**. If the delay bothers you, install VB-CABLE and
 switch.
 
+### Polish dictation with AI
+
+In Minutes, enable post-processing and configure a provider, model and API
+key. Use a build of Minutes that supports `--post-process --json`. In
+Passport, select **Advanced** and **Type directly**. Then right-click the
+tray icon and check **Polish dictation with AI**. It starts off and takes
+effect on the next dictation without reconnecting Bluetooth.
+
+Minutes sends the transcript to your chosen provider, including when you
+recover a recording. Leave polishing off for private dictation. The audio
+stays local either way.
+
+While the tray says **Polishing…**, Minutes asks the model to remove false
+starts and preserve your meaning, tone and language switches. For example,
+"ask cloud code to review the diff" can become "Ask Claude Code to review
+the diff." In "deploy to the cloud", the word "cloud" should stay. Check
+names, numbers and commands before using them.
+
+If the provider is offline, times out or returns an empty or incomplete
+response, Passport uses the original transcript. Older Minutes builds also
+give you the original. Changing windows still prevents a paste into the
+wrong app.
+
 ## Troubleshooting
 
 | You see | Do this |
@@ -144,7 +168,8 @@ Run the tests:
 
 ```powershell
 python checks/contract.py
-.\.venv\Scripts\python.exe -m unittest discover -s checks -p test_launcher.py
+.\.venv\Scripts\python.exe -m unittest discover -s bridge/tests
+.\.venv\Scripts\python.exe -m unittest checks.test_launcher
 ```
 
 `contract.py` compiles and runs the firmware logic tests in C on your computer

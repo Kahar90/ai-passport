@@ -27,7 +27,7 @@ def status_from_direct_event(event: str, number: int = 0) -> Optional[DictationS
 
     name = str(event)
     value = int(number)
-    if name == "transcribing":
+    if name in ("transcribing", "polishing"):
         return DictationStatus.TRANSCRIBING
     if name == "cancelled":
         return None

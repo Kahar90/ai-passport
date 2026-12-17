@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 
@@ -73,26 +74,29 @@ def _accepts_kwarg(func: Any, name: str) -> bool:
     )
 
 
-def _config_defaults() -> Tuple[Optional[str], Optional[str]]:
+def _config_defaults() -> Tuple[Optional[str], Optional[str], bool]:
     try:
         loaded = config.load()
     except Exception:
-        return None, None
+        return None, None, False
     if loaded is None:
-        return None, None
+        return None, None, False
     mode = loaded.mode if loaded.mode in ("direct", "cable") else None
     name = loaded.name if isinstance(loaded.name, str) and loaded.name else None
-    return mode, name
+    polish = getattr(loaded, "polish", False) is True
+    return mode, name, polish
 
 
 def with_tray_defaults(argv: List[str]) -> List[str]:
-    mode, name = _config_defaults()
+    mode, name, polish = _config_defaults()
     defaults = [
         "--mode",
         mode or DEFAULT_MODE,
         "--device",
         DEFAULT_DEVICE,
     ]
+    if polish:
+        defaults = ["--polish"] + defaults
     if name is not None:
         defaults = ["--name", name] + defaults
     return defaults + list(argv)
@@ -132,12 +136,14 @@ class _ActiveSession:
         on_done: Callable[[int, Optional[BaseException]], None],
         *,
         on_dictation_status: Optional[Callable[[Any], None]] = None,
+        on_dictation_event: Optional[Callable[[str, int], None]] = None,
     ) -> None:
         self._bridge_cli = bridge_cli
         self._args = args
         self._on_event = on_event
         self._on_done = on_done
         self._on_dictation_status = on_dictation_status
+        self._on_dictation_event = on_dictation_event
         self.loop = asyncio.new_event_loop()
         self.stop_event = asyncio.Event()
         self._stop_requested = threading.Event()
@@ -164,6 +170,10 @@ class _ActiveSession:
                 self._bridge_cli._run_bridge, "on_dictation_status"
             ):
                 kwargs["on_dictation_status"] = self._on_dictation_status
+            if self._on_dictation_event is not None and _accepts_kwarg(
+                self._bridge_cli._run_bridge, "on_dictation_event"
+            ):
+                kwargs["on_dictation_event"] = self._on_dictation_event
             task = self.loop.create_task(
                 self._bridge_cli._run_bridge(self._args, **kwargs)
             )
@@ -240,6 +250,7 @@ class TrayLauncher:
         self._state = "stopped"
         self._needs_retry = False
         self._failure_reason: Optional[int] = None
+        self._polishing = False
         self._on_change: Optional[Callable[[], None]] = None
         self._on_notify = on_notify
         self._retry_lock = threading.Lock()
@@ -287,6 +298,11 @@ class TrayLauncher:
     def mode(self) -> str:
         with self._state_lock:
             return self._mode
+
+    @property
+    def polish(self) -> bool:
+        args = self._args
+        return bool(getattr(args, "polish", False)) if args is not None else False
 
     @property
     def active(self) -> bool:
@@ -375,6 +391,22 @@ class TrayLauncher:
 
         return handler
 
+    def _make_dictation_event_handler(
+        self, generation: int
+    ) -> Callable[[str, int], None]:
+        def handler(event: str, number: int) -> None:
+            with self._state_lock:
+                if generation != self._generation:
+                    return
+                if event != "polishing" or self._state != "transcribing":
+                    self._polishing = False
+                    return
+                self._polishing = True
+                self._status = "Polishing\u2026"
+            self._notify_change()
+
+        return handler
+
     def handle_dictation_status(
         self, status: Any, *, generation: Optional[int] = None
     ) -> None:
@@ -389,6 +421,8 @@ class TrayLauncher:
             with self._state_lock:
                 if generation is not None and generation != self._generation:
                     return
+                if self._polishing:
+                    return
                 self._failure_reason = None
                 self._state = "transcribing"
                 self._status = "Transcribing\u2026"
@@ -401,6 +435,7 @@ class TrayLauncher:
             with self._state_lock:
                 if generation is not None and generation != self._generation:
                     return
+                self._polishing = False
                 self._failure_reason = None
                 self._state = "ready"
                 self._status = f"Typed {chars:,} characters"
@@ -409,6 +444,7 @@ class TrayLauncher:
             with self._state_lock:
                 if generation is not None and generation != self._generation:
                     return
+                self._polishing = False
                 self._failure_reason = None
                 self._state = "ready"
                 self._status = "Sent"
@@ -422,6 +458,7 @@ class TrayLauncher:
             with self._state_lock:
                 if generation is not None and generation != self._generation:
                     return
+                self._polishing = False
                 self._failure_reason = reason
                 self._state = "failed"
                 self._status = text
@@ -435,6 +472,7 @@ class TrayLauncher:
 
     def _run_default_retry(self) -> Any:
         from bridge.direct import (
+            MinutesPolisher,
             MinutesTranscriber,
             WindowsClipboard,
             find_minutes_exe,
@@ -448,6 +486,8 @@ class TrayLauncher:
             transcriber = MinutesTranscriber(exe)
         else:
             transcriber = MinutesTranscriber(exe, timeout=timeout)
+        if self.polish:
+            transcriber = _PolishingTranscriber(transcriber, MinutesPolisher(exe))
         return retry_latest_failed_wav(transcriber, WindowsClipboard())
 
     def _retry_worker(self) -> None:
@@ -527,7 +567,7 @@ class TrayLauncher:
             return False
 
     def _launch(self, base_args: Any, mode: str) -> bool:
-        args = copy.copy(base_args)
+        args = base_args
         args.mode = mode
         if mode == "cable" and not self._prepare_cable(args):
             with self._state_lock:
@@ -544,6 +584,7 @@ class TrayLauncher:
             self._status = WAITING
             self._state = "disconnected"
             self._needs_retry = False
+            self._polishing = False
         self._notify_change()
         session = _ActiveSession(
             self._bridge_cli,
@@ -551,6 +592,7 @@ class TrayLauncher:
             self._make_event_handler(generation, mode),
             self._make_done_handler(generation),
             on_dictation_status=self._make_dictation_handler(generation),
+            on_dictation_event=self._make_dictation_event_handler(generation),
         )
         with self._state_lock:
             self._session = session
@@ -604,6 +646,18 @@ class TrayLauncher:
             target = "cable" if self._mode == "direct" else "direct"
             return self.switch_mode(target)
 
+    def set_polish(self, enabled: bool) -> bool:
+        """Update the shared args so the running session sees it on the next dictation.
+
+        No restart and no Bluetooth reconnect are needed to change polishing.
+        """
+
+        with self._op_lock:
+            if self._args is None:
+                return False
+            self._args.polish = bool(enabled)
+            return True
+
     def stop(self) -> bool:
         with self._op_lock:
             stopped = self._stop_current()
@@ -649,8 +703,51 @@ def needs_setup() -> bool:
 
 def save_mode(mode: str) -> None:
     saved = config.load()
-    name = saved.name if saved is not None else config.default_name()
-    config.save(config.Config(name=name, mode=mode))
+    if saved is not None:
+        config.save(replace(saved, mode=mode))
+    else:
+        config.save(config.Config(name=config.default_name(), mode=mode))
+
+
+def save_polish(enabled: bool) -> None:
+    try:
+        saved = config.load()
+    except Exception:
+        saved = None
+    name = getattr(saved, "name", None) or config.default_name()
+    mode = getattr(saved, "mode", None)
+    if mode not in ("direct", "cable"):
+        mode = DEFAULT_MODE
+    config.save(config.Config(name=name, mode=mode, polish=bool(enabled)))
+
+
+class _PolishingTranscriber:
+    """Transcribe with Minutes, then polish the text; polishing never loses text."""
+
+    def __init__(self, transcriber: Any, polisher: Any) -> None:
+        self._transcriber = transcriber
+        self._polisher = polisher
+
+    def transcribe(self, wav_path: str) -> str:
+        text = self._transcriber.transcribe(wav_path)
+        if not isinstance(text, str) or not text:
+            return text
+        try:
+            polished = self._polisher.polish(text)
+        except Exception:
+            return text
+        try:
+            from bridge.direct import MAX_TEXT_CHARS, _is_supported_text
+        except Exception:
+            return text
+        if (
+            isinstance(polished, str)
+            and polished
+            and len(polished) <= MAX_TEXT_CHARS
+            and _is_supported_text(polished)
+        ):
+            return polished
+        return text
 
 
 class SignIn:
@@ -695,6 +792,7 @@ def run_tray(
     instance: Any = None,
     first_run: bool = False,
     save_mode: Callable[[str], None] = save_mode,
+    save_polish: Callable[[bool], None] = save_polish,
 ) -> int:
     """Tk owns the main thread; the tray icon runs on its own thread."""
 
@@ -787,6 +885,20 @@ def run_tray(
             print(f"config_error {type(exc).__name__}", flush=True)
         _in_thread(lambda: launcher.switch_mode(mode), "mode")
 
+    def toggle_polish() -> None:
+        enabled = not launcher.polish
+        try:
+            save_polish(enabled)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            if enabled:
+                notify("Could not save the polish setting. Polish stays off.")
+                return
+            launcher.set_polish(False)
+            notify("Polish is off for this session. Restart restores the saved setting.")
+            return
+        launcher.set_polish(enabled)
+
     def on_quit(icon: Any, item: Any) -> None:
         ui.quit()
 
@@ -794,6 +906,9 @@ def run_tray(
     menu = pystray_module.Menu(
         item(lambda _: launcher.status, None, enabled=False),
         item("Open Passport", lambda *_: open_home(), default=True),
+        item("Polish dictation with AI", lambda *_: toggle_polish(),
+             checked=lambda _: launcher.polish,
+             visible=lambda _: launcher.mode == "direct"),
         item("Recover last dictation", lambda *_: launcher.retry_last_dictation(),
              visible=lambda _: launcher.can_retry_last),
         item("Try again", lambda *_: _in_thread(launcher.retry, "retry"),

@@ -554,6 +554,159 @@ class MinutesTranscriber:
         return text
 
 
+POLISH_MIN_TIMEOUT = 8.0
+POLISH_MAX_TIMEOUT = 30.0
+POLISH_CHARS_PER_SECOND = 200.0
+MAX_POLISH_STDOUT_BYTES = 1_000_000
+
+
+def _is_supported_text(text: str) -> bool:
+    """True for text Minutes can accept: no NUL and no lone surrogates."""
+
+    if not isinstance(text, str) or "\x00" in text:
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+class MinutesPolisher:
+    """Polish text with ``Minutes.exe --post-process --json`` and raw UTF-8 on stdin.
+
+    Every failure (launch, timeout, non-zero exit, malformed or oversized output,
+    blank result, unsupported text) returns the exact original text so a dictation
+    is never lost to polishing.
+    """
+
+    def __init__(
+        self,
+        exe: str,
+        *,
+        popen: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        if not isinstance(exe, str) or not exe.strip():
+            raise MinutesNotFoundError("Minutes executable not configured")
+        self._exe = exe
+        self._popen = popen if popen is not None else subprocess.Popen
+
+    @staticmethod
+    def _timeout_for(text: str) -> float:
+        """Minutes budget: 8 seconds plus one per 200 characters, capped at 30."""
+
+        budget = POLISH_MIN_TIMEOUT + len(text) / POLISH_CHARS_PER_SECOND
+        return max(POLISH_MIN_TIMEOUT, min(POLISH_MAX_TIMEOUT, budget))
+
+    def polish(self, text: str) -> str:
+        if not isinstance(text, str) or not text:
+            return text
+        if len(text) > MAX_TEXT_CHARS:
+            return text
+        if not _is_supported_text(text):
+            return text
+        argv = [self._exe, "--post-process", "--json"]
+        kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "shell": False,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        try:
+            process = self._popen(argv, **kwargs)
+        except Exception:
+            return text
+        stdin = getattr(process, "stdin", None)
+        stdout = getattr(process, "stdout", None)
+        if stdin is None or stdout is None:
+            self._cleanup(process, [])
+            return text
+        stdout_buffer = bytearray()
+        overflow = [False]
+        reader = threading.Thread(
+            target=_read_bounded,
+            args=(stdout, MAX_POLISH_STDOUT_BYTES, stdout_buffer, overflow, 0),
+            daemon=True,
+            name="bridge-polish-stdout",
+        )
+        try:
+            reader.start()
+        except Exception:
+            self._cleanup(process, [])
+            return text
+        write_failed = [False]
+
+        def write_stdin() -> None:
+            try:
+                stdin.write(text.encode("utf-8"))
+                stdin.close()
+            except Exception:
+                write_failed[0] = True
+
+        writer = threading.Thread(
+            target=write_stdin, daemon=True, name="bridge-polish-stdin"
+        )
+        try:
+            writer.start()
+        except Exception:
+            self._cleanup(process, [reader])
+            return text
+        timed_out = False
+        returncode: Any = None
+        try:
+            returncode = process.wait(timeout=self._timeout_for(text))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        except Exception:
+            timed_out = True
+        if timed_out:
+            self._cleanup(process, [reader, writer])
+            return text
+        reader.join(IO_JOIN_SECONDS)
+        writer.join(IO_JOIN_SECONDS)
+        if write_failed[0] or overflow[0]:
+            return text
+        if returncode != 0:
+            return text
+        try:
+            raw = bytes(stdout_buffer).decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return text
+        if not raw:
+            return text
+        try:
+            payload = json.loads(raw)
+        except (ValueError, TypeError):
+            return text
+        if not isinstance(payload, dict):
+            return text
+        polished = payload.get("text")
+        if not isinstance(polished, str):
+            return text
+        if not polished.strip():
+            return text
+        if len(polished) > MAX_TEXT_CHARS:
+            return text
+        if not _is_supported_text(polished):
+            return text
+        return polished
+
+    @staticmethod
+    def _cleanup(process: Any, threads: List[threading.Thread]) -> None:
+        """Kill the child and reap readers; never raise, so paste is never blocked."""
+
+        try:
+            _kill_process(process)
+        except Exception:
+            pass
+        try:
+            _join_readers(threads)
+        except Exception:
+            pass
+
+
 class DirectPipeline:
     """Single-worker decode/transcribe/paste pipeline with overlap protection."""
 
@@ -569,6 +722,8 @@ class DirectPipeline:
         temp_dir: Optional[str] = None,
         failed_dir: Optional[Any] = None,
         max_frames: int = MAX_OPUS_FRAMES,
+        polisher: Optional[Any] = None,
+        polish_enabled: Optional[Callable[[], bool]] = None,
     ) -> None:
         if max_frames < 1:
             raise ValueError("max_frames must be >= 1")
@@ -579,6 +734,8 @@ class DirectPipeline:
         self._decoder = decoder
         self._transcriber = transcriber
         self._paster = paster
+        self._polisher = polisher
+        self._polish_enabled = polish_enabled
         self._focus = focus
         self._on_status = on_status
         self._on_dictation_status = on_dictation_status
@@ -613,6 +770,14 @@ class DirectPipeline:
             except Exception:
                 pass
         return status
+
+    def _should_polish(self) -> bool:
+        if self._polisher is None or self._polish_enabled is None:
+            return False
+        try:
+            return bool(self._polish_enabled())
+        except Exception:
+            return False
 
     def _keep_failed_wav(self, wav_path: Optional[str]) -> None:
         if self._failed_dir is None or wav_path is None:
@@ -765,6 +930,31 @@ class DirectPipeline:
             if expected_hwnd == 0 or self._focus.current() != expected_hwnd:
                 emit("focus_changed", 0)
                 return
+            if self._should_polish():
+                emit("polishing", 0)
+                if validator is not None and not validator(token):
+                    emit("cancelled", 0)
+                    return
+                if expected_hwnd == 0 or self._focus.current() != expected_hwnd:
+                    emit("focus_changed", 0)
+                    return
+                try:
+                    polished = self._polisher.polish(text)
+                except Exception:
+                    polished = text
+                if (
+                    isinstance(polished, str)
+                    and polished
+                    and len(polished) <= MAX_TEXT_CHARS
+                    and _is_supported_text(polished)
+                ):
+                    text = polished
+                if validator is not None and not validator(token):
+                    emit("cancelled", 0)
+                    return
+                if expected_hwnd == 0 or self._focus.current() != expected_hwnd:
+                    emit("focus_changed", 0)
+                    return
             try:
                 self._paster.paste(text)
             except Exception:
@@ -969,6 +1159,7 @@ __all__ = [
     "FAILED_DIR_NAME",
     "FAILED_WAV_KEEP",
     "FailedWavError",
+    "MAX_POLISH_STDOUT_BYTES",
     "MAX_WORKER_STDOUT_BYTES",
     "DirectSink",
     "MAX_FAILED_WAV_BYTES",
@@ -976,8 +1167,12 @@ __all__ = [
     "MAX_OPUS_FRAMES",
     "MAX_TEXT_CHARS",
     "MinutesNotFoundError",
+    "MinutesPolisher",
     "MinutesTranscriber",
     "OverlapError",
+    "POLISH_CHARS_PER_SECOND",
+    "POLISH_MAX_TIMEOUT",
+    "POLISH_MIN_TIMEOUT",
     "PasteError",
     "TranscriptionError",
     "WindowsClipboard",
