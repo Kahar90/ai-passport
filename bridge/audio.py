@@ -19,7 +19,9 @@ SAMPLE_WIDTH = 2
 FRAME_MS = 60
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
 FRAME_BYTES = FRAME_SAMPLES * SAMPLE_WIDTH
-MAX_PCM_SECONDS = 300
+# The Passport stops a recording at 300 s (HS_RECORD_MAX_MS); the extra seconds absorb the
+# frame or two that can be in flight when it stops.
+MAX_PCM_SECONDS = 305
 MAX_PCM_BYTES = SAMPLE_RATE * SAMPLE_WIDTH * MAX_PCM_SECONDS
 
 

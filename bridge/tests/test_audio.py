@@ -9,6 +9,8 @@ import unittest
 import wave
 
 from bridge.audio import (
+    FRAME_BYTES,
+    FRAME_MS,
     AudioError,
     AudioProcessor,
     DecoderUnavailable,
@@ -245,6 +247,10 @@ class WavTests(unittest.TestCase):
             validate_pcm(b"\x00")
         with self.assertRaises(AudioError):
             validate_pcm(b"\x00" * (MAX_PCM_BYTES + 2))
+
+    def test_a_full_five_minute_recording_with_extra_frames_is_accepted(self):
+        five_minutes_and_two_frames = FRAME_BYTES * (5 * 60 * 1000 // FRAME_MS + 2)
+        validate_pcm(b"\x00" * five_minutes_and_two_frames)
 
 
 if __name__ == "__main__":
