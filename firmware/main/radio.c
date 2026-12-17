@@ -166,6 +166,17 @@ static bool radio_pair_window_open_locked(uint32_t now)
     return hosts_is_empty(&s_hosts) || radio_user_is_pairing_locked(now);
 }
 
+// NimBLE reports CONNECT only after the link setup finishes, and a computer that starts pairing
+// at once sends its pairing events first. Take such a link as the current one.
+static bool radio_own_conn_locked(uint16_t conn)
+{
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        s_conn_handle = conn;
+        s_connected = true;
+    }
+    return s_connected && conn == s_conn_handle;
+}
+
 static void radio_close_window_locked(void)
 {
     s_pair_deadline_valid = false;
@@ -845,12 +856,14 @@ static int radio_gap_event(struct ble_gap_event *event, void *arg)
             advertise_now = !s_shutdown;
         } else {
             conn = event->connect.conn_handle;
+            if (s_conn_handle != conn) {
+                s_passkey = 0;
+            }
             s_conn_handle = conn;
             s_connected = true;
             s_authed = false;
             s_subscribed = false;
             s_mtu = RADIO_DEFAULT_MTU;
-            s_passkey = 0;
             radio_session_reset_locked();
             s_setup_deadline_ms = radio_now_ms() + RADIO_SETUP_TIMEOUT_MS;
             s_setup_deadline_valid = true;
@@ -1012,7 +1025,7 @@ static int radio_gap_event(struct ble_gap_event *event, void *arg)
 
         if (action == BLE_SM_IOACT_DISP) {
             xSemaphoreTake(s_lock, portMAX_DELAY);
-            if (!s_shutdown && s_connected && conn == s_conn_handle) {
+            if (!s_shutdown && radio_own_conn_locked(conn)) {
                 bool window_open =
                     radio_pair_window_open_locked(radio_now_ms());
                 if (!window_open) {
@@ -1036,7 +1049,7 @@ static int radio_gap_event(struct ble_gap_event *event, void *arg)
             xSemaphoreGive(s_lock);
         } else if (action == BLE_SM_IOACT_NUMCMP) {
             xSemaphoreTake(s_lock, portMAX_DELAY);
-            if (!s_shutdown && s_connected && conn == s_conn_handle) {
+            if (!s_shutdown && radio_own_conn_locked(conn)) {
                 bool window_open =
                     radio_pair_window_open_locked(radio_now_ms());
                 if (!window_open) {
@@ -1071,7 +1084,7 @@ static int radio_gap_event(struct ble_gap_event *event, void *arg)
         bool reject = false;
         bool retry = false;
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        if (!s_shutdown && s_connected && conn == s_conn_handle &&
+        if (!s_shutdown && radio_own_conn_locked(conn) &&
             radio_pair_window_open_locked(radio_now_ms())) {
             struct ble_gap_conn_desc desc;
             if (ble_gap_conn_find(conn, &desc) == 0) {
