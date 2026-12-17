@@ -162,6 +162,18 @@ checks which screen each press reaches, and writes one PNG per screen to
 `out`. It also refreshes the pictures in `assets/screens` that the setup
 window uses.
 
+Drive a real Passport from your computer over its USB cable:
+
+```powershell
+python -m pip install pyserial
+python checks/drive_passport.py COM11 ok down down ok wait:5 down
+```
+
+The firmware has a USB test console. It takes button presses from the cable
+and prints a line each time the screen, menu row, talk mode or connection
+changes. The example opens the menu, chooses **Talk**, waits, and presses ▼.
+Use the port that Device Manager shows for the Passport.
+
 ## License
 
 `firmware/` includes the FoloToy board support code under the MIT license in

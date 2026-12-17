@@ -22,7 +22,7 @@ zig = Path.home() / "esp-min/host/ziglang/zig.exe"
 cc = [str(zig), "cc"] if zig.exists() else [os.getenv("CC", "cc")]
 
 shutil.rmtree(include, ignore_errors=True)
-for name in ("driver/gpio.h", "esp_err.h", "esp_log.h", "esp_sleep.h", "esp_system.h", "esp_timer.h",
+for name in ("driver/gpio.h", "driver/usb_serial_jtag.h", "driver/usb_serial_jtag_vfs.h", "esp_err.h", "esp_log.h", "esp_sleep.h", "esp_system.h", "esp_timer.h",
              "freertos/FreeRTOS.h", "freertos/queue.h", "freertos/semphr.h", "freertos/task.h",
              "nvs.h", "nvs_flash.h", "opus.h", "bsp_audio.h", "bsp_battery.h", "bsp_button.h",
              "bsp_display.h", "bsp_i2c.h", "bsp_pins.h"):

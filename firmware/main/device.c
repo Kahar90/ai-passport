@@ -6,6 +6,8 @@
 #include <string.h>
 
 #include "driver/gpio.h"
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
@@ -1425,6 +1427,74 @@ static void button_cb(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
     }
 }
 
+// USB test console: lets a computer on the USB cable press the buttons and read which screen
+// shows. One character per button edge, the same events the button ladder sends:
+// u/U = UP press/release, d/D = DOWN, o/O = OK, s = print the state now.
+static const char *const k_screen_names[] = {
+    "SETUP", "PAIR_WAIT", "PAIR_CODE", "CONNECTING", "READY", "RECORDING", "SENDING",
+    "TRANSCRIBING", "TYPED", "SENT", "FAILED", "REFUSED", "MENU", "ERROR",
+};
+static volatile bool s_console_report;
+
+static void console_task(void *arg)
+{
+    (void)arg;
+    static const char keys[] = "uUdDoO";
+    for (;;) {
+        char c = 0;
+        if (usb_serial_jtag_read_bytes(&c, 1, portMAX_DELAY) != 1) {
+            continue;
+        }
+        const char *hit = strchr(keys, c);
+        if (c == 's') {
+            s_console_report = true;
+        } else if (c != 0 && hit != NULL && s_btn_queue != NULL) {
+            uint8_t item = (uint8_t)(APP_EV_UP_PRESS + (hit - keys));
+            (void)xQueueSend(s_btn_queue, &item, 0);
+        }
+    }
+}
+
+static void init_test_console(void)
+{
+    usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    if (usb_serial_jtag_driver_install(&cfg) != ESP_OK) {
+        return;
+    }
+    usb_serial_jtag_vfs_use_driver();
+    (void)xTaskCreate(console_task, "console", 2048, NULL, 2, NULL);
+}
+
+static void console_report(uint32_t now_ms)
+{
+    static int last_screen = -1;
+    static int last_row = -1;
+    static int last_talk = -1;
+    static int last_radio = -1;
+    static uint32_t last_code = 0;
+    hs_view_t view;
+    build_view(now_ms, &view);
+    hs_screen_t screen = hs_screen(&view);
+    int row = s_menu.open ? (int)s_menu.highlight : -1;
+    if (!s_console_report && (int)screen == last_screen && row == last_row &&
+        (int)s_ctx.talk == last_talk && (int)s_ctx.radio == last_radio &&
+        view.passkey == last_code) {
+        return;
+    }
+    s_console_report = false;
+    last_screen = (int)screen;
+    last_row = row;
+    last_talk = (int)s_ctx.talk;
+    last_radio = (int)s_ctx.radio;
+    last_code = view.passkey;
+    printf("state screen=%s row=%d talk=%s radio=%d hosts=%u active=%u window=%u code=%06u\n",
+           (size_t)screen < sizeof(k_screen_names) / sizeof(k_screen_names[0])
+               ? k_screen_names[screen] : "?",
+           row, s_ctx.talk == HS_TALK_TAP ? "tap" : "hold", (int)s_ctx.radio,
+           (unsigned)view.host_count, (unsigned)view.active_index,
+           (unsigned)(s_pair_remaining_ms / 1000u), (unsigned)view.passkey);
+}
+
 static void init_display(void)
 {
     esp_err_t e = bsp_display_init();
@@ -1494,6 +1564,7 @@ void app_main(void)
     }
     init_buttons();
     init_capture();
+    init_test_console();
 
     int64_t last_ms = esp_timer_get_time() / 1000;
     for (;;) {
@@ -1565,6 +1636,7 @@ void app_main(void)
         update_backlight();
         update_ui(now_ms);
         hs_menu_tick(&s_menu, (uint32_t)now_ms);
+        console_report((uint32_t)now_ms);
 
         hs_view_t sleep_view;
         build_view((uint32_t)now_ms, &sleep_view);

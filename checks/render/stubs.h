@@ -98,3 +98,10 @@ static inline struct _lv_display_t *bsp_lvgl_init(void) { return NULL; }
 static inline bool bsp_lvgl_lock(int ms) { (void)ms; return true; }
 static inline void bsp_lvgl_unlock(void) {}
 static inline esp_err_t bsp_display_prepare_deep_sleep(void) { return ESP_OK; }
+
+typedef struct { uint32_t tx_buffer_size, rx_buffer_size; } usb_serial_jtag_driver_config_t;
+#define USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT() (usb_serial_jtag_driver_config_t){256, 256}
+static inline esp_err_t usb_serial_jtag_driver_install(usb_serial_jtag_driver_config_t *c) { (void)c; return ESP_OK; }
+static inline int usb_serial_jtag_read_bytes(void *b, uint32_t n, uint32_t t) { (void)b; (void)n; (void)t; return 0; }
+static inline void usb_serial_jtag_vfs_use_driver(void) {}
+static inline BaseType_t xTaskCreate(void (*f)(void *), const char *n, uint32_t d, void *a, int p, TaskHandle_t *h) { (void)f; (void)n; (void)d; (void)a; (void)p; (void)h; return 1; }
