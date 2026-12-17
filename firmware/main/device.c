@@ -86,7 +86,7 @@ static QueueHandle_t s_btn_queue;
 static StaticQueue_t s_btn_queue_buf;
 static uint8_t s_btn_queue_storage[HS_BTN_QUEUE_LEN];
 
-#define HS_SCREEN_UI_COUNT ((int)HS_SCREEN_ERROR + 1)
+#define HS_SCREEN_UI_COUNT ((int)HS_SCREEN_COUNT)
 #define HS_LEVEL_BARS 10
 #define HS_LEVEL_TICK_MS 100
 #define HS_LABEL_TEXT_MAX 96
@@ -126,6 +126,12 @@ static hs_talk_mode_t s_menu_cached_talk;
 static int8_t s_battery_soc = -1;
 static int8_t s_battery_drawn_soc = -2;
 static int64_t s_last_battery_ms;
+// The board has no charge-status pin, so a computer on the USB port stands in for "charging".
+// A charger without data lines is not seen. The driver's flag drops for about 1 ms when it
+// misses USB frames, so the cable counts as out only after USB_GONE_MS.
+#define USB_GONE_MS 1500
+static int64_t s_usb_seen_ms = -USB_GONE_MS;
+static bool s_usb_drawn;
 
 static hs_menu_state_t s_menu;
 static radio_host_t s_hosts[RADIO_MAX_HOSTS];
@@ -385,10 +391,53 @@ static void build_screen_error(lv_obj_t *scr)
                   26, 124, 188, true, true);
 }
 
+static void build_screen_editing(lv_obj_t *scr)
+{
+    lv_obj_t *r = ui_screen_begin(scr, HS_SCREEN_EDITING);
+    ui_label_init(&s_word[HS_SCREEN_EDITING], r, &lv_font_montserrat_16, UI_AMBER,
+                  26, 84, 188, false, true);
+    ui_label_init(&s_main[HS_SCREEN_EDITING], r, &lv_font_montserrat_48, lv_color_white(),
+                  26, 110, 188, false, true);
+}
+
+static void build_screen_updated(lv_obj_t *scr)
+{
+    lv_obj_t *r = ui_screen_begin(scr, HS_SCREEN_UPDATED);
+    ui_label_init(&s_main[HS_SCREEN_UPDATED], r, &lv_font_montserrat_28, UI_GREEN,
+                  26, 116, 188, false, true);
+    ui_label_init(&s_sub[HS_SCREEN_UPDATED], r, &lv_font_montserrat_16, UI_GREY,
+                  26, 164, 188, false, true);
+}
+
+static void build_screen_select_text(lv_obj_t *scr)
+{
+    lv_obj_t *r = ui_screen_begin(scr, HS_SCREEN_SELECT_TEXT);
+    ui_label_init(&s_main[HS_SCREEN_SELECT_TEXT], r, &lv_font_montserrat_28, UI_AMBER,
+                  26, 106, 188, true, true);
+    ui_label_init(&s_sub[HS_SCREEN_SELECT_TEXT], r, &lv_font_montserrat_14, UI_GREY,
+                  26, 180, 188, true, true);
+}
+
+static void build_screen_edit_failed(lv_obj_t *scr)
+{
+    lv_obj_t *r = ui_screen_begin(scr, HS_SCREEN_EDIT_FAILED);
+    ui_label_init(&s_main[HS_SCREEN_EDIT_FAILED], r, &lv_font_montserrat_28, UI_RED,
+                  26, 106, 188, true, true);
+    ui_label_init(&s_sub[HS_SCREEN_EDIT_FAILED], r, &lv_font_montserrat_16, UI_GREY,
+                  26, 180, 188, true, true);
+}
+
+static void build_screen_edit_ready_copy(lv_obj_t *scr)
+{
+    lv_obj_t *r = ui_screen_begin(scr, HS_SCREEN_EDIT_READY_COPY);
+    ui_label_init(&s_main[HS_SCREEN_EDIT_READY_COPY], r, &lv_font_montserrat_28, UI_GREEN,
+                  26, 116, 188, true, true);
+}
+
 static void build_shared_ui(lv_obj_t *scr)
 {
-    ui_label_init(&s_top_ctx, scr, &lv_font_montserrat_14, UI_GREY, 26, 18, 118, false, false);
-    ui_label_init(&s_battery_text, scr, &lv_font_montserrat_14, UI_GREY, 150, 18, 44, false, false);
+    ui_label_init(&s_top_ctx, scr, &lv_font_montserrat_14, UI_GREY, 26, 18, 112, false, false);
+    ui_label_init(&s_battery_text, scr, &lv_font_montserrat_14, UI_GREY, 140, 18, 54, false, false);
     if (s_battery_text.label != NULL) {
         lv_obj_set_style_text_align(s_battery_text.label, LV_TEXT_ALIGN_RIGHT, 0);
     }
@@ -474,6 +523,11 @@ static void build_ui(void)
         build_screen_refused(scr);
         build_screen_menu(scr);
         build_screen_error(scr);
+        build_screen_editing(scr);
+        build_screen_updated(scr);
+        build_screen_select_text(scr);
+        build_screen_edit_failed(scr);
+        build_screen_edit_ready_copy(scr);
         build_shared_ui(scr);
         lv_screen_load(scr);
     }
@@ -632,6 +686,9 @@ static void build_view(uint32_t now_ms, hs_view_t *v)
     v->press_valid = s_press_valid;
     v->last_press_ms = s_last_press_ms;
     v->now_ms = now_ms;
+    v->edit_enabled = s_ctx.edit_enabled;
+    v->editing = s_ctx.editing;
+    v->last_edit = s_ctx.last_edit;
 }
 
 static void update_ui(int64_t now_ms)
@@ -655,6 +712,10 @@ static void update_ui(int64_t now_ms)
         }
         s_battery_soc = (int8_t)soc;
     }
+    if (usb_serial_jtag_is_connected()) {
+        s_usb_seen_ms = now_ms;
+    }
+    bool usb_power = now_ms - s_usb_seen_ms < USB_GONE_MS;
 
     char ctx[HS_LABEL_TEXT_MAX];
     char word[HS_LABEL_TEXT_MAX];
@@ -701,24 +762,41 @@ static void update_ui(int64_t now_ms)
         snprintf(ctx, sizeof(ctx), "%u of %u", cur, (unsigned)s_host_count);
         snprintf(word, sizeof(word), "%s", LV_SYMBOL_BULLET " Ready");
         snprintf(main_text, sizeof(main_text), "%s", active_name);
-        snprintf(hint, sizeof(hint), "%s",
-                 s_ctx.talk == HS_TALK_TAP ? "Press " LV_SYMBOL_UP " to talk     OK  menu"
-                                           : "Hold " LV_SYMBOL_UP " to talk     OK  menu");
+        if (s_ctx.edit_enabled) {
+            snprintf(hint, sizeof(hint), "%s",
+                     s_ctx.talk == HS_TALK_TAP
+                         ? "Press " LV_SYMBOL_UP " talk  " LV_SYMBOL_DOWN " edit  OK menu"
+                         : "Hold " LV_SYMBOL_UP " talk  " LV_SYMBOL_DOWN " edit  OK menu");
+        } else {
+            snprintf(hint, sizeof(hint), "%s",
+                     s_ctx.talk == HS_TALK_TAP ? "Press " LV_SYMBOL_UP " to talk     OK  menu"
+                                               : "Hold " LV_SYMBOL_UP " to talk     OK  menu");
+        }
         break;
     }
     case HS_SCREEN_RECORDING: {
         snprintf(ctx, sizeof(ctx), "%s", active_name);
-        snprintf(word, sizeof(word), "%s", LV_SYMBOL_BULLET " Recording");
+        snprintf(word, sizeof(word), "%s",
+                 s_ctx.editing ? LV_SYMBOL_BULLET " Listening" : LV_SYMBOL_BULLET " Recording");
         int64_t diff = now_ms - s_record_start_ms;
         uint32_t elapsed_ms = diff > 0 ? (uint32_t)diff : 0u;
         format_elapsed(elapsed_ms, main_text, sizeof(main_text));
-        snprintf(hint, sizeof(hint), "%s",
-                 s_ctx.talk == HS_TALK_TAP ? LV_SYMBOL_UP " send     " LV_SYMBOL_DOWN " cancel"
-                                           : "Release to send     " LV_SYMBOL_DOWN " cancel");
+        if (s_ctx.editing) {
+            snprintf(hint, sizeof(hint), "%s",
+                     "Release " LV_SYMBOL_DOWN " send  " LV_SYMBOL_UP "/OK cancel");
+        } else {
+            snprintf(hint, sizeof(hint), "%s",
+                     s_ctx.talk == HS_TALK_TAP ? LV_SYMBOL_UP " send     " LV_SYMBOL_DOWN " cancel"
+                                               : "Release to send     " LV_SYMBOL_DOWN " cancel");
+        }
         break;
     }
     case HS_SCREEN_SENDING:
-        snprintf(main_text, sizeof(main_text), "%s", "Sending...");
+        snprintf(main_text, sizeof(main_text), "%s",
+                 s_ctx.editing ? "Sending edit..." : "Sending...");
+        if (s_ctx.editing) {
+            snprintf(hint, sizeof(hint), "%s", LV_SYMBOL_UP "/OK cancel");
+        }
         break;
     case HS_SCREEN_TRANSCRIBING: {
         snprintf(word, sizeof(word), "%s", LV_SYMBOL_BULLET " Transcribing");
@@ -744,6 +822,33 @@ static void update_ui(int64_t now_ms)
     case HS_SCREEN_REFUSED:
         snprintf(main_text, sizeof(main_text), "%s", "That computer isn't paired");
         snprintf(sub, sizeof(sub), "%s", "Press OK and choose Pair a computer");
+        break;
+    case HS_SCREEN_EDITING: {
+        snprintf(word, sizeof(word), "%s", LV_SYMBOL_BULLET " Editing");
+        uint32_t elapsed_ms = (uint32_t)(now32 - s_last_done_ms);
+        format_elapsed(elapsed_ms, main_text, sizeof(main_text));
+        snprintf(hint, sizeof(hint), "%s", "Changing your selected text");
+        break;
+    }
+    case HS_SCREEN_UPDATED:
+        snprintf(main_text, sizeof(main_text), "%s", LV_SYMBOL_OK " Updated");
+        if (s_result.kind == RADIO_RESULT_UPDATED && s_result.value > 0u) {
+            format_char_count(s_result.value, sub, sizeof(sub));
+        }
+        break;
+    case HS_SCREEN_SELECT_TEXT:
+        snprintf(main_text, sizeof(main_text), "%s", "Select text first");
+        snprintf(sub, sizeof(sub), "%s",
+                 "Highlight text, then hold " LV_SYMBOL_DOWN " to edit");
+        break;
+    case HS_SCREEN_EDIT_FAILED:
+        snprintf(main_text, sizeof(main_text), "%s", "Edit failed");
+        snprintf(sub, sizeof(sub), "%s", "Original kept");
+        snprintf(hint, sizeof(hint), "%s", "Nothing was changed");
+        break;
+    case HS_SCREEN_EDIT_READY_COPY:
+        snprintf(main_text, sizeof(main_text), "%s", "Ready to copy");
+        snprintf(hint, sizeof(hint), "%s", "Copy last edit in tray");
         break;
     case HS_SCREEN_MENU:
         snprintf(ctx, sizeof(ctx), "%s", "Menu");
@@ -775,15 +880,17 @@ static void update_ui(int64_t now_ms)
     ui_label_set(&s_sub[(int)screen], sub);
 
     bool batt_ok = s_battery_soc >= 0;
-    char batt_text[8];
+    char batt_text[12];
     if (batt_ok) {
-        snprintf(batt_text, sizeof(batt_text), "%d%%", (int)s_battery_soc);
+        snprintf(batt_text, sizeof(batt_text), "%s%d%%", usb_power ? LV_SYMBOL_CHARGE " " : "",
+                 (int)s_battery_soc);
     } else {
         batt_text[0] = '\0';
     }
     ui_label_set(&s_battery_text, batt_text);
-    if (s_battery_drawn_soc != s_battery_soc) {
-        lv_color_t batt_color = (batt_ok && s_battery_soc < 15) ? UI_RED : UI_GREY;
+    if (s_battery_drawn_soc != s_battery_soc || s_usb_drawn != usb_power) {
+        lv_color_t batt_color = usb_power ? UI_GREEN
+                                : (batt_ok && s_battery_soc < 15) ? UI_RED : UI_GREY;
         if (s_battery_text.label != NULL) {
             lv_obj_set_style_text_color(s_battery_text.label, batt_color, 0);
         }
@@ -817,6 +924,7 @@ static void update_ui(int64_t now_ms)
             }
         }
         s_battery_drawn_soc = s_battery_soc;
+        s_usb_drawn = usb_power;
     }
 
     if (screen == HS_SCREEN_RECORDING) {
@@ -1111,6 +1219,25 @@ static void apply_action(hs_action_t action, int64_t now_ms)
         }
         break;
     }
+    case HS_ACT_START_EDIT: {
+        bool started = false;
+        if (s_radio_ok && s_encoder != NULL && radio_start_edit()) {
+            s_record_start_ms = now_ms;
+            s_record_elapsed_ms = 0;
+            if (capture_start()) {
+                started = true;
+            } else if (s_radio_ok) {
+                radio_cancel();
+            }
+        }
+        if (!started) {
+            hs_action_t undo = hs_handle(&s_ctx, HS_EV_RADIO_FAULT);
+            if (undo == HS_ACT_CANCEL && s_radio_ok) {
+                radio_cancel();
+            }
+        }
+        break;
+    }
     case HS_ACT_END: {
         int64_t diff = now_ms - s_record_start_ms;
         s_record_elapsed_ms = diff > 0 ? (uint32_t)diff : 0u;
@@ -1190,6 +1317,20 @@ static void talk_press(int64_t now_ms)
     handle_hs_event(HS_EV_UP_PRESS, now_ms);
 }
 
+static void edit_press(int64_t now_ms)
+{
+    if (s_ctx.capture == HS_CAP_IDLE) {
+        if (s_cap_running || s_cap_orphan) {
+            return;
+        }
+        if (s_ctx.radio == RADIO_READY && !audio_prepare_recording()) {
+            ESP_LOGW(TAG, "audio unavailable");
+            return;
+        }
+    }
+    handle_hs_event(HS_EV_DOWN_PRESS, now_ms);
+}
+
 static void menu_press(hs_button_t btn, uint32_t now32)
 {
     hs_menu_action_t act = hs_menu_press(&s_menu, btn, now32, s_host_count, s_active_index);
@@ -1218,13 +1359,23 @@ static void handle_press(hs_button_t btn, int64_t now_ms)
     uint32_t now32 = (uint32_t)now_ms;
     hs_view_t view;
     build_view(now32, &view);
-    hs_intent_t intent = hs_press_intent(hs_screen(&view), btn);
+    hs_screen_t screen = hs_screen(&view);
+    hs_intent_t intent = hs_press_intent(screen, btn);
 
     s_key_down = true;
     s_idle_ms = 0;
     s_press_valid = true;
     s_last_press_ms = now32;
     if (!hs_wake_guard_allow(&s_wake_guard, false, false)) {
+        return;
+    }
+    if (btn == HS_BTN_DOWN && intent == HS_INTENT_NONE &&
+        s_ctx.edit_enabled && s_ctx.capture == HS_CAP_IDLE &&
+        s_ctx.radio == RADIO_READY && !s_menu.open &&
+        screen != HS_SCREEN_SETUP && screen != HS_SCREEN_CONNECTING &&
+        screen != HS_SCREEN_PAIR_WAIT && screen != HS_SCREEN_PAIR_CODE &&
+        screen != HS_SCREEN_ERROR && screen != HS_SCREEN_MENU) {
+        edit_press(now_ms);
         return;
     }
     switch (intent) {
@@ -1246,6 +1397,9 @@ static void handle_press(hs_button_t btn, int64_t now_ms)
         menu_press(btn, now32);
         break;
     case HS_INTENT_NONE:
+        if (btn == HS_BTN_OK && s_ctx.editing) {
+            handle_hs_event(HS_EV_OK_PRESS, now_ms);
+        }
         break;
     }
 }
@@ -1254,8 +1408,12 @@ static void handle_release(hs_button_t btn, int64_t now_ms)
 {
     s_key_down = false;
     s_idle_ms = 0;
-    if (hs_wake_guard_allow(&s_wake_guard, false, true) && btn == HS_BTN_UP) {
-        handle_hs_event(HS_EV_UP_RELEASE, now_ms);
+    if (hs_wake_guard_allow(&s_wake_guard, false, true)) {
+        if (btn == HS_BTN_UP) {
+            handle_hs_event(HS_EV_UP_RELEASE, now_ms);
+        } else if (btn == HS_BTN_DOWN) {
+            handle_hs_event(HS_EV_DOWN_RELEASE, now_ms);
+        }
     }
 }
 
@@ -1288,6 +1446,12 @@ static void handle_button_event(uint8_t item, int64_t now_ms)
 static void observe_radio(int64_t now_ms)
 {
     radio_state_t st = radio_state();
+    bool edit_enabled = s_radio_ok && radio_edit_enabled();
+    if (st == RADIO_ERROR || st == RADIO_OFFLINE || st == RADIO_PAIR_WAIT ||
+        st == RADIO_PAIRING) {
+        edit_enabled = false;
+    }
+    hs_note_edit_enabled(&s_ctx, edit_enabled);
     if (st == RADIO_ERROR) {
         if (s_ctx.radio != RADIO_ERROR) {
             handle_hs_event(HS_EV_RADIO_FAULT, now_ms);
@@ -1433,6 +1597,7 @@ static void button_cb(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
 static const char *const k_screen_names[] = {
     "SETUP", "PAIR_WAIT", "PAIR_CODE", "CONNECTING", "READY", "RECORDING", "SENDING",
     "TRANSCRIBING", "TYPED", "SENT", "FAILED", "REFUSED", "MENU", "ERROR",
+    "EDITING", "UPDATED", "SELECT_TEXT", "EDIT_FAILED", "EDIT_READY_COPY",
 };
 static volatile bool s_console_report;
 

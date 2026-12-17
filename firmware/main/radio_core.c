@@ -10,7 +10,7 @@ size_t radio_pkt_encode(uint8_t *out, size_t cap, uint8_t type, uint16_t session
     if (session == 0) {
         return 0;
     }
-    if (type < RADIO_PKT_START || type > RADIO_PKT_STATUS) {
+    if (type < RADIO_PKT_START || type > RADIO_PKT_EDIT_ENABLE) {
         return 0;
     }
     if (payload_len > 0 && payload == NULL) {
@@ -54,7 +54,7 @@ bool radio_pkt_decode(const uint8_t *buf, size_t len, radio_pkt_t *out)
     }
 
     uint8_t type = buf[0];
-    if (type < RADIO_PKT_START || type > RADIO_PKT_STATUS) {
+    if (type < RADIO_PKT_START || type > RADIO_PKT_EDIT_ENABLE) {
         return false;
     }
 
@@ -132,6 +132,58 @@ bool radio_hello_valid(const radio_pkt_t *pkt)
     return true;
 }
 
+bool radio_edit_enable_valid(const radio_pkt_t *pkt)
+{
+    if (pkt == NULL || pkt->type != RADIO_PKT_EDIT_ENABLE) {
+        return false;
+    }
+    if (pkt->session != RADIO_EDIT_ENABLE_SESSION || pkt->seq != RADIO_EDIT_ENABLE_SEQ) {
+        return false;
+    }
+    return pkt->payload_len == 0u;
+}
+
+void radio_edit_gate_init(radio_edit_gate_t *gate)
+{
+    if (gate == NULL) {
+        return;
+    }
+    gate->hello_seen = false;
+    gate->enabled = false;
+}
+
+void radio_edit_gate_reset(radio_edit_gate_t *gate)
+{
+    radio_edit_gate_init(gate);
+}
+
+bool radio_edit_gate_on_packet(radio_edit_gate_t *gate, const radio_pkt_t *pkt)
+{
+    if (gate == NULL || pkt == NULL) {
+        return false;
+    }
+    if (pkt->type == RADIO_PKT_HELLO) {
+        if (!radio_hello_valid(pkt)) {
+            return false;
+        }
+        gate->hello_seen = true;
+        return true;
+    }
+    if (pkt->type == RADIO_PKT_EDIT_ENABLE) {
+        if (!gate->hello_seen || !radio_edit_enable_valid(pkt)) {
+            return false;
+        }
+        gate->enabled = true;
+        return true;
+    }
+    return false;
+}
+
+bool radio_edit_gate_enabled(const radio_edit_gate_t *gate)
+{
+    return gate != NULL && gate->enabled;
+}
+
 static void emit(radio_session_t *s, uint8_t type, uint32_t seq,
                  const uint8_t *payload, size_t payload_len)
 {
@@ -171,7 +223,7 @@ void radio_session_reinit(radio_session_t *s, uint16_t session, radio_tx_fn tx, 
     s->result = result;
 }
 
-bool radio_session_start(radio_session_t *s, uint32_t now_ms)
+bool radio_session_start_ex(radio_session_t *s, uint32_t now_ms, bool edit)
 {
     if (s == NULL || s->session == 0) {
         return false;
@@ -182,6 +234,7 @@ bool radio_session_start(radio_session_t *s, uint32_t now_ms)
     (void)now_ms;
 
     s->started_session = s->session;
+    s->edit_session = edit;
     s->result.kind = RADIO_RESULT_NONE;
     s->result.value = 0;
     s->next_seq = 0;
@@ -194,9 +247,20 @@ bool radio_session_start(radio_session_t *s, uint32_t now_ms)
     }
     s->state = RADIO_SESSION_RECORDING;
 
-    emit(s, RADIO_PKT_START, 0, NULL, 0);
-    emit(s, RADIO_PKT_START, 0, NULL, 0);
+    uint8_t start_type = edit ? RADIO_PKT_EDIT_START : RADIO_PKT_START;
+    emit(s, start_type, 0, NULL, 0);
+    emit(s, start_type, 0, NULL, 0);
     return true;
+}
+
+bool radio_session_start(radio_session_t *s, uint32_t now_ms)
+{
+    return radio_session_start_ex(s, now_ms, false);
+}
+
+bool radio_session_start_edit(radio_session_t *s, uint32_t now_ms)
+{
+    return radio_session_start_ex(s, now_ms, true);
 }
 
 bool radio_session_audio(radio_session_t *s, const uint8_t *opus, size_t len, uint32_t now_ms)
@@ -260,6 +324,14 @@ static bool radio_status_valid(uint8_t code, uint32_t value)
     case RADIO_RESULT_TYPED:
     case RADIO_RESULT_SENT:
         return true;
+    case RADIO_RESULT_EDITING:
+    case RADIO_RESULT_SELECT_TEXT:
+    case RADIO_RESULT_READY_TO_COPY:
+        return value == 0u;
+    case RADIO_RESULT_UPDATED:
+        return true;
+    case RADIO_RESULT_EDIT_FAILED:
+        return value == 0u || (value >= 1u && value <= 7u);
     case RADIO_RESULT_FAILED:
         return value >= 1u && value <= 7u;
     default:
@@ -359,6 +431,11 @@ bool radio_session_tick(radio_session_t *s, uint32_t now_ms)
 radio_session_state_t radio_session_state(const radio_session_t *s)
 {
     return (s != NULL) ? s->state : RADIO_SESSION_IDLE;
+}
+
+bool radio_session_is_edit(const radio_session_t *s)
+{
+    return s != NULL && s->edit_session;
 }
 
 uint32_t radio_session_next_seq(const radio_session_t *s)

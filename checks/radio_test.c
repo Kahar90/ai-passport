@@ -45,6 +45,16 @@ static void test_wire_bytes(void)
     n = radio_pkt_encode(buf, sizeof buf, RADIO_PKT_END, 0x1234, 2, NULL, 0);
     assert(n == sizeof exp_end);
     assert(memcmp(buf, exp_end, n) == 0);
+
+    static const uint8_t exp_edit_start[] = {0x09, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00};
+    n = radio_pkt_encode(buf, sizeof buf, RADIO_PKT_EDIT_START, 0x1234, 0, NULL, 0);
+    assert(n == sizeof exp_edit_start);
+    assert(memcmp(buf, exp_edit_start, n) == 0);
+
+    static const uint8_t exp_edit_enable[] = {0x0A, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00};
+    n = radio_pkt_encode(buf, sizeof buf, RADIO_PKT_EDIT_ENABLE, 1, 0, NULL, 0);
+    assert(n == sizeof exp_edit_enable);
+    assert(memcmp(buf, exp_edit_enable, n) == 0);
 }
 
 static void test_encode_rejects(void)
@@ -56,7 +66,9 @@ static void test_encode_rejects(void)
     assert(radio_pkt_encode(buf, 3, RADIO_PKT_START, 0x1234, 0, NULL, 0) == 0u);
     assert(radio_pkt_encode(buf, sizeof buf, RADIO_PKT_START, 0, 0, NULL, 0) == 0u);
     assert(radio_pkt_encode(buf, sizeof buf, 0, 0x1234, 0, NULL, 0) == 0u);
-    assert(radio_pkt_encode(buf, sizeof buf, 9, 0x1234, 0, NULL, 0) == 0u);
+    assert(radio_pkt_encode(buf, sizeof buf, 11, 0x1234, 0, NULL, 0) == 0u);
+    assert(radio_pkt_encode(buf, sizeof buf, RADIO_PKT_EDIT_START, 0x1234, 0, audio, 1) == 0u);
+    assert(radio_pkt_encode(buf, sizeof buf, RADIO_PKT_EDIT_ENABLE, 1, 0, audio, 1) == 0u);
     assert(radio_pkt_encode(buf, sizeof buf, RADIO_PKT_START, 0x1234, 0, audio, 1) == 0u);
     assert(radio_pkt_encode(buf, sizeof buf, RADIO_PKT_AUDIO, 0x1234, 0, audio, 0) == 0u);
     assert(radio_pkt_encode(buf, sizeof buf, RADIO_PKT_AUDIO, 0x1234, 0, NULL, 1) == 0u);
@@ -68,7 +80,7 @@ static void test_decode(void)
 {
     static const uint8_t raw[] = {0x02, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00, 0xAA, 0xBB};
     static const uint8_t shortpkt[] = {0x02, 0x34, 0x12, 0x01, 0x00, 0x00};
-    static const uint8_t badtype[] = {0x09, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t badtype[] = {0x0B, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00};
     static const uint8_t zero_session[] = {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     static const uint8_t start_payload[] = {0x01, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x11};
     static const uint8_t empty_audio[] = {0x02, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00};
@@ -92,6 +104,19 @@ static void test_decode(void)
     assert(radio_pkt_decode(cancel, sizeof cancel, &p));
     assert(p.type == RADIO_PKT_CANCEL);
     assert(p.payload_len == 0u);
+
+    static const uint8_t edit_start[] = {0x09, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00};
+    assert(radio_pkt_decode(edit_start, sizeof edit_start, &p));
+    assert(p.type == RADIO_PKT_EDIT_START);
+    assert(p.payload_len == 0u);
+    static const uint8_t edit_enable[] = {0x0A, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00};
+    assert(radio_pkt_decode(edit_enable, sizeof edit_enable, &p));
+    assert(p.type == RADIO_PKT_EDIT_ENABLE);
+    assert(p.session == 1u && p.seq == 0u && p.payload_len == 0u);
+    static const uint8_t edit_enable_payload[] = {0x0A, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    assert(!radio_pkt_decode(edit_enable_payload, sizeof edit_enable_payload, &p));
+    static const uint8_t edit_start_payload[] = {0x09, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x11};
+    assert(!radio_pkt_decode(edit_start_payload, sizeof edit_start_payload, &p));
 }
 
 static void test_start_and_duplicate(void)
@@ -864,6 +889,187 @@ static void test_serial_across_sessions(void)
     assert(r.kind == RADIO_RESULT_SENT && r.serial == 2u);
 }
 
+static void test_edit_session_packets(void)
+{
+    static const uint8_t exp_edit_start[] = {0x09, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t exp_start[] = {0x01, 0x35, 0x12, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t exp_audio[] = {0x02, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x66};
+    static const uint8_t exp_end[] = {0x03, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00};
+    uint8_t frame = 0x66;
+    radio_session_t s;
+    capture_t c;
+    memset(&c, 0, sizeof c);
+    radio_session_init(&s, 0x1234, cap_tx, &c);
+    assert(!radio_session_is_edit(&s));
+
+    assert(radio_session_start_edit(&s, 0));
+    assert(c.count == 2u);
+    assert(radio_session_is_edit(&s));
+    assert(c.pkts[0].len == 7u && memcmp(c.pkts[0].data, exp_edit_start, 7) == 0);
+    assert(c.pkts[1].len == 7u && memcmp(c.pkts[1].data, exp_edit_start, 7) == 0);
+    assert(!radio_session_start_edit(&s, 0));
+    assert(!radio_session_start(&s, 0));
+    assert(c.count == 2u);
+
+    c.count = 0;
+    assert(radio_session_audio(&s, &frame, 1, 0));
+    assert(c.pkts[0].len == sizeof exp_audio && memcmp(c.pkts[0].data, exp_audio, sizeof exp_audio) == 0);
+    assert(radio_session_end(&s, 100));
+    assert(c.count == 2u);
+    assert(c.pkts[1].len == sizeof exp_end && memcmp(c.pkts[1].data, exp_end, sizeof exp_end) == 0);
+    assert(radio_session_is_edit(&s));
+
+    radio_pkt_t done;
+    memset(&done, 0, sizeof done);
+    done.type = RADIO_PKT_DONE;
+    done.session = 0x1234;
+    done.seq = 1;
+    assert(radio_session_on_packet(&s, &done, 100));
+    assert(radio_session_state(&s) == RADIO_SESSION_IDLE);
+
+    radio_session_reinit(&s, 0x1235, cap_tx, &c);
+    assert(!radio_session_is_edit(&s));
+    c.count = 0;
+    assert(radio_session_start(&s, 0));
+    assert(c.count == 2u);
+    assert(!radio_session_is_edit(&s));
+    assert(c.pkts[0].len == 7u && memcmp(c.pkts[0].data, exp_start, 7) == 0);
+    assert(c.pkts[1].len == 7u && memcmp(c.pkts[1].data, exp_start, 7) == 0);
+    assert(!radio_session_is_edit(NULL));
+}
+
+static void test_edit_gate_requires_hello_and_resets(void)
+{
+    radio_edit_gate_t gate;
+    radio_pkt_t p;
+    static const uint8_t name[] = "Desk";
+
+    radio_edit_gate_init(&gate);
+    assert(!radio_edit_gate_enabled(&gate));
+    memset(&p, 0, sizeof p);
+    p.type = RADIO_PKT_EDIT_ENABLE;
+    p.session = 1;
+    p.seq = 0;
+    assert(radio_edit_enable_valid(&p));
+    assert(!radio_edit_gate_on_packet(&gate, &p));
+    assert(!radio_edit_gate_enabled(&gate));
+
+    memset(&p, 0, sizeof p);
+    p.type = RADIO_PKT_HELLO;
+    p.session = 1;
+    p.seq = 2;
+    p.payload = name;
+    p.payload_len = 4;
+    assert(radio_edit_gate_on_packet(&gate, &p));
+
+    memset(&p, 0, sizeof p);
+    p.type = RADIO_PKT_EDIT_ENABLE;
+    p.session = 2;
+    p.seq = 0;
+    assert(!radio_edit_gate_on_packet(&gate, &p));
+    p.session = 1;
+    p.seq = 1;
+    assert(!radio_edit_gate_on_packet(&gate, &p));
+    p.seq = 0;
+    p.payload = name;
+    p.payload_len = 1;
+    assert(!radio_edit_gate_on_packet(&gate, &p));
+    assert(!radio_edit_enable_valid(&p));
+    p.payload = NULL;
+    p.payload_len = 0;
+    assert(radio_edit_enable_valid(&p));
+    assert(!radio_edit_gate_enabled(&gate));
+    assert(radio_edit_gate_on_packet(&gate, &p));
+    assert(radio_edit_gate_enabled(&gate));
+
+    radio_edit_gate_reset(&gate);
+    assert(!radio_edit_gate_enabled(&gate));
+    assert(!radio_edit_gate_on_packet(&gate, &p));
+    assert(!radio_edit_gate_enabled(&gate));
+
+    memset(&p, 0, sizeof p);
+    p.type = RADIO_PKT_HELLO;
+    p.session = 2;
+    p.seq = 2;
+    p.payload = name;
+    p.payload_len = 4;
+    assert(!radio_edit_gate_on_packet(&gate, &p));
+    p.session = 1;
+    assert(radio_edit_gate_on_packet(&gate, &p));
+    p.type = RADIO_PKT_EDIT_ENABLE;
+    p.seq = 0;
+    p.payload = NULL;
+    p.payload_len = 0;
+    assert(radio_edit_gate_on_packet(&gate, &p));
+    assert(radio_edit_gate_enabled(&gate));
+
+    radio_edit_gate_reset(NULL);
+    radio_edit_gate_init(NULL);
+    assert(!radio_edit_gate_on_packet(NULL, &p));
+    assert(!radio_edit_gate_on_packet(&gate, NULL));
+    assert(!radio_edit_gate_enabled(NULL));
+    assert(!radio_edit_enable_valid(NULL));
+}
+
+static void test_edit_statuses(void)
+{
+    radio_session_t s;
+    radio_pkt_t p;
+    radio_session_init(&s, 0x1234, NULL, NULL);
+    assert(radio_session_start_edit(&s, 0));
+
+    static const uint8_t wire_editing[] = {0x08, 0x34, 0x12, 0x00, 0x00, 0x00, 0x06};
+    radio_pkt_t dp;
+    assert(radio_pkt_decode(wire_editing, sizeof wire_editing, &dp));
+    assert(radio_session_on_packet(&s, &dp, 0));
+    radio_result_t r = radio_session_result(&s);
+    assert(r.kind == RADIO_RESULT_EDITING && r.value == 0u && r.serial == 1u);
+
+    make_status(&p, 0x1234, RADIO_RESULT_UPDATED, 12);
+    assert(radio_session_on_packet(&s, &p, 0));
+    r = radio_session_result(&s);
+    assert(r.kind == RADIO_RESULT_UPDATED && r.value == 12u && r.serial == 2u);
+
+    make_status(&p, 0x9999, RADIO_RESULT_EDIT_FAILED, 7);
+    assert(!radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, RADIO_RESULT_SELECT_TEXT, 0);
+    assert(radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, RADIO_RESULT_EDIT_FAILED, 7);
+    assert(radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, RADIO_RESULT_READY_TO_COPY, 0);
+    assert(radio_session_on_packet(&s, &p, 0));
+    r = radio_session_result(&s);
+    assert(r.kind == RADIO_RESULT_READY_TO_COPY && r.serial == 5u);
+
+    make_status(&p, 0x1234, 5, 0);
+    assert(!radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, 11, 0);
+    assert(!radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, RADIO_RESULT_EDITING, 1);
+    assert(!radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, RADIO_RESULT_SELECT_TEXT, 1);
+    assert(!radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, RADIO_RESULT_READY_TO_COPY, 1);
+    assert(!radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, RADIO_RESULT_EDIT_FAILED, 8);
+    assert(!radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, RADIO_RESULT_EDIT_FAILED, 0);
+    assert(radio_session_on_packet(&s, &p, 0));
+    r = radio_session_result(&s);
+    assert(r.kind == RADIO_RESULT_EDIT_FAILED && r.value == 0u && r.serial == 6u);
+    make_status(&p, 0x1234, RADIO_RESULT_EDITING, 0);
+    p.payload_len = 1;
+    assert(!radio_session_on_packet(&s, &p, 0));
+    r = radio_session_result(&s);
+    assert(r.serial == 6u);
+
+    assert(RADIO_RESULT_EDITING == 6);
+    assert(RADIO_RESULT_UPDATED == 7);
+    assert(RADIO_RESULT_SELECT_TEXT_FIRST == 8);
+    assert(RADIO_RESULT_EDIT_FAILED == 9);
+    assert(RADIO_RESULT_EDIT_READY_TO_COPY == 10);
+}
+
 static void test_connect_window_policy(void)
 {
     assert(radio_connect_choose(false, false, false, false) == RADIO_CONNECT_REJECT);
@@ -917,6 +1123,9 @@ int main(void)
     test_core_hello();
     test_core_status();
     test_serial_across_sessions();
+    test_edit_session_packets();
+    test_edit_gate_requires_hello_and_resets();
+    test_edit_statuses();
     test_connect_window_policy();
     printf("radio_test: all passed\n");
     return 0;

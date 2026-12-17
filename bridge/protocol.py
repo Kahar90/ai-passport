@@ -20,6 +20,12 @@ TYPE_RESEND = 5
 TYPE_DONE = 6
 TYPE_HELLO = 7
 TYPE_STATUS = 8
+TYPE_EDIT_START = 9
+TYPE_EDIT_ENABLE = 10
+
+# Readable aliases matching the protocol names.
+EDIT_START = TYPE_EDIT_START
+EDIT_ENABLE = TYPE_EDIT_ENABLE
 
 TYPES = frozenset(
     {
@@ -31,6 +37,8 @@ TYPES = frozenset(
         TYPE_DONE,
         TYPE_HELLO,
         TYPE_STATUS,
+        TYPE_EDIT_START,
+        TYPE_EDIT_ENABLE,
     }
 )
 
@@ -50,9 +58,34 @@ STATUS_TRANSCRIBING = 1
 STATUS_TYPED = 2
 STATUS_SENT = 3
 STATUS_FAILED = 4
+STATUS_EDITING = 6
+STATUS_UPDATED = 7
+STATUS_SELECT_TEXT_FIRST = 8
+STATUS_EDIT_FAILED = 9
+STATUS_READY_TO_COPY = 10
 STATUS_CODES = frozenset(
-    {STATUS_TRANSCRIBING, STATUS_TYPED, STATUS_SENT, STATUS_FAILED}
+    {
+        STATUS_TRANSCRIBING,
+        STATUS_TYPED,
+        STATUS_SENT,
+        STATUS_FAILED,
+        STATUS_EDITING,
+        STATUS_UPDATED,
+        STATUS_SELECT_TEXT_FIRST,
+        STATUS_EDIT_FAILED,
+        STATUS_READY_TO_COPY,
+    }
 )
+_ZERO_VALUE_STATUSES = frozenset(
+    {
+        STATUS_TRANSCRIBING,
+        STATUS_SENT,
+        STATUS_EDITING,
+        STATUS_SELECT_TEXT_FIRST,
+        STATUS_READY_TO_COPY,
+    }
+)
+STATUS_SELECT_TEXT = STATUS_SELECT_TEXT_FIRST
 MAX_STATUS_VALUE = 0xFFFFFF
 
 FAILED_TIMEOUT = 1
@@ -91,10 +124,16 @@ class DictationStatus:
             raise ValueError("status value must be an integer")
         if not (0 <= value <= MAX_STATUS_VALUE):
             raise ValueError("status value out of range")
-        if code in (STATUS_TRANSCRIBING, STATUS_SENT) and value != 0:
+        if code in _ZERO_VALUE_STATUSES and value != 0:
             raise ValueError("this status must have value 0")
         if code == STATUS_FAILED and value not in FAILED_REASONS:
             raise ValueError("unknown failure reason")
+        if (
+            code == STATUS_EDIT_FAILED
+            and value != 0
+            and value not in FAILED_REASONS
+        ):
+            raise ValueError("unknown edit failure reason")
         object.__setattr__(self, "code", code)
         object.__setattr__(self, "value", value)
 
@@ -129,10 +168,33 @@ def _status_failed(reason: int) -> DictationStatus:
     return DictationStatus(STATUS_FAILED, reason)
 
 
+def _status_updated(chars: int) -> DictationStatus:
+    if isinstance(chars, bool) or not isinstance(chars, int) or chars < 0:
+        raise ValueError("updated characters must be a non-negative integer")
+    return DictationStatus(STATUS_UPDATED, chars)
+
+
+def _status_edit_failed(reason: int = 0) -> DictationStatus:
+    if isinstance(reason, bool) or not isinstance(reason, int):
+        raise ValueError("edit failure reason must be an integer")
+    if reason != 0 and reason not in FAILED_REASONS:
+        raise ValueError("unknown edit failure reason")
+    return DictationStatus(STATUS_EDIT_FAILED, reason)
+
+
 DictationStatus.TRANSCRIBING = DictationStatus(STATUS_TRANSCRIBING, 0)  # type: ignore[attr-defined]
 DictationStatus.SENT = DictationStatus(STATUS_SENT, 0)  # type: ignore[attr-defined]
+DictationStatus.EDITING = DictationStatus(STATUS_EDITING, 0)  # type: ignore[attr-defined]
+DictationStatus.SELECT_TEXT_FIRST = DictationStatus(  # type: ignore[attr-defined]
+    STATUS_SELECT_TEXT_FIRST, 0
+)
+DictationStatus.READY_TO_COPY = DictationStatus(  # type: ignore[attr-defined]
+    STATUS_READY_TO_COPY, 0
+)
 DictationStatus.TYPED = _status_typed  # type: ignore[attr-defined]
 DictationStatus.FAILED = _status_failed  # type: ignore[attr-defined]
+DictationStatus.UPDATED = _status_updated  # type: ignore[attr-defined]
+DictationStatus.EDIT_FAILED = _status_edit_failed  # type: ignore[attr-defined]
 
 
 def status_sequence(code: int, value: int = 0) -> int:
@@ -160,6 +222,12 @@ def hello_packet(name: str) -> "Packet":
     if not (MIN_HELLO_BYTES <= len(payload) <= MAX_HELLO_BYTES):
         raise ValueError("HELLO name must be 1..20 UTF-8 bytes")
     return Packet(TYPE_HELLO, HELLO_SESSION, HELLO_SEQUENCE, payload)
+
+
+def edit_enable_packet() -> "Packet":
+    """Build the EDIT_ENABLE packet sent once after HELLO in direct edit mode."""
+
+    return Packet(TYPE_EDIT_ENABLE, HELLO_SESSION, 0)
 
 
 def status_packet(session: int, status: Union[DictationStatus, int], value: int = 0) -> "Packet":
@@ -251,6 +319,7 @@ __all__ = [
     "encode_packet",
     "decode_packet",
     "hello_packet",
+    "edit_enable_packet",
     "status_packet",
     "status_sequence",
     "decode_status_sequence",
@@ -271,11 +340,21 @@ __all__ = [
     "TYPE_DONE",
     "TYPE_HELLO",
     "TYPE_STATUS",
+    "TYPE_EDIT_START",
+    "TYPE_EDIT_ENABLE",
+    "EDIT_START",
+    "EDIT_ENABLE",
     "TYPES",
     "STATUS_TRANSCRIBING",
     "STATUS_TYPED",
     "STATUS_SENT",
     "STATUS_FAILED",
+    "STATUS_EDITING",
+    "STATUS_UPDATED",
+    "STATUS_SELECT_TEXT_FIRST",
+    "STATUS_SELECT_TEXT",
+    "STATUS_EDIT_FAILED",
+    "STATUS_READY_TO_COPY",
     "STATUS_CODES",
     "MAX_STATUS_VALUE",
     "FAILED_TIMEOUT",

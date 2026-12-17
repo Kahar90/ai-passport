@@ -12,6 +12,7 @@ from .protocol import (
     FAILED_NO_SPEECH,
     FAILED_OTHER,
     FAILED_PASTE_ERROR,
+    FAILED_REASONS,
     FAILED_TIMEOUT,
 )
 
@@ -29,7 +30,7 @@ def status_from_direct_event(event: str, number: int = 0) -> Optional[DictationS
     value = int(number)
     if name in ("transcribing", "polishing"):
         return DictationStatus.TRANSCRIBING
-    if name == "cancelled":
+    if name in ("cancelled", "edit_cancelled"):
         return None
     if name == "pasted":
         return DictationStatus.TYPED(value)
@@ -45,6 +46,17 @@ def status_from_direct_event(event: str, number: int = 0) -> Optional[DictationS
         return DictationStatus.FAILED(FAILED_AUDIO_ERROR)
     if name == "paste_error":
         return DictationStatus.FAILED(FAILED_PASTE_ERROR)
+    if name in ("editing", "edit_started"):
+        return DictationStatus.EDITING
+    if name in ("updated", "edit_updated"):
+        return DictationStatus.UPDATED(value)
+    if name in ("select_text", "select_text_first"):
+        return DictationStatus.SELECT_TEXT_FIRST
+    if name in ("edit_failed", "edit_error"):
+        reason = value if value in FAILED_REASONS else 0
+        return DictationStatus.EDIT_FAILED(reason)
+    if name in ("ready_to_copy", "edit_ready_to_copy"):
+        return DictationStatus.READY_TO_COPY
     return DictationStatus.FAILED(FAILED_OTHER)
 
 

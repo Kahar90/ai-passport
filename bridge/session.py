@@ -30,6 +30,7 @@ from .protocol import (
     TYPE_CANCEL,
     TYPE_RESEND,
     TYPE_DONE,
+    TYPE_EDIT_START,
 )
 
 
@@ -102,6 +103,7 @@ class Receiver:
         self._requested: Dict[int, float] = {}
         self._pressed = False
         self._released = False
+        self._edit = False
 
     @property
     def is_active(self) -> bool:
@@ -125,7 +127,7 @@ class Receiver:
             self._on_end(packet, now)
         elif packet.type == TYPE_CANCEL:
             self._abort(now, send_cancel=False)
-        elif packet.type == TYPE_START:
+        elif packet.type in (TYPE_START, TYPE_EDIT_START):
             return
         else:
             return
@@ -146,10 +148,10 @@ class Receiver:
         return True
 
     def _receive_idle(self, packet: Packet, now: float) -> None:
-        if packet.type == TYPE_START:
+        if packet.type in (TYPE_START, TYPE_EDIT_START):
             if packet.session == self._last_session:
                 return
-            self._begin(packet.session, now)
+            self._begin(packet.session, now, edit=packet.type == TYPE_EDIT_START)
             return
         if (
             packet.type == TYPE_END
@@ -159,15 +161,29 @@ class Receiver:
         ):
             self._control.send(Packet(TYPE_DONE, packet.session, packet.sequence))
 
-    def _begin(self, session: int, now: float) -> None:
+    def _begin(self, session: int, now: float, *, edit: bool = False) -> None:
+        press_edit = getattr(self._control, "press_edit", None)
+        if edit and press_edit is None:
+            # Edits are direct-mode only. Never let an edit turn into dictation
+            # (in cable mode that would hold the shortcut and send audio).
+            return
         previous_last = self._last_session
         self.state = State.ACTIVE
         self._session = session
         self._last_session = session
         self._reset_fields()
+        self._edit = edit
         self._last_progress = now
         try:
-            self._press()
+            if edit:
+                started = press_edit()
+                if started is False:
+                    self._go_idle()
+                    self._last_session = previous_last
+                    return
+                self._pressed = True
+            else:
+                self._press()
         except BaseException:
             self._cleanup_failed_begin()
             self._last_session = previous_last
@@ -376,6 +392,7 @@ class Receiver:
     def _go_idle(self) -> None:
         self.state = State.IDLE
         self._session = None
+        self._edit = False
         self._reset_fields()
 
 

@@ -28,6 +28,13 @@ typedef enum {
     RADIO_RESULT_TYPED = 2,
     RADIO_RESULT_SENT = 3,
     RADIO_RESULT_FAILED = 4,
+    RADIO_RESULT_EDITING = 6,
+    RADIO_RESULT_UPDATED = 7,
+    RADIO_RESULT_SELECT_TEXT = 8,
+    RADIO_RESULT_SELECT_TEXT_FIRST = RADIO_RESULT_SELECT_TEXT,
+    RADIO_RESULT_EDIT_FAILED = 9,
+    RADIO_RESULT_READY_TO_COPY = 10,
+    RADIO_RESULT_EDIT_READY_TO_COPY = RADIO_RESULT_READY_TO_COPY,
 } radio_result_kind_t;
 
 typedef struct {
@@ -50,7 +57,9 @@ bool radio_take_pairing_refused(void);  // true once after a refused pairing att
 
 radio_result_t radio_result(void);  // latest STATUS for the most recent session
 
+bool radio_edit_enabled(void);  // true only after HELLO + EDIT_ENABLE on this link
 bool radio_start(void);
+bool radio_start_edit(void);
 bool radio_audio(const uint8_t *opus, size_t bytes);
 void radio_end(void);
 void radio_cancel(void);

@@ -26,6 +26,8 @@ ICON_COLOURS = {
     "ready": (46, 160, 67, 255),
     "transcribing": (245, 158, 11, 255),
     "failed": (220, 38, 38, 255),
+    "edit_failed": (220, 38, 38, 255),
+    "select_text": (220, 38, 38, 255),
     "elsewhere": (24, 94, 168, 255),
     "pairing": (24, 94, 168, 255),
     "not_paired": (128, 128, 128, 255),
@@ -36,6 +38,8 @@ DETAILS = {
     "ready": "Hold \u25b2 on the Passport and talk. Your words are typed where the cursor is.",
     "transcribing": "Turning your speech into text\u2026",
     "failed": "Your recording was kept. Choose Recover last dictation to try it again.",
+    "edit_failed": "Nothing was changed. Choose Copy original or Copy last edit in the tray if available.",
+    "select_text": "Select the text you want to edit before speaking your instruction.",
     "elsewhere": "Press OK on the Passport and choose this computer in the list.",
     "pairing": "The Passport is waiting for a new computer. Press \u25bc on it to cancel.",
     "not_paired": "This Passport does not know this computer yet. Choose Set up Passport.",
@@ -74,21 +78,55 @@ def _accepts_kwarg(func: Any, name: str) -> bool:
     )
 
 
-def _config_defaults() -> Tuple[Optional[str], Optional[str], bool]:
+def _config_defaults() -> Tuple[Optional[str], Optional[str], bool, bool]:
     try:
         loaded = config.load()
     except Exception:
-        return None, None, False
+        return None, None, False, False
     if loaded is None:
-        return None, None, False
+        return None, None, False, False
     mode = loaded.mode if loaded.mode in ("direct", "cable") else None
     name = loaded.name if isinstance(loaded.name, str) and loaded.name else None
     polish = getattr(loaded, "polish", False) is True
-    return mode, name, polish
+    edit = getattr(loaded, "edit", False) is True
+    return mode, name, polish, edit
+
+
+def _edit_support_error(args: Any) -> Optional[str]:
+    """Return a user-facing reason voice edit cannot be enabled, or None."""
+
+    try:
+        selection = cli._load_selection_adapter()
+    except Exception:
+        selection = None
+    if selection is None:
+        return (
+            "Voice edit needs Windows text selection support, which is unavailable "
+            "on this computer. Voice edit stays off."
+        )
+    try:
+        from bridge import direct
+
+        exe = direct.find_minutes_exe(getattr(args, "minutes_exe", None))
+    except Exception:
+        return (
+            "Voice edit could not find Minutes and stays off. "
+            "Make sure Minutes is installed or check --minutes-exe, then try again."
+        )
+    try:
+        supported = bool(direct.minutes_supports_edit(exe))
+    except Exception:
+        supported = False
+    if not supported:
+        return (
+            "Voice edit is not supported by this Minutes version and stays off. "
+            "Update Minutes to a version with --edit-selection support, then try again."
+        )
+    return None
 
 
 def with_tray_defaults(argv: List[str]) -> List[str]:
-    mode, name, polish = _config_defaults()
+    mode, name, polish, edit = _config_defaults()
     defaults = [
         "--mode",
         mode or DEFAULT_MODE,
@@ -97,6 +135,8 @@ def with_tray_defaults(argv: List[str]) -> List[str]:
     ]
     if polish:
         defaults = ["--polish"] + defaults
+    if edit:
+        defaults = ["--edit"] + defaults
     if name is not None:
         defaults = ["--name", name] + defaults
     return defaults + list(argv)
@@ -137,6 +177,7 @@ class _ActiveSession:
         *,
         on_dictation_status: Optional[Callable[[Any], None]] = None,
         on_dictation_event: Optional[Callable[[str, int], None]] = None,
+        on_edit_recovery: Optional[Callable[[str, Optional[str]], None]] = None,
     ) -> None:
         self._bridge_cli = bridge_cli
         self._args = args
@@ -144,6 +185,7 @@ class _ActiveSession:
         self._on_done = on_done
         self._on_dictation_status = on_dictation_status
         self._on_dictation_event = on_dictation_event
+        self._on_edit_recovery = on_edit_recovery
         self.loop = asyncio.new_event_loop()
         self.stop_event = asyncio.Event()
         self._stop_requested = threading.Event()
@@ -174,6 +216,10 @@ class _ActiveSession:
                 self._bridge_cli._run_bridge, "on_dictation_event"
             ):
                 kwargs["on_dictation_event"] = self._on_dictation_event
+            if self._on_edit_recovery is not None and _accepts_kwarg(
+                self._bridge_cli._run_bridge, "on_edit_recovery"
+            ):
+                kwargs["on_edit_recovery"] = self._on_edit_recovery
             task = self.loop.create_task(
                 self._bridge_cli._run_bridge(self._args, **kwargs)
             )
@@ -234,14 +280,19 @@ class TrayLauncher:
         failed_wav_exists: Optional[Callable[[], bool]] = None,
         retry_runner: Optional[Callable[[], Any]] = None,
         on_notify: Optional[Callable[[str, str], None]] = None,
+        clipboard_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._bridge_cli = bridge_cli
         self._sounddevice_factory = sounddevice_factory
         self._stop_timeout = float(stop_timeout)
         self._failed_wav_exists = failed_wav_exists
         self._retry_runner = retry_runner
+        self._clipboard_factory = clipboard_factory
         self._op_lock = threading.RLock()
         self._state_lock = threading.RLock()
+        self._edit_lock = threading.Lock()
+        self._last_edit_original: Optional[str] = None
+        self._last_edit_result: Optional[str] = None
         self._session: Optional[_ActiveSession] = None
         self._generation = 0
         self._args: Any = None
@@ -303,6 +354,21 @@ class TrayLauncher:
     def polish(self) -> bool:
         args = self._args
         return bool(getattr(args, "polish", False)) if args is not None else False
+
+    @property
+    def edit(self) -> bool:
+        args = self._args
+        return bool(getattr(args, "edit", False)) if args is not None else False
+
+    @property
+    def can_copy_last_edit(self) -> bool:
+        with self._edit_lock:
+            return bool(self._last_edit_result)
+
+    @property
+    def can_copy_original(self) -> bool:
+        with self._edit_lock:
+            return bool(self._last_edit_original)
 
     @property
     def active(self) -> bool:
@@ -407,6 +473,67 @@ class TrayLauncher:
 
         return handler
 
+    def _make_edit_recovery_handler(
+        self, generation: int
+    ) -> Callable[[str, Optional[str]], None]:
+        def handler(original: str, result: Optional[str]) -> None:
+            self.handle_edit_recovery(original, result, generation=generation)
+
+        return handler
+
+    def handle_edit_recovery(
+        self,
+        original: Optional[str],
+        result: Optional[str],
+        *,
+        generation: Optional[int] = None,
+    ) -> None:
+        if generation is not None and generation != self._generation:
+            return
+        changed = False
+        with self._edit_lock:
+            if isinstance(original, str) and original:
+                if self._last_edit_original != original or (
+                    result is None and self._last_edit_result is not None
+                ):
+                    changed = True
+                self._last_edit_original = original
+                if result is None:
+                    self._last_edit_result = None
+            if isinstance(result, str) and result:
+                if self._last_edit_result != result:
+                    changed = True
+                self._last_edit_result = result
+        if changed:
+            self._notify_change()
+
+    def _copy_edit_text(self, text: Optional[str], message: str) -> bool:
+        if not isinstance(text, str) or not text:
+            return False
+        try:
+            if self._clipboard_factory is not None:
+                clipboard = self._clipboard_factory()
+            else:
+                from bridge.direct import WindowsClipboard
+
+                clipboard = WindowsClipboard()
+            clipboard.set_text(text)
+        except Exception:
+            self._notify("Could not copy to the clipboard.")
+            return False
+        self._notify(message)
+        return True
+
+    def copy_last_edit(self) -> bool:
+        with self._edit_lock:
+            text = self._last_edit_result
+        return self._copy_edit_text(text, "Last edit copied, paste with Ctrl+V")
+
+    def copy_original(self) -> bool:
+        with self._edit_lock:
+            text = self._last_edit_original
+        return self._copy_edit_text(text, "Original text copied, paste with Ctrl+V")
+
     def handle_dictation_status(
         self, status: Any, *, generation: Optional[int] = None
     ) -> None:
@@ -427,6 +554,58 @@ class TrayLauncher:
                 self._state = "transcribing"
                 self._status = "Transcribing\u2026"
             self._notify_change()
+        elif code == protocol.STATUS_EDITING:
+            with self._state_lock:
+                if generation is not None and generation != self._generation:
+                    return
+                self._polishing = False
+                self._failure_reason = None
+                self._state = "transcribing"
+                self._status = "Editing\u2026"
+            self._notify_change()
+        elif code == protocol.STATUS_UPDATED:
+            with self._state_lock:
+                if generation is not None and generation != self._generation:
+                    return
+                self._polishing = False
+                self._failure_reason = None
+                self._state = "ready"
+                self._status = "Updated"
+            self._notify_change()
+        elif code == protocol.STATUS_SELECT_TEXT_FIRST:
+            with self._state_lock:
+                if generation is not None and generation != self._generation:
+                    return
+                self._polishing = False
+                self._failure_reason = None
+                self._state = "select_text"
+                self._status = "Select text first"
+            self._notify_change()
+            self._notify(
+                "Select the text to edit before speaking your instruction."
+            )
+        elif code == protocol.STATUS_EDIT_FAILED:
+            with self._state_lock:
+                if generation is not None and generation != self._generation:
+                    return
+                self._polishing = False
+                self._failure_reason = None
+                self._state = "edit_failed"
+                self._status = "Edit failed"
+            self._notify_change()
+            self._notify(
+                "Edit failed. Choose Copy last edit or Copy original in the tray."
+            )
+        elif code == protocol.STATUS_READY_TO_COPY:
+            with self._state_lock:
+                if generation is not None and generation != self._generation:
+                    return
+                self._polishing = False
+                self._failure_reason = None
+                self._state = "ready"
+                self._status = "Ready to copy"
+            self._notify_change()
+            self._notify("Edit ready. Choose Copy last edit in the tray.")
         elif code == protocol.STATUS_TYPED:
             try:
                 chars = int(value)
@@ -593,6 +772,7 @@ class TrayLauncher:
             self._make_done_handler(generation),
             on_dictation_status=self._make_dictation_handler(generation),
             on_dictation_event=self._make_dictation_event_handler(generation),
+            on_edit_recovery=self._make_edit_recovery_handler(generation),
         )
         with self._state_lock:
             self._session = session
@@ -658,6 +838,15 @@ class TrayLauncher:
             self._args.polish = bool(enabled)
             return True
 
+    def set_edit(self, enabled: bool) -> bool:
+        """Update the live edit setting; it applies without reconnecting Bluetooth."""
+
+        with self._op_lock:
+            if self._args is None:
+                return False
+            self._args.edit = bool(enabled)
+            return True
+
     def stop(self) -> bool:
         with self._op_lock:
             stopped = self._stop_current()
@@ -714,11 +903,33 @@ def save_polish(enabled: bool) -> None:
         saved = config.load()
     except Exception:
         saved = None
-    name = getattr(saved, "name", None) or config.default_name()
-    mode = getattr(saved, "mode", None)
-    if mode not in ("direct", "cable"):
-        mode = DEFAULT_MODE
-    config.save(config.Config(name=name, mode=mode, polish=bool(enabled)))
+    if saved is not None:
+        config.save(replace(saved, polish=bool(enabled)))
+        return
+    config.save(
+        config.Config(
+            name=config.default_name(),
+            mode=DEFAULT_MODE,
+            polish=bool(enabled),
+        )
+    )
+
+
+def save_edit(enabled: bool) -> None:
+    try:
+        saved = config.load()
+    except Exception:
+        saved = None
+    if saved is not None:
+        config.save(replace(saved, edit=bool(enabled)))
+        return
+    config.save(
+        config.Config(
+            name=config.default_name(),
+            mode=DEFAULT_MODE,
+            edit=bool(enabled),
+        )
+    )
 
 
 class _PolishingTranscriber:
@@ -793,6 +1004,7 @@ def run_tray(
     first_run: bool = False,
     save_mode: Callable[[str], None] = save_mode,
     save_polish: Callable[[bool], None] = save_polish,
+    save_edit: Callable[[bool], None] = save_edit,
 ) -> int:
     """Tk owns the main thread; the tray icon runs on its own thread."""
 
@@ -810,9 +1022,31 @@ def run_tray(
         sign_in = SignIn()
     icon_ref: dict = {}
     setup_open = threading.Event()
+    pending_notice: Optional[str] = None
+
+    if getattr(args, "edit", False):
+        problem = _edit_support_error(args)
+        if problem is not None:
+            args.edit = False
+            pending_notice = problem
+            try:
+                saved = config.load()
+            except Exception:
+                saved = None
+            if saved is not None and bool(getattr(saved, "edit", False)):
+                try:
+                    save_edit(False)
+                except Exception as exc:
+                    print(f"config_error {type(exc).__name__}", flush=True)
 
     def current_args() -> Any:
-        return reload_args() if reload_args is not None else args
+        current = reload_args() if reload_args is not None else args
+        if getattr(current, "edit", False):
+            problem = _edit_support_error(current)
+            if problem is not None:
+                current.edit = False
+                notify(problem)
+        return current
 
     def home_view() -> HomeView:
         return HomeView(
@@ -899,6 +1133,34 @@ def run_tray(
             return
         launcher.set_polish(enabled)
 
+    def toggle_edit() -> None:
+        enabled = not launcher.edit
+        if enabled:
+            target = getattr(launcher, "_args", None)
+            if target is None:
+                target = current_args()
+            problem = _edit_support_error(target)
+            if problem is not None:
+                launcher.set_edit(False)
+                notify(problem)
+                return
+        try:
+            save_edit(enabled)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            if enabled:
+                notify("Could not save the voice edit setting. Voice edit stays off.")
+                return
+            launcher.set_edit(False)
+            notify("Voice edit is off for this session. Restart restores the saved setting.")
+            return
+        launcher.set_edit(enabled)
+        if enabled:
+            notify(
+                "Voice edit sends your selected text and spoken instruction to "
+                "DeepSeek through Minutes. Select text before speaking your edit."
+            )
+
     def on_quit(icon: Any, item: Any) -> None:
         ui.quit()
 
@@ -909,8 +1171,15 @@ def run_tray(
         item("Polish dictation with AI", lambda *_: toggle_polish(),
              checked=lambda _: launcher.polish,
              visible=lambda _: launcher.mode == "direct"),
+        item("Edit selected text by voice", lambda *_: toggle_edit(),
+             checked=lambda _: launcher.edit,
+             visible=lambda _: launcher.mode == "direct"),
         item("Recover last dictation", lambda *_: launcher.retry_last_dictation(),
              visible=lambda _: launcher.can_retry_last),
+        item("Copy last edit", lambda *_: launcher.copy_last_edit(),
+             visible=lambda _: launcher.can_copy_last_edit),
+        item("Copy original", lambda *_: launcher.copy_original(),
+             visible=lambda _: launcher.can_copy_original),
         item("Try again", lambda *_: _in_thread(launcher.retry, "retry"),
              visible=lambda _: launcher.needs_retry),
         item("Set up Passport\u2026", lambda *_: open_setup()),
@@ -935,6 +1204,8 @@ def run_tray(
     if instance is not None:
         instance.on_show_request(open_home)
     icon.run_detached()
+    if pending_notice is not None:
+        notify(pending_notice)
     if first_run:
         open_setup()
     else:
@@ -964,13 +1235,20 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
         instance.ask_first_to_show()
         return 0
     sys.stdout = sys.stderr = _TimestampedLog(log_path())
-    return run_tray(
-        args,
-        reload_args=lambda: parse_tray_args(bridge_cli, routed),
-        bridge_cli=bridge_cli,
-        instance=instance,
-        first_run=needs_setup(),
-    )
+    # A start line without a matching exit line means the process was killed.
+    print(f"tray_start {os.getpid()}", flush=True)
+    code = 1
+    try:
+        code = run_tray(
+            args,
+            reload_args=lambda: parse_tray_args(bridge_cli, routed),
+            bridge_cli=bridge_cli,
+            instance=instance,
+            first_run=needs_setup(),
+        )
+        return code
+    finally:
+        print(f"tray_exit {code}", flush=True)
 
 
 def log_path() -> Path:
@@ -989,8 +1267,18 @@ class _TimestampedLog:
             path.replace(path.with_suffix(".old.log"))
         self._file = open(path, "a", encoding="utf-8", buffering=1)
         faulthandler.enable(self._file)
+        try:
+            # Python fatal errors write to C-level stderr, which a windowless
+            # app does not have; point it at the log so they are not lost.
+            os.dup2(self._file.fileno(), 2)
+        except OSError:
+            pass
         self._lock = threading.Lock()
         self._pending = ""
+
+    def fileno(self) -> int:
+        """Lets faulthandler write thread stacks straight into the log."""
+        return self._file.fileno()
 
     def write(self, text: str) -> int:
         with self._lock:

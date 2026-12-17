@@ -17,6 +17,7 @@ class Config:
     name: str
     mode: str = "direct"
     polish: bool = False
+    edit: bool = False
 
 
 def app_dir() -> Path:
@@ -56,7 +57,10 @@ def load(path: Optional[Path] = None) -> Optional[Config]:
     polish = raw.get("polish", False)
     if not isinstance(polish, bool):
         polish = False
-    return Config(name=name, mode=mode, polish=polish)
+    edit = raw.get("edit", False)
+    if not isinstance(edit, bool):
+        edit = False
+    return Config(name=name, mode=mode, polish=polish, edit=edit)
 
 
 def save(config: Config, path: Optional[Path] = None) -> None:

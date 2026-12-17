@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,6 +21,48 @@ if str(ROOT) not in sys.path:
 
 import passport
 from bridge import cli, protocol
+
+_ORIGINAL_CONFIG_LOAD = passport.config.load
+
+
+def _isolated_config_load(path=None):
+    if path is not None:
+        return _ORIGINAL_CONFIG_LOAD(path)
+    return None
+
+
+def setUpModule():
+    passport.config.load = _isolated_config_load
+
+
+def tearDownModule():
+    passport.config.load = _ORIGINAL_CONFIG_LOAD
+
+
+@contextmanager
+def edit_support(
+    *, supported=True, selection=True, find_exe="C:/Minutes/Minutes.exe",
+    find_error=False,
+):
+    from bridge import direct
+
+    calls = {"find": [], "support": []}
+
+    def fake_find(explicit=None, env=None):
+        calls["find"].append(explicit)
+        if find_error:
+            raise RuntimeError("Minutes missing")
+        return find_exe
+
+    def fake_support(exe, **kwargs):
+        calls["support"].append(exe)
+        return supported
+
+    adapter = object() if selection else None
+    with patch.object(direct, "find_minutes_exe", side_effect=fake_find), \
+            patch.object(direct, "minutes_supports_edit", side_effect=fake_support), \
+            patch.object(cli, "_load_selection_adapter", lambda: adapter):
+        yield calls
 
 
 def wait_until(predicate, timeout=3.0):
@@ -50,6 +92,7 @@ class FakeBridge:
         self.on_event = None
         self.on_dictation_status = None
         self.on_dictation_event = None
+        self.on_edit_recovery = None
         self.last_args = None
 
     async def _run_bridge(
@@ -60,10 +103,12 @@ class FakeBridge:
         on_event=None,
         on_dictation_status=None,
         on_dictation_event=None,
+        on_edit_recovery=None,
     ):
         self.on_event = on_event
         self.on_dictation_status = on_dictation_status
         self.on_dictation_event = on_dictation_event
+        self.on_edit_recovery = on_edit_recovery
         self.last_args = args
         call = RecordedCall(args)
         call.stop_event = stop_event
@@ -240,6 +285,7 @@ def run_fake_tray(args, play, **kwargs):
     kwargs.setdefault("sign_in", FakeSignIn())
     kwargs.setdefault("save_mode", lambda mode: None)
     kwargs.setdefault("save_polish", lambda enabled: None)
+    kwargs.setdefault("save_edit", lambda enabled: None)
     code = passport.run_tray(
         args, pystray_module=pystray, pil_module=FAKE_PIL, ui=ui, **kwargs
     )
@@ -1537,6 +1583,498 @@ class SetupTests(unittest.TestCase):
         run_fake_tray(
             passport.parse_tray_args(cli, []), play, bridge_cli=fake, launcher=launcher
         )
+
+
+class VoiceEditConfigTests(unittest.TestCase):
+    def test_edit_defaults_false_round_trips_and_survives_other_settings(self):
+        path = Path(tempfile.gettempdir()) / f"passport_edit_{time.time_ns()}.json"
+        self.addCleanup(lambda: path.exists() and path.unlink())
+        self.assertIsNone(passport.config.load(path))
+        passport.config.save(passport.config.Config("Office", "direct"), path)
+        loaded = passport.config.load(path)
+        self.assertFalse(loaded.edit)
+        self.assertFalse(json.loads(path.read_text(encoding="utf-8"))["edit"])
+
+        passport.config.save(
+            passport.config.Config("Office", "cable", True, True), path
+        )
+        loaded = passport.config.load(path)
+        self.assertTrue(loaded.edit)
+        self.assertTrue(loaded.polish)
+
+        path.write_text(
+            json.dumps({"name": "Office", "mode": "direct", "edit": "yes"}),
+            encoding="utf-8",
+        )
+        self.assertFalse(passport.config.load(path).edit)
+
+        saved_config = passport.config.Config("Office", "direct", True, True)
+        with patch.object(passport.config, "load", return_value=saved_config), \
+                patch.object(passport.config, "save") as save:
+            passport.save_mode("cable")
+        save.assert_called_once_with(
+            passport.config.Config("Office", "cable", True, True)
+        )
+        with patch.object(passport.config, "load", return_value=saved_config), \
+                patch.object(passport.config, "save") as save:
+            passport.save_polish(False)
+        save.assert_called_once_with(
+            passport.config.Config("Office", "direct", False, True)
+        )
+        with patch.object(passport.config, "load", return_value=saved_config), \
+                patch.object(passport.config, "save") as save:
+            passport.save_edit(False)
+        save.assert_called_once_with(
+            passport.config.Config("Office", "direct", True, False)
+        )
+
+    def test_saved_edit_is_a_tray_default(self):
+        saved = passport.config.Config("Office", "direct", False, True)
+        with patch.object(passport.config, "load", return_value=saved):
+            args = passport.parse_tray_args(cli, [])
+        self.assertTrue(args.edit)
+        self.assertFalse(args.polish)
+
+    def test_onboarding_name_update_preserves_edit(self):
+        from bridge.onboarding import SetupController, SubmitName
+
+        saved = []
+        controller = SetupController(
+            post=lambda work: None,
+            on_change=lambda state: None,
+            on_paired=lambda: None,
+            find_minutes=lambda: "minutes.exe",
+            load_config=lambda: passport.config.Config("Old", "direct", True, True),
+            save_config=saved.append,
+            default_name=lambda: "Laptop",
+            spawn=lambda work: None,
+        )
+        self.addCleanup(controller.close)
+        controller.dispatch(SubmitName("Desk PC"))
+        self.assertEqual(
+            saved,
+            [passport.config.Config("Desk PC", "direct", True, True)],
+        )
+
+
+class VoiceEditTrayTests(unittest.TestCase):
+    def test_edit_opt_in_item_is_checkable_explains_privacy_and_toggles_live(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        saved = []
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(
+                wait_until(lambda: launcher.status == "Ready")
+            )
+            labels = [item.label() for item in icon.menu.items]
+            observed["below_open"] = labels.index(
+                "Edit selected text by voice"
+            ) > labels.index("Open Passport")
+            edit = icon.menu.find("Edit selected text by voice")
+            observed["visible_direct"] = edit.visible()
+            observed["checked_initial"] = edit.checked()
+            before = len(fake.calls)
+            edit.action(icon, edit)
+            observed["checked_on"] = edit.checked()
+            observed["live_on"] = fake.last_args.edit
+            observed["saved_on"] = list(saved)
+            observed["no_restart"] = (
+                len(fake.calls) == before and launcher.active
+            )
+            observed["notifications"] = list(icon.notifications)
+            edit.action(icon, edit)
+            observed["checked_off"] = edit.checked()
+            observed["live_off"] = fake.last_args.edit
+            observed["saved_off"] = list(saved)
+
+        with edit_support() as calls:
+            code, _pystray, _ui = run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                save_edit=saved.append,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(calls["find"], [None])
+        self.assertEqual(calls["support"], ["C:/Minutes/Minutes.exe"])
+        self.assertTrue(observed["below_open"])
+        self.assertTrue(observed["visible_direct"])
+        self.assertFalse(observed["checked_initial"])
+        self.assertTrue(observed["checked_on"])
+        self.assertTrue(observed["live_on"])
+        self.assertEqual(observed["saved_on"], [True])
+        self.assertTrue(observed["no_restart"])
+        message, title = observed["notifications"][0]
+        self.assertIn("selected text", message)
+        self.assertIn("instruction", message)
+        self.assertIn("DeepSeek", message)
+        self.assertEqual(title, "Passport")
+        self.assertFalse(observed["checked_off"])
+        self.assertFalse(observed["live_off"])
+        self.assertEqual(observed["saved_off"], [True, False])
+
+    def test_edit_save_failure_stays_off_and_item_hidden_in_cable(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        observed = {}
+
+        def fail_save(enabled):
+            raise OSError("read only")
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            observed["visible_cable"] = icon.menu.find(
+                "Edit selected text by voice"
+            ).visible()
+
+        run_fake_tray(
+            passport.parse_tray_args(cli, ["--mode", "cable", "--audio-device", "1"]),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+        )
+        self.assertFalse(observed["visible_cable"])
+
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        observed = {}
+
+        def play_direct(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            edit = icon.menu.find("Edit selected text by voice")
+            edit.action(icon, edit)
+            observed["checked"] = edit.checked()
+            observed["live"] = fake.last_args.edit
+            observed["notifications"] = list(icon.notifications)
+
+        with edit_support():
+            run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play_direct,
+                bridge_cli=fake,
+                launcher=launcher,
+                save_edit=fail_save,
+            )
+        self.assertFalse(observed["checked"])
+        self.assertFalse(observed["live"])
+        self.assertIn("Could not save", observed["notifications"][0][0])
+
+    def test_edit_opt_in_preflights_same_minutes_exe_and_unsupported_engine(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        saved = []
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            edit = icon.menu.find("Edit selected text by voice")
+            before = len(fake.calls)
+            edit.action(icon, edit)
+            observed["checked"] = edit.checked()
+            observed["live"] = fake.last_args.edit
+            observed["active"] = launcher.active
+            observed["no_restart"] = len(fake.calls) == before
+            observed["notifications"] = list(icon.notifications)
+
+        args = passport.parse_tray_args(
+            cli, ["--minutes-exe", "D:/Custom/Minutes.exe"]
+        )
+        with edit_support(
+            supported=False, find_exe="D:/Custom/Minutes.exe"
+        ) as calls:
+            code, _pystray, _ui = run_fake_tray(
+                args,
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                save_edit=saved.append,
+            )
+        self.assertEqual(code, 0)
+        self.assertFalse(observed["checked"])
+        self.assertFalse(observed["live"])
+        self.assertTrue(observed["active"])
+        self.assertTrue(observed["no_restart"])
+        self.assertEqual(saved, [])
+        self.assertEqual(calls["find"], ["D:/Custom/Minutes.exe"])
+        self.assertEqual(calls["support"], ["D:/Custom/Minutes.exe"])
+        self.assertEqual(len(observed["notifications"]), 1)
+        message, title = observed["notifications"][0]
+        self.assertIn("Minutes", message)
+        self.assertIn("not supported", message)
+        self.assertIn("stays off", message)
+        self.assertEqual(title, "Passport")
+
+    def test_edit_opt_in_requires_selection_adapter(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        saved = []
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            edit = icon.menu.find("Edit selected text by voice")
+            edit.action(icon, edit)
+            observed["checked"] = edit.checked()
+            observed["live"] = fake.last_args.edit
+            observed["notifications"] = list(icon.notifications)
+
+        with edit_support(selection=False):
+            code, _pystray, _ui = run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                save_edit=saved.append,
+            )
+        self.assertEqual(code, 0)
+        self.assertFalse(observed["checked"])
+        self.assertFalse(observed["live"])
+        self.assertEqual(saved, [])
+        message, title = observed["notifications"][0]
+        self.assertIn("selection", message)
+        self.assertIn("stays off", message)
+        self.assertEqual(title, "Passport")
+
+    def test_edit_opt_in_missing_minutes_fails_visibly(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        saved = []
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            edit = icon.menu.find("Edit selected text by voice")
+            edit.action(icon, edit)
+            observed["checked"] = edit.checked()
+            observed["live"] = fake.last_args.edit
+            observed["notifications"] = list(icon.notifications)
+
+        with edit_support(find_error=True):
+            code, _pystray, _ui = run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                save_edit=saved.append,
+            )
+        self.assertEqual(code, 0)
+        self.assertFalse(observed["checked"])
+        self.assertFalse(observed["live"])
+        self.assertEqual(saved, [])
+        message, title = observed["notifications"][0]
+        self.assertIn("Minutes", message)
+        self.assertIn("stays off", message)
+        self.assertEqual(title, "Passport")
+
+    def test_saved_edit_on_starts_off_for_unsupported_engine(self):
+        saved_config = passport.config.Config("Office", "direct", False, True)
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        saved = []
+        observed = {}
+
+        with patch.object(
+            passport.config, "load", return_value=saved_config
+        ), edit_support(supported=False):
+            args = passport.parse_tray_args(cli, [])
+            self.assertTrue(args.edit)
+
+            def play(icon, ui):
+                self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+                edit = icon.menu.find("Edit selected text by voice")
+                observed["checked"] = edit.checked()
+                observed["live"] = fake.last_args.edit
+                observed["notifications"] = list(icon.notifications)
+
+            code, _pystray, _ui = run_fake_tray(
+                args,
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                save_edit=saved.append,
+            )
+        self.assertEqual(code, 0)
+        self.assertFalse(observed["checked"])
+        self.assertFalse(observed["live"])
+        self.assertFalse(launcher.edit)
+        self.assertEqual(saved, [False])
+        message, title = observed["notifications"][0]
+        self.assertIn("Minutes", message)
+        self.assertIn("stays off", message)
+        self.assertEqual(title, "Passport")
+
+    def test_saved_edit_on_starts_off_without_selection_adapter(self):
+        saved_config = passport.config.Config("Office", "direct", False, True)
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        saved = []
+        observed = {}
+
+        with patch.object(
+            passport.config, "load", return_value=saved_config
+        ), edit_support(selection=False):
+            args = passport.parse_tray_args(cli, [])
+            self.assertTrue(args.edit)
+
+            def play(icon, ui):
+                self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+                edit = icon.menu.find("Edit selected text by voice")
+                observed["checked"] = edit.checked()
+                observed["live"] = fake.last_args.edit
+                observed["notifications"] = list(icon.notifications)
+
+            code, _pystray, _ui = run_fake_tray(
+                args,
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                save_edit=saved.append,
+            )
+        self.assertEqual(code, 0)
+        self.assertFalse(observed["checked"])
+        self.assertFalse(observed["live"])
+        self.assertEqual(saved, [False])
+        message, title = observed["notifications"][0]
+        self.assertIn("selection", message)
+        self.assertIn("stays off", message)
+        self.assertEqual(title, "Passport")
+
+    def test_saved_edit_on_stays_enabled_for_supported_engine(self):
+        saved_config = passport.config.Config("Office", "direct", False, True)
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        saved = []
+        observed = {}
+
+        with patch.object(
+            passport.config, "load", return_value=saved_config
+        ), edit_support(supported=True):
+            args = passport.parse_tray_args(cli, [])
+            self.assertTrue(args.edit)
+
+            def play(icon, ui):
+                self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+                edit = icon.menu.find("Edit selected text by voice")
+                observed["checked"] = edit.checked()
+                observed["live"] = fake.last_args.edit
+                observed["notifications"] = list(icon.notifications)
+
+            code, _pystray, _ui = run_fake_tray(
+                args,
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                save_edit=saved.append,
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(observed["checked"])
+        self.assertTrue(observed["live"])
+        self.assertTrue(launcher.edit)
+        self.assertEqual(saved, [])
+        self.assertEqual(observed["notifications"], [])
+
+    def test_edit_status_words_colours_and_no_audio_kept_notice(self):
+        fake = FakeBridge()
+        notifications = []
+        launcher = passport.TrayLauncher(
+            fake,
+            stop_timeout=3.0,
+            on_notify=lambda message, title: notifications.append((message, title)),
+        )
+        self.addCleanup(launcher.stop)
+        self.assertTrue(launcher.start(passport.parse_tray_args(cli, [])))
+        fake.wait_call(0)
+        self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+        status_cb = fake.on_dictation_status
+        status_cb(protocol.DictationStatus.EDITING)
+        self.assertEqual(launcher.status, "Editing\u2026")
+        self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["transcribing"])
+        status_cb(protocol.DictationStatus.UPDATED(7))
+        self.assertEqual(launcher.status, "Updated")
+        self.assertEqual(launcher.state, "ready")
+        status_cb(protocol.DictationStatus.SELECT_TEXT_FIRST)
+        self.assertEqual(launcher.status, "Select text first")
+        self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["edit_failed"])
+        self.assertNotIn("audio was kept", notifications[-1][0])
+        status_cb(protocol.DictationStatus.EDIT_FAILED(0))
+        self.assertEqual(launcher.status, "Edit failed")
+        self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["edit_failed"])
+        self.assertNotIn("audio was kept", notifications[-1][0])
+        status_cb(protocol.DictationStatus.READY_TO_COPY)
+        self.assertEqual(launcher.status, "Ready to copy")
+        self.assertEqual(launcher.state, "ready")
+        self.assertTrue(all("audio was kept" not in msg for msg, _ in notifications))
+
+    def test_copy_last_edit_and_copy_original_use_memory_only(self):
+        fake = FakeBridge()
+        copied = []
+
+        class Clipboard:
+            def set_text(self, text):
+                copied.append(text)
+
+        launcher = passport.TrayLauncher(
+            fake,
+            stop_timeout=3.0,
+            clipboard_factory=Clipboard,
+        )
+        self.addCleanup(launcher.stop)
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(
+                wait_until(
+                    lambda: fake.on_edit_recovery is not None
+                    and launcher.status == "Ready"
+                )
+            )
+            observed["hidden_before"] = (
+                icon.menu.find("Copy last edit").visible(),
+                icon.menu.find("Copy original").visible(),
+            )
+            fake.on_edit_recovery("private original", "private result")
+            self.assertTrue(
+                wait_until(
+                    lambda: icon.menu.find("Copy last edit").visible()
+                    and icon.menu.find("Copy original").visible()
+                )
+            )
+            last = icon.menu.find("Copy last edit")
+            original = icon.menu.find("Copy original")
+            last.action(icon, last)
+            original.action(icon, original)
+            observed["notifications"] = [m for m, _ in icon.notifications]
+
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(observed["hidden_before"], (False, False))
+        self.assertEqual(copied, ["private result", "private original"])
+        self.assertEqual(
+            observed["notifications"],
+            [
+                "Last edit copied, paste with Ctrl+V",
+                "Original text copied, paste with Ctrl+V",
+            ],
+        )
+        self.assertEqual(launcher._last_edit_original, "private original")
+        self.assertEqual(launcher._last_edit_result, "private result")
 
 
 if __name__ == "__main__":

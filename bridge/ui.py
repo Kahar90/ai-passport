@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+import faulthandler
 import queue
 import sys
+import time
 import tkinter as tk
 import webbrowser
 from dataclasses import dataclass
@@ -24,6 +26,8 @@ from .onboarding import (
 )
 
 POLL_MS = 30
+UI_HANG_SECONDS = 30
+UI_HANG_REARM_SECONDS = 5
 GREEN = "#2ea043"
 MUTED = "#5f6368"
 ERROR = "#b3261e"
@@ -33,6 +37,8 @@ DOT = {
     "ready": GREEN,
     "transcribing": "#f59e0b",
     "failed": "#dc2626",
+    "edit_failed": "#dc2626",
+    "select_text": "#dc2626",
     "elsewhere": "#185ea8",
     "pairing": "#185ea8",
 }
@@ -87,6 +93,7 @@ class Ui:
         self._images: Dict[str, tk.PhotoImage] = {}
         self._home: Optional[HomeWindow] = None
         self._setup: Optional[SetupWindow] = None
+        self._hang_rearm_at = 0.0
         style = ttk.Style(self.root)
         style.configure("TButton", font=(FONT, 10), padding=(12, 4))
         style.configure("TCheckbutton", font=(FONT, 10))
@@ -100,6 +107,7 @@ class Ui:
 
     def _poll(self) -> None:
         self.root.after(POLL_MS, self._poll)
+        self._watch_for_hang()
         while True:
             try:
                 work = self._queue.get_nowait()
@@ -110,8 +118,23 @@ class Ui:
             except Exception as exc:
                 print(f"ui_error {type(exc).__name__}", flush=True)
 
+    def _watch_for_hang(self) -> None:
+        # Re-armed from the UI thread. If the thread stalls for UI_HANG_SECONDS,
+        # faulthandler writes every thread's stack to stderr (the tray log).
+        now = time.monotonic()
+        if now < self._hang_rearm_at:
+            return
+        self._hang_rearm_at = now + UI_HANG_REARM_SECONDS
+        try:
+            faulthandler.dump_traceback_later(UI_HANG_SECONDS, file=sys.stderr)
+        except Exception:
+            pass
+
     def run(self) -> None:
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            faulthandler.cancel_dump_traceback_later()
 
     def quit(self) -> None:
         self.post(self.root.quit)

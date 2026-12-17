@@ -90,6 +90,7 @@ static uint32_t s_pair_deadline_ms;
 static bool s_pairing_refused;
 static bool s_setup_deadline_valid;
 static bool s_host_task_started;
+static radio_edit_gate_t s_edit_gate;
 
 static int radio_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
                              struct ble_gatt_access_ctxt *ctxt, void *arg);
@@ -193,6 +194,7 @@ static uint16_t radio_drop_link_locked(void)
     s_subscribed = false;
     s_passkey = 0;
     s_setup_deadline_valid = false;
+    radio_edit_gate_reset(&s_edit_gate);
     return s_conn_handle;
 }
 
@@ -597,6 +599,7 @@ static int radio_gatt_access(uint16_t conn_handle, uint16_t attr_handle,
                         }
                     }
                 }
+                (void)radio_edit_gate_on_packet(&s_edit_gate, &pkt);
                 (void)radio_session_on_packet(&s_session, &pkt, radio_now_ms());
             }
             radio_refresh_state_locked();
@@ -749,6 +752,7 @@ static void radio_on_reset(int reason)
     s_mtu = RADIO_DEFAULT_MTU;
     s_passkey = 0;
     s_setup_deadline_valid = false;
+    radio_edit_gate_reset(&s_edit_gate);
     radio_session_reset_locked();
     radio_refresh_state_locked();
     xSemaphoreGive(s_lock);
@@ -851,6 +855,7 @@ static int radio_gap_event(struct ble_gap_event *event, void *arg)
             s_mtu = RADIO_DEFAULT_MTU;
             s_passkey = 0;
             s_setup_deadline_valid = false;
+            radio_edit_gate_reset(&s_edit_gate);
             radio_session_reset_locked();
             radio_refresh_state_locked();
             advertise_now = !s_shutdown;
@@ -864,6 +869,7 @@ static int radio_gap_event(struct ble_gap_event *event, void *arg)
             s_authed = false;
             s_subscribed = false;
             s_mtu = RADIO_DEFAULT_MTU;
+            radio_edit_gate_reset(&s_edit_gate);
             radio_session_reset_locked();
             s_setup_deadline_ms = radio_now_ms() + RADIO_SETUP_TIMEOUT_MS;
             s_setup_deadline_valid = true;
@@ -940,6 +946,7 @@ static int radio_gap_event(struct ble_gap_event *event, void *arg)
         s_passkey = 0;
         s_adv_active = false;
         s_setup_deadline_valid = false;
+        radio_edit_gate_reset(&s_edit_gate);
         (void)radio_reconcile_hosts_locked();
         radio_session_reset_locked();
         radio_refresh_state_locked();
@@ -1002,6 +1009,7 @@ static int radio_gap_event(struct ble_gap_event *event, void *arg)
                 s_subscribed = false;
                 s_passkey = 0;
                 s_setup_deadline_valid = false;
+                radio_edit_gate_reset(&s_edit_gate);
             }
             radio_refresh_state_locked();
         }
@@ -1193,6 +1201,7 @@ void radio_init(void)
     s_pair_deadline_valid = false;
     s_pair_deadline_ms = 0;
     s_pairing_refused = false;
+    radio_edit_gate_init(&s_edit_gate);
     radio_load_hosts_locked();
     s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     s_mtu = RADIO_DEFAULT_MTU;
@@ -1304,6 +1313,7 @@ void radio_shutdown(void)
     s_mtu = RADIO_DEFAULT_MTU;
     s_passkey = 0;
     s_setup_deadline_valid = false;
+    radio_edit_gate_reset(&s_edit_gate);
     radio_session_reset_locked();
     s_state = RADIO_OFFLINE;
     should_stop_adv = s_initialized;
@@ -1491,28 +1501,61 @@ radio_result_t radio_result(void)
     return result;
 }
 
-bool radio_start(void)
+bool radio_edit_enabled(void)
 {
     if (s_lock == NULL) {
         return false;
     }
-    bool ok = false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool enabled = !s_shutdown && !s_error && s_initialized &&
+                   s_connected && s_authed &&
+                   radio_edit_gate_enabled(&s_edit_gate);
+    xSemaphoreGive(s_lock);
+    return enabled;
+}
+
+static bool radio_start_locked(bool edit)
+{
     if (!s_shutdown && !s_error && s_initialized &&
         s_state == RADIO_READY && s_connected && s_authed && s_subscribed &&
         s_mtu >= RADIO_MIN_MTU &&
         s_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
         radio_session_state(&s_session) == RADIO_SESSION_IDLE) {
+        if (edit && !radio_edit_gate_enabled(&s_edit_gate)) {
+            return false;
+        }
         uint16_t id = radio_new_session_locked();
         radio_session_reinit(&s_session, id, radio_session_tx, NULL);
-        if (radio_session_start(&s_session, radio_now_ms())) {
+        bool started = edit ? radio_session_start_edit(&s_session, radio_now_ms())
+                            : radio_session_start(&s_session, radio_now_ms());
+        if (started) {
             radio_refresh_state_locked();
-            ok = (s_state == RADIO_RECORDING);
-        } else {
-            radio_session_reset_locked();
-            radio_refresh_state_locked();
+            return s_state == RADIO_RECORDING;
         }
+        radio_session_reset_locked();
+        radio_refresh_state_locked();
     }
+    return false;
+}
+
+bool radio_start(void)
+{
+    if (s_lock == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool ok = radio_start_locked(false);
+    xSemaphoreGive(s_lock);
+    return ok;
+}
+
+bool radio_start_edit(void)
+{
+    if (s_lock == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool ok = radio_start_locked(true);
     xSemaphoreGive(s_lock);
     return ok;
 }

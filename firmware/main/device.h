@@ -21,6 +21,8 @@ typedef enum {
     HS_EV_LINK_LOST,
     HS_EV_RADIO_FAULT,
     HS_EV_DONE,
+    HS_EV_DOWN_RELEASE,
+    HS_EV_OK_PRESS,
 } hs_event_t;
 
 typedef enum {
@@ -28,6 +30,8 @@ typedef enum {
     HS_ACT_START,
     HS_ACT_END,
     HS_ACT_CANCEL,
+    HS_ACT_START_EDIT,
+    HS_ACT_EDIT_START = HS_ACT_START_EDIT,
 } hs_action_t;
 
 // HOLD records while UP is down. TAP starts on one press and sends on the next.
@@ -59,6 +63,9 @@ typedef struct {
     hs_capture_state_t capture;
     radio_state_t radio;
     hs_talk_mode_t talk;
+    bool edit_enabled;  // Windows sent EDIT_ENABLE after HELLO on this connection
+    bool editing;       // current capture is an edit, started by holding DOWN
+    bool last_edit;     // most recent finished capture was an edit
 } hs_ctx_t;
 
 static inline void hs_ctx_init(hs_ctx_t *ctx, radio_state_t radio)
@@ -66,11 +73,19 @@ static inline void hs_ctx_init(hs_ctx_t *ctx, radio_state_t radio)
     ctx->capture = HS_CAP_IDLE;
     ctx->radio = radio;
     ctx->talk = HS_TALK_HOLD;
+    ctx->edit_enabled = false;
+    ctx->editing = false;
+    ctx->last_edit = false;
 }
 
 static inline void hs_note_radio(hs_ctx_t *ctx, radio_state_t radio)
 {
     ctx->radio = radio;
+}
+
+static inline void hs_note_edit_enabled(hs_ctx_t *ctx, bool enabled)
+{
+    ctx->edit_enabled = enabled;
 }
 
 static inline hs_action_t hs_finish(hs_ctx_t *ctx)
@@ -87,20 +102,57 @@ static inline hs_action_t hs_handle(hs_ctx_t *ctx, hs_event_t ev)
 {
     switch (ev) {
     case HS_EV_UP_PRESS:
+        if (ctx->capture != HS_CAP_IDLE && ctx->editing) {
+            ctx->capture = HS_CAP_IDLE;
+            ctx->radio = RADIO_READY;
+            ctx->editing = false;
+            ctx->last_edit = false;
+            return HS_ACT_CANCEL;
+        }
         if (ctx->capture == HS_CAP_IDLE && ctx->radio == RADIO_READY) {
             ctx->capture = HS_CAP_RECORDING;
             ctx->radio = RADIO_RECORDING;
+            ctx->editing = false;
+            ctx->last_edit = false;
             return HS_ACT_START;
         }
         return ctx->talk == HS_TALK_TAP ? hs_finish(ctx) : HS_ACT_NONE;
     case HS_EV_UP_RELEASE:
+        if (ctx->editing) {
+            return HS_ACT_NONE;
+        }
         return ctx->talk == HS_TALK_HOLD ? hs_finish(ctx) : HS_ACT_NONE;
     case HS_EV_RECORD_LIMIT:
         return hs_finish(ctx);
     case HS_EV_DOWN_PRESS:
+        if (ctx->editing) {
+            return HS_ACT_NONE;
+        }
         if (ctx->capture != HS_CAP_IDLE) {
             ctx->capture = HS_CAP_IDLE;
             ctx->radio = RADIO_READY;
+            ctx->last_edit = false;
+            return HS_ACT_CANCEL;
+        }
+        if (ctx->edit_enabled && ctx->radio == RADIO_READY) {
+            ctx->capture = HS_CAP_RECORDING;
+            ctx->radio = RADIO_RECORDING;
+            ctx->editing = true;
+            ctx->last_edit = true;
+            return HS_ACT_START_EDIT;
+        }
+        return HS_ACT_NONE;
+    case HS_EV_DOWN_RELEASE:
+        if (ctx->editing && ctx->capture == HS_CAP_RECORDING) {
+            return hs_finish(ctx);
+        }
+        return HS_ACT_NONE;
+    case HS_EV_OK_PRESS:
+        if (ctx->capture != HS_CAP_IDLE && ctx->editing) {
+            ctx->capture = HS_CAP_IDLE;
+            ctx->radio = RADIO_READY;
+            ctx->editing = false;
+            ctx->last_edit = false;
             return HS_ACT_CANCEL;
         }
         return HS_ACT_NONE;
@@ -108,6 +160,9 @@ static inline hs_action_t hs_handle(hs_ctx_t *ctx, hs_event_t ev)
         return HS_ACT_NONE;
     case HS_EV_LINK_LOST:
         ctx->radio = RADIO_OFFLINE;
+        ctx->edit_enabled = false;
+        ctx->editing = false;
+        ctx->last_edit = false;
         if (ctx->capture != HS_CAP_IDLE) {
             ctx->capture = HS_CAP_IDLE;
             return HS_ACT_CANCEL;
@@ -115,6 +170,9 @@ static inline hs_action_t hs_handle(hs_ctx_t *ctx, hs_event_t ev)
         return HS_ACT_NONE;
     case HS_EV_RADIO_FAULT:
         ctx->radio = RADIO_ERROR;
+        ctx->edit_enabled = false;
+        ctx->editing = false;
+        ctx->last_edit = false;
         if (ctx->capture != HS_CAP_IDLE) {
             ctx->capture = HS_CAP_IDLE;
             return HS_ACT_CANCEL;
@@ -125,6 +183,7 @@ static inline hs_action_t hs_handle(hs_ctx_t *ctx, hs_event_t ev)
             ctx->capture = HS_CAP_IDLE;
         }
         ctx->radio = RADIO_READY;
+        ctx->editing = false;
         return HS_ACT_NONE;
     }
     return HS_ACT_NONE;
@@ -450,7 +509,16 @@ typedef enum {
     HS_SCREEN_REFUSED,
     HS_SCREEN_MENU,
     HS_SCREEN_ERROR,
+    HS_SCREEN_EDITING,
+    HS_SCREEN_UPDATED,
+    HS_SCREEN_SELECT_TEXT,
+    HS_SCREEN_EDIT_FAILED,
+    HS_SCREEN_EDIT_READY_COPY,
+    HS_SCREEN_SELECT_TEXT_FIRST = HS_SCREEN_SELECT_TEXT,
+    HS_SCREEN_READY_TO_COPY = HS_SCREEN_EDIT_READY_COPY,
 } hs_screen_t;
+
+#define HS_SCREEN_COUNT (HS_SCREEN_EDIT_READY_COPY + 1)
 
 typedef struct {
     hs_capture_state_t capture;
@@ -469,6 +537,9 @@ typedef struct {
     bool press_valid;
     uint32_t last_press_ms;
     uint32_t now_ms;
+    bool edit_enabled;
+    bool editing;
+    bool last_edit;
 } hs_view_t;
 
 static inline bool hs_elapsed_within(uint32_t now_ms, uint32_t start_ms, uint32_t span_ms)
@@ -497,7 +568,7 @@ static inline bool hs_transcribing_screen(const hs_view_t *v, hs_screen_t *out)
     if (v->done_valid &&
         hs_elapsed_within(v->now_ms, v->last_done_ms, HS_RESULT_TRANSCRIBING_MS) &&
         !hs_pressed_since(v, v->last_done_ms)) {
-        *out = HS_SCREEN_TRANSCRIBING;
+        *out = v->last_edit ? HS_SCREEN_EDITING : HS_SCREEN_TRANSCRIBING;
         return true;
     }
     return false;
@@ -533,6 +604,56 @@ static inline bool hs_result_screen(const hs_view_t *v, hs_screen_t *out)
         if (hs_elapsed_within(v->now_ms, v->result_changed_ms, HS_RESULT_FAILED_MS) &&
             !hs_pressed_since(v, v->result_changed_ms)) {
             *out = HS_SCREEN_FAILED;
+            return true;
+        }
+        return false;
+    case RADIO_RESULT_EDITING:
+        if (hs_result_predates_done(v)) {
+            return hs_transcribing_screen(v, out);
+        }
+        if (hs_elapsed_within(v->now_ms, v->result_changed_ms, HS_RESULT_TRANSCRIBING_MS) &&
+            !hs_pressed_since(v, v->result_changed_ms)) {
+            *out = HS_SCREEN_EDITING;
+            return true;
+        }
+        return false;
+    case RADIO_RESULT_UPDATED:
+        if (hs_result_predates_done(v)) {
+            return hs_transcribing_screen(v, out);
+        }
+        if (hs_elapsed_within(v->now_ms, v->result_changed_ms, HS_RESULT_TYPED_MS) &&
+            !hs_pressed_since(v, v->result_changed_ms)) {
+            *out = HS_SCREEN_UPDATED;
+            return true;
+        }
+        return false;
+    case RADIO_RESULT_SELECT_TEXT:
+        if (hs_result_predates_done(v)) {
+            return hs_transcribing_screen(v, out);
+        }
+        if (hs_elapsed_within(v->now_ms, v->result_changed_ms, HS_RESULT_FAILED_MS) &&
+            !hs_pressed_since(v, v->result_changed_ms)) {
+            *out = HS_SCREEN_SELECT_TEXT;
+            return true;
+        }
+        return false;
+    case RADIO_RESULT_EDIT_FAILED:
+        if (hs_result_predates_done(v)) {
+            return hs_transcribing_screen(v, out);
+        }
+        if (hs_elapsed_within(v->now_ms, v->result_changed_ms, HS_RESULT_FAILED_MS) &&
+            !hs_pressed_since(v, v->result_changed_ms)) {
+            *out = HS_SCREEN_EDIT_FAILED;
+            return true;
+        }
+        return false;
+    case RADIO_RESULT_READY_TO_COPY:
+        if (hs_result_predates_done(v)) {
+            return hs_transcribing_screen(v, out);
+        }
+        if (hs_elapsed_within(v->now_ms, v->result_changed_ms, HS_RESULT_SENT_MS) &&
+            !hs_pressed_since(v, v->result_changed_ms)) {
+            *out = HS_SCREEN_EDIT_READY_COPY;
             return true;
         }
         return false;
@@ -604,6 +725,7 @@ static inline bool hs_screen_keeps_awake(hs_screen_t screen)
     case HS_SCREEN_RECORDING:
     case HS_SCREEN_SENDING:
     case HS_SCREEN_TRANSCRIBING:
+    case HS_SCREEN_EDITING:
     case HS_SCREEN_PAIR_WAIT:
     case HS_SCREEN_PAIR_CODE:
         return true;
@@ -646,6 +768,11 @@ static inline hs_intent_t hs_press_intent(hs_screen_t screen, hs_button_t btn)
     case HS_SCREEN_SENT:
     case HS_SCREEN_FAILED:
     case HS_SCREEN_REFUSED:
+    case HS_SCREEN_EDITING:
+    case HS_SCREEN_UPDATED:
+    case HS_SCREEN_SELECT_TEXT:
+    case HS_SCREEN_EDIT_FAILED:
+    case HS_SCREEN_EDIT_READY_COPY:
         if (btn == HS_BTN_DOWN) {
             return HS_INTENT_NONE;
         }

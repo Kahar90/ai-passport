@@ -9,6 +9,7 @@ static uint32_t g_passkey, g_window_ms;
 static size_t g_hosts = 2, g_active;
 static bool g_refused;
 static radio_result_t g_result;
+static bool g_edit_enabled;
 static const char *g_names[RADIO_MAX_HOSTS] = {"Office laptop", "Home PC", "Living room mini-PC!"};
 
 void radio_init(void) {}
@@ -30,7 +31,16 @@ void radio_pair_close(void) { g_window_ms = 0; g_passkey = 0; g_state = RADIO_OF
 uint32_t radio_pair_remaining_ms(void) { return g_window_ms; }
 bool radio_take_pairing_refused(void) { bool r = g_refused; g_refused = false; return r; }
 radio_result_t radio_result(void) { return g_result; }
+bool radio_edit_enabled(void) { return g_edit_enabled; }
 bool radio_start(void) { g_state = RADIO_RECORDING; return true; }
+bool radio_start_edit(void)
+{
+    if (!g_edit_enabled || g_state != RADIO_READY) {
+        return false;
+    }
+    g_state = RADIO_RECORDING;
+    return true;
+}
 bool radio_audio(const uint8_t *o, size_t n) { (void)o; (void)n; return true; }
 void radio_end(void) { g_state = RADIO_FINISHING; }
 void radio_cancel(void) { g_state = RADIO_READY; }
@@ -65,6 +75,15 @@ static void press(uint8_t down, uint8_t up)
 #define UP() press(APP_EV_UP_PRESS, APP_EV_UP_RELEASE)
 #define DOWN() press(APP_EV_DOWN_PRESS, APP_EV_DOWN_RELEASE)
 #define OK() press(APP_EV_OK_PRESS, APP_EV_OK_RELEASE)
+
+static bool battery_shows(const char *text, lv_color_t color)
+{
+    return strcmp(lv_label_get_text(s_battery_text.label), text) == 0 &&
+           lv_color_eq(lv_obj_get_style_text_color(s_battery_text.label, 0), color) &&
+           lv_color_eq(lv_obj_get_style_border_color(s_battery_outline, 0), color) &&
+           lv_color_eq(lv_obj_get_style_bg_color(s_battery_fill, 0), color) &&
+           lv_color_eq(lv_obj_get_style_bg_color(s_battery_nub, 0), color);
+}
 
 static void shot(const char *name)
 {
@@ -191,6 +210,102 @@ int main(int argc, char **argv)
     step(10000);
     EXPECT(shown() == HS_SCREEN_SETUP);
     shot("15-setup");
+
+    // The battery turns green with a bolt on USB power, and goes back when unplugged.
+    g_hosts = 2;
+    g_active = 0;
+    g_state = RADIO_READY;
+    step(1000);
+    EXPECT(shown() == HS_SCREEN_READY);
+    EXPECT(battery_shows("82%", UI_GREY));
+    g_usb_host = true;
+    step(1000);
+    EXPECT(battery_shows(LV_SYMBOL_CHARGE " 82%", UI_GREEN));
+    shot("16-usb-power");
+    g_soc = 9;
+    step(1000);
+    EXPECT(battery_shows(LV_SYMBOL_CHARGE " 9%", UI_GREEN));
+    g_usb_host = false;
+    step(1000);
+    EXPECT(battery_shows(LV_SYMBOL_CHARGE " 9%", UI_GREEN));
+    step(1000);
+    EXPECT(battery_shows("9%", UI_RED));
+    shot("17-battery-low");
+    g_usb_host = true;
+    g_soc = 100;
+    g_names[0] = "Living room mini-PC!";
+    step(1000);
+    EXPECT(battery_shows(LV_SYMBOL_CHARGE " 100%", UI_GREEN));
+    shot("18-usb-power-full");
+    g_soc = -1;
+    step(1000);
+    EXPECT(lv_label_get_text(s_battery_text.label)[0] == '\0');
+    EXPECT(lv_obj_is_hidden(s_battery_outline));
+
+    // Voice edit: only when enabled, hold DOWN records edit, release sends, UP/OK cancels.
+    g_hosts = 2;
+    g_active = 0;
+    g_state = RADIO_READY;
+    g_edit_enabled = false;
+    step(1000);
+    EXPECT(shown() == HS_SCREEN_READY);
+    EXPECT(strstr(lv_label_get_text(s_hint.label), "edit") == NULL);
+    press(APP_EV_DOWN_PRESS, APP_EV_DOWN_RELEASE);
+    EXPECT(g_state == RADIO_READY && shown() == HS_SCREEN_READY);
+    g_edit_enabled = true;
+    step(1000);
+    EXPECT(strstr(lv_label_get_text(s_hint.label), "edit") != NULL);
+    shot("19-ready-edit");
+    EXPECT(s_ctx.talk == HS_TALK_TAP);
+    press(APP_EV_DOWN_PRESS, APP_EV_NONE);
+    EXPECT(shown() == HS_SCREEN_RECORDING);
+    EXPECT(s_ctx.editing);
+    EXPECT(strstr(lv_label_get_text(s_word[HS_SCREEN_RECORDING].label), "Listening") != NULL);
+    EXPECT(strstr(lv_label_get_text(s_hint.label), "cancel") != NULL);
+    shot("20-edit-recording");
+    press(APP_EV_DOWN_RELEASE, APP_EV_NONE);
+    EXPECT(g_state == RADIO_FINISHING);
+    EXPECT(shown() == HS_SCREEN_SENDING);
+    EXPECT(strstr(lv_label_get_text(s_hint.label), "cancel") != NULL);
+    g_state = RADIO_READY;
+    step(20);
+    EXPECT(shown() == HS_SCREEN_EDITING);
+    shot("21-edit-pending");
+    g_result = (radio_result_t){RADIO_RESULT_EDITING, 0, 10};
+    step(1000);
+    EXPECT(shown() == HS_SCREEN_EDITING);
+    shot("22-edit-editing");
+    g_result = (radio_result_t){RADIO_RESULT_UPDATED, 12, 11};
+    step(1000);
+    EXPECT(shown() == HS_SCREEN_UPDATED);
+    EXPECT(strstr(lv_label_get_text(s_main[HS_SCREEN_UPDATED].label), "Updated") != NULL);
+    shot("23-edit-updated");
+    g_result = (radio_result_t){RADIO_RESULT_SELECT_TEXT, 0, 12};
+    step(1000);
+    EXPECT(shown() == HS_SCREEN_SELECT_TEXT);
+    EXPECT(strstr(lv_label_get_text(s_main[HS_SCREEN_SELECT_TEXT].label), "Select text first") != NULL);
+    shot("24-edit-select");
+    g_result = (radio_result_t){RADIO_RESULT_EDIT_FAILED, 7, 13};
+    step(1000);
+    EXPECT(shown() == HS_SCREEN_EDIT_FAILED);
+    EXPECT(strstr(lv_label_get_text(s_main[HS_SCREEN_EDIT_FAILED].label), "Edit failed") != NULL);
+    EXPECT(strstr(lv_label_get_text(s_sub[HS_SCREEN_EDIT_FAILED].label), "Original kept") != NULL);
+    shot("25-edit-failed");
+    g_result = (radio_result_t){RADIO_RESULT_READY_TO_COPY, 0, 14};
+    step(1000);
+    EXPECT(shown() == HS_SCREEN_EDIT_READY_COPY);
+    EXPECT(strstr(lv_label_get_text(s_main[HS_SCREEN_EDIT_READY_COPY].label), "Ready to copy") != NULL);
+    EXPECT(strstr(lv_label_get_text(s_hint.label), "Copy last edit in tray") != NULL);
+    shot("26-edit-copy");
+    step(HS_RESULT_SENT_MS + 20);
+    EXPECT(shown() == HS_SCREEN_READY);
+    press(APP_EV_DOWN_PRESS, APP_EV_NONE);
+    EXPECT(shown() == HS_SCREEN_RECORDING && s_ctx.editing);
+    press(APP_EV_OK_PRESS, APP_EV_OK_RELEASE);
+    EXPECT(shown() == HS_SCREEN_READY && !s_ctx.editing && g_state == RADIO_READY);
+    press(APP_EV_DOWN_PRESS, APP_EV_NONE);
+    press(APP_EV_UP_PRESS, APP_EV_UP_RELEASE);
+    EXPECT(shown() == HS_SCREEN_READY && !s_ctx.editing && g_state == RADIO_READY);
     printf("render: every step reached the expected screen\n");
     return 0;
 }

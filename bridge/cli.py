@@ -112,6 +112,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="direct mode: polish each dictation with Minutes --post-process",
     )
     parser.add_argument(
+        "--edit",
+        "--edit-selection",
+        dest="edit",
+        action="store_true",
+        help=(
+            "direct mode: edit selected text by voice; the selected text and "
+            "spoken instruction are sent to DeepSeek through Minutes "
+            "--edit-selection"
+        ),
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=DEFAULT_TIMEOUT,
@@ -130,6 +141,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="BLE scan timeout in seconds when resolving a device name",
     )
     return parser
+
+
+def _accepts_param(func: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
 
 
 def _error_code(exc: BaseException) -> int:
@@ -501,22 +525,34 @@ def _polish_enabled(args: argparse.Namespace) -> bool:
     return bool(getattr(args, "polish", False))
 
 
+def _load_selection_adapter() -> Any:
+    try:
+        from .copy_selection import AnySelection
+
+        return AnySelection()
+    except Exception:
+        return None
+
+
 def _build_direct_runtime(
     args: argparse.Namespace,
     sender: Any,
     on_dictation_status: Any = None,
     on_dictation_event: Any = None,
+    on_edit_recovery: Any = None,
 ):
     from .direct import (
         DirectControl,
         DirectPipeline,
         DirectSink,
+        MinutesEditor,
         MinutesPolisher,
         MinutesTranscriber,
         WindowsClipboardPaster,
         WindowsForegroundTracker,
         failed_wav_dir,
         find_minutes_exe,
+        minutes_supports_edit,
     )
     from .keys import WindowsKeySink
 
@@ -526,6 +562,18 @@ def _build_direct_runtime(
     exe = find_minutes_exe(args.minutes_exe)
     transcriber = MinutesTranscriber(exe, timeout=args.timeout)
     polisher = MinutesPolisher(exe)
+    editor = MinutesEditor(exe)
+    selection = _load_selection_adapter()
+    edit_supported = False
+    if selection is not None:
+        try:
+            edit_supported = bool(minutes_supports_edit(exe))
+        except Exception:
+            edit_supported = False
+
+    def edit_enabled() -> bool:
+        return bool(getattr(args, "edit", False)) and edit_supported
+
     key_sink = WindowsKeySink()
     paster = WindowsClipboardPaster(key_sink)
     focus = WindowsForegroundTracker()
@@ -559,9 +607,19 @@ def _build_direct_runtime(
         failed_dir=failed_wav_dir(),
         polisher=polisher,
         polish_enabled=lambda: _polish_enabled(args),
+        editor=editor,
+        selection=selection,
+        on_edit_recovery=on_edit_recovery,
     )
     sink = DirectSink(pipeline)
-    control = DirectControl(sink, focus, sender, pipeline=pipeline)
+    control = DirectControl(
+        sink,
+        focus,
+        sender,
+        pipeline=pipeline,
+        selection=selection,
+        edit_enabled=edit_enabled,
+    )
     control_holder["control"] = control
 
     def close() -> None:
@@ -596,6 +654,7 @@ async def _run_bridge(
     on_event: Optional[Callable[[str, int], None]] = None,
     on_dictation_status: Any = None,
     on_dictation_event: Any = None,
+    on_edit_recovery: Any = None,
     discover: Any = None,
     select: Any = None,
     local_address: Any = None,
@@ -642,12 +701,33 @@ async def _run_bridge(
                 kwargs["on_dictation_status"] = on_dictation_status
             if on_dictation_event is not None and builder is _build_direct_runtime:
                 kwargs["on_dictation_event"] = on_dictation_event
+            if (
+                on_edit_recovery is not None
+                and builder is _build_direct_runtime
+                and _accepts_param(builder, "on_edit_recovery")
+            ):
+                kwargs["on_edit_recovery"] = on_edit_recovery
             if not kwargs:
                 return builder(a, s)
             return builder(a, s, **kwargs)
 
     sink, control, close = runtime_factory(args, sender)
     receiver = Receiver(sink, control)
+
+    def edit_enabled() -> bool:
+        if getattr(args, "mode", "direct") != "direct":
+            return False
+        if not bool(getattr(args, "edit", False)):
+            return False
+        checker = getattr(control, "edit_available", None)
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception:
+                return False
+        if isinstance(checker, bool):
+            return checker
+        return True
 
     def request_stop(*_ignored: Any) -> None:
         stop.set()
@@ -671,6 +751,7 @@ async def _run_bridge(
                 sender,
                 name=name,
                 on_event=emit,
+                edit_enabled=edit_enabled,
             )
             try:
                 await runner.run(stop)

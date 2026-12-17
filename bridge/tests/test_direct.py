@@ -176,6 +176,25 @@ class FindMinutesExeTests(unittest.TestCase):
         with self.assertRaises(MinutesNotFoundError):
             find_minutes_exe(env={})
 
+    def test_installed_app_prefers_engine_shipped_beside_it(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "Passport.exe"
+            engine = Path(tmp) / "DictationEngine" / "minutes.exe"
+            engine.parent.mkdir()
+            engine.write_bytes(b"")
+            local = Path(tmp) / "Local"
+            minutes_app = local / "Minutes" / "Minutes.exe"
+            minutes_app.parent.mkdir(parents=True)
+            minutes_app.write_bytes(b"")
+            env = {"LOCALAPPDATA": str(local)}
+            with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(
+                sys, "executable", str(app)
+            ):
+                self.assertEqual(find_minutes_exe(env=env), str(engine))
+            self.assertEqual(find_minutes_exe(env=env), str(minutes_app))
+
 
 if __name__ == "__main__":
     unittest.main()

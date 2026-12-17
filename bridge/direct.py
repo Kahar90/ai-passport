@@ -367,6 +367,13 @@ def find_minutes_exe(
     if found:
         return found
 
+    # The installed app ships its own engine beside Passport.exe; it carries
+    # commands (such as --edit-selection) that the Minutes app may lack.
+    if getattr(sys, "frozen", False):
+        found = valid(Path(sys.executable).parent / "DictationEngine" / "minutes.exe")
+        if found:
+            return found
+
     roots = []
     for key in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "ProgramFiles", "ProgramFiles(x86)"):
         value = env_map.get(key)
@@ -436,6 +443,18 @@ def _kill_process(process: Any) -> None:
         process.wait(timeout=1.0)
     except Exception:
         pass
+
+
+def _terminate_process(process: Any) -> None:
+    """Terminate a subprocess promptly without waiting for it to exit."""
+
+    for name in ("kill", "terminate"):
+        action = getattr(process, name, None)
+        if action is not None:
+            try:
+                action()
+            except Exception:
+                pass
 
 
 class MinutesTranscriber:
@@ -707,6 +726,299 @@ class MinutesPolisher:
             pass
 
 
+EDIT_MIN_TIMEOUT = 8.0
+EDIT_MAX_TIMEOUT = 30.0
+EDIT_CHARS_PER_SECOND = 200.0
+MAX_EDIT_STDOUT_BYTES = 1_000_000
+HELP_TIMEOUT = 5.0
+MAX_HELP_OUTPUT_BYTES = 65_536
+
+
+class EditError(DirectError):
+    """A voice edit could not be produced safely; selection stays unchanged."""
+
+
+def minutes_supports_edit(
+    exe: str,
+    *,
+    timeout: float = HELP_TIMEOUT,
+    popen: Optional[Callable[..., Any]] = None,
+) -> bool:
+    """Return True only when ``Minutes.exe --help`` advertises --edit-selection.
+
+    Bounded and fail-closed: launch errors, timeouts, oversized output and
+    non-zero exits all return False.
+    """
+
+    if not isinstance(exe, str) or not exe.strip():
+        return False
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return False
+    timeout = float(timeout)
+    if not (0.0 < timeout <= 30.0):
+        return False
+    argv = [exe, "--help"]
+    kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "shell": False,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = CREATE_NO_WINDOW
+    launcher = popen if popen is not None else subprocess.Popen
+    try:
+        process = launcher(argv, **kwargs)
+    except Exception:
+        return False
+    stdout = getattr(process, "stdout", None)
+    buffer = bytearray()
+    overflow = [False]
+    threads: List[threading.Thread] = []
+    if stdout is not None:
+        reader = threading.Thread(
+            target=_read_bounded,
+            args=(stdout, MAX_HELP_OUTPUT_BYTES, buffer, overflow, 0),
+            daemon=True,
+            name="bridge-minutes-help",
+        )
+        try:
+            reader.start()
+            threads.append(reader)
+        except Exception:
+            _kill_process(process)
+            return False
+    try:
+        returncode = process.wait(timeout=timeout)
+    except Exception:
+        _kill_process(process)
+        _join_readers(threads)
+        return False
+    _join_readers(threads)
+    if overflow[0] or returncode != 0:
+        return False
+    try:
+        output = bytes(buffer).decode("utf-8", errors="replace")
+    except Exception:
+        return False
+    return "--edit-selection" in output
+
+
+class _EditOperation:
+    """Cancellation state for one in-flight MinutesEditor subprocess."""
+
+    __slots__ = ("cancelled", "process")
+
+    def __init__(self) -> None:
+        self.cancelled = False
+        self.process: Any = None
+
+
+class MinutesEditor:
+    """Run ``Minutes.exe --edit-selection --json`` with raw UTF-8 JSON stdin.
+
+    Every failure is fail-closed: it raises :class:`EditError` and the selected
+    text is never replaced.
+    """
+
+    def __init__(
+        self,
+        exe: str,
+        *,
+        popen: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        if not isinstance(exe, str) or not exe.strip():
+            raise MinutesNotFoundError("Minutes executable not configured")
+        self._exe = exe
+        self._popen = popen if popen is not None else subprocess.Popen
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._active: set[_EditOperation] = set()
+
+    def cancel(self) -> None:
+        """Terminate in-flight edit subprocesses and refuse later edits."""
+
+        with self._lock:
+            self._cancelled = True
+            processes: List[Any] = []
+            for operation in self._active:
+                operation.cancelled = True
+                if operation.process is not None:
+                    processes.append(operation.process)
+            for process in processes:
+                _terminate_process(process)
+
+    def _operation_cancelled(self, operation: _EditOperation) -> bool:
+        with self._lock:
+            return self._cancelled or operation.cancelled
+
+    @staticmethod
+    def _timeout_for(selected: str, instruction: str) -> float:
+        chars = len(selected) + len(instruction)
+        budget = EDIT_MIN_TIMEOUT + chars / EDIT_CHARS_PER_SECOND
+        return max(EDIT_MIN_TIMEOUT, min(EDIT_MAX_TIMEOUT, budget))
+
+    def edit(self, selected: str, instruction: str) -> str:
+        if (
+            not isinstance(selected, str)
+            or not selected
+            or not isinstance(instruction, str)
+            or not instruction
+            or len(selected) > MAX_TEXT_CHARS
+            or len(instruction) > MAX_TEXT_CHARS
+            or not _is_supported_text(selected)
+            or not _is_supported_text(instruction)
+        ):
+            raise EditError("invalid edit input")
+        try:
+            payload = json.dumps(
+                {"text": selected, "instruction": instruction},
+                ensure_ascii=False,
+            ).encode("utf-8", errors="strict")
+        except (TypeError, ValueError, UnicodeEncodeError) as exc:
+            raise EditError("invalid edit input") from exc
+        argv = [self._exe, "--edit-selection", "--json"]
+        kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "shell": False,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        operation = _EditOperation()
+        with self._lock:
+            if self._cancelled:
+                raise EditError("Minutes edit cancelled")
+            self._active.add(operation)
+        try:
+            try:
+                process = self._popen(argv, **kwargs)
+            except Exception as exc:
+                raise EditError("Minutes edit launch failed") from exc
+            with self._lock:
+                if self._cancelled or operation.cancelled:
+                    cancelled = True
+                    operation.process = None
+                else:
+                    cancelled = False
+                    operation.process = process
+            if cancelled:
+                self._cleanup(process, [])
+                raise EditError("Minutes edit cancelled")
+            if self._operation_cancelled(operation):
+                self._cleanup(process, [])
+                raise EditError("Minutes edit cancelled")
+            stdin = getattr(process, "stdin", None)
+            stdout = getattr(process, "stdout", None)
+            if stdin is None or stdout is None:
+                self._cleanup(process, [])
+                raise EditError("Minutes edit streams unavailable")
+            stdout_buffer = bytearray()
+            overflow = [False]
+            reader = threading.Thread(
+                target=_read_bounded,
+                args=(stdout, MAX_EDIT_STDOUT_BYTES, stdout_buffer, overflow, 0),
+                daemon=True,
+                name="bridge-edit-stdout",
+            )
+            try:
+                reader.start()
+            except Exception as exc:
+                self._cleanup(process, [])
+                raise EditError("Minutes edit reader failed") from exc
+            write_failed = [False]
+
+            def write_stdin() -> None:
+                try:
+                    stdin.write(payload)
+                    stdin.close()
+                except Exception:
+                    write_failed[0] = True
+
+            writer = threading.Thread(
+                target=write_stdin, daemon=True, name="bridge-edit-stdin"
+            )
+            try:
+                writer.start()
+            except Exception as exc:
+                self._cleanup(process, [reader])
+                raise EditError("Minutes edit writer failed") from exc
+            if self._operation_cancelled(operation):
+                self._cleanup(process, [reader, writer])
+                raise EditError("Minutes edit cancelled")
+            timed_out = False
+            returncode: Any = None
+            try:
+                returncode = process.wait(
+                    timeout=self._timeout_for(selected, instruction)
+                )
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            except Exception:
+                timed_out = True
+            if self._operation_cancelled(operation):
+                if returncode is None:
+                    self._cleanup(process, [reader, writer])
+                else:
+                    reader.join(IO_JOIN_SECONDS)
+                    writer.join(IO_JOIN_SECONDS)
+                raise EditError("Minutes edit cancelled")
+            if timed_out:
+                self._cleanup(process, [reader, writer])
+                raise EditError("Minutes edit timed out")
+            reader.join(IO_JOIN_SECONDS)
+            writer.join(IO_JOIN_SECONDS)
+            if self._operation_cancelled(operation):
+                raise EditError("Minutes edit cancelled")
+            if write_failed[0] or overflow[0]:
+                raise EditError("Minutes edit I/O failed")
+            if returncode != 0:
+                raise EditError("Minutes edit failed")
+            try:
+                raw = bytes(stdout_buffer).decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise EditError("Minutes edit output was not UTF-8") from exc
+            if not raw:
+                raise EditError("Minutes edit produced no JSON output")
+            try:
+                payload_obj = json.loads(raw)
+            except (ValueError, TypeError) as exc:
+                raise EditError("Minutes edit produced invalid JSON") from exc
+            if not isinstance(payload_obj, dict) or "text" not in payload_obj:
+                raise EditError("Minutes edit JSON missing text field")
+            result = payload_obj["text"]
+            if not isinstance(result, str):
+                raise EditError("Minutes edit text is not a string")
+            if not result.strip():
+                raise EditError("Minutes edit returned empty text")
+            if len(result) > MAX_TEXT_CHARS or not _is_supported_text(result):
+                raise EditError("Minutes edit text is not supported")
+            return result
+        finally:
+            with self._lock:
+                self._active.discard(operation)
+                operation.process = None
+
+    def edit_selection(self, selected: str, instruction: str) -> str:
+        return self.edit(selected, instruction)
+
+    @staticmethod
+    def _cleanup(process: Any, threads: List[threading.Thread]) -> None:
+        try:
+            _terminate_process(process)
+        except Exception:
+            pass
+        try:
+            process.wait(timeout=1.0)
+        except Exception:
+            pass
+        try:
+            _join_readers(threads)
+        except Exception:
+            pass
+
+
 class DirectPipeline:
     """Single-worker decode/transcribe/paste pipeline with overlap protection."""
 
@@ -724,6 +1036,9 @@ class DirectPipeline:
         max_frames: int = MAX_OPUS_FRAMES,
         polisher: Optional[Any] = None,
         polish_enabled: Optional[Callable[[], bool]] = None,
+        editor: Optional[Any] = None,
+        selection: Optional[Any] = None,
+        on_edit_recovery: Optional[Callable[[str, Optional[str]], None]] = None,
     ) -> None:
         if max_frames < 1:
             raise ValueError("max_frames must be >= 1")
@@ -736,6 +1051,9 @@ class DirectPipeline:
         self._paster = paster
         self._polisher = polisher
         self._polish_enabled = polish_enabled
+        self._editor = editor
+        self._selection = selection
+        self._on_edit_recovery = on_edit_recovery
         self._focus = focus
         self._on_status = on_status
         self._on_dictation_status = on_dictation_status
@@ -745,14 +1063,27 @@ class DirectPipeline:
         self._lock = threading.Lock()
         self._busy = False
         self._closed = False
+        self._edit_active = False
         self._executor: Optional[ThreadPoolExecutor] = None
         self._idle = threading.Event()
         self._idle.set()
+        self._last_edit_original: Optional[str] = None
+        self._last_edit_result: Optional[str] = None
 
     @property
     def busy(self) -> bool:
         with self._lock:
             return self._busy
+
+    @property
+    def last_edit_original(self) -> Optional[str]:
+        with self._lock:
+            return self._last_edit_original
+
+    @property
+    def last_edit_result(self) -> Optional[str]:
+        with self._lock:
+            return self._last_edit_result
 
     def _status(self, event: str, number: int = 0) -> Optional[DictationStatus]:
         if self._on_status is not None:
@@ -823,6 +1154,200 @@ class DirectPipeline:
                 self._idle.set()
                 return False
         return True
+
+    def submit_edit(
+        self,
+        frames: Iterable[bytes],
+        token: int,
+        snapshot: Any,
+        validator: Optional[Callable[[int], bool]] = None,
+    ) -> bool:
+        """Submit an edit instruction with the selection captured at EDIT_START."""
+
+        try:
+            frame_snapshot = tuple(bytes(frame) for frame in frames)
+        except (TypeError, ValueError):
+            return False
+        if not frame_snapshot:
+            return False
+        if len(frame_snapshot) > self._max_frames:
+            return False
+        if any(not (1 <= len(frame) <= 120) for frame in frame_snapshot):
+            return False
+        with self._lock:
+            if self._closed or self._busy:
+                self._status("overlap_skipped", 0)
+                return False
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="bridge-direct"
+                )
+            self._busy = True
+            self._edit_active = True
+            self._idle.clear()
+            try:
+                self._executor.submit(
+                    self._run_edit_job, frame_snapshot, token, snapshot, validator
+                )
+            except Exception:
+                self._busy = False
+                self._edit_active = False
+                self._idle.set()
+                return False
+        return True
+
+    def _notify_edit_recovery(
+        self, original: Optional[str], result: Optional[str]
+    ) -> None:
+        with self._lock:
+            if isinstance(original, str) and original:
+                self._last_edit_original = original
+                if result is None:
+                    self._last_edit_result = None
+            if isinstance(result, str) and result:
+                self._last_edit_result = result
+        callback = self._on_edit_recovery
+        if callback is not None:
+            try:
+                callback(original, result)
+            except Exception:
+                pass
+
+    def _run_edit_job(
+        self,
+        frames: tuple,
+        token: int,
+        snapshot: Any,
+        validator: Optional[Callable[[int], bool]],
+    ) -> None:
+        temp_path: Optional[str] = None
+
+        def emit(event: str, number: int = 0) -> None:
+            # Edit failures are never saved to the normal dictation recovery folder.
+            self._status(event, number)
+
+        def valid() -> bool:
+            if self._closed:
+                return False
+            return validator(token) if validator is not None else True
+
+        try:
+            if not valid():
+                emit("cancelled", 0)
+                return
+            selected = getattr(snapshot, "text", None)
+            if not isinstance(selected, str) or not selected:
+                emit("select_text", 0)
+                return
+            if not _is_supported_text(selected) or len(selected) > MAX_TEXT_CHARS:
+                emit("edit_failed", 0)
+                return
+            self._notify_edit_recovery(selected, None)
+            emit("editing", 0)
+            pcm = bytearray()
+            decode_failed = False
+            try:
+                self._decoder.reset()
+                for frame in frames:
+                    chunk = self._decoder.decode(frame)
+                    if len(pcm) + len(chunk) > MAX_PCM_BYTES:
+                        raise AudioError("decoded audio too large")
+                    pcm.extend(chunk)
+            except AudioError:
+                decode_failed = True
+            if decode_failed or not pcm:
+                emit("edit_failed", 0)
+                return
+            path: Optional[str] = None
+            fd: Optional[int] = None
+            try:
+                fd, path = tempfile.mkstemp(
+                    prefix="passport_edit_", suffix=".wav", dir=self._temp_dir
+                )
+                os.close(fd)
+                fd = None
+                write_wav(path, bytes(pcm))
+                temp_path = path
+            except Exception:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if path is not None:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                emit("edit_failed", 0)
+                return
+            if not valid():
+                emit("cancelled", 0)
+                return
+            try:
+                instruction = self._transcriber.transcribe(temp_path)
+            except Exception:
+                emit("edit_failed", 0)
+                return
+            if (
+                not isinstance(instruction, str)
+                or not instruction
+                or len(instruction) > MAX_TEXT_CHARS
+                or not _is_supported_text(instruction)
+            ):
+                emit("edit_failed", 0)
+                return
+            if not valid():
+                emit("cancelled", 0)
+                return
+            if self._editor is None:
+                emit("edit_failed", 0)
+                return
+            try:
+                edit = getattr(self._editor, "edit", None)
+                if edit is None:
+                    edit = self._editor.edit_selection
+                result = edit(selected, instruction)
+            except Exception:
+                if self._closed:
+                    emit("cancelled", 0)
+                else:
+                    emit("edit_failed", 0)
+                return
+            if (
+                not isinstance(result, str)
+                or not result.strip()
+                or len(result) > MAX_TEXT_CHARS
+                or not _is_supported_text(result)
+            ):
+                emit("edit_failed", 0)
+                return
+            if not valid():
+                emit("cancelled", 0)
+                return
+            self._notify_edit_recovery(selected, result)
+            applied = False
+            if self._selection is not None:
+                try:
+                    applied = bool(self._selection.replace(snapshot, result))
+                except Exception:
+                    applied = False
+            if applied:
+                emit("updated", len(result))
+            else:
+                emit("ready_to_copy", 0)
+        except Exception:
+            emit("edit_failed", 0)
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+            with self._lock:
+                self._busy = False
+                self._edit_active = False
+                self._idle.set()
 
     def _run_job(
         self,
@@ -980,6 +1505,15 @@ class DirectPipeline:
         with self._lock:
             self._closed = True
             executor = self._executor
+            editor = self._editor
+            edit_active = self._edit_active
+        if editor is not None and edit_active:
+            cancel = getattr(editor, "cancel", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception:
+                    pass
         if executor is not None:
             executor.shutdown(wait=wait)
 
@@ -1014,6 +1548,8 @@ class DirectSink:
         self._token = 0
         self._hwnd = 0
         self._validator: Optional[Callable[[int], bool]] = None
+        self._kind = "dictation"
+        self._snapshot: Any = None
 
     @property
     def buffered_frames(self) -> int:
@@ -1032,6 +1568,24 @@ class DirectSink:
         self._token = int(token)
         self._hwnd = int(expected_hwnd)
         self._validator = validator
+        self._kind = "dictation"
+        self._snapshot = None
+
+    def begin_edit(
+        self,
+        token: int,
+        snapshot: Any,
+        validator: Optional[Callable[[int], bool]] = None,
+    ) -> None:
+        self._capturing = True
+        self._frames = []
+        self._bytes = 0
+        self._overflow = False
+        self._token = int(token)
+        self._hwnd = 0
+        self._validator = validator
+        self._kind = "edit"
+        self._snapshot = snapshot
 
     def write(self, payload: bytes) -> None:
         if not self._capturing or self._overflow:
@@ -1056,6 +1610,8 @@ class DirectSink:
         hwnd = self._hwnd
         validator = self._validator
         overflow = self._overflow
+        kind = self._kind
+        snapshot = self._snapshot
         self._capturing = False
         self._frames = []
         self._bytes = 0
@@ -1063,7 +1619,14 @@ class DirectSink:
         self._token = 0
         self._hwnd = 0
         self._validator = None
+        self._kind = "dictation"
+        self._snapshot = None
         if overflow or not frames:
+            return
+        if kind == "edit":
+            submit_edit = getattr(self._pipeline, "submit_edit", None)
+            if submit_edit is not None:
+                submit_edit(frames, token, snapshot, validator)
             return
         self._pipeline.submit(frames, token, hwnd, validator)
 
@@ -1075,6 +1638,8 @@ class DirectSink:
         self._token = 0
         self._hwnd = 0
         self._validator = None
+        self._kind = "dictation"
+        self._snapshot = None
 
 
 class DirectControl:
@@ -1087,11 +1652,15 @@ class DirectControl:
         outbound: Any,
         *,
         pipeline: Optional[DirectPipeline] = None,
+        selection: Optional[Any] = None,
+        edit_enabled: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._sink = sink
         self._focus = focus
         self._outbound = outbound
         self._pipeline = pipeline
+        self._selection = selection
+        self._edit_enabled = edit_enabled
         self._epoch = 0
         self._closed = False
         self._session_lock = threading.Lock()
@@ -1102,6 +1671,33 @@ class DirectControl:
 
     def is_valid(self, token: int) -> bool:
         return not self._closed and token == self._epoch
+
+    def is_edit_valid(self, token: int) -> bool:
+        return self.is_valid(token) and self.edit_available()
+
+    @property
+    def dictation_busy(self) -> bool:
+        pipeline = self._pipeline
+        if pipeline is None:
+            return False
+        try:
+            return bool(pipeline.busy)
+        except Exception:
+            return False
+
+    @property
+    def busy(self) -> bool:
+        return self.dictation_busy
+
+    def edit_available(self) -> bool:
+        if self._closed or self._selection is None:
+            return False
+        if self._edit_enabled is None:
+            return True
+        try:
+            return bool(self._edit_enabled())
+        except Exception:
+            return False
 
     def press(self) -> None:
         if self._closed:
@@ -1114,6 +1710,22 @@ class DirectControl:
             hwnd = 0
         self._sink.begin(self._epoch, hwnd, self.is_valid)
         self.presses += 1
+
+    def press_edit(self) -> bool:
+        if self._closed:
+            return False
+        if not self.edit_available():
+            return False
+        if self._pipeline is not None and self._pipeline.busy:
+            raise OverlapError("previous dictation is still processing")
+        self._epoch += 1
+        try:
+            snapshot = self._selection.capture()
+        except Exception:
+            snapshot = None
+        self._sink.begin_edit(self._epoch, snapshot, self.is_edit_valid)
+        self.presses += 1
+        return True
 
     def release(self) -> None:
         self.releases += 1
@@ -1156,9 +1768,14 @@ __all__ = [
     "DirectControl",
     "DirectError",
     "DirectPipeline",
+    "EDIT_CHARS_PER_SECOND",
+    "EDIT_MAX_TIMEOUT",
+    "EDIT_MIN_TIMEOUT",
+    "EditError",
     "FAILED_DIR_NAME",
     "FAILED_WAV_KEEP",
     "FailedWavError",
+    "MAX_EDIT_STDOUT_BYTES",
     "MAX_POLISH_STDOUT_BYTES",
     "MAX_WORKER_STDOUT_BYTES",
     "DirectSink",
@@ -1166,6 +1783,7 @@ __all__ = [
     "MAX_OPUS_BYTES",
     "MAX_OPUS_FRAMES",
     "MAX_TEXT_CHARS",
+    "MinutesEditor",
     "MinutesNotFoundError",
     "MinutesPolisher",
     "MinutesTranscriber",
@@ -1182,6 +1800,7 @@ __all__ = [
     "find_minutes_exe",
     "latest_failed_wav",
     "list_failed_wavs",
+    "minutes_supports_edit",
     "retry_latest_failed_wav",
     "save_failed_wav",
 ]

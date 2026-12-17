@@ -35,10 +35,18 @@ Each characteristic value is one packet. Little endian `<BHI>` header: type `u8`
 | RX | 4 CANCEL | Abort this session. |
 | RX | 7 HELLO | Session 1, sequence 2 (protocol version). Payload is the computer's display name, 1 to 20 UTF-8 bytes. Send once after each connection, before anything else. |
 | RX | 8 STATUS | Session is the dictation session. Sequence is `code << 24 \| value`. See below. |
+| TX | 9 EDIT_START | Voice edit press. Same as START, no payload, but tells Windows this session is an edit instruction. Send twice. |
+| RX | 10 EDIT_ENABLE | Session 1, sequence 0, no payload. Send after HELLO to allow edit sessions on this connection. |
+
+### Voice edit
+
+The device only accepts EDIT_ENABLE after HELLO on the same connection, and resets the permission on disconnect. Before that, or without it, holding DOWN does nothing and all other controls keep their normal behavior.
+
+When edit is enabled and the device is idle, hold DOWN to start an edit session immediately. Release DOWN to send the instruction regardless of the **Talk** tap/hold setting. UP or OK cancels an edit, including while sending. Edit sessions use EDIT_START instead of START and otherwise have the same audio, retransmit, DONE and CANCEL rules. UP still talks and OK still opens the menu when no edit is active.
 
 ### STATUS
 
-The computer sends STATUS after DONE so the device can show what happens to the dictation. The device shows the latest STATUS of the most recent session and ignores STATUS for older sessions. A later code replaces an earlier one.
+The computer sends STATUS after DONE so the device can show what happens to the dictation or edit. The device shows the latest STATUS of the most recent session and ignores STATUS for older sessions. A later code replaces an earlier one.
 
 | Code | Name | Value | Sent when |
 |---|---|---|---|
@@ -46,6 +54,11 @@ The computer sends STATUS after DONE so the device can show what happens to the 
 | 2 | TYPED | characters pasted | Text was pasted at the cursor. |
 | 3 | SENT | 0 | Cable mode: audio handed to Minutes, which pastes it itself. |
 | 4 | FAILED | reason | Nothing was pasted. |
+| 6 | EDITING | 0 | Applying the voice edit. |
+| 7 | UPDATED | characters updated | Edited text replaced the selected text. |
+| 8 | SELECT_TEXT_FIRST | 0 | No text was selected; nothing changed. |
+| 9 | EDIT_FAILED | reason (0 if unknown) | Edit failed; the original text was kept. |
+| 10 | READY_TO_COPY | 0 | Edited text is ready to copy. |
 
 FAILED reasons: 1 timed out, 2 Minutes not found, 3 window changed, 4 no speech, 5 audio error, 6 paste error, 7 other. After FAILED the computer keeps the audio so the dictation can be retried.
 
@@ -55,4 +68,4 @@ If no final STATUS arrives within 6 minutes of DONE, the device stops waiting an
 
 Retain the last 32 frames during capture and finishing. Request gaps immediately, including a missing tail at END. Ignore duplicate START, AUDIO and END. Resend DONE on a duplicate completed END. No silence timeout while frames flow. Abort stalled streams and release keys on link loss.
 
-Examples: start `01341200000000`, audio `02341201000000aabb`, end `03341202000000`, status typed 1196 `083412ac040002` (session 0x1234, code 2, value 0x0004ac).
+Examples: start `01341200000000`, audio `02341201000000aabb`, end `03341202000000`, status typed 1196 `083412ac040002` (session 0x1234, code 2, value 0x0004ac), edit start `09341200000000`, edit enable `0a010000000000`.

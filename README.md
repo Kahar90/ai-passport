@@ -61,7 +61,7 @@ you sign in. You can turn that off in the app window.
 | Button | What it does |
 |---|---|
 | ▲ | Talk. Hold it while you speak and let go to send. In **press on / off** mode, press once to start and once to send. |
-| ▼ | Cancel the recording. Nothing is typed. During pairing, cancel pairing. |
+| ▼ | Hold while idle to edit selected text when voice editing is enabled. During dictation or pairing, cancel it. |
 | OK | Open the menu. |
 | Any button while the screen is off | Wake the Passport. This press does nothing else. |
 
@@ -127,6 +127,38 @@ If the provider is offline, times out or returns an empty or incomplete
 response, Passport uses the original transcript. Older Minutes builds also
 give you the original. Changing windows still prevents a paste into the
 wrong app.
+
+### Edit selected text by voice
+
+Use the matching Passport firmware and Windows app. In Minutes, choose the
+official DeepSeek provider with an OpenAI-compatible endpoint, model, and API
+key. The Minutes executable must support `--edit-selection --json`. If your
+installed Minutes is older, launch Passport with the matching engine.
+
+```powershell
+.\dist\Passport.exe --tray --minutes-exe "$PWD\dist\DictationEngine\minutes.exe"
+```
+
+1. In the tray menu, choose **Advanced** and **Type directly**. Enable
+   **Edit selected text by voice**. Voice editing is separate from polishing.
+2. Highlight text in an editable Windows control. Hold ▼ and say what to
+   change, for example "Make this shorter and keep the deadline."
+3. Release ▼ to apply the edit. Keep the selection and focus in place.
+   Press ▲ or OK while recording to cancel. Editing always uses hold mode.
+
+Minutes transcribes the instruction locally. It sends the selected text and
+the instruction to DeepSeek. Avoid selecting sensitive material. Passport
+never presses Enter. The replacement is plain text and can lose formatting.
+
+Passport needs Windows UI Automation to identify a single editable selection.
+Password fields and controls that do not expose the required selection and
+read-only information are unsupported. If you see **Select text first** with
+text highlighted, try a different editor.
+
+If the target changes or Passport cannot safely paste, use **Copy last edit**
+in the tray. Check the document first if a paste was slow. Use the editor's
+Undo command or **Copy original** to recover the previous text. Passport
+keeps only the latest edit pair in memory. Closing the app clears it.
 
 ## Troubleshooting
 

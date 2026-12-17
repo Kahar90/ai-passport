@@ -8,7 +8,7 @@ from typing import Any, Callable, Optional
 
 from .ble import MAX_NOTIFICATION_BYTES, is_auth_error
 from .config import default_name
-from .protocol import Packet, hello_packet
+from .protocol import Packet, edit_enable_packet, hello_packet
 from .session import Receiver
 
 DEFAULT_TICK_INTERVAL = 0.05
@@ -39,6 +39,7 @@ class BridgeRunner:
         clock: Callable[[], float] = time.monotonic,
         on_event: Optional[Callable[[str, int], None]] = None,
         notify_queue_size: int = DEFAULT_NOTIFY_QUEUE,
+        edit_enabled: Any = False,
     ) -> None:
         if not isinstance(address, str) or not address.strip():
             raise ValueError("BLE address is required")
@@ -61,6 +62,55 @@ class BridgeRunner:
         self._clock = clock
         self._on_event = on_event
         self._notify_queue_size = int(notify_queue_size)
+        self._edit_enabled = edit_enabled
+
+    def _edit_enabled_now(self) -> bool:
+        value = self._edit_enabled
+        if callable(value):
+            try:
+                value = value()
+            except Exception:
+                return False
+        return bool(value)
+
+    def _receiver_active(self) -> bool:
+        active = getattr(self._receiver, "is_active", False)
+        if callable(active):
+            try:
+                active = active()
+            except Exception:
+                return False
+        return bool(active)
+
+    def _dictation_busy(self) -> bool:
+        for attr in ("dictation_busy", "busy"):
+            try:
+                value = getattr(self._control, attr, None)
+            except Exception:
+                value = None
+            if value is not None:
+                try:
+                    if callable(value):
+                        value = value()
+                    if bool(value):
+                        return True
+                except Exception:
+                    return False
+        for attr in ("pipeline", "_pipeline"):
+            try:
+                pipeline = getattr(self._control, attr, None)
+            except Exception:
+                pipeline = None
+            if pipeline is not None:
+                try:
+                    value = getattr(pipeline, "busy", False)
+                    if callable(value):
+                        value = value()
+                    if bool(value):
+                        return True
+                except Exception:
+                    return False
+        return False
 
     def _emit(self, name: str, number: int = 0) -> None:
         if self._on_event is None:
@@ -125,6 +175,11 @@ class BridgeRunner:
             mtu = await self._connect(on_packet, on_disconnect)
             self._emit("connected", mtu)
             self._sender.send(self._hello)
+            edit_sent = False
+            edit_opt_out = False
+            if self._edit_enabled_now():
+                self._sender.send(edit_enable_packet())
+                edit_sent = True
             writer_task = asyncio.create_task(self._sender.writer())
             while (
                 not stop_event.is_set()
@@ -155,6 +210,20 @@ class BridgeRunner:
                     dropped[0] = 0
                 if self._sender.failed:
                     self._emit("send_error", self._sender.errors)
+                    break
+                edit_on = self._edit_enabled_now()
+                if edit_on:
+                    if not edit_sent:
+                        self._sender.send(edit_enable_packet())
+                        edit_sent = True
+                    edit_opt_out = False
+                elif edit_sent:
+                    edit_opt_out = True
+                if (
+                    edit_opt_out
+                    and not self._receiver_active()
+                    and not self._dictation_busy()
+                ):
                     break
                 if data is not None:
                     await asyncio.sleep(0)

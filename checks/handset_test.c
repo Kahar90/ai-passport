@@ -729,6 +729,189 @@ static void test_sleep_blocked_while_transcribing(void)
     CHECK(!hs_view_can_deep_sleep(NULL, false));
 }
 
+static void test_edit_hold_down_starts_and_sends(void)
+{
+    hs_ctx_t ctx;
+    hs_ctx_init(&ctx, RADIO_READY);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_NONE);
+    CHECK(ctx.capture == HS_CAP_IDLE);
+
+    hs_note_edit_enabled(&ctx, true);
+    CHECK(ctx.edit_enabled);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(ctx.capture == HS_CAP_RECORDING);
+    CHECK(ctx.radio == RADIO_RECORDING);
+    CHECK(ctx.editing);
+    CHECK(ctx.last_edit);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_NONE);
+    CHECK(ctx.capture == HS_CAP_RECORDING);
+    CHECK(hs_handle(&ctx, HS_EV_UP_RELEASE) == HS_ACT_NONE);
+    CHECK(ctx.capture == HS_CAP_RECORDING);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_RELEASE) == HS_ACT_END);
+    CHECK(ctx.capture == HS_CAP_FINISHING);
+    CHECK(ctx.editing);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_RELEASE) == HS_ACT_NONE);
+    CHECK(hs_handle(&ctx, HS_EV_DONE) == HS_ACT_NONE);
+    CHECK(ctx.capture == HS_CAP_IDLE);
+    CHECK(!ctx.editing);
+    CHECK(ctx.last_edit);
+    CHECK(ctx.radio == RADIO_READY);
+}
+
+static void test_edit_ignores_tap_mode_and_cancels(void)
+{
+    for (int mode = HS_TALK_HOLD; mode <= HS_TALK_TAP; ++mode) {
+        hs_ctx_t ctx;
+        hs_ctx_init(&ctx, RADIO_READY);
+        ctx.edit_enabled = true;
+        ctx.talk = (hs_talk_mode_t)mode;
+        CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+        CHECK(hs_handle(&ctx, HS_EV_DOWN_RELEASE) == HS_ACT_END);
+        CHECK(ctx.capture == HS_CAP_FINISHING);
+    }
+
+    hs_ctx_t ctx;
+    hs_ctx_init(&ctx, RADIO_READY);
+    ctx.edit_enabled = true;
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(hs_handle(&ctx, HS_EV_UP_PRESS) == HS_ACT_CANCEL);
+    CHECK(ctx.capture == HS_CAP_IDLE);
+    CHECK(!ctx.editing);
+    CHECK(!ctx.last_edit);
+
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(hs_handle(&ctx, HS_EV_OK_PRESS) == HS_ACT_CANCEL);
+    CHECK(ctx.capture == HS_CAP_IDLE);
+    CHECK(!ctx.editing);
+
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_RELEASE) == HS_ACT_END);
+    CHECK(hs_handle(&ctx, HS_EV_OK_PRESS) == HS_ACT_CANCEL);
+    CHECK(ctx.capture == HS_CAP_IDLE);
+
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_RELEASE) == HS_ACT_END);
+    CHECK(hs_handle(&ctx, HS_EV_UP_PRESS) == HS_ACT_CANCEL);
+    CHECK(ctx.capture == HS_CAP_IDLE);
+}
+
+static void test_edit_preserves_other_modes_and_resets_on_loss(void)
+{
+    hs_ctx_t ctx;
+    hs_ctx_init(&ctx, RADIO_READY);
+    ctx.edit_enabled = true;
+    CHECK(hs_handle(&ctx, HS_EV_UP_PRESS) == HS_ACT_START);
+    CHECK(!ctx.editing);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_CANCEL);
+    CHECK(ctx.capture == HS_CAP_IDLE);
+    CHECK(!ctx.editing);
+
+    ctx.talk = HS_TALK_TAP;
+    CHECK(hs_handle(&ctx, HS_EV_UP_PRESS) == HS_ACT_START);
+    CHECK(!ctx.editing);
+    CHECK(hs_handle(&ctx, HS_EV_UP_RELEASE) == HS_ACT_NONE);
+    CHECK(hs_handle(&ctx, HS_EV_UP_PRESS) == HS_ACT_END);
+    CHECK(hs_handle(&ctx, HS_EV_DONE) == HS_ACT_NONE);
+    CHECK(!ctx.last_edit);
+
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(hs_handle(&ctx, HS_EV_LINK_LOST) == HS_ACT_CANCEL);
+    CHECK(!ctx.edit_enabled);
+    CHECK(!ctx.editing);
+    CHECK(!ctx.last_edit);
+    CHECK(ctx.radio == RADIO_OFFLINE);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_RELEASE) == HS_ACT_NONE);
+
+    hs_ctx_init(&ctx, RADIO_READY);
+    ctx.edit_enabled = true;
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(hs_handle(&ctx, HS_EV_RADIO_FAULT) == HS_ACT_CANCEL);
+    CHECK(!ctx.edit_enabled);
+    CHECK(!ctx.editing);
+    CHECK(ctx.radio == RADIO_ERROR);
+
+    hs_ctx_init(&ctx, RADIO_READY);
+    ctx.edit_enabled = true;
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(hs_handle(&ctx, HS_EV_RECORD_LIMIT) == HS_ACT_END);
+    CHECK(ctx.capture == HS_CAP_FINISHING);
+    CHECK(ctx.editing);
+    CHECK(hs_handle(&ctx, HS_EV_DONE) == HS_ACT_NONE);
+    CHECK(!ctx.editing && ctx.last_edit);
+}
+
+static void test_edit_status_screens(void)
+{
+    hs_view_t v = make_view(RADIO_READY, 1);
+    v.done_valid = true;
+    v.last_done_ms = 1000u;
+    v.now_ms = 2000u;
+    v.last_edit = true;
+    CHECK(hs_screen(&v) == HS_SCREEN_EDITING);
+
+    v.result.kind = RADIO_RESULT_EDITING;
+    v.result_changed_ms = 3000u;
+    v.now_ms = 3000u;
+    CHECK(hs_screen(&v) == HS_SCREEN_EDITING);
+    v.now_ms = 3000u + HS_RESULT_TRANSCRIBING_MS;
+    CHECK(hs_screen(&v) == HS_SCREEN_READY);
+
+    v.result.kind = RADIO_RESULT_UPDATED;
+    v.result.value = 12u;
+    v.result_changed_ms = 20000u;
+    v.now_ms = 20000u;
+    CHECK(hs_screen(&v) == HS_SCREEN_UPDATED);
+    v.now_ms = 20000u + HS_RESULT_TYPED_MS - 1u;
+    CHECK(hs_screen(&v) == HS_SCREEN_UPDATED);
+    v.now_ms = 20000u + HS_RESULT_TYPED_MS;
+    CHECK(hs_screen(&v) == HS_SCREEN_READY);
+
+    v.result.kind = RADIO_RESULT_SELECT_TEXT;
+    v.result_changed_ms = 30000u;
+    v.now_ms = 30000u;
+    CHECK(hs_screen(&v) == HS_SCREEN_SELECT_TEXT);
+    v.now_ms = 30000u + HS_RESULT_FAILED_MS;
+    CHECK(hs_screen(&v) == HS_SCREEN_READY);
+
+    v.result.kind = RADIO_RESULT_EDIT_FAILED;
+    v.result.value = 7u;
+    v.result_changed_ms = 40000u;
+    v.now_ms = 40000u;
+    CHECK(hs_screen(&v) == HS_SCREEN_EDIT_FAILED);
+    v.now_ms = 40000u + HS_RESULT_FAILED_MS;
+    CHECK(hs_screen(&v) == HS_SCREEN_READY);
+
+    v.result.kind = RADIO_RESULT_READY_TO_COPY;
+    v.result.value = 0u;
+    v.result_changed_ms = 50000u;
+    v.now_ms = 50000u;
+    CHECK(hs_screen(&v) == HS_SCREEN_EDIT_READY_COPY);
+    v.now_ms = 50000u + HS_RESULT_SENT_MS;
+    CHECK(hs_screen(&v) == HS_SCREEN_READY);
+
+    v.last_edit = false;
+    v.result.kind = RADIO_RESULT_NONE;
+    v.now_ms = 1000u;
+    CHECK(hs_screen(&v) == HS_SCREEN_TRANSCRIBING);
+
+    CHECK(hs_press_intent(HS_SCREEN_EDITING, HS_BTN_UP) == HS_INTENT_TALK);
+    CHECK(hs_press_intent(HS_SCREEN_EDITING, HS_BTN_OK) == HS_INTENT_MENU_OPEN);
+    CHECK(hs_press_intent(HS_SCREEN_EDITING, HS_BTN_DOWN) == HS_INTENT_NONE);
+    CHECK(hs_press_intent(HS_SCREEN_UPDATED, HS_BTN_OK) == HS_INTENT_MENU_OPEN);
+    CHECK(hs_press_intent(HS_SCREEN_SELECT_TEXT, HS_BTN_DOWN) == HS_INTENT_NONE);
+    CHECK(hs_press_intent(HS_SCREEN_EDIT_FAILED, HS_BTN_UP) == HS_INTENT_TALK);
+    CHECK(hs_press_intent(HS_SCREEN_EDIT_READY_COPY, HS_BTN_OK) == HS_INTENT_MENU_OPEN);
+
+    hs_view_t awake = make_view(RADIO_READY, 1);
+    awake.done_valid = true;
+    awake.last_done_ms = 1000u;
+    awake.result.kind = RADIO_RESULT_EDITING;
+    awake.result_changed_ms = 2000u;
+    awake.now_ms = 3000u;
+    CHECK(hs_screen(&awake) == HS_SCREEN_EDITING);
+    CHECK(!hs_view_can_deep_sleep(&awake, false));
+}
+
 static void test_device_c_string_literals_ascii(void)
 {
     FILE *f = fopen("firmware/main/device.c", "rb");
@@ -840,6 +1023,10 @@ int main(void)
     test_menu_never_chooses_by_waiting();
     test_press_intent_follows_the_screen();
     test_sleep_blocked_while_transcribing();
+    test_edit_hold_down_starts_and_sends();
+    test_edit_ignores_tap_mode_and_cancels();
+    test_edit_preserves_other_modes_and_resets_on_loss();
+    test_edit_status_screens();
     test_device_c_string_literals_ascii();
 
     if (g_failures != 0) {
