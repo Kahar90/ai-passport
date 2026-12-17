@@ -1,0 +1,42 @@
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path -Parent $PSScriptRoot
+$venv = Join-Path $root '.venv'
+$python = Join-Path $venv 'Scripts\python.exe'
+$requirements = Join-Path $root 'bridge\requirements.txt'
+$spec = Join-Path $PSScriptRoot 'passport.spec'
+$dist = Join-Path $root 'dist'
+$work = Join-Path $root 'build'
+
+if (-not (Test-Path -LiteralPath $python)) {
+    python -m venv $venv
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Failed to create the repository .venv'
+    }
+}
+
+& $python -m pip install --disable-pip-version-check --quiet -r $requirements
+if ($LASTEXITCODE -ne 0) {
+    throw 'Failed to install bridge requirements into .venv'
+}
+
+& $python -m pip install --disable-pip-version-check --quiet 'pyinstaller>=6,<7'
+if ($LASTEXITCODE -ne 0) {
+    throw 'Failed to install PyInstaller into .venv'
+}
+
+# PyInstaller logs to stderr; Stop would turn that log into an error once output is redirected.
+$ErrorActionPreference = 'Continue'
+& $python -m PyInstaller --noconfirm --clean --distpath $dist --workpath $work $spec
+$ErrorActionPreference = 'Stop'
+if ($LASTEXITCODE -ne 0) {
+    throw 'PyInstaller build failed'
+}
+
+$exe = Join-Path $dist 'Passport.exe'
+if (-not (Test-Path -LiteralPath $exe)) {
+    throw 'Passport.exe was not built'
+}
+
+$size = (Get-Item -LiteralPath $exe).Length
+Write-Output "Passport.exe $size bytes"

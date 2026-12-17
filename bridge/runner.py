@@ -1,0 +1,195 @@
+"""Foreground BLE receiver for one connection to the bonded device."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any, Callable, Optional
+
+from .ble import MAX_NOTIFICATION_BYTES, is_auth_error
+from .config import default_name
+from .protocol import Packet, hello_packet
+from .session import Receiver
+
+DEFAULT_TICK_INTERVAL = 0.05
+DEFAULT_NOTIFY_QUEUE = 1024
+
+
+def _numeric_error(exc: BaseException) -> int:
+    for name in ("code", "winerror", "errno"):
+        value = getattr(exc, name, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return int(value) if value >= 0 else -int(value)
+    return 1
+
+
+class BridgeRunner:
+    """Connect, drain notifications and tick timers until the link ends."""
+
+    def __init__(
+        self,
+        transport: Any,
+        address: str,
+        receiver: Receiver,
+        control: Any,
+        sender: Any,
+        *,
+        name: Optional[str] = None,
+        tick_interval: float = DEFAULT_TICK_INTERVAL,
+        clock: Callable[[], float] = time.monotonic,
+        on_event: Optional[Callable[[str, int], None]] = None,
+        notify_queue_size: int = DEFAULT_NOTIFY_QUEUE,
+    ) -> None:
+        if not isinstance(address, str) or not address.strip():
+            raise ValueError("BLE address is required")
+        if isinstance(tick_interval, bool) or not isinstance(tick_interval, (int, float)):
+            raise ValueError("tick_interval must be numeric")
+        if not (0.0 < float(tick_interval) <= 5.0):
+            raise ValueError("tick_interval out of range")
+        if isinstance(notify_queue_size, bool) or not isinstance(notify_queue_size, int):
+            raise ValueError("notify_queue_size must be an integer")
+        if notify_queue_size < 1:
+            raise ValueError("notify_queue_size must be >= 1")
+        hello = hello_packet(name if name is not None else default_name())
+        self._transport = transport
+        self._address = address.strip()
+        self._receiver = receiver
+        self._control = control
+        self._sender = sender
+        self._hello: Packet = hello
+        self._tick_interval = float(tick_interval)
+        self._clock = clock
+        self._on_event = on_event
+        self._notify_queue_size = int(notify_queue_size)
+
+    def _emit(self, name: str, number: int = 0) -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(name, int(number))
+        except Exception:
+            pass
+
+    def _safe_force_release(self) -> None:
+        force = getattr(self._control, "force_release", None)
+        if force is not None:
+            try:
+                force()
+            except Exception:
+                pass
+            return
+        handler = getattr(self._control, "release", None)
+        if handler is not None:
+            try:
+                handler()
+            except Exception:
+                pass
+
+    async def _connect(self, on_packet: Callable[[bytes], None], on_disconnect: Callable[[], None]) -> int:
+        return await self._transport.connect(self._address, on_packet, on_disconnect)
+
+    async def run(self, stop_event: asyncio.Event) -> None:
+        """Serve one connection. The caller scans again before the next one, because the
+        Passport may have moved to another computer or opened its pairing window."""
+
+        loop = asyncio.get_running_loop()
+        if stop_event.is_set():
+            return
+        auth_error = False
+        queue: "asyncio.Queue[bytes]" = asyncio.Queue(maxsize=self._notify_queue_size)
+        disconnected = asyncio.Event()
+        dropped = [0]
+
+        def on_packet(data: Any) -> None:
+            loop.call_soon_threadsafe(_enqueue_notification, data)
+
+        def _enqueue_notification(data: Any) -> None:
+            if not isinstance(data, (bytes, bytearray, memoryview)):
+                dropped[0] += 1
+                return
+            item = bytes(data)
+            if len(item) > MAX_NOTIFICATION_BYTES:
+                dropped[0] += 1
+                return
+            try:
+                queue.put_nowait(item)
+            except asyncio.QueueFull:
+                dropped[0] += 1
+
+        def on_disconnect() -> None:
+            loop.call_soon_threadsafe(disconnected.set)
+
+        self._sender.bind(loop, self._transport)
+        writer_task: Optional[asyncio.Task] = None
+        try:
+            mtu = await self._connect(on_packet, on_disconnect)
+            self._emit("connected", mtu)
+            self._sender.send(self._hello)
+            writer_task = asyncio.create_task(self._sender.writer())
+            while (
+                not stop_event.is_set()
+                and not disconnected.is_set()
+                and not self._sender.failed
+            ):
+                data: Optional[bytes] = None
+                try:
+                    data = await asyncio.wait_for(
+                        queue.get(), timeout=self._tick_interval
+                    )
+                except asyncio.TimeoutError:
+                    pass
+                now = self._clock()
+                try:
+                    if data is not None and not self._receiver.feed(data, now):
+                        self._emit("malformed", 1)
+                    self._receiver.tick(now)
+                except Exception:
+                    self._emit("receive_error", 1)
+                    try:
+                        self._receiver.disconnect(now)
+                    except Exception:
+                        pass
+                    self._safe_force_release()
+                if dropped[0]:
+                    self._emit("notify_dropped", dropped[0])
+                    dropped[0] = 0
+                if self._sender.failed:
+                    self._emit("send_error", self._sender.errors)
+                    break
+                if data is not None:
+                    await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if is_auth_error(exc):
+                auth_error = True
+            else:
+                self._emit("connect_error", _numeric_error(exc))
+        finally:
+            now = self._clock()
+            try:
+                self._receiver.disconnect(now)
+            except Exception:
+                pass
+            self._safe_force_release()
+            if writer_task is not None:
+                writer_task.cancel()
+                try:
+                    await writer_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            self._sender.unbind()
+            try:
+                await self._transport.disconnect()
+            except Exception:
+                pass
+            self._emit("disconnected", 0)
+            if auth_error:
+                self._emit("not_paired", 1)
+
+
+__all__ = [
+    "BridgeRunner",
+    "DEFAULT_NOTIFY_QUEUE",
+    "DEFAULT_TICK_INTERVAL",
+]

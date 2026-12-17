@@ -1,0 +1,894 @@
+"""Windows tray launcher for the AI Passport dictation bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import faulthandler
+import inspect
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, List, Optional, Tuple
+
+from bridge import cli, config, install, protocol, single_instance
+
+DEFAULT_MODE = "direct"
+DEFAULT_DEVICE = "Passport Minutes"
+DEFAULT_KEY = "f8"
+CONSOLE_ACTIONS = ("--self-test", "--list", "--diagnose", "-h", "--help", "--version")
+
+ICON_COLOURS = {
+    "disconnected": (128, 128, 128, 255),
+    "ready": (46, 160, 67, 255),
+    "transcribing": (245, 158, 11, 255),
+    "failed": (220, 38, 38, 255),
+    "elsewhere": (24, 94, 168, 255),
+    "pairing": (24, 94, 168, 255),
+    "not_paired": (128, 128, 128, 255),
+}
+WAITING = "Waiting for Passport"
+DETAILS = {
+    "disconnected": "Press any button on the Passport to wake it. Keep it within a few metres.",
+    "ready": "Hold \u25b2 on the Passport and talk. Your words are typed where the cursor is.",
+    "transcribing": "Turning your speech into text\u2026",
+    "failed": "Your recording was kept. Choose Recover last dictation to try it again.",
+    "elsewhere": "Press OK on the Passport and choose this computer in the list.",
+    "pairing": "The Passport is waiting for a new computer. Press \u25bc on it to cancel.",
+    "not_paired": "This Passport does not know this computer yet. Choose Set up Passport.",
+    "stopped": "Choose Try again to reconnect.",
+}
+DEFAULT_ICON_COLOUR = (24, 94, 168, 255)
+FAILURE_MESSAGES = {
+    protocol.FAILED_TIMEOUT: "Minutes took too long",
+    protocol.FAILED_MINUTES_NOT_FOUND: "Minutes not found",
+    protocol.FAILED_FOCUS_CHANGED: "Window changed",
+    protocol.FAILED_NO_SPEECH: "No speech",
+    protocol.FAILED_AUDIO_ERROR: "Audio error",
+    protocol.FAILED_PASTE_ERROR: "Paste error",
+    protocol.FAILED_OTHER: "Something went wrong",
+}
+
+
+def failure_reason_text(reason: Any) -> str:
+    try:
+        code = int(reason)
+    except (TypeError, ValueError):
+        code = protocol.FAILED_OTHER
+    return FAILURE_MESSAGES.get(code, FAILURE_MESSAGES[protocol.FAILED_OTHER])
+
+
+def _accepts_kwarg(func: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
+def _config_defaults() -> Tuple[Optional[str], Optional[str]]:
+    try:
+        loaded = config.load()
+    except Exception:
+        return None, None
+    if loaded is None:
+        return None, None
+    mode = loaded.mode if loaded.mode in ("direct", "cable") else None
+    name = loaded.name if isinstance(loaded.name, str) and loaded.name else None
+    return mode, name
+
+
+def with_tray_defaults(argv: List[str]) -> List[str]:
+    mode, name = _config_defaults()
+    defaults = [
+        "--mode",
+        mode or DEFAULT_MODE,
+        "--device",
+        DEFAULT_DEVICE,
+    ]
+    if name is not None:
+        defaults = ["--name", name] + defaults
+    return defaults + list(argv)
+
+
+def route_args(argv: List[str]) -> Tuple[bool, List[str]]:
+    raw = [str(item) for item in argv]
+    if not raw:
+        return True, []
+    if "--tray" in raw:
+        remaining = [item for item in raw if item != "--tray"]
+        if any(item in CONSOLE_ACTIONS for item in remaining):
+            return False, remaining
+        return True, remaining
+    return False, raw
+
+
+def parse_tray_args(bridge_cli: Any, argv: List[str]) -> Any:
+    return bridge_cli.build_parser().parse_args(with_tray_defaults(list(argv)))
+
+
+def select_mme_cable_input(sd: Any = None) -> dict:
+    from bridge.cable import query_output_devices, select_cable_device
+
+    if sd is None:
+        import sounddevice as sd  # type: ignore
+    devices = query_output_devices(sd)
+    return select_cable_device(devices, None)
+
+
+class _ActiveSession:
+    def __init__(
+        self,
+        bridge_cli: Any,
+        args: Any,
+        on_event: Callable[[str, int], None],
+        on_done: Callable[[int, Optional[BaseException]], None],
+        *,
+        on_dictation_status: Optional[Callable[[Any], None]] = None,
+    ) -> None:
+        self._bridge_cli = bridge_cli
+        self._args = args
+        self._on_event = on_event
+        self._on_done = on_done
+        self._on_dictation_status = on_dictation_status
+        self.loop = asyncio.new_event_loop()
+        self.stop_event = asyncio.Event()
+        self._stop_requested = threading.Event()
+        self._task: Optional[asyncio.Task] = None
+        self._thread = threading.Thread(
+            target=self._run, name="passport-bridge", daemon=True
+        )
+        self.result: Optional[int] = None
+        self.error: Optional[BaseException] = None
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _run(self) -> None:
+        code = 1
+        error: Optional[BaseException] = None
+        asyncio.set_event_loop(self.loop)
+        try:
+            kwargs = {
+                "stop_event": self.stop_event,
+                "on_event": self._on_event,
+            }
+            if self._on_dictation_status is not None and _accepts_kwarg(
+                self._bridge_cli._run_bridge, "on_dictation_status"
+            ):
+                kwargs["on_dictation_status"] = self._on_dictation_status
+            task = self.loop.create_task(
+                self._bridge_cli._run_bridge(self._args, **kwargs)
+            )
+            self._task = task
+            if self._stop_requested.is_set():
+                self.stop_event.set()
+                task.cancel()
+            code = self.loop.run_until_complete(task)
+        except BaseException as exc:
+            error = exc
+        finally:
+            self.result = code
+            self.error = error
+            try:
+                self.loop.close()
+            except Exception:
+                pass
+            try:
+                self._on_done(code, error)
+            except Exception:
+                pass
+
+    def stop(self, timeout: float) -> bool:
+        if not self._thread.is_alive():
+            return True
+        self._stop_requested.set()
+        task = self._task
+        try:
+            self.loop.call_soon_threadsafe(self.stop_event.set)
+            if task is not None:
+                self.loop.call_soon_threadsafe(task.cancel)
+        except RuntimeError:
+            pass
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
+
+# The bridge keeps searching by itself, so none of these needs a retry from the user.
+EVENT_STATUS = {
+    "searching": (WAITING, "disconnected"),
+    "connect_error": (WAITING, "disconnected"),
+    "disconnected": (WAITING, "disconnected"),
+    "elsewhere": ("In use on another computer", "elsewhere"),
+    "pairing": ("Passport is pairing", "pairing"),
+    "not_paired": ("Not set up with this computer", "not_paired"),
+}
+
+
+class TrayLauncher:
+    """Owns at most one bridge session and switches modes by restarting it."""
+
+    def __init__(
+        self,
+        bridge_cli: Any = cli,
+        *,
+        sounddevice_factory: Optional[Callable[[], Any]] = None,
+        stop_timeout: float = 10.0,
+        failed_wav_exists: Optional[Callable[[], bool]] = None,
+        retry_runner: Optional[Callable[[], Any]] = None,
+        on_notify: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        self._bridge_cli = bridge_cli
+        self._sounddevice_factory = sounddevice_factory
+        self._stop_timeout = float(stop_timeout)
+        self._failed_wav_exists = failed_wav_exists
+        self._retry_runner = retry_runner
+        self._op_lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._session: Optional[_ActiveSession] = None
+        self._generation = 0
+        self._args: Any = None
+        self._mode = DEFAULT_MODE
+        self._status = "Stopped"
+        self._state = "stopped"
+        self._needs_retry = False
+        self._failure_reason: Optional[int] = None
+        self._on_change: Optional[Callable[[], None]] = None
+        self._on_notify = on_notify
+        self._retry_lock = threading.Lock()
+        self._retry_in_progress = False
+        self._retry_thread: Optional[threading.Thread] = None
+
+    def set_on_change(self, callback: Optional[Callable[[], None]]) -> None:
+        with self._state_lock:
+            self._on_change = callback
+
+    def set_on_notify(self, callback: Optional[Callable[[str, str], None]]) -> None:
+        with self._state_lock:
+            self._on_notify = callback
+
+    @property
+    def status(self) -> str:
+        with self._state_lock:
+            return self._status
+
+    @property
+    def state(self) -> str:
+        with self._state_lock:
+            return self._state
+
+    @property
+    def icon_colour(self) -> Tuple[int, int, int, int]:
+        with self._state_lock:
+            return ICON_COLOURS.get(self._state, ICON_COLOURS["disconnected"])
+
+    @property
+    def icon_color(self) -> Tuple[int, int, int, int]:
+        return self.icon_colour
+
+    @property
+    def detail(self) -> str:
+        with self._state_lock:
+            return DETAILS.get(self._state, "")
+
+    @property
+    def needs_retry(self) -> bool:
+        with self._state_lock:
+            return self._needs_retry
+
+    @property
+    def mode(self) -> str:
+        with self._state_lock:
+            return self._mode
+
+    @property
+    def active(self) -> bool:
+        with self._state_lock:
+            return self._session is not None
+
+    @property
+    def can_retry_last(self) -> bool:
+        return self.has_saved_wav()
+
+    def has_saved_wav(self) -> bool:
+        if self._failed_wav_exists is not None:
+            try:
+                return bool(self._failed_wav_exists())
+            except Exception:
+                return False
+        try:
+            from bridge.direct import latest_failed_wav
+
+            return latest_failed_wav() is not None
+        except Exception:
+            return False
+
+    def _notify_change(self) -> None:
+        callback = self._on_change
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def _notify(self, message: str, title: str = "Passport") -> None:
+        with self._state_lock:
+            callback = self._on_notify
+        if callback is not None:
+            try:
+                callback(message, title)
+            except Exception:
+                pass
+
+    def _set_status(
+        self,
+        text: str,
+        needs_retry: Optional[bool] = None,
+        *,
+        generation: Optional[int] = None,
+        state: str = "disconnected",
+    ) -> None:
+        with self._state_lock:
+            if generation is not None and generation != self._generation:
+                return
+            self._status = text
+            self._state = state
+            if needs_retry is not None:
+                self._needs_retry = bool(needs_retry)
+        self._notify_change()
+
+    def _make_event_handler(self, generation: int, mode: str) -> Callable[[str, int], None]:
+        def handler(name: str, number: int) -> None:
+            print(f"event {name} {number}")
+            if name == "connected":
+                with self._state_lock:
+                    if generation != self._generation:
+                        return
+                    self._needs_retry = False
+                    if self._failure_reason is not None:
+                        self._state = "failed"
+                        self._status = (
+                            f"Failed: {failure_reason_text(self._failure_reason)}"
+                        )
+                    else:
+                        self._state = "ready"
+                        self._status = "Ready"
+                self._notify_change()
+            elif name in EVENT_STATUS:
+                text, state = EVENT_STATUS[name]
+                self._set_status(text, False, generation=generation, state=state)
+
+        return handler
+
+    def _make_dictation_handler(
+        self, generation: int
+    ) -> Callable[[Any], None]:
+        def handler(status: Any) -> None:
+            self.handle_dictation_status(status, generation=generation)
+
+        return handler
+
+    def handle_dictation_status(
+        self, status: Any, *, generation: Optional[int] = None
+    ) -> None:
+        if status is None:
+            return
+        try:
+            code = status.code
+            value = status.value
+        except Exception:
+            return
+        if code == protocol.STATUS_TRANSCRIBING:
+            with self._state_lock:
+                if generation is not None and generation != self._generation:
+                    return
+                self._failure_reason = None
+                self._state = "transcribing"
+                self._status = "Transcribing\u2026"
+            self._notify_change()
+        elif code == protocol.STATUS_TYPED:
+            try:
+                chars = int(value)
+            except (TypeError, ValueError):
+                chars = 0
+            with self._state_lock:
+                if generation is not None and generation != self._generation:
+                    return
+                self._failure_reason = None
+                self._state = "ready"
+                self._status = f"Typed {chars:,} characters"
+            self._notify_change()
+        elif code == protocol.STATUS_SENT:
+            with self._state_lock:
+                if generation is not None and generation != self._generation:
+                    return
+                self._failure_reason = None
+                self._state = "ready"
+                self._status = "Sent"
+            self._notify_change()
+        elif code == protocol.STATUS_FAILED:
+            try:
+                reason = int(value)
+            except (TypeError, ValueError):
+                reason = protocol.FAILED_OTHER
+            text = f"Failed: {failure_reason_text(reason)}"
+            with self._state_lock:
+                if generation is not None and generation != self._generation:
+                    return
+                self._failure_reason = reason
+                self._state = "failed"
+                self._status = text
+            self._notify_change()
+            self._notify(
+                f"{text}. Your audio was kept. Choose Recover last dictation to try again."
+            )
+
+    def on_dictation_status(self, status: Any) -> None:
+        self.handle_dictation_status(status)
+
+    def _run_default_retry(self) -> Any:
+        from bridge.direct import (
+            MinutesTranscriber,
+            WindowsClipboard,
+            find_minutes_exe,
+            retry_latest_failed_wav,
+        )
+
+        args = self._args
+        exe = find_minutes_exe(getattr(args, "minutes_exe", None))
+        timeout = getattr(args, "timeout", None)
+        if timeout is None:
+            transcriber = MinutesTranscriber(exe)
+        else:
+            transcriber = MinutesTranscriber(exe, timeout=timeout)
+        return retry_latest_failed_wav(transcriber, WindowsClipboard())
+
+    def _retry_worker(self) -> None:
+        success = False
+        try:
+            runner = self._retry_runner or self._run_default_retry
+            success = bool(runner())
+        except Exception:
+            success = False
+        finally:
+            with self._retry_lock:
+                self._retry_in_progress = False
+                self._retry_thread = None
+        self._notify_change()
+        if success:
+            self._notify("Text copied, paste with Ctrl+V")
+
+    def retry_last_dictation(self) -> bool:
+        with self._retry_lock:
+            if self._retry_in_progress:
+                return False
+            if not self.has_saved_wav():
+                return False
+            self._retry_in_progress = True
+        thread = threading.Thread(
+            target=self._retry_worker, name="passport-retry", daemon=True
+        )
+        with self._retry_lock:
+            self._retry_thread = thread
+        try:
+            thread.start()
+        except Exception:
+            with self._retry_lock:
+                self._retry_in_progress = False
+                self._retry_thread = None
+            return False
+        return True
+
+    def _make_done_handler(self, generation: int) -> Callable[[int, Optional[BaseException]], None]:
+        def handler(code: int, error: Optional[BaseException]) -> None:
+            print(f"session_end code {code} error {type(error).__name__ if error else 'none'}")
+            with self._state_lock:
+                if generation != self._generation:
+                    return
+                self._session = None
+                self._status = "Stopped"
+                self._state = "stopped"
+                self._needs_retry = True
+            self._notify_change()
+
+        return handler
+
+    def _stop_current(self) -> bool:
+        with self._state_lock:
+            session = self._session
+            self._generation += 1
+        if session is None:
+            return True
+        if not session.stop(self._stop_timeout):
+            self._set_status("Passport did not stop", True, state="stopped")
+            return False
+        with self._state_lock:
+            if self._session is session:
+                self._session = None
+        return True
+
+    def _prepare_cable(self, args: Any) -> bool:
+        try:
+            if getattr(args, "audio_device", None) is None:
+                sd = self._sounddevice_factory() if self._sounddevice_factory else None
+                chosen = select_mme_cable_input(sd)
+                args.audio_device = str(chosen["index"])
+            if not getattr(args, "key", None):
+                args.key = DEFAULT_KEY
+            return True
+        except Exception:
+            return False
+
+    def _launch(self, base_args: Any, mode: str) -> bool:
+        args = copy.copy(base_args)
+        args.mode = mode
+        if mode == "cable" and not self._prepare_cable(args):
+            with self._state_lock:
+                self._mode = mode
+                self._status = "VB-Cable is not installed"
+                self._state = "stopped"
+                self._needs_retry = True
+            self._notify_change()
+            return False
+        with self._state_lock:
+            self._mode = mode
+            self._generation += 1
+            generation = self._generation
+            self._status = WAITING
+            self._state = "disconnected"
+            self._needs_retry = False
+        self._notify_change()
+        session = _ActiveSession(
+            self._bridge_cli,
+            args,
+            self._make_event_handler(generation, mode),
+            self._make_done_handler(generation),
+            on_dictation_status=self._make_dictation_handler(generation),
+        )
+        with self._state_lock:
+            self._session = session
+        try:
+            session.start()
+        except Exception as exc:
+            with self._state_lock:
+                if self._session is session:
+                    self._session = None
+                self._status = "Passport did not start"
+                self._state = "stopped"
+                self._needs_retry = True
+            self._notify_change()
+            return False
+        return True
+
+    def start(self, args: Any, mode: Optional[str] = None) -> bool:
+        if mode is not None and mode not in ("direct", "cable"):
+            raise ValueError("mode must be 'direct' or 'cable'")
+        target = mode or (getattr(args, "mode", None) if args is not None else None) or DEFAULT_MODE
+        if target not in ("direct", "cable"):
+            raise ValueError("mode must be 'direct' or 'cable'")
+        if args is None:
+            return False
+        with self._op_lock:
+            if not self._stop_current():
+                return False
+            self._args = copy.copy(args)
+            return self._launch(self._args, target)
+
+    def retry(self) -> bool:
+        with self._op_lock:
+            if self._args is None:
+                return False
+            if not self._stop_current():
+                return False
+            return self._launch(self._args, self._mode)
+
+    def switch_mode(self, mode: str) -> bool:
+        if mode not in ("direct", "cable"):
+            raise ValueError("mode must be 'direct' or 'cable'")
+        with self._op_lock:
+            if not self._stop_current():
+                return False
+            if self._args is None:
+                return False
+            return self._launch(self._args, mode)
+
+    def toggle_mode(self) -> bool:
+        with self._op_lock:
+            target = "cable" if self._mode == "direct" else "direct"
+            return self.switch_mode(target)
+
+    def stop(self) -> bool:
+        with self._op_lock:
+            stopped = self._stop_current()
+            if stopped:
+                self._set_status("Stopped", False, state="stopped")
+            return stopped
+
+
+def create_icon_image(pil_module: Any = None, colour: Any = None) -> Any:
+    if pil_module is None:
+        from PIL import Image, ImageDraw
+    else:
+        Image, ImageDraw = pil_module
+    if colour is None:
+        fill = DEFAULT_ICON_COLOUR
+    elif isinstance(colour, str):
+        if colour not in ICON_COLOURS:
+            raise ValueError("unknown tray colour state")
+        fill = ICON_COLOURS[colour]
+    else:
+        fill = tuple(colour)
+        if len(fill) != 4:
+            raise ValueError("colour must be an RGBA tuple")
+        fill = tuple(int(channel) for channel in fill)
+        if any(channel < 0 or channel > 255 for channel in fill):
+            raise ValueError("colour channels must be between 0 and 255")
+    image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((4, 4, 60, 60), fill=fill)
+    draw.rounded_rectangle((27, 15, 37, 41), radius=5, fill=(255, 255, 255, 255))
+    draw.arc((18, 23, 46, 51), start=0, end=180, fill=(255, 255, 255, 255), width=4)
+    draw.line((32, 48, 32, 56), fill=(255, 255, 255, 255), width=4)
+    draw.line((23, 57, 41, 57), fill=(255, 255, 255, 255), width=4)
+    return image
+
+
+def needs_setup() -> bool:
+    try:
+        return config.load() is None
+    except Exception:
+        return True
+
+
+def save_mode(mode: str) -> None:
+    saved = config.load()
+    name = saved.name if saved is not None else config.default_name()
+    config.save(config.Config(name=name, mode=mode))
+
+
+class SignIn:
+    """Start at sign-in, offered only for the packaged app, which has a file to start."""
+
+    def available(self) -> bool:
+        return install.running_exe() is not None
+
+    def enabled(self) -> bool:
+        try:
+            return install.is_installed()
+        except Exception:
+            return False
+
+    def set(self, enabled: bool) -> None:
+        if enabled:
+            install.install()
+        else:
+            install.clear_start_at_signin()
+
+
+def _in_thread(work: Callable[[], Any], name: str) -> None:
+    def run() -> None:
+        try:
+            work()
+        except Exception as exc:
+            print(f"{name}_error {type(exc).__name__}", flush=True)
+
+    threading.Thread(target=run, name=f"passport-{name}", daemon=True).start()
+
+
+def run_tray(
+    args: Any,
+    *,
+    reload_args: Optional[Callable[[], Any]] = None,
+    bridge_cli: Any = cli,
+    launcher: Optional[TrayLauncher] = None,
+    pystray_module: Any = None,
+    pil_module: Any = None,
+    ui: Any = None,
+    sign_in: Any = None,
+    instance: Any = None,
+    first_run: bool = False,
+    save_mode: Callable[[str], None] = save_mode,
+) -> int:
+    """Tk owns the main thread; the tray icon runs on its own thread."""
+
+    if pystray_module is None:
+        import pystray as pystray_module  # type: ignore
+    if ui is None:
+        from bridge.ui import Ui
+
+        ui = Ui(icon=create_icon_image(pil_module))
+    from bridge.ui import HomeActions, HomeView
+
+    if launcher is None:
+        launcher = TrayLauncher(bridge_cli)
+    if sign_in is None:
+        sign_in = SignIn()
+    icon_ref: dict = {}
+    setup_open = threading.Event()
+
+    def current_args() -> Any:
+        return reload_args() if reload_args is not None else args
+
+    def home_view() -> HomeView:
+        return HomeView(
+            state=launcher.state,
+            title=launcher.status,
+            detail=launcher.detail,
+            can_retry=launcher.needs_retry,
+            can_recover=launcher.can_retry_last,
+            start_at_signin=sign_in.enabled() if sign_in.available() else None,
+        )
+
+    def refresh() -> None:
+        icon = icon_ref.get("icon")
+        if icon is not None:
+            try:
+                icon.title = launcher.status
+                icon.icon = create_icon_image(pil_module, launcher.icon_colour)
+                icon.update_menu()
+            except Exception:
+                pass
+        ui.post(lambda: ui.status_changed(home_view()))
+
+    def notify(message: str, title: str = "Passport") -> None:
+        icon = icon_ref.get("icon")
+        if icon is not None:
+            try:
+                icon.notify(message, title)
+            except Exception:
+                pass
+
+    launcher.set_on_change(refresh)
+    launcher.set_on_notify(notify)
+
+    def set_start_at_signin(enabled: bool) -> None:
+        _in_thread(lambda: (sign_in.set(enabled), refresh()), "signin")
+
+    def on_paired() -> None:
+        # Connect at once, so the last setup step can show a real dictation.
+        _in_thread(lambda: launcher.start(current_args()), "restart")
+        if sign_in.available() and not sign_in.enabled():
+            _in_thread(lambda: (sign_in.set(True), refresh()), "signin")
+
+    def on_setup_closed(paired: bool) -> None:
+        setup_open.clear()
+        if not paired:
+            _in_thread(lambda: launcher.start(current_args()), "restart")
+        refresh()
+
+    def open_setup() -> None:
+        if not setup_open.is_set():
+            setup_open.set()
+            # The bridge would hold the Passport while it pairs with this computer.
+            _in_thread(launcher.stop, "stop")
+        ui.post(lambda: ui.show_setup(on_paired, on_setup_closed))
+
+    actions = HomeActions(
+        set_up=open_setup,
+        retry=lambda: _in_thread(launcher.retry, "retry"),
+        recover=launcher.retry_last_dictation,
+        set_start_at_signin=set_start_at_signin,
+    )
+
+    def open_home() -> None:
+        ui.post(lambda: ui.show_home(home_view(), actions))
+
+    def switch_mode(mode: str) -> None:
+        try:
+            save_mode(mode)
+        except OSError as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+        _in_thread(lambda: launcher.switch_mode(mode), "mode")
+
+    def on_quit(icon: Any, item: Any) -> None:
+        ui.quit()
+
+    item = pystray_module.MenuItem
+    menu = pystray_module.Menu(
+        item(lambda _: launcher.status, None, enabled=False),
+        item("Open Passport", lambda *_: open_home(), default=True),
+        item("Recover last dictation", lambda *_: launcher.retry_last_dictation(),
+             visible=lambda _: launcher.can_retry_last),
+        item("Try again", lambda *_: _in_thread(launcher.retry, "retry"),
+             visible=lambda _: launcher.needs_retry),
+        item("Set up Passport\u2026", lambda *_: open_setup()),
+        item(
+            "Advanced",
+            pystray_module.Menu(
+                item("Type directly", lambda *_: switch_mode("direct"),
+                     checked=lambda _: launcher.mode == "direct", radio=True),
+                item("Send audio to VB-Cable", lambda *_: switch_mode("cable"),
+                     checked=lambda _: launcher.mode == "cable", radio=True),
+            ),
+        ),
+        item("Quit", on_quit),
+    )
+    icon = pystray_module.Icon(
+        "passport",
+        create_icon_image(pil_module, launcher.icon_colour),
+        launcher.status,
+        menu,
+    )
+    icon_ref["icon"] = icon
+    if instance is not None:
+        instance.on_show_request(open_home)
+    icon.run_detached()
+    if first_run:
+        open_setup()
+    else:
+        launcher.start(args)
+    try:
+        ui.run()
+    finally:
+        icon.stop()
+        launcher.stop()
+    return 0
+
+
+def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    tray, routed = route_args(raw)
+    if not tray:
+        return bridge_cli.main(routed)
+    try:
+        args = parse_tray_args(bridge_cli, routed)
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        return int(code) if isinstance(code, int) else 1
+    instance = single_instance.claim()
+    if instance is not None and not instance.first:
+        instance.ask_first_to_show()
+        return 0
+    sys.stdout = sys.stderr = _TimestampedLog(log_path())
+    return run_tray(
+        args,
+        reload_args=lambda: parse_tray_args(bridge_cli, routed),
+        bridge_cli=bridge_cli,
+        instance=instance,
+        first_run=needs_setup(),
+    )
+
+
+def log_path() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    return Path(base) / "Passport" / "bridge.log"
+
+
+class _TimestampedLog:
+    """Line-buffered log for the windowless tray; the bridge prints numbers, never text."""
+
+    MAX_BYTES = 1_000_000
+
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > self.MAX_BYTES:
+            path.replace(path.with_suffix(".old.log"))
+        self._file = open(path, "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(self._file)
+        self._lock = threading.Lock()
+        self._pending = ""
+
+    def write(self, text: str) -> int:
+        with self._lock:
+            self._pending += text
+            *lines, self._pending = self._pending.split("\n")
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            for line in lines:
+                self._file.write(f"{stamp} {line}\n")
+        return len(text)
+
+    def flush(self) -> None:
+        self._file.flush()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
