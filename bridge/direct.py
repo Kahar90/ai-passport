@@ -59,6 +59,8 @@ class FailedWavError(DirectError):
 class OverlapError(DirectError):
     """A previous dictation is still being processed."""
 
+    overlap = True
+
 
 class MinutesNotFoundError(DirectError):
     """Minutes executable could not be located."""
@@ -1518,6 +1520,13 @@ class DirectPipeline:
                 return False
             return validator(token) if validator is not None else True
 
+        def fail() -> None:
+            try:
+                cancelled = not valid()
+            except Exception:
+                cancelled = True
+            emit("cancelled" if cancelled else "edit_failed", 0)
+
         try:
             if not valid():
                 emit("cancelled", 0)
@@ -1527,7 +1536,7 @@ class DirectPipeline:
                 emit("select_text", 0)
                 return
             if not _is_supported_text(selected) or len(selected) > MAX_TEXT_CHARS:
-                emit("edit_failed", 0)
+                fail()
                 return
             self._notify_edit_recovery(selected, None)
             emit("editing", 0)
@@ -1543,7 +1552,7 @@ class DirectPipeline:
             except AudioError:
                 decode_failed = True
             if decode_failed or not pcm:
-                emit("edit_failed", 0)
+                fail()
                 return
             path: Optional[str] = None
             fd: Optional[int] = None
@@ -1566,7 +1575,7 @@ class DirectPipeline:
                         os.unlink(path)
                     except OSError:
                         pass
-                emit("edit_failed", 0)
+                fail()
                 return
             if not valid():
                 emit("cancelled", 0)
@@ -1574,7 +1583,10 @@ class DirectPipeline:
             try:
                 instruction = self._transcriber.transcribe(temp_path)
             except Exception:
-                emit("edit_failed", 0)
+                fail()
+                return
+            if not valid():
+                emit("cancelled", 0)
                 return
             if (
                 not isinstance(instruction, str)
@@ -1582,13 +1594,10 @@ class DirectPipeline:
                 or len(instruction) > MAX_TEXT_CHARS
                 or not _is_supported_text(instruction)
             ):
-                emit("edit_failed", 0)
-                return
-            if not valid():
-                emit("cancelled", 0)
+                fail()
                 return
             if self._editor is None:
-                emit("edit_failed", 0)
+                fail()
                 return
             try:
                 edit = getattr(self._editor, "edit", None)
@@ -1596,10 +1605,10 @@ class DirectPipeline:
                     edit = self._editor.edit_selection
                 result = edit(selected, instruction)
             except Exception:
-                if self._closed:
-                    emit("cancelled", 0)
-                else:
-                    emit("edit_failed", 0)
+                fail()
+                return
+            if not valid():
+                emit("cancelled", 0)
                 return
             if (
                 not isinstance(result, str)
@@ -1607,10 +1616,7 @@ class DirectPipeline:
                 or len(result) > MAX_TEXT_CHARS
                 or not _is_supported_text(result)
             ):
-                emit("edit_failed", 0)
-                return
-            if not valid():
-                emit("cancelled", 0)
+                fail()
                 return
             self._notify_edit_recovery(selected, result)
             applied = False
@@ -1624,7 +1630,7 @@ class DirectPipeline:
             else:
                 emit("ready_to_copy", 0)
         except Exception:
-            emit("edit_failed", 0)
+            fail()
         finally:
             if temp_path is not None:
                 try:
@@ -1724,6 +1730,9 @@ class DirectPipeline:
             except AudioError:
                 decode_failed = True
             if not focus_ok or decode_failed or not pcm:
+                if validator is not None and not validator(token):
+                    emit("cancelled", 0)
+                    return
                 create_temp_wav(bytes(pcm))
                 if not focus_ok:
                     emit("focus_changed", 0)
@@ -1776,22 +1785,31 @@ class DirectPipeline:
                 try:
                     text = self._transcriber.transcribe(temp_path)
                 except MinutesNotFoundError:
-                    emit("minutes_not_found", 0)
+                    if validator is not None and not validator(token):
+                        emit("cancelled", 0)
+                    else:
+                        emit("minutes_not_found", 0)
                     return
                 except TranscriptionError as exc:
-                    emit("transcribe_error", _numeric_code(exc))
+                    if validator is not None and not validator(token):
+                        emit("cancelled", 0)
+                    else:
+                        emit("transcribe_error", _numeric_code(exc))
                     return
                 except Exception:
-                    emit("transcribe_error", 0)
+                    if validator is not None and not validator(token):
+                        emit("cancelled", 0)
+                    else:
+                        emit("transcribe_error", 0)
                     return
+            if validator is not None and not validator(token):
+                emit("cancelled", 0)
+                return
             if not isinstance(text, str) or len(text) > MAX_TEXT_CHARS:
                 emit("invalid_text", 0)
                 return
             if not text:
                 emit("empty_text", 0)
-                return
-            if validator is not None and not validator(token):
-                emit("cancelled", 0)
                 return
             if expected_hwnd == 0 or self._focus.current() != expected_hwnd:
                 emit("focus_changed", 0)

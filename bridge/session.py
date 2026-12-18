@@ -161,6 +161,26 @@ class Receiver:
         ):
             self._control.send(Packet(TYPE_DONE, packet.session, packet.sequence))
 
+    @staticmethod
+    def _is_overlap(exc: BaseException) -> bool:
+        return getattr(exc, "overlap", False) is True or type(exc).__name__ == "OverlapError"
+
+    def _reject_overlap(self, session: int) -> None:
+        """Discard only a press that arrived while the pipeline was busy.
+
+        The active job keeps its epoch, validator, and status session. The
+        device gets CANCEL for the rejected session so it stops recording, and
+        that session is remembered so the duplicate START/EDIT_START the
+        firmware sends for the same press is ignored.
+        """
+
+        try:
+            self._control.send(Packet(TYPE_CANCEL, session, 0))
+        except Exception:
+            pass
+        self._go_idle()
+        self._last_session = session
+
     def _begin(self, session: int, now: float, *, edit: bool = False) -> None:
         press_edit = getattr(self._control, "press_edit", None)
         if edit and press_edit is None:
@@ -184,6 +204,13 @@ class Receiver:
                 self._pressed = True
             else:
                 self._press()
+        except Exception as exc:
+            if self._is_overlap(exc):
+                self._reject_overlap(session)
+                return
+            self._cleanup_failed_begin()
+            self._last_session = previous_last
+            raise
         except BaseException:
             self._cleanup_failed_begin()
             self._last_session = previous_last
