@@ -298,6 +298,13 @@ def breakdown_view(snapshot: Any) -> Optional[BreakdownView]:
             detail = "No speech was typed."
         else:
             detail = "Nothing was typed."
+        polished_ran = _number(_field(snapshot, "polishing_s", 0.0)) > 0.0
+        if outcome == "off":
+            polishing_text, polishing_icon = "Off", "off"
+        elif polished_ran:
+            polishing_text, polishing_icon = polished, "warning"
+        else:
+            polishing_text, polishing_icon = "Not run", "off"
         return BreakdownView(
             phase=phase,
             outcome=outcome,
@@ -306,9 +313,9 @@ def breakdown_view(snapshot: Any) -> Optional[BreakdownView]:
             detail=detail,
             outcome_label=label,
             transcription=transcribed,
-            polishing="Off" if outcome == "off" else ("Failed" if outcome else polished),
+            polishing=polishing_text,
             transcription_icon="warning",
-            polishing_icon="off" if outcome == "off" else "warning",
+            polishing_icon=polishing_icon,
             live=False,
         )
 

@@ -177,10 +177,10 @@ class DictationProgress:
                 return None
             return self._skip_event
 
-    def _enter_polishing(self, job_id: int) -> None:
+    def _enter_polishing(self, job_id: int) -> bool:
         with self._lock:
             if self._job_id != job_id or self._phase != "transcribing":
-                return
+                return False
             now = self._clock()
             if not self._transcription_frozen and self._transcription_started is not None:
                 self._transcription_s = self._elapsed(self._transcription_started, now)
@@ -190,6 +190,7 @@ class DictationProgress:
             self._outcome = ""
             self._polishing_s = 0.0
             self._polishing_started = now
+            return True
 
     def _close_skip(self, job_id: int) -> bool:
         """Stop accepting skip clicks for this job; return pending request."""
@@ -234,12 +235,23 @@ class DictationProgress:
                 return
             self._clear_locked()
 
+    def _cancel_active(self) -> bool:
+        """Clear live progress only while a job is active; keep completed state."""
+
+        with self._lock:
+            if self._phase not in _ACTIVE_PHASES:
+                return False
+            self._clear_locked()
+            return True
+
     @staticmethod
     def _elapsed(started: float, now: float) -> float:
         elapsed = float(now) - float(started)
         return elapsed if elapsed > 0.0 else 0.0
 
     def _clear_locked(self) -> None:
+        if self._phase in _ACTIVE_PHASES:
+            self._skip_event.set()
         self._job_id = 0
         self._phase = "idle"
         self._outcome = ""

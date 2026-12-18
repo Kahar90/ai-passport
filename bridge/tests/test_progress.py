@@ -15,7 +15,9 @@ from bridge import cli
 from bridge import direct as direct_module
 from bridge import keys as keys_module
 from bridge.direct import (
+    DirectControl,
     DirectPipeline,
+    DirectSink,
     MinutesPolisher,
     TranscriptionError,
 )
@@ -129,6 +131,20 @@ class FakeFastSession:
 
     def cancel(self):
         self.cancelled = True
+
+
+class BlockingTranscriber:
+    def __init__(self, text="late text"):
+        self.text = text
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.paths = []
+
+    def transcribe(self, path):
+        self.paths.append(path)
+        self.started.set()
+        self.release.wait(5.0)
+        return self.text
 
 
 class FakeEditor:
@@ -283,6 +299,35 @@ class DictationProgressTests(unittest.TestCase):
             ProgressSnapshot("idle", 0, 0.0, 0.0, 0.0, "", False),
         )
         self.assertFalse(progress.use_original(job))
+
+    def test_clearing_active_job_signals_old_event_and_idle_clear_keeps_completed(self):
+        clock = FakeClock()
+        progress = DictationProgress(clock=clock)
+        job = progress._begin_transcription()
+        progress._enter_polishing(job)
+        event = progress._skip_event_for(job)
+        self.assertIsNotNone(event)
+        self.assertFalse(event.is_set())
+        self.assertTrue(progress._cancel_active())
+        self.assertTrue(event.is_set())
+        self.assertEqual(
+            progress.snapshot(),
+            ProgressSnapshot("idle", 0, 0.0, 0.0, 0.0, "", False),
+        )
+        self.assertFalse(progress._cancel_active())
+
+        reset_job = progress._begin_transcription()
+        progress._enter_polishing(reset_job)
+        reset_event = progress._skip_event_for(reset_job)
+        progress.reset()
+        self.assertTrue(reset_event.is_set())
+        self.assertEqual(progress.snapshot().phase, "idle")
+
+        completed_job = progress._begin_transcription()
+        progress._finish(completed_job, "typed", "off")
+        before = progress.snapshot()
+        self.assertFalse(progress._cancel_active())
+        self.assertEqual(progress.snapshot(), before)
 
 
 class PipelineProgressTests(unittest.TestCase):
@@ -647,6 +692,167 @@ class PipelineProgressTests(unittest.TestCase):
         )
         self.assertTrue(pipeline.wait_idle(5.0))
         self.assertEqual(progress.snapshot(), before)
+
+    def test_abort_during_transcription_clears_live_progress_without_paste_or_revival(self):
+        for action in ("abort", "link_lost"):
+            with self.subTest(action=action):
+                progress = DictationProgress(clock=FakeClock())
+                paster = FakePaster()
+                transcriber = BlockingTranscriber()
+                self.addCleanup(transcriber.release.set)
+                pipeline, _events, _ = self.make(
+                    progress, transcriber=transcriber, paster=paster
+                )
+                sink = DirectSink(pipeline)
+                control = DirectControl(
+                    sink,
+                    FakeFocus(7),
+                    SimpleNamespace(send=lambda packet: None),
+                    pipeline=pipeline,
+                )
+                control.press()
+                sink.write(b"\x01")
+                sink.flush()
+                self.assertTrue(transcriber.started.wait(2.0))
+                self.assertEqual(progress.snapshot().phase, "transcribing")
+                getattr(control, action)()
+                self.assertEqual(progress.snapshot().phase, "idle")
+                self.assertFalse(progress.snapshot().can_skip)
+                transcriber.release.set()
+                self.assertTrue(pipeline.wait_idle(5.0))
+                self.assertEqual(paster.texts, [])
+                self.assertEqual(progress.snapshot().phase, "idle")
+
+    def test_abort_during_polishing_clears_live_progress_and_interrupts_promptly(self):
+        clock = FakeClock()
+        progress = DictationProgress(clock=clock)
+        paster = FakePaster()
+        polisher = SlowPolisher()
+        self.addCleanup(polisher.release.set)
+        pipeline, _events, _ = self.make(
+            progress,
+            transcriber=FakeTranscriber(
+                "source", on_transcribe=lambda: clock.advance(1.0)
+            ),
+            polisher=polisher,
+            polish_enabled=lambda: True,
+            paster=paster,
+        )
+        sink = DirectSink(pipeline)
+        control = DirectControl(
+            sink,
+            FakeFocus(7),
+            SimpleNamespace(send=lambda packet: None),
+            pipeline=pipeline,
+        )
+        control.press()
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertTrue(polisher.started.wait(2.0))
+        self.assertTrue(
+            wait_until(lambda: progress.snapshot().phase == "polishing", 2.0)
+        )
+        job = progress.snapshot().job_id
+        started = time.monotonic()
+        control.abort()
+        self.assertEqual(progress.snapshot().phase, "idle")
+        self.assertFalse(progress.snapshot().can_skip)
+        self.assertTrue(pipeline.wait_idle(1.0))
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(paster.texts, [])
+        polisher.release.set()
+        time.sleep(0.05)
+        self.assertEqual(progress.snapshot().phase, "idle")
+        self.assertEqual(paster.texts, [])
+        self.assertFalse(progress.use_original(job))
+
+    def test_abort_racing_progress_begin_does_not_revive_or_transcribe(self):
+        progress = DictationProgress(clock=FakeClock())
+        paster = FakePaster()
+        called = threading.Event()
+        transcriber = FakeTranscriber("late", on_transcribe=called.set)
+        pipeline, events, _ = self.make(
+            progress, transcriber=transcriber, paster=paster
+        )
+        sink = DirectSink(pipeline)
+        control = DirectControl(
+            sink,
+            FakeFocus(7),
+            SimpleNamespace(send=lambda packet: None),
+            pipeline=pipeline,
+        )
+        original_begin = progress._begin_transcription
+        control_holder = {"control": control}
+
+        def racing_begin():
+            control_holder["control"].abort()
+            return original_begin()
+
+        progress._begin_transcription = racing_begin
+        control.press()
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertFalse(called.is_set())
+        self.assertNotIn(("transcribing", 0), events)
+        self.assertIn(("cancelled", 0), events)
+        self.assertEqual(paster.texts, [])
+        self.assertEqual(progress.snapshot().phase, "idle")
+
+    def test_abort_racing_polishing_entry_does_not_emit_polishing_or_paste(self):
+        progress = DictationProgress(clock=FakeClock())
+        paster = FakePaster()
+        polisher = FakePolisher("changed")
+        pipeline, events, _ = self.make(
+            progress,
+            transcriber=FakeTranscriber("source"),
+            polisher=polisher,
+            polish_enabled=lambda: True,
+            paster=paster,
+        )
+        sink = DirectSink(pipeline)
+        control = DirectControl(
+            sink,
+            FakeFocus(7),
+            SimpleNamespace(send=lambda packet: None),
+            pipeline=pipeline,
+        )
+        original_enter = progress._enter_polishing
+
+        def racing_enter(job_id):
+            control.abort()
+            return original_enter(job_id)
+
+        progress._enter_polishing = racing_enter
+        control.press()
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual(polisher.inputs, [])
+        self.assertNotIn(("polishing", 0), events)
+        self.assertIn(("cancelled", 0), events)
+        self.assertEqual(paster.texts, [])
+        self.assertEqual(progress.snapshot().phase, "idle")
+
+    def test_idle_abort_preserves_completed_breakdown(self):
+        progress = DictationProgress(clock=FakeClock())
+        pipeline, _events, _ = self.make(
+            progress,
+            transcriber=FakeTranscriber("source"),
+            paster=FakePaster(),
+        )
+        self.run_job(pipeline)
+        completed = progress.snapshot()
+        self.assertEqual(completed.phase, "typed")
+        control = DirectControl(
+            DirectSink(pipeline),
+            FakeFocus(7),
+            SimpleNamespace(send=lambda packet: None),
+            pipeline=pipeline,
+        )
+        for action in ("abort", "link_lost"):
+            getattr(control, action)()
+            self.assertEqual(progress.snapshot(), completed, action)
 
 
 class MinutesPolisherOutcomeTests(unittest.TestCase):

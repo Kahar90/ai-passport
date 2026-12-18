@@ -1195,15 +1195,17 @@ class DirectPipeline:
             return None
         return job_id
 
-    def _progress_enter_polishing(self, job_id: Optional[int]) -> None:
+    def _progress_enter_polishing(self, job_id: Optional[int]) -> bool:
         if job_id is None:
-            return
+            return True
         method = getattr(self._progress, "_enter_polishing", None)
         if callable(method):
             try:
-                method(job_id)
+                result = method(job_id)
             except Exception:
-                pass
+                return True
+            return result is not False
+        return True
 
     def _progress_skip_event(self, job_id: Optional[int]) -> Optional[threading.Event]:
         if job_id is None:
@@ -1248,6 +1250,26 @@ class DirectPipeline:
             except Exception:
                 pass
 
+    def _progress_cancel_active(self) -> None:
+        progress = self._progress
+        if progress is None:
+            return
+        method = getattr(progress, "_cancel_active", None)
+        if callable(method):
+            try:
+                method()
+            except Exception:
+                pass
+            return
+        snapshot = getattr(progress, "snapshot", None)
+        cancel = getattr(progress, "_cancel", None)
+        if callable(snapshot) and callable(cancel):
+            try:
+                if getattr(snapshot(), "phase", None) in ("transcribing", "polishing"):
+                    cancel()
+            except Exception:
+                pass
+
     @staticmethod
     def _valid_polished(text: Any) -> bool:
         return (
@@ -1276,6 +1298,8 @@ class DirectPipeline:
             if self._valid_polished(polished):
                 return polished, "polished"
             return text, "fallback"
+        if skip_event is not None and skip_event.is_set():
+            return text, "skipped"
         outcome_method = getattr(polisher, "polish_outcome", None)
         if callable(outcome_method):
             try:
@@ -1360,6 +1384,7 @@ class DirectPipeline:
                 pass
 
     def cancel_fast(self) -> None:
+        self._progress_cancel_active()
         with self._lock:
             session = self._active_fast_session
         self._cancel_session(session)
@@ -1717,6 +1742,9 @@ class DirectPipeline:
                 emit("focus_changed", 0)
                 return
             progress_job = self._progress_begin()
+            if validator is not None and not validator(token):
+                emit("cancelled", 0)
+                return
             emit("transcribing", 0)
             text: Any = None
             if session is not None:
@@ -1771,15 +1799,26 @@ class DirectPipeline:
             original_text = text
             outcome = "off"
             if self._should_polish():
-                self._progress_enter_polishing(progress_job)
-                emit("polishing", 0)
                 if validator is not None and not validator(token):
                     emit("cancelled", 0)
                     return
                 if expected_hwnd == 0 or self._focus.current() != expected_hwnd:
                     emit("focus_changed", 0)
                     return
+                if not self._progress_enter_polishing(progress_job):
+                    emit("cancelled", 0)
+                    return
                 skip_event = self._progress_skip_event(progress_job)
+                if validator is not None and not validator(token):
+                    emit("cancelled", 0)
+                    return
+                if expected_hwnd == 0 or self._focus.current() != expected_hwnd:
+                    emit("focus_changed", 0)
+                    return
+                if skip_event is not None and skip_event.is_set():
+                    emit("cancelled", 0)
+                    return
+                emit("polishing", 0)
                 polished, outcome = self._polish_text(
                     original_text, skip_event, progress_job is not None
                 )

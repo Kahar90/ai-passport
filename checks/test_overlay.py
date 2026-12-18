@@ -216,6 +216,36 @@ class PresenterTests(unittest.TestCase):
         self.assertEqual(failed.outcome_label, "Empty")
         self.assertIsNone(overlay.breakdown_view(snap(phase="idle")))
 
+    def test_failed_breakdown_shows_not_run_only_when_polish_never_ran(self):
+        for outcome in ("", "empty"):
+            failed = overlay.breakdown_view(
+                snap(
+                    phase="failed",
+                    job_id=3,
+                    transcription_s=2.0,
+                    polishing_s=0.0,
+                    total_s=2.0,
+                    outcome=outcome,
+                )
+            )
+            self.assertEqual(failed.polishing, "Not run", outcome)
+            self.assertEqual(failed.polishing_icon, "off", outcome)
+            self.assertEqual(failed.transcription, "2s", outcome)
+
+        ran = overlay.breakdown_view(
+            snap(
+                phase="failed",
+                job_id=4,
+                transcription_s=3.0,
+                polishing_s=2.4,
+                total_s=5.4,
+                outcome="",
+            )
+        )
+        self.assertEqual(ran.polishing, "2s")
+        self.assertEqual(ran.polishing_icon, "warning")
+        self.assertEqual(ran.transcription, "3s")
+
 
 class UiOverlayTests(unittest.TestCase):
     def setUp(self):
@@ -411,6 +441,53 @@ class UiOverlayTests(unittest.TestCase):
         self.ui.set_dictation_progress_source(lambda: fresh)
         self.assertFalse(self.ui._overlay.visible)
         self.assertIsNone(self.ui._progress_after)
+
+    def test_idle_snapshot_after_abort_hides_pill_via_timer_and_keeps_last_breakdown(self):
+        self.ui.show_home(
+            HomeView(state="ready", title="Ready", detail="Ready detail"),
+            self.actions,
+        )
+        self.progress.set(
+            phase="typed",
+            job_id=1,
+            transcription_s=3.0,
+            polishing_s=5.0,
+            total_s=8.0,
+            outcome="timeout",
+        )
+        self._status(state="ready", title="Typed 42 characters")
+        self.progress.set(
+            phase="polishing",
+            job_id=2,
+            transcription_s=2.0,
+            polishing_s=5.1,
+            total_s=7.1,
+            can_skip=True,
+        )
+        self._status()
+        self.assertTrue(self.ui._overlay.visible)
+        self.assertTrue(self.ui._overlay.button_visible)
+        self.assertIsNotNone(self.ui._progress_after)
+        self.progress.set(
+            phase="idle",
+            job_id=0,
+            transcription_s=0.0,
+            polishing_s=0.0,
+            total_s=0.0,
+            outcome="",
+            can_skip=False,
+        )
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and self.ui._progress_after is not None:
+            self.ui.root.update()
+            time.sleep(0.01)
+        self.assertFalse(self.ui._overlay.visible)
+        self.assertFalse(self.ui._overlay.button_visible)
+        self.assertIsNone(self.ui._progress_after)
+        home = self.ui._home
+        self.assertEqual(home._breakdown_heading.cget("text"), "Last dictation")
+        self.assertEqual(home._breakdown_total.cget("text"), "8s total")
+        self.assertEqual(home._breakdown_outcome.cget("text"), "Timed out")
 
     def test_home_window_mirrors_live_and_last_breakdown(self):
         self.ui.show_home(
