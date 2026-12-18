@@ -26,6 +26,8 @@ TEXT = "#ffffff"
 PREVIOUS = "#cfdaea"
 TIMER_TRANSCRIBE = "#a4d9ff"
 TIMER_POLISH = "#d4c3ff"
+RECORDING = "#ff5c5c"
+TIMER_RECORDING = "#ff9a9a"
 OK = "#6be3b6"
 WARN = "#ffd397"
 SPIN_RING = "#637189"
@@ -46,11 +48,19 @@ SPIN_FRAME_STEP_DEG = 360.0 / SPIN_FRAMES
 FADE_MS = 140
 FADE_FRAME_MS = 1000.0 / SPIN_FPS
 FADE_FROM = 0.35
+TRANSITION_MS = 150
+TRANSITION_FRAME_MS = 1000.0 / SPIN_FPS
+# Aliases used by callers that describe the transcribing -> polishing motion.
+REVEAL_MS = TRANSITION_MS
+REVEAL_FRAME_MS = TRANSITION_FRAME_MS
 PROGRESS_TICK_MS = 100
 SUPERSAMPLE = 4
 
 ORIGINAL_OUTCOMES = frozenset(("fallback", "skipped", "timeout"))
-PHASES = frozenset(("idle", "transcribing", "polishing", "typed", "failed"))
+RECORDING_PHASES = frozenset(("recording", "recording_edit"))
+PHASES = frozenset(
+    ("idle", "recording", "recording_edit", "transcribing", "polishing", "typed", "failed")
+)
 OUTCOMES = frozenset(("empty", "polished", "skipped", "timeout", "fallback", "off"))
 
 OUTCOME_LABELS = {
@@ -257,6 +267,15 @@ def pill_view(snapshot: Any) -> PillView:
     phase = _phase(snapshot)
     job_id = _job_id(snapshot)
     outcome = _outcome(snapshot)
+    if phase in RECORDING_PHASES:
+        return PillView(
+            visible=True,
+            stage=phase,
+            label="Recording edit" if phase == "recording_edit" else "Recording",
+            timer=_seconds(_field(snapshot, "total_s", 0.0)),
+            job_id=job_id,
+            outcome=outcome,
+        )
     if phase == "transcribing":
         return PillView(
             visible=True,
@@ -302,6 +321,26 @@ def breakdown_view(snapshot: Any) -> Optional[BreakdownView]:
     transcribed = _seconds(_field(snapshot, "transcription_s", 0.0))
     polished = _seconds(_field(snapshot, "polishing_s", 0.0))
 
+    if phase in RECORDING_PHASES:
+        editing = phase == "recording_edit"
+        elapsed = _seconds(_field(snapshot, "total_s", 0.0))
+        return BreakdownView(
+            phase=phase,
+            outcome=outcome,
+            heading="Recording edit" if editing else "Recording",
+            total=f"{elapsed} total",
+            detail=(
+                "Listening for your instruction to edit the selection."
+                if editing
+                else "Listening on the Passport."
+            ),
+            outcome_label="In progress",
+            transcription=elapsed,
+            polishing="Not run",
+            transcription_icon="recording",
+            polishing_icon="off",
+            live=True,
+        )
     if phase == "transcribing":
         return BreakdownView(
             phase=phase,
@@ -557,6 +596,21 @@ def _next_fade_delay_ms(start: float, now: float) -> int:
     return max(1, int(math.ceil((deadline - now) * 1000.0)))
 
 
+def _ease_out_cubic(progress: float) -> float:
+    clamped = min(1.0, max(0.0, float(progress)))
+    return 1.0 - (1.0 - clamped) ** 3
+
+
+def _next_transition_delay_ms(start: float, now: float) -> int:
+    """Milliseconds to the next reveal frame deadline or the reveal end."""
+
+    elapsed_ms = max(0.0, (now - start) * 1000.0)
+    frame = int(math.floor(elapsed_ms * SPIN_FPS / 1000.0 + 0.5))
+    end = start + TRANSITION_MS / 1000.0
+    deadline = min(end, start + (frame + 1) * TRANSITION_FRAME_MS / 1000.0)
+    return max(1, int(math.ceil((deadline - now) * 1000.0)))
+
+
 class OverlayWindow:
     """A dark rounded pill above the taskbar that never takes focus."""
 
@@ -576,6 +630,13 @@ class OverlayWindow:
         self._timer_period_active = False
         self._fade_after: Optional[str] = None
         self._fade_started = 0.0
+        self._transition_after: Optional[str] = None
+        self._transition_started = 0.0
+        self._transition_active = False
+        self._transition_from: Optional[Tuple[int, int, float]] = None
+        self._transition_to: Optional[Tuple[int, int, float]] = None
+        self._transition_image_keys: List[Tuple[Any, ...]] = []
+        self._pill_item: Optional[int] = None
         self._timer_item: Optional[int] = None
         self._button_box: Optional[Tuple[float, float, float, float]] = None
         self._button_items: List[int] = []
@@ -609,6 +670,30 @@ class OverlayWindow:
             and self._button_box is not None
         )
 
+    @property
+    def transition_active(self) -> bool:
+        return self._transition_active
+
+    @property
+    def reveal_active(self) -> bool:
+        return self._transition_active
+
+    @property
+    def _reveal_after(self) -> Optional[str]:
+        return self._transition_after
+
+    @_reveal_after.setter
+    def _reveal_after(self, value: Optional[str]) -> None:
+        self._transition_after = value
+
+    @property
+    def _reveal_started(self) -> float:
+        return self._transition_started
+
+    @_reveal_started.setter
+    def _reveal_started(self, value: float) -> None:
+        self._transition_started = value
+
     def _ensure_window(self) -> None:
         if self._top is not None or self._closed:
             return
@@ -639,7 +724,7 @@ class OverlayWindow:
             borderwidth=0,
             relief="flat",
         )
-        canvas.pack(fill="both", expand=True)
+        canvas.place(x=0, y=0, width=1, height=1)
         canvas.bind("<Button-1>", self._on_click)
         canvas.bind("<Motion>", self._on_motion)
         canvas.bind("<Leave>", self._on_leave)
@@ -679,9 +764,15 @@ class OverlayWindow:
         self._images[key] = photo
         return photo
 
+    def _pill_cache_key(
+        self, width: int, height: int, radius: float
+    ) -> Tuple[Any, ...]:
+        border = max(1, self._ui.px(1))
+        return ("pill", width, height, round(radius, 2), border)
+
     def _pill_photo(self, width: int, height: int, radius: float) -> Any:
         border = max(1, self._ui.px(1))
-        key = ("pill", width, height, round(radius, 2), border)
+        key = self._pill_cache_key(width, height, radius)
         photo = self._images.get(key)
         if photo is not None:
             return photo
@@ -709,6 +800,26 @@ class OverlayWindow:
         exterior = Image.new("RGB", (width, height), _rgb(TRANSPARENT))
         image = Image.composite(small, exterior, mask_small)
         return self._cache_photo(key, image)
+
+    def _recording_photo(self, size: int, color: str) -> Any:
+        key = ("recording", size, color)
+        photo = self._images.get(key)
+        if photo is not None:
+            return photo
+        from PIL import Image, ImageDraw
+
+        ss = SUPERSAMPLE
+        dim = max(8, size * ss)
+        image = Image.new("RGB", (dim, dim), _rgb(BACKGROUND))
+        draw = ImageDraw.Draw(image)
+        radius = dim * 0.28
+        cx = cy = dim / 2.0
+        draw.ellipse(
+            (cx - radius, cy - radius, cx + radius, cy + radius),
+            fill=_rgb(color),
+        )
+        small = image.resize((size, size), Image.LANCZOS)
+        return self._cache_photo(key, small)
 
     def _check_photo(self, size: int, color: str) -> Any:
         key = ("check", size, color)
@@ -901,6 +1012,7 @@ class OverlayWindow:
         self._spin_item = None
         self._spin_color = None
         self._spin_size = 0
+        self._pill_item = None
         self._timer_item = None
         self._button_box = None
         self._button_items = []
@@ -911,7 +1023,8 @@ class OverlayWindow:
         width, height, radius = self._layout(view)
         self._width, self._height = width, height
         canvas.configure(width=width, height=height)
-        canvas.create_image(
+        canvas.place(x=0, y=0, width=width, height=height)
+        self._pill_item = canvas.create_image(
             0, 0, anchor="nw", image=self._pill_photo(width, height, radius)
         )
 
@@ -950,6 +1063,8 @@ class OverlayWindow:
                 SPIN_TRANSCRIBE if view.stage == "transcribing" else SPIN_POLISH
             )
             self._draw_spinner(canvas, x, center_y, icon, spin_color)
+        elif view.stage in RECORDING_PHASES:
+            self._draw_recording(canvas, x, center_y, icon)
         elif view.warning:
             self._draw_warning(canvas, x, center_y, icon)
         else:
@@ -968,6 +1083,8 @@ class OverlayWindow:
         timer_color = TIMER_TRANSCRIBE
         if view.stage == "polishing":
             timer_color = TIMER_POLISH
+        elif view.stage in RECORDING_PHASES:
+            timer_color = TIMER_RECORDING
         self._timer_item = canvas.create_text(
             x,
             center_y,
@@ -1014,6 +1131,14 @@ class OverlayWindow:
             x + size / 2.0, center_y, image=photo, anchor="center"
         )
 
+    def _draw_recording(
+        self, canvas: tk.Canvas, x: float, center_y: float, size: float
+    ) -> None:
+        photo = self._recording_photo(max(1, int(round(size))), RECORDING)
+        canvas.create_image(
+            x + size / 2.0, center_y, image=photo, anchor="center"
+        )
+
     def _draw_warning(
         self, canvas: tk.Canvas, x: float, center_y: float, size: float
     ) -> None:
@@ -1042,16 +1167,19 @@ class OverlayWindow:
             x + size / 2.0, center_y, image=photo, anchor="center"
         )
 
-    def _position(self) -> None:
+    def _position_for(self, width: int, height: int) -> None:
         top = self._top
         if top is None:
             return
         px = self._ui.px
         left, top_y, right, bottom = _work_area(top)
         margin = px(14)
-        x = left + max(0, (right - left - self._width) // 2)
-        y = max(top_y, bottom - margin - self._height)
-        top.geometry(f"{self._width}x{self._height}+{x}+{y}")
+        x = left + max(0, (right - left - width) // 2)
+        y = max(top_y, bottom - margin - height)
+        top.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _position(self) -> None:
+        self._position_for(self._width, self._height)
 
     def show(self, view: PillView) -> None:
         if self._closed:
@@ -1086,6 +1214,22 @@ class OverlayWindow:
                     pass
             self._sync_spin()
             return
+        previous_view = self._view
+        old_width, old_height = self._width, self._height
+        target_width, target_height, _target_radius = self._layout(view)
+        start_transition = bool(
+            was_mapped
+            and self._canvas is not None
+            and previous_view is not None
+            and previous_view.stage == "transcribing"
+            and view.stage == "polishing"
+            and previous_view.job_id == view.job_id
+            and old_width > 0
+            and old_height > 0
+            and target_width >= old_width
+            and target_height >= old_height
+        )
+        self._cancel_transition()
         if not view.show_skip or (
             self._view is not None and self._view.job_id != view.job_id
         ):
@@ -1097,7 +1241,10 @@ class OverlayWindow:
                     pass
         self._view = view
         self._draw(view)
-        self._position()
+        if start_transition:
+            self._start_transition(old_width, old_height)
+        else:
+            self._position()
         if not was_mapped:
             faded = self._set_alpha(FADE_FROM)
             try:
@@ -1110,6 +1257,185 @@ class OverlayWindow:
                 self._start_fade()
         self._sync_spin()
 
+    def _start_transition(self, old_width: int, old_height: int) -> None:
+        if (
+            self._closed
+            or self._canvas is None
+            or self._top is None
+            or self._pill_item is None
+            or old_width <= 0
+            or old_height <= 0
+        ):
+            self._position()
+            return
+        self._transition_from = (
+            old_width,
+            old_height,
+            old_height / 2.0,
+        )
+        self._transition_to = (
+            self._width,
+            self._height,
+            self._height / 2.0,
+        )
+        self._transition_active = True
+        self._transition_started = time.perf_counter()
+        try:
+            self._apply_transition(0.0)
+        except Exception:
+            self._cancel_transition(restore=True)
+            return
+        self._schedule_transition(self._transition_started)
+
+    def _apply_transition(self, progress: float) -> None:
+        if (
+            not self._transition_active
+            or self._transition_from is None
+            or self._transition_to is None
+            or self._canvas is None
+            or self._pill_item is None
+        ):
+            return
+        eased = _ease_out_cubic(progress)
+        w0, h0, r0 = self._transition_from
+        w1, h1, r1 = self._transition_to
+        low_w, high_w = sorted((w0, w1))
+        low_h, high_h = sorted((h0, h1))
+        width = max(low_w, min(high_w, int(round(w0 + (w1 - w0) * eased))))
+        height = max(low_h, min(high_h, int(round(h0 + (h1 - h0) * eased))))
+        radius = max(0.0, r0 + (r1 - r0) * eased)
+        key = self._pill_cache_key(width, height, radius)
+        if key not in self._transition_image_keys:
+            self._transition_image_keys.append(key)
+        photo = self._pill_photo(width, height, radius)
+        shift_x = max(0, (self._width - width) // 2)
+        shift_y = max(0, (self._height - height) // 2)
+        self._canvas.itemconfigure(self._pill_item, image=photo)
+        self._canvas.coords(self._pill_item, shift_x, shift_y)
+        self._canvas.place_configure(
+            x=-shift_x,
+            y=-shift_y,
+            width=self._width,
+            height=self._height,
+        )
+        self._position_for(width, height)
+
+    def _schedule_transition(self, now: float) -> None:
+        delay_ms = _next_transition_delay_ms(self._transition_started, now)
+        try:
+            self._transition_after = self._ui.root.after(
+                delay_ms, self._transition_tick
+            )
+        except tk.TclError:
+            self._transition_after = None
+            self._finish_transition()
+
+    def _transition_tick(self) -> None:
+        self._transition_after = None
+        if (
+            self._closed
+            or not self._transition_active
+            or self._view is None
+            or self._top is None
+            or self._canvas is None
+            or self._pill_item is None
+        ):
+            self._cancel_transition()
+            return
+        now = time.perf_counter()
+        elapsed_ms = max(0.0, (now - self._transition_started) * 1000.0)
+        progress = min(1.0, max(0.0, elapsed_ms / TRANSITION_MS))
+        try:
+            self._apply_transition(progress)
+        except Exception:
+            self._cancel_transition(restore=True)
+            return
+        if progress < 1.0:
+            self._schedule_transition(now)
+        else:
+            self._finish_transition()
+
+    def _finish_transition(self) -> None:
+        self._transition_active = False
+        self._transition_from = None
+        self._transition_to = None
+        keys = self._transition_image_keys
+        self._transition_image_keys = []
+        final_key = (
+            self._pill_cache_key(self._width, self._height, self._height / 2.0)
+            if self._width > 0 and self._height > 0
+            else None
+        )
+        for key in keys:
+            if key != final_key:
+                self._images.pop(key, None)
+        if self._canvas is not None and self._pill_item is not None:
+            try:
+                if final_key is not None:
+                    self._canvas.itemconfigure(
+                        self._pill_item,
+                        image=self._pill_photo(
+                            self._width, self._height, self._height / 2.0
+                        ),
+                    )
+                self._canvas.coords(self._pill_item, 0, 0)
+                self._canvas.place_configure(
+                    x=0,
+                    y=0,
+                    width=self._width,
+                    height=self._height,
+                )
+            except tk.TclError:
+                pass
+        self._position()
+
+    def _cancel_transition(self, *, restore: bool = False) -> None:
+        if self._transition_after is not None:
+            try:
+                self._ui.root.after_cancel(self._transition_after)
+            except tk.TclError:
+                pass
+            self._transition_after = None
+        self._transition_active = False
+        self._transition_from = None
+        self._transition_to = None
+        keys = self._transition_image_keys
+        self._transition_image_keys = []
+        final_key = (
+            self._pill_cache_key(self._width, self._height, self._height / 2.0)
+            if self._width > 0 and self._height > 0
+            else None
+        )
+        for key in keys:
+            if key != final_key:
+                self._images.pop(key, None)
+        if (
+            restore
+            and self._canvas is not None
+            and self._pill_item is not None
+            and self._top is not None
+            and self._width > 0
+            and self._height > 0
+        ):
+            try:
+                if final_key is not None:
+                    self._canvas.itemconfigure(
+                        self._pill_item,
+                        image=self._pill_photo(
+                            self._width, self._height, self._height / 2.0
+                        ),
+                    )
+                self._canvas.coords(self._pill_item, 0, 0)
+                self._canvas.place_configure(
+                    x=0,
+                    y=0,
+                    width=self._width,
+                    height=self._height,
+                )
+            except tk.TclError:
+                pass
+            self._position()
+
     def update(self, view: PillView) -> None:
         if not view.visible:
             self.hide()
@@ -1119,7 +1445,9 @@ class OverlayWindow:
     def hide(self) -> None:
         self._cancel_spin()
         self._cancel_fade()
+        self._cancel_transition()
         self._view = None
+        self._pill_item = None
         self._button_box = None
         self._button_items = []
         self._button_bg_item = None
