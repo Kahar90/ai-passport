@@ -1520,10 +1520,13 @@ class SetupTests(unittest.TestCase):
 
     def test_main_passes_first_run_to_the_tray(self):
         seen = {}
+        logs = tempfile.TemporaryDirectory()
+        self.addCleanup(logs.cleanup)
         patches = {
             "needs_setup": lambda: True,
             "run_tray": lambda args, **kwargs: seen.update(kwargs) or 0,
             "_TimestampedLog": lambda path: sys.stderr,
+            "log_path": lambda: Path(logs.name) / "bridge.log",
         }
         for name, value in patches.items():
             original = getattr(passport, name)
@@ -1537,6 +1540,8 @@ class SetupTests(unittest.TestCase):
         self.addCleanup(setattr, sys, "stderr", stderr)
         self.assertEqual(passport.main([], bridge_cli=cli), 0)
         self.assertTrue(seen["first_run"])
+        run = passport.lifecycle.read_run(Path(logs.name) / "run.json")
+        self.assertTrue(run.clean)
 
     def test_second_start_asks_the_first_to_show_and_exits(self):
         class Taken:

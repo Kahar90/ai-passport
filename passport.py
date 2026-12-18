@@ -14,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 
-from bridge import cli, config, install, protocol, single_instance, vocabulary
+from bridge import cli, config, install, lifecycle, protocol, single_instance, vocabulary
 
 DEFAULT_MODE = "direct"
 DEFAULT_DEVICE = "Passport Minutes"
@@ -1259,6 +1259,12 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
     sys.stdout = sys.stderr = _TimestampedLog(log_path())
     # A start line without a matching exit line means the process was killed.
     print(f"tray_start {os.getpid()}", flush=True)
+    run = lifecycle.Lifecycle(lifecycle.state_path(log_path()))
+    try:
+        run.begin()
+        run.start_heartbeat()
+    except Exception as exc:
+        print(f"lifecycle_error {type(exc).__name__}", flush=True)
     code = 1
     try:
         code = run_tray(
@@ -1271,6 +1277,10 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
         return code
     finally:
         print(f"tray_exit {code}", flush=True)
+        try:
+            run.finish()
+        except Exception as exc:
+            print(f"lifecycle_error {type(exc).__name__}", flush=True)
 
 
 def log_path() -> Path:
