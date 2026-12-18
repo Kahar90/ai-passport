@@ -12,9 +12,12 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 from bridge import cli, config, install, lifecycle, protocol, single_instance, vocabulary
+
+if TYPE_CHECKING:
+    from bridge.progress import DictationProgress
 
 DEFAULT_MODE = "direct"
 DEFAULT_DEVICE = "Passport Minutes"
@@ -179,6 +182,7 @@ class _ActiveSession:
         on_dictation_status: Optional[Callable[[Any], None]] = None,
         on_dictation_event: Optional[Callable[[str, int], None]] = None,
         on_edit_recovery: Optional[Callable[[str, Optional[str]], None]] = None,
+        progress: Optional["DictationProgress"] = None,
     ) -> None:
         self._bridge_cli = bridge_cli
         self._args = args
@@ -187,6 +191,7 @@ class _ActiveSession:
         self._on_dictation_status = on_dictation_status
         self._on_dictation_event = on_dictation_event
         self._on_edit_recovery = on_edit_recovery
+        self.progress = progress
         self.loop = asyncio.new_event_loop()
         self.stop_event = asyncio.Event()
         self._stop_requested = threading.Event()
@@ -221,6 +226,10 @@ class _ActiveSession:
                 self._bridge_cli._run_bridge, "on_edit_recovery"
             ):
                 kwargs["on_edit_recovery"] = self._on_edit_recovery
+            if self.progress is not None and _accepts_kwarg(
+                self._bridge_cli._run_bridge, "progress"
+            ):
+                kwargs["progress"] = self.progress
             task = self.loop.create_task(
                 self._bridge_cli._run_bridge(self._args, **kwargs)
             )
@@ -282,6 +291,7 @@ class TrayLauncher:
         retry_runner: Optional[Callable[[], Any]] = None,
         on_notify: Optional[Callable[[str, str], None]] = None,
         clipboard_factory: Optional[Callable[[], Any]] = None,
+        progress_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._bridge_cli = bridge_cli
         self._sounddevice_factory = sounddevice_factory
@@ -289,6 +299,7 @@ class TrayLauncher:
         self._failed_wav_exists = failed_wav_exists
         self._retry_runner = retry_runner
         self._clipboard_factory = clipboard_factory
+        self._progress_factory = progress_factory
         self._op_lock = threading.RLock()
         self._state_lock = threading.RLock()
         self._edit_lock = threading.Lock()
@@ -303,6 +314,7 @@ class TrayLauncher:
         self._needs_retry = False
         self._failure_reason: Optional[int] = None
         self._polishing = False
+        self._progress: Optional["DictationProgress"] = None
         self._on_change: Optional[Callable[[], None]] = None
         self._on_notify = on_notify
         self._retry_lock = threading.Lock()
@@ -375,6 +387,37 @@ class TrayLauncher:
     def active(self) -> bool:
         with self._state_lock:
             return self._session is not None
+
+    @property
+    def dictation_progress(self) -> Optional["DictationProgress"]:
+        with self._state_lock:
+            return self._progress
+
+    @property
+    def progress(self) -> Optional["DictationProgress"]:
+        return self.dictation_progress
+
+    def _new_progress(self) -> Optional["DictationProgress"]:
+        factory = self._progress_factory
+        if factory is None:
+            try:
+                from bridge.progress import DictationProgress
+            except Exception:
+                return None
+            factory = DictationProgress
+        try:
+            return factory()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _reset_progress(progress: Optional["DictationProgress"]) -> None:
+        if progress is None:
+            return
+        try:
+            progress.reset()
+        except Exception:
+            pass
 
     @property
     def can_retry_last(self) -> bool:
@@ -706,7 +749,11 @@ class TrayLauncher:
             return False
         return True
 
-    def _make_done_handler(self, generation: int) -> Callable[[int, Optional[BaseException]], None]:
+    def _make_done_handler(
+        self,
+        generation: int,
+        progress: Optional["DictationProgress"] = None,
+    ) -> Callable[[int, Optional[BaseException]], None]:
         def handler(code: int, error: Optional[BaseException]) -> None:
             print(f"session_end code {code} error {type(error).__name__ if error else 'none'}")
             with self._state_lock:
@@ -716,6 +763,7 @@ class TrayLauncher:
                 self._status = "Stopped"
                 self._state = "stopped"
                 self._needs_retry = True
+            self._reset_progress(progress)
             self._notify_change()
 
         return handler
@@ -723,16 +771,21 @@ class TrayLauncher:
     def _stop_current(self) -> bool:
         with self._state_lock:
             session = self._session
+            progress = self._progress
             self._generation += 1
         if session is None:
+            self._reset_progress(progress)
             return True
-        if not session.stop(self._stop_timeout):
-            self._set_status("Passport did not stop", True, state="stopped")
-            return False
-        with self._state_lock:
-            if self._session is session:
-                self._session = None
-        return True
+        try:
+            if not session.stop(self._stop_timeout):
+                self._set_status("Passport did not stop", True, state="stopped")
+                return False
+            with self._state_lock:
+                if self._session is session:
+                    self._session = None
+            return True
+        finally:
+            self._reset_progress(getattr(session, "progress", None))
 
     def _prepare_cable(self, args: Any) -> bool:
         try:
@@ -757,10 +810,12 @@ class TrayLauncher:
                 self._needs_retry = True
             self._notify_change()
             return False
+        progress = self._new_progress()
         with self._state_lock:
             self._mode = mode
             self._generation += 1
             generation = self._generation
+            self._progress = progress
             self._status = WAITING
             self._state = "disconnected"
             self._needs_retry = False
@@ -770,10 +825,11 @@ class TrayLauncher:
             self._bridge_cli,
             args,
             self._make_event_handler(generation, mode),
-            self._make_done_handler(generation),
+            self._make_done_handler(generation, progress),
             on_dictation_status=self._make_dictation_handler(generation),
             on_dictation_event=self._make_dictation_event_handler(generation),
             on_edit_recovery=self._make_edit_recovery_handler(generation),
+            progress=progress,
         )
         with self._state_lock:
             self._session = session
@@ -786,6 +842,7 @@ class TrayLauncher:
                 self._status = "Passport did not start"
                 self._state = "stopped"
                 self._needs_retry = True
+            self._reset_progress(progress)
             self._notify_change()
             return False
         return True
@@ -1022,6 +1079,13 @@ def run_tray(
         launcher = TrayLauncher(bridge_cli)
     if sign_in is None:
         sign_in = SignIn()
+    progress_source = lambda: getattr(launcher, "dictation_progress", None)
+    progress_wire = getattr(ui, "set_dictation_progress_source", None)
+    if callable(progress_wire):
+        try:
+            progress_wire(progress_source)
+        except Exception:
+            pass
     icon_ref: dict = {}
     setup_open = threading.Event()
     pending_notice: Optional[str] = None
@@ -1051,6 +1115,19 @@ def run_tray(
         return current
 
     def home_view() -> HomeView:
+        progress = progress_source()
+        snapshot = None
+        if progress is not None:
+            try:
+                snapshot = progress.snapshot()
+            except Exception:
+                snapshot = None
+        if snapshot is None:
+            breakdown = None
+        else:
+            from bridge.overlay import breakdown_view
+
+            breakdown = breakdown_view(snapshot)
         return HomeView(
             state=launcher.state,
             title=launcher.status,
@@ -1058,6 +1135,7 @@ def run_tray(
             can_retry=launcher.needs_retry,
             can_recover=launcher.can_retry_last,
             start_at_signin=sign_in.enabled() if sign_in.available() else None,
+            breakdown=breakdown,
         )
 
     def refresh() -> None:

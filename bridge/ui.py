@@ -9,11 +9,20 @@ import sys
 import time
 import tkinter as tk
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tkinter import ttk
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from .overlay import (
+    PROGRESS_TICK_MS,
+    TYPED_MS,
+    BreakdownView,
+    OverlayWindow,
+    PillView,
+    breakdown_view,
+    pill_view,
+)
 from .onboarding import (
     MINUTES_URL,
     CheckMinutesAgain,
@@ -66,6 +75,7 @@ class HomeView:
     can_retry: bool = False
     can_recover: bool = False
     start_at_signin: Optional[bool] = None  # None hides the setting
+    breakdown: Optional[BreakdownView] = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +88,10 @@ class HomeActions:
 
 class Ui:
     """Owns the hidden root window and runs work posted from other threads."""
+
+    INACTIVE_PROGRESS_STATES = frozenset(
+        ("stopped", "disconnected", "elsewhere", "pairing", "not_paired")
+    )
 
     def __init__(self, icon: Any = None) -> None:
         _enable_sharp_text()
@@ -92,12 +106,25 @@ class Ui:
         self._queue: "queue.SimpleQueue[Callable[[], None]]" = queue.SimpleQueue()
         self._images: Dict[str, tk.PhotoImage] = {}
         self._home: Optional[HomeWindow] = None
+        self._home_base: Optional[HomeView] = None
         self._setup: Optional[SetupWindow] = None
+        self._progress_source: Optional[Callable[[], Any]] = None
+        self._progress_obj: Any = None
+        self._live_snapshot: Any = None
+        self._last_snapshot: Any = None
+        self._pill_job_id: Optional[int] = None
+        self._pill_seen_key: Optional[Tuple[Any, ...]] = None
+        self._skip_clicked_job: Optional[int] = None
+        self._suppressed_job_id: Optional[int] = None
+        self._overlay: Optional[OverlayWindow] = None
+        self._progress_after: Optional[str] = None
+        self._typed_hide_after: Optional[str] = None
+        self._poll_after: Optional[str] = None
         self._hang_rearm_at = 0.0
         style = ttk.Style(self.root)
         style.configure("TButton", font=(FONT, 10), padding=(12, 4))
         style.configure("TCheckbutton", font=(FONT, 10))
-        self.root.after(POLL_MS, self._poll)
+        self._poll_after = self.root.after(POLL_MS, self._poll)
 
     def px(self, value: float) -> int:
         return round(value * self.scale)
@@ -106,7 +133,7 @@ class Ui:
         self._queue.put(work)
 
     def _poll(self) -> None:
-        self.root.after(POLL_MS, self._poll)
+        self._poll_after = self.root.after(POLL_MS, self._poll)
         self._watch_for_hang()
         while True:
             try:
@@ -134,10 +161,31 @@ class Ui:
         try:
             self.root.mainloop()
         finally:
+            self._cleanup()
             faulthandler.cancel_dump_traceback_later()
 
     def quit(self) -> None:
-        self.post(self.root.quit)
+        self.post(self._quit)
+
+    def _quit(self) -> None:
+        self._cleanup()
+        self.root.quit()
+
+    def _cleanup(self) -> None:
+        if self._poll_after is not None:
+            try:
+                self.root.after_cancel(self._poll_after)
+            except tk.TclError:
+                pass
+            self._poll_after = None
+        self._cancel_progress_timer()
+        self._cancel_typed_hide()
+        if self._overlay is not None:
+            try:
+                self._overlay.close()
+            except tk.TclError:
+                pass
+            self._overlay = None
 
     def screen_image(self, name: str) -> tk.PhotoImage:
         """A picture of the real Passport screen, rendered by checks/render_screens.py."""
@@ -172,13 +220,25 @@ class Ui:
         top.lift()
         top.focus_force()
 
+    def set_dictation_progress_source(
+        self, source: Optional[Callable[[], Any]]
+    ) -> None:
+        """Attach the launcher's current session progress (None detaches it)."""
+
+        self._progress_source = source
+        self._progress_obj = None
+        self._suppressed_job_id = None
+        self._sync_progress(render=True)
+
     def show_home(self, view: HomeView, actions: HomeActions) -> None:
+        self._home_base = view
+        self._sync_progress(render=False)
         if self._setup is not None:
             self.present(self._setup.top)
             return
         if self._home is None:
             self._home = HomeWindow(self, actions, self._home_closed)
-        self._home.update(view)
+        self._update_home()
         self.present(self._home.top)
 
     def _home_closed(self) -> None:
@@ -202,10 +262,202 @@ class Ui:
         self.present(self._setup.top)
 
     def status_changed(self, view: HomeView) -> None:
-        if self._home is not None:
-            self._home.update(view)
+        self._home_base = view
+        if view.state in self.INACTIVE_PROGRESS_STATES:
+            self._drop_for_disconnect()
+        self._sync_progress(render=False)
+        self._update_home()
         if self._setup is not None:
             self._setup.status_changed(view)
+
+    def _current_breakdown(self) -> Optional[BreakdownView]:
+        if self._live_snapshot is not None:
+            return breakdown_view(self._live_snapshot)
+        if self._last_snapshot is not None:
+            return breakdown_view(self._last_snapshot)
+        return None
+
+    def _effective_home_view(self) -> Optional[HomeView]:
+        base = self._home_base
+        if base is None:
+            return None
+        if self._progress_source is None:
+            return base
+        return replace(base, breakdown=self._current_breakdown())
+
+    def _update_home(self) -> None:
+        if self._home is None:
+            return
+        view = self._effective_home_view()
+        if view is not None:
+            self._home.update(view)
+
+    def _sync_progress(self, *, render: bool = True) -> None:
+        source = self._progress_source
+        if source is None:
+            if self._live_snapshot is not None or (
+                self._overlay is not None and self._overlay.visible
+            ):
+                self._drop_live_progress()
+            if render:
+                self._update_home()
+            return
+
+        progress: Any = None
+        snapshot: Any = None
+        try:
+            progress = source()
+        except Exception:
+            progress = None
+        if progress is not None:
+            try:
+                snapshot = progress.snapshot()
+            except Exception:
+                snapshot = None
+
+        if progress is not self._progress_obj:
+            self._progress_obj = progress
+            self._suppressed_job_id = None
+            self._drop_live_progress()
+
+        if progress is None or snapshot is None:
+            if self._live_snapshot is not None or (
+                self._overlay is not None and self._overlay.visible
+            ):
+                self._drop_live_progress()
+            if render:
+                self._update_home()
+            return
+
+        pill = pill_view(snapshot)
+        phase = pill.stage
+        if phase == "idle":
+            self._suppressed_job_id = None
+            self._drop_live_progress()
+            if render:
+                self._update_home()
+            return
+
+        job_id = pill.job_id
+        if self._suppressed_job_id is not None:
+            if job_id == self._suppressed_job_id and job_id != 0:
+                self._drop_live_progress(keep_seen=True)
+                if render:
+                    self._update_home()
+                return
+            self._suppressed_job_id = None
+
+        if job_id != self._pill_job_id:
+            self._pill_job_id = job_id
+            self._pill_seen_key = None
+            self._skip_clicked_job = None
+            self._cancel_typed_hide()
+
+        self._live_snapshot = snapshot
+        if phase in ("typed", "failed"):
+            self._last_snapshot = snapshot
+
+        if phase in ("transcribing", "polishing"):
+            self._cancel_typed_hide()
+            if self._skip_clicked_job == pill.job_id:
+                pill = replace(pill, show_skip=False)
+            self._show_overlay(pill)
+            self._ensure_progress_timer()
+        elif phase == "typed":
+            self._cancel_progress_timer()
+            key = (pill.job_id, pill.outcome, pill.label, pill.timer)
+            if self._pill_seen_key != key:
+                self._pill_seen_key = key
+                self._show_overlay(pill)
+                self._schedule_typed_hide(key)
+        elif phase == "failed":
+            self._cancel_progress_timer()
+            self._cancel_typed_hide()
+            self._hide_overlay()
+
+        if render:
+            self._update_home()
+
+    def _drop_for_disconnect(self) -> None:
+        job_id: Optional[int] = None
+        if self._live_snapshot is not None:
+            try:
+                job_id = int(getattr(self._live_snapshot, "job_id", 0))
+            except (TypeError, ValueError):
+                job_id = None
+        self._drop_live_progress(keep_seen=True)
+        if job_id:
+            self._suppressed_job_id = job_id
+
+    def _drop_live_progress(self, *, keep_seen: bool = False) -> None:
+        self._cancel_progress_timer()
+        self._cancel_typed_hide()
+        self._hide_overlay()
+        self._live_snapshot = None
+        self._pill_job_id = None
+        self._skip_clicked_job = None
+        if not keep_seen:
+            self._pill_seen_key = None
+
+    def _show_overlay(self, view: PillView) -> None:
+        if self._overlay is None:
+            self._overlay = OverlayWindow(self, self._use_original)
+        self._overlay.show(view)
+
+    def _hide_overlay(self) -> None:
+        if self._overlay is not None:
+            self._overlay.hide()
+
+    def _use_original(self, job_id: int) -> bool:
+        progress = self._progress_obj
+        if progress is None:
+            return False
+        accepted = False
+        try:
+            accepted = bool(progress.use_original(int(job_id)))
+        except Exception:
+            accepted = False
+        if accepted:
+            self._skip_clicked_job = int(job_id)
+        self._sync_progress(render=True)
+        return accepted
+
+    def _ensure_progress_timer(self) -> None:
+        if self._progress_after is None:
+            self._progress_after = self.root.after(
+                PROGRESS_TICK_MS, self._progress_tick
+            )
+
+    def _cancel_progress_timer(self) -> None:
+        if self._progress_after is not None:
+            try:
+                self.root.after_cancel(self._progress_after)
+            except tk.TclError:
+                pass
+            self._progress_after = None
+
+    def _progress_tick(self) -> None:
+        self._progress_after = None
+        self._sync_progress(render=True)
+
+    def _schedule_typed_hide(self, key: Tuple[Any, ...]) -> None:
+        self._cancel_typed_hide()
+        self._typed_hide_after = self.root.after(
+            TYPED_MS, lambda: self._typed_hide_tick(key)
+        )
+
+    def _cancel_typed_hide(self) -> None:
+        if self._typed_hide_after is not None:
+            try:
+                self.root.after_cancel(self._typed_hide_after)
+            except tk.TclError:
+                pass
+            self._typed_hide_after = None
+
+    def _typed_hide_tick(self, key: Tuple[Any, ...]) -> None:
+        self._typed_hide_after = None
+        if self._pill_seen_key == key:
+            self._hide_overlay()
 
 
 def _label(parent: Any, text: str = "", size: int = 10, **options: Any) -> ttk.Label:
@@ -235,19 +487,61 @@ class HomeWindow:
         self.detail = _label(frame, wraplength=wrap, foreground=MUTED)
         self.detail.grid(row=1, column=0, sticky="w", pady=(px(6), 0))
 
+        self.breakdown = ttk.Frame(frame)
+        self.breakdown.grid(row=2, column=0, sticky="ew", pady=(px(12), 0))
+        self.breakdown.columnconfigure(1, weight=1)
+        self._breakdown_heading = _label(self.breakdown, size=12, weight="bold")
+        self._breakdown_heading.grid(row=0, column=0, sticky="w")
+        self._breakdown_total = _label(self.breakdown, size=12, weight="bold")
+        self._breakdown_total.grid(row=0, column=2, sticky="e")
+        self._breakdown_detail = _label(
+            self.breakdown, size=9, foreground=MUTED, wraplength=wrap
+        )
+        self._breakdown_detail.grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(px(2), px(6))
+        )
+        self._breakdown_icon = {
+            "transcription": _label(self.breakdown, size=10, width=2),
+            "polishing": _label(self.breakdown, size=10, width=2),
+        }
+        self._breakdown_time = {
+            "transcription": _label(self.breakdown, size=9, weight="bold"),
+            "polishing": _label(self.breakdown, size=9, weight="bold"),
+        }
+        self._breakdown_icon["transcription"].grid(row=2, column=0, sticky="w")
+        self._breakdown_label_transcription = _label(
+            self.breakdown, "Transcription \u00b7 Local", size=9
+        )
+        self._breakdown_label_transcription.grid(row=2, column=1, sticky="w")
+        self._breakdown_time["transcription"].grid(row=2, column=2, sticky="e")
+        self._breakdown_icon["polishing"].grid(row=3, column=0, sticky="w")
+        self._breakdown_label_polishing = _label(
+            self.breakdown, "Polishing \u00b7 DeepSeek", size=9
+        )
+        self._breakdown_label_polishing.grid(row=3, column=1, sticky="w")
+        self._breakdown_time["polishing"].grid(row=3, column=2, sticky="e")
+        self._breakdown_outcome_name = _label(
+            self.breakdown, "Outcome", size=9, foreground=MUTED
+        )
+        self._breakdown_outcome_name.grid(row=4, column=1, sticky="w", pady=(px(4), 0))
+        self._breakdown_outcome = _label(
+            self.breakdown, size=9, foreground=MUTED
+        )
+        self._breakdown_outcome.grid(row=4, column=2, sticky="e", pady=(px(4), 0))
+
         self._buttons = ttk.Frame(frame)
-        self._buttons.grid(row=2, column=0, sticky="w")
+        self._buttons.grid(row=3, column=0, sticky="w")
         self.retry = ttk.Button(self._buttons, text="Try again", command=actions.retry)
         self.recover = ttk.Button(
             self._buttons, text="Recover last dictation", command=actions.recover
         )
 
-        ttk.Separator(frame).grid(row=3, column=0, sticky="ew", pady=px(16))
+        ttk.Separator(frame).grid(row=4, column=0, sticky="ew", pady=px(16))
         _label(frame, "Buttons on the Passport", 11, weight="bold").grid(
-            row=4, column=0, sticky="w"
+            row=5, column=0, sticky="w"
         )
         keys = ttk.Frame(frame)
-        keys.grid(row=5, column=0, sticky="w", pady=(px(8), 0))
+        keys.grid(row=6, column=0, sticky="w", pady=(px(8), 0))
         for row, (key, meaning) in enumerate((
             ("\u25b2", "Talk. Hold it while you speak, or press once to start and once to send."),
             ("\u25bc", "Cancel. Nothing is typed."),
@@ -260,9 +554,9 @@ class HomeWindow:
                 row=row, column=1, sticky="w", pady=px(3)
             )
 
-        ttk.Separator(frame).grid(row=6, column=0, sticky="ew", pady=px(16))
+        ttk.Separator(frame).grid(row=7, column=0, sticky="ew", pady=px(16))
         foot = ttk.Frame(frame)
-        foot.grid(row=7, column=0, sticky="ew")
+        foot.grid(row=8, column=0, sticky="ew")
         foot.columnconfigure(0, weight=1)
         self._signin = tk.BooleanVar(self.top)
         self._signin_box = ttk.Checkbutton(
@@ -280,6 +574,7 @@ class HomeWindow:
         self._dot.itemconfigure(self._dot_item, fill=DOT.get(view.state, "#8a8f98"))
         self.title.configure(text=view.title)
         self.detail.configure(text=view.detail)
+        self._update_breakdown(view.breakdown)
         for column, (button, shown) in enumerate(
             ((self.retry, view.can_retry), (self.recover, view.can_recover))
         ):
@@ -292,6 +587,42 @@ class HomeWindow:
         else:
             self._signin.set(view.start_at_signin)
             self._signin_box.grid()
+
+    def _update_breakdown(self, breakdown: Optional[BreakdownView]) -> None:
+        if breakdown is None:
+            self.breakdown.grid_remove()
+            return
+        self.breakdown.grid()
+        self._breakdown_heading.configure(text=breakdown.heading)
+        self._breakdown_total.configure(text=breakdown.total)
+        self._breakdown_detail.configure(text=breakdown.detail)
+        self._breakdown_outcome.configure(text=breakdown.outcome_label)
+        colors = {
+            "check": GREEN,
+            "spinner": LINK,
+            "pending": MUTED,
+            "off": MUTED,
+            "warning": "#975000",
+        }
+        glyphs = {
+            "check": "\u2713",
+            "spinner": "\u25d0",
+            "pending": "\u25cb",
+            "off": "\u25cb",
+            "warning": "!",
+        }
+        for name, icon, time_text in (
+            (
+                "transcription",
+                breakdown.transcription_icon,
+                breakdown.transcription,
+            ),
+            ("polishing", breakdown.polishing_icon, breakdown.polishing),
+        ):
+            self._breakdown_icon[name].configure(
+                text=glyphs.get(icon, ""), foreground=colors.get(icon, MUTED)
+            )
+            self._breakdown_time[name].configure(text=time_text)
 
     def close(self) -> None:
         self.top.destroy()
