@@ -1138,6 +1138,127 @@ class UiOverlayTests(unittest.TestCase):
         self.assertIsNone(window._transition_after)
         self.assertFalse(window.visible)
 
+    def test_transition_early_frames_keep_active_group_visible_inside_pill(self):
+        self.progress.set(
+            phase="transcribing",
+            job_id=51,
+            transcription_s=2.0,
+            total_s=2.0,
+        )
+        self._status()
+        window = self.ui._overlay
+        self.progress.set(
+            phase="polishing",
+            job_id=51,
+            transcription_s=3.0,
+            polishing_s=0.1,
+            total_s=3.1,
+            can_skip=False,
+        )
+        self.ui._sync_progress()
+        self.ui.root.update_idletasks()
+        self.assertTrue(window._transition_active)
+        canvas = window._canvas
+        pill_item = window._pill_item
+        items_before = tuple(canvas.find_all())
+        active = (
+            window._stage_icon_item,
+            window._label_item,
+            window._timer_item,
+        )
+        self.assertTrue(all(item is not None for item in active))
+        previous = tuple(window._previous_items)
+        self.assertEqual(len(previous), 3)
+        pad = self.ui.px(18)
+
+        lefts = []
+        for progress in (0.0, 0.12, 0.25):
+            window._apply_transition(progress)
+            self.ui.root.update_idletasks()
+            self.assertEqual(tuple(canvas.find_all()), items_before)
+            match = re.match(
+                r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", window._top.geometry()
+            )
+            self.assertIsNotNone(match, window._top.geometry())
+            width = int(match.group(1))
+            height = int(match.group(2))
+            offset_x = int(float(canvas.place_info()["x"]))
+            offset_y = int(float(canvas.place_info()["y"]))
+            for item in previous:
+                self.assertTrue(
+                    canvas.bbox(item) is None
+                    or str(canvas.itemcget(item, "state")) == "hidden",
+                    progress,
+                )
+            boxes = []
+            for item in active:
+                bbox = canvas.bbox(item)
+                self.assertIsNotNone(bbox, progress)
+                boxes.append(
+                    (
+                        bbox[0] + offset_x,
+                        bbox[1] + offset_y,
+                        bbox[2] + offset_x,
+                        bbox[3] + offset_y,
+                    )
+                )
+            left = min(box[0] for box in boxes)
+            right = max(box[2] for box in boxes)
+            top = min(box[1] for box in boxes)
+            bottom = max(box[3] for box in boxes)
+            self.assertGreaterEqual(left, pad, progress)
+            self.assertLessEqual(right, width - pad, progress)
+            self.assertGreaterEqual(top, 0, progress)
+            self.assertLessEqual(bottom, height, progress)
+            lefts.append(left)
+        self.assertEqual(lefts, sorted(lefts))
+        self.assertGreater(lefts[-1], lefts[0])
+        self.assertEqual(window._pill_item, pill_item)
+
+    def test_transition_cancel_restores_final_content_and_geometry(self):
+        self.progress.set(
+            phase="transcribing",
+            job_id=52,
+            transcription_s=1.0,
+            total_s=1.0,
+        )
+        self._status()
+        window = self.ui._overlay
+        self.progress.set(
+            phase="polishing",
+            job_id=52,
+            transcription_s=3.0,
+            polishing_s=0.1,
+            total_s=3.1,
+            can_skip=False,
+        )
+        self.ui._sync_progress()
+        self.ui.root.update_idletasks()
+        window._apply_transition(0.12)
+        self.ui.root.update_idletasks()
+        window._cancel_transition(restore=True)
+        self.ui.root.update_idletasks()
+        self.assertFalse(window._transition_active)
+        self.assertIsNone(window._transition_after)
+        canvas = window._canvas
+        self.assertEqual(int(float(canvas.place_info()["x"])), 0)
+        self.assertEqual(int(float(canvas.place_info()["y"])), 0)
+        match = re.match(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", window._top.geometry())
+        self.assertIsNotNone(match, window._top.geometry())
+        self.assertEqual(
+            (int(match.group(1)), int(match.group(2))),
+            (window._width, window._height),
+        )
+        for item, coords in window._final_item_coords.items():
+            self.assertEqual(tuple(canvas.coords(item)), coords)
+        for item, (kind, value) in window._previous_original.items():
+            self.assertNotEqual(str(canvas.itemcget(item, "state")), "hidden")
+            if kind == "image":
+                self.assertEqual(str(canvas.itemcget(item, "image")), value)
+            else:
+                self.assertEqual(str(canvas.itemcget(item, "fill")), value)
+        self.assertEqual(window._button_box, window._final_button_box)
+
     def test_pill_fade_in_is_async_and_state_changes_do_not_flash(self):
         self.progress.set(
             phase="transcribing",
