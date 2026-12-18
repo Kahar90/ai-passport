@@ -59,6 +59,16 @@ start it. Keep your existing pairing and skip steps 3 and 4. If you have
 a custom `DictationEngine` folder next to Passport, it takes priority.
 Move it aside while Passport is closed to use the new Minutes install.
 
+To update the firmware of a Passport that runs 0.2.0 or later without
+losing its paired computers, download `ai-passport-firmware-update.bin`
+from the release and write it at `0x10000` instead of `0x0`. Use the
+Passport's port from Device Manager, for example `COM5`:
+
+```powershell
+py -m pip install esptool
+py -m esptool --chip esp32c3 --port COM5 write_flash 0x10000 ai-passport-firmware-update.bin
+```
+
 ## 3. Flash the Passport
 
 **Flashing erases remembered computers.** Only continue if you are ready to

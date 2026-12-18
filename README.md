@@ -101,6 +101,20 @@ The icon colour shows the status at a glance.
 | Blue | The Passport is in use on another computer, or is pairing. |
 | Grey | Waiting for the Passport. Press any button on it to wake it. |
 
+### See what Passport is doing
+
+A small pill appears at the bottom of the screen that holds the active
+window, so it follows you between monitors. It never takes focus.
+
+| You do | The pill shows |
+|---|---|
+| Hold ▲ and talk | **Recording** and the seconds so far |
+| Let go of ▲ | **Transcribing**, then **Polishing** if AI polishing is on, each with its own timer. After 5 seconds of polishing, **Use original** types the transcript without waiting. |
+| Hold ▼ and speak an edit | **Recording edit**, **Transcribing command**, then **Applying edit** |
+| Finish | **Typed** or **Updated** with the total time. A failed edit says what to do next, such as **Select text first** or **Hold ▼ to retry**. |
+
+The app window keeps the times of the last dictation or edit.
+
 Right-click the icon for the menu. **Advanced** chooses how the text reaches
 Minutes:
 

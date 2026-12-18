@@ -40,7 +40,7 @@ Python, use the browser flash in step 4.
 ```powershell
 $dir = Join-Path "$env:USERPROFILE\Downloads" ("ai-passport-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
-$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.2.0"
+$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.3.0"
 $files = "Passport.exe", "Minutes_0.9.9_x64-setup.exe", "ai-passport-firmware.bin"
 foreach ($file in ($files + "SHA256SUMS.txt")) {
 	Invoke-WebRequest "$base/$file" -OutFile "$dir\$file"
