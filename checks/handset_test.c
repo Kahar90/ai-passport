@@ -344,6 +344,38 @@ static void test_capture_fault(void)
     CHECK(ctx.capture == HS_CAP_IDLE);
 }
 
+static void test_edit_retry_after_capture_fault(void)
+{
+    hs_ctx_t ctx;
+    hs_ctx_init(&ctx, RADIO_READY);
+    hs_note_edit_enabled(&ctx, true);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(hs_capture_fault(&ctx) == HS_ACT_CANCEL);
+    CHECK(ctx.capture == HS_CAP_IDLE);
+    CHECK(!ctx.editing);
+    CHECK(!ctx.last_edit);
+    CHECK(ctx.edit_enabled);
+    hs_note_radio(&ctx, RADIO_READY);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(ctx.capture == HS_CAP_RECORDING);
+    CHECK(ctx.editing);
+
+    hs_ctx_init(&ctx, RADIO_READY);
+    hs_note_edit_enabled(&ctx, true);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_RELEASE) == HS_ACT_END);
+    CHECK(ctx.capture == HS_CAP_FINISHING);
+    CHECK(hs_capture_fault(&ctx) == HS_ACT_CANCEL);
+    CHECK(ctx.capture == HS_CAP_IDLE);
+    CHECK(!ctx.editing);
+    CHECK(!ctx.last_edit);
+    CHECK(ctx.edit_enabled);
+    hs_note_radio(&ctx, RADIO_READY);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(ctx.capture == HS_CAP_RECORDING);
+    CHECK(ctx.editing);
+}
+
 static void test_passkey_format(void)
 {
     char buf[8];
@@ -912,6 +944,34 @@ static void test_edit_status_screens(void)
     CHECK(!hs_view_can_deep_sleep(&awake, false));
 }
 
+static void test_normal_edit_failure_result(void)
+{
+    hs_ctx_t ctx;
+    hs_ctx_init(&ctx, RADIO_READY);
+    hs_note_edit_enabled(&ctx, true);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_RELEASE) == HS_ACT_END);
+    CHECK(hs_handle(&ctx, HS_EV_DONE) == HS_ACT_NONE);
+    CHECK(ctx.capture == HS_CAP_IDLE);
+    CHECK(!ctx.editing);
+    CHECK(ctx.last_edit);
+    CHECK(ctx.edit_enabled);
+    CHECK(ctx.radio == RADIO_READY);
+
+    hs_view_t v = make_view(RADIO_READY, 1);
+    v.done_valid = true;
+    v.last_done_ms = 1000u;
+    v.last_edit = true;
+    v.result.kind = RADIO_RESULT_EDIT_FAILED;
+    v.result.value = 7u;
+    v.result_changed_ms = 2000u;
+    v.now_ms = 2000u;
+    CHECK(hs_screen(&v) == HS_SCREEN_EDIT_FAILED);
+    CHECK(hs_handle(&ctx, HS_EV_DOWN_PRESS) == HS_ACT_START_EDIT);
+    CHECK(ctx.capture == HS_CAP_RECORDING);
+    CHECK(ctx.editing);
+}
+
 static void test_device_c_string_literals_ascii(void)
 {
     FILE *f = fopen("firmware/main/device.c", "rb");
@@ -1008,6 +1068,8 @@ int main(void)
     test_deep_sleep_eligibility();
     test_wake_guard();
     test_capture_fault();
+    test_edit_retry_after_capture_fault();
+    test_normal_edit_failure_result();
     test_passkey_format();
     test_screen_setup_and_pairing();
     test_screen_connection_and_capture();

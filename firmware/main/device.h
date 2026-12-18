@@ -355,6 +355,8 @@ static inline bool hs_wake_guard_allow(hs_wake_guard_t *guard, bool released_now
 
 static inline hs_action_t hs_capture_fault(hs_ctx_t *ctx)
 {
+    ctx->editing = false;
+    ctx->last_edit = false;
     if (ctx->capture == HS_CAP_IDLE) {
         return HS_ACT_NONE;
     }
