@@ -53,8 +53,26 @@ with ThreadPoolExecutor(os.cpu_count()) as pool:
     built = list(pool.map(compile_one, sources))
 response = work / "objects.rsp"
 response.write_text("\n".join(f'"{o.as_posix()}"' for o in built))
+driver_source = (root / "checks/render/render.c").read_text()
+driver_include = '#include "../../firmware/main/device.c"'
+assert driver_source.count(driver_include) == 1
+driver_source = driver_source.replace(driver_include, '#include "device.c"', 1)
+marker = "    step(HS_RESULT_SENT_MS + 20);\n    EXPECT(shown() == HS_SCREEN_READY);\n"
+assert driver_source.count(marker) == 1
+answered_block = (
+    "    g_result = (radio_result_t){RADIO_RESULT_ANSWERED, 18, 15};\n"
+    "    step(1000);\n"
+    "    EXPECT(shown() == HS_SCREEN_ANSWERED);\n"
+    '    EXPECT(strstr(lv_label_get_text(s_main[HS_SCREEN_ANSWERED].label), "Answer on screen") != NULL);\n'
+    '    shot("27-answered");\n'
+    "    step(HS_RESULT_SENT_MS + 20);\n"
+    "    EXPECT(shown() == HS_SCREEN_READY);\n"
+)
+driver_source = driver_source.replace(marker, marker + answered_block, 1)
+driver = work / "render_driver.c"
+driver.write_text(driver_source)
 exe = work / "render.exe"
-subprocess.run(cc + flags + ["-Wall", "-Wno-unused-function", str(root / "checks/render/render.c"),
+subprocess.run(cc + flags + ["-Wall", "-Wno-unused-function", str(driver),
                              f"@{response}", "-o", str(exe)], check=True)
 
 out.mkdir(parents=True, exist_ok=True)

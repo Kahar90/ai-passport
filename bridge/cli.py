@@ -550,11 +550,13 @@ def _build_direct_runtime(
     on_dictation_event: Any = None,
     on_edit_recovery: Any = None,
     progress: Any = None,
+    on_conversation: Any = None,
 ):
     from .direct import (
         DirectControl,
         DirectPipeline,
         DirectSink,
+        MinutesAsker,
         MinutesEditor,
         MinutesPolisher,
         MinutesTranscriber,
@@ -575,11 +577,19 @@ def _build_direct_runtime(
     editor = MinutesEditor(exe)
     selection = _load_selection_adapter()
     edit_supported = False
+    asker = None
     if selection is not None:
         try:
             edit_supported = bool(minutes_supports(exe, "--edit-selection"))
         except Exception:
             edit_supported = False
+        if edit_supported:
+            try:
+                ask_supported = bool(minutes_supports(exe, "--ask-selection"))
+            except Exception:
+                ask_supported = False
+            if ask_supported:
+                asker = MinutesAsker(exe)
 
     def edit_enabled() -> bool:
         return bool(getattr(args, "edit", False)) and edit_supported
@@ -618,9 +628,11 @@ def _build_direct_runtime(
         polisher=polisher,
         polish_enabled=lambda: _polish_enabled(args),
         editor=editor,
+        asker=asker,
         selection=selection,
         on_edit_recovery=on_edit_recovery,
         progress=progress,
+        on_conversation=on_conversation,
     )
     fast = None
     if bool(getattr(args, "fast_ac", False)):
@@ -681,6 +693,7 @@ async def _run_bridge(
     on_dictation_status: Any = None,
     on_dictation_event: Any = None,
     on_edit_recovery: Any = None,
+    on_conversation: Any = None,
     progress: Any = None,
     discover: Any = None,
     select: Any = None,
@@ -737,6 +750,12 @@ async def _run_bridge(
                 and _accepts_param(builder, "on_edit_recovery")
             ):
                 kwargs["on_edit_recovery"] = on_edit_recovery
+            if (
+                on_conversation is not None
+                and builder is _build_direct_runtime
+                and _accepts_param(builder, "on_conversation")
+            ):
+                kwargs["on_conversation"] = on_conversation
             if (
                 builder is _build_direct_runtime
                 and _accepts_param(builder, "progress")
@@ -874,6 +893,7 @@ def main(argv: Optional[List[str]] = None, *, deps: Optional[dict] = None) -> in
             "on_dictation_status",
             "on_dictation_event",
             "on_edit_recovery",
+            "on_conversation",
             "progress",
             "discover",
             "select",

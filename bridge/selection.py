@@ -48,6 +48,13 @@ _SUPPORTED_CONTROL_TYPES = (_UIA_EDIT_CONTROL_TYPE, _UIA_DOCUMENT_CONTROL_TYPE)
 _UIA_TEXT_PATTERN_ID = 10014
 _UIA_VALUE_PATTERN_ID = 10002
 _SUPPORTED_TEXT_SELECTION_SINGLE = 1
+_UIA_IS_READ_ONLY_ATTRIBUTE_ID = 40015
+_VT_BOOL = 11
+_VARIANT_TRUE = -1
+_READ_ONLY_ANCESTOR_LIMIT = 12
+
+_NOT_QUALIFYING = object()
+_REJECT = object()
 
 _CF_UNICODETEXT = 13
 _GMEM_MOVEABLE = 0x0002
@@ -84,6 +91,19 @@ class _UiaError(Exception):
     """Internal fail-closed error without user data in its message."""
 
 
+class _Variant(ctypes.Structure):
+    """Minimal VARIANT layout for boolean UIA text range attributes."""
+
+    _fields_ = [
+        ("vt", ctypes.c_ushort),
+        ("wReserved1", ctypes.c_ushort),
+        ("wReserved2", ctypes.c_ushort),
+        ("wReserved3", ctypes.c_ushort),
+        ("boolVal", ctypes.c_short),
+        ("_pad", ctypes.c_byte * 14),
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class SelectionSnapshot:
     """Opaque snapshot of one selected text range.
@@ -93,6 +113,7 @@ class SelectionSnapshot:
     """
 
     text: Optional[str] = None
+    editable: Optional[bool] = None
     _valid: bool = False
     _runtime_id: Tuple[int, ...] = ()
     _process_id: int = 0
@@ -133,6 +154,7 @@ class _LiveSelection:
     suffix: Optional[str] = None
     start_offset: Optional[int] = None
     context_ok: bool = False
+    read_only_selection: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,10 +228,20 @@ def _uia_is_final(live: _LiveSelection) -> bool:
 
 
 def _snapshot_from_live(live: _LiveSelection) -> SelectionSnapshot:
+    if live is not None and live.read_only_selection:
+        if (
+            live.is_password
+            or not isinstance(live.text, str)
+            or not live.text
+            or len(live.text) > MAX_TEXT_CHARS
+        ):
+            return SelectionSnapshot(_final=True)
+        return SelectionSnapshot(text=live.text, editable=False, _final=True)
     if not _valid_live(live):
         return SelectionSnapshot(_final=_uia_is_final(live))
     return SelectionSnapshot(
         text=live.text,
+        editable=True,
         _valid=True,
         _runtime_id=live.runtime_id,
         _process_id=live.process_id,
@@ -754,6 +786,144 @@ class _UiaSession:
         finally:
             _com_release(clone)
 
+    @staticmethod
+    def _range_is_read_only(text_range: int) -> bool:
+        variant = _Variant()
+        hr = _com_call(
+            text_range,
+            9,  # GetAttributeValue
+            ctypes.c_long,
+            [ctypes.c_int, ctypes.POINTER(_Variant)],
+            ctypes.c_int(_UIA_IS_READ_ONLY_ATTRIBUTE_ID),
+            ctypes.byref(variant),
+        )
+        _check_hr(hr)
+        return int(variant.vt) == _VT_BOOL and int(variant.boolVal) == _VARIANT_TRUE
+
+    def _get_tree_walker(self) -> Optional[int]:
+        if not self._automation:
+            return None
+        out = ctypes.c_void_p()
+        hr = _com_call(
+            self._automation,
+            14,  # get_ControlViewWalker
+            ctypes.c_long,
+            [ctypes.POINTER(ctypes.c_void_p)],
+            ctypes.byref(out),
+        )
+        if int(hr) < 0 or not out.value:
+            return None
+        return int(out.value)
+
+    @staticmethod
+    def _parent_element(walker: int, element: int) -> Optional[int]:
+        out = ctypes.c_void_p()
+        hr = _com_call(
+            walker,
+            3,  # GetParentElement
+            ctypes.c_long,
+            [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+            element,
+            ctypes.byref(out),
+        )
+        if int(hr) < 0 or not out.value:
+            return None
+        return int(out.value)
+
+    def _read_only_candidate(self, element: int) -> Any:
+        pattern: Optional[int] = None
+        try:
+            pattern = self._get_pattern(element, _UIA_TEXT_PATTERN_ID)
+            if not pattern:
+                return _NOT_QUALIFYING
+            count, ranges = self._text_selection(pattern)
+            if count != 1 or len(ranges) != 1:
+                for extra in ranges:
+                    _com_release(extra)
+                return _NOT_QUALIFYING
+            text_range = ranges[0]
+            try:
+                if self._element_int(element, 35):  # get_CurrentIsPassword
+                    return _REJECT
+                text = self._range_text(text_range, MAX_TEXT_CHARS + 1)
+                if not text:
+                    return _NOT_QUALIFYING
+                if not self._range_is_read_only(text_range):
+                    return _REJECT
+                if len(text) > MAX_TEXT_CHARS:
+                    return _REJECT
+                return text
+            finally:
+                _com_release(text_range)
+        except Exception:
+            return _REJECT
+        finally:
+            if pattern:
+                _com_release(pattern)
+
+    def _read_only_selection_text(self, element: int, foreground: int) -> Optional[str]:
+        current = element
+        owned = False
+        walker: Optional[int] = None
+        try:
+            for depth in range(_READ_ONLY_ANCESTOR_LIMIT + 1):
+                result = self._read_only_candidate(current)
+                if result is _NOT_QUALIFYING:
+                    pass
+                elif result is _REJECT:
+                    return None
+                else:
+                    return str(result)
+                try:
+                    hwnd = self._element_hwnd(current)
+                except Exception:
+                    return None
+                if depth >= _READ_ONLY_ANCESTOR_LIMIT or hwnd == foreground:
+                    return None
+                if walker is None:
+                    try:
+                        walker = self._get_tree_walker()
+                    except Exception:
+                        return None
+                    if not walker:
+                        return None
+                try:
+                    parent = self._parent_element(walker, current)
+                except Exception:
+                    return None
+                if not parent:
+                    return None
+                if owned:
+                    _com_release(current)
+                current = parent
+                owned = True
+            return None
+        finally:
+            if owned:
+                _com_release(current)
+            if walker:
+                _com_release(walker)
+
+    def _read_only_or(
+        self, live: _LiveSelection, element: int, foreground: int
+    ) -> _LiveSelection:
+        try:
+            text = self._read_only_selection_text(element, foreground)
+        except Exception:
+            text = None
+        if not isinstance(text, str) or not text or len(text) > MAX_TEXT_CHARS:
+            return live
+        live.read_only_selection = True
+        live.text = text
+        live.prefix = ""
+        live.suffix = ""
+        live.start_offset = 0
+        live.context_ok = False
+        live.has_text_pattern = True
+        live.range_count = 1
+        live.supported_selection = _SUPPORTED_TEXT_SELECTION_SINGLE
+        return live
+
     def read_focused(self) -> Optional[_LiveSelection]:
         foreground = int(_USER32.GetForegroundWindow() or 0)
         if not foreground:
@@ -775,15 +945,16 @@ class _UiaSession:
                 is_keyboard_focusable=bool(self._element_int(element, 27)),
                 is_enabled=bool(self._element_int(element, 28)),
             )
+            if live.is_password:
+                return live
             if (
-                live.is_password
-                or live.control_type not in _SUPPORTED_CONTROL_TYPES
+                live.control_type not in _SUPPORTED_CONTROL_TYPES
                 or not live.is_enabled
                 or not live.is_keyboard_focusable
                 or not live.has_keyboard_focus
                 or live.process_id != live.foreground_pid
             ):
-                return live
+                return self._read_only_or(live, element, foreground)
 
             value_pattern = self._get_pattern(element, _UIA_VALUE_PATTERN_ID)
             if value_pattern:
@@ -793,7 +964,7 @@ class _UiaSession:
                 finally:
                     _com_release(value_pattern)
             if not live.has_value_pattern or live.is_read_only is not False:
-                return live
+                return self._read_only_or(live, element, foreground)
 
             text_pattern = self._get_pattern(element, _UIA_TEXT_PATTERN_ID)
             if not text_pattern:
@@ -1102,6 +1273,8 @@ class WindowsSelection:
             return False
 
     def _replace(self, snapshot: Any, text: Any) -> bool:
+        if getattr(snapshot, "editable", None) is False:
+            return False
         if sys.platform != "win32":
             return False
         if not isinstance(snapshot, SelectionSnapshot) or not snapshot._valid:

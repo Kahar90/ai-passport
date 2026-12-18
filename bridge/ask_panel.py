@@ -1,0 +1,2724 @@
+"""Ask Passport answer panel: pure state model, geometry, and Tk window."""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import math
+import os
+import sys
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+import webbrowser
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
+
+from .ask import (
+    AskConversation,
+    AskImage,
+    AskResult,
+    AskSource,
+    AskTurn,
+    answer_spans,
+    plain_answer,
+)
+from .overlay import (
+    SUPERSAMPLE,
+    _GWL_EXSTYLE,
+    _IS_WINDOWS,
+    _SW_SHOWNOACTIVATE,
+    _WS_EX_NOACTIVATE,
+    _WS_EX_TOOLWINDOW,
+    _WS_EX_TOPMOST,
+    _mix_color,
+    _rgb,
+    _user32,
+    _work_area,
+    enable_dpi_awareness,
+)
+
+PANEL_MARGIN = 12
+ERROR_TEXT = "Couldn't get an answer. Try again."
+REPLACE_ERROR_TEXT = "Couldn't replace the selection. Answer copied."
+REPLACE_NOT_COPIED_TEXT = "Couldn't replace the selection."
+REPLACE_ERRORS = frozenset((REPLACE_ERROR_TEXT, REPLACE_NOT_COPIED_TEXT))
+MODES = frozenset(("closed", "compact", "expanded"))
+NOTICE_TEXT = "Select some text first, then press Ctrl+Alt+/."
+STARTING_TEXT = "Passport is still starting."
+
+CARD_BG = "#142036"
+CARD_BORDER = "#2a3a55"
+DIVIDER = "#37445c"
+TITLE_TEXT = "#ffffff"
+SOURCE_TEXT = "#b9c9df"
+QUESTION_TEXT = "#b9dfff"
+ANSWER_TEXT = "#edf2fa"
+MUTED_TEXT = "#b5c6dd"
+QUOTE_TEXT = "#8fa3c0"
+BADGE_BG = "#e11d48"
+BADGE_TEXT = "#ffffff"
+PRIMARY_BG = "#e0edff"
+PRIMARY_TEXT = "#142036"
+SECONDARY_BG = "#293b57"
+SECONDARY_TEXT = "#e2ecff"
+ICON_TEXT = "#becbde"
+ICON_HOVER = "#ffffff"
+INPUT_BG = "#20314b"
+INPUT_BORDER = "#425677"
+INPUT_FOCUS = "#638cfb"
+INPUT_TEXT = "#ffffff"
+INPUT_PLACEHOLDER = "#8191ab"
+SELECT_BG = "#31538a"
+WAVE = "#88ebca"
+HINT_DOT = "#6be3b6"
+ERROR = "#ffc688"
+
+COMPACT_WIDTH = 440
+EXPANDED_WIDTH = 420
+NOTICE_WIDTH = 320
+COMPACT_ANSWER_MAX = 320
+OPEN_FADE_MS = 140
+HEIGHT_ANIM_MS = 160
+MORPH_ANIM_MS = 200
+CLOSE_FADE_MS = 100
+COPIED_MS = 1200
+NOTICE_MS = 2500
+ANSWER_FADE_MS = 120
+ANSWER_FADE_MAX_LINES = 4
+SLIDE_PX = 8
+QUOTE_CHARS = 90
+ANIM_FPS = 60
+WAVE_FPS = 30
+WAVE_BARS = 5
+CLICK_POLL_MS = 30
+
+
+@dataclass(frozen=True)
+class PanelView:
+    mode: str = "closed"
+    conversation: Optional[AskConversation] = None
+    pending: Optional[str] = None
+    busy: bool = False
+    error: Optional[str] = None
+    copied: bool = False
+    listening: bool = False
+    notice: Optional[str] = None
+    replacing: bool = False
+
+    def __post_init__(self) -> None:
+        if self.mode not in MODES:
+            raise ValueError("panel mode must be closed, compact or expanded")
+
+    @property
+    def latest_turn(self) -> Optional[AskTurn]:
+        if self.conversation is None or not self.conversation.turns:
+            return None
+        return self.conversation.turns[-1]
+
+    @property
+    def can_replace(self) -> bool:
+        turn = self.latest_turn
+        return bool(
+            self.conversation is not None
+            and self.conversation.editable
+            and turn is not None
+            and turn.mode == "answer"
+        )
+
+    @property
+    def placeholder(self) -> str:
+        if self.conversation is None or not self.conversation.turns:
+            if (
+                self.conversation is not None
+                and getattr(self.conversation, "image", None) is not None
+            ):
+                return "Ask about this area\u2026"
+            return "Ask about the selection\u2026"
+        return "Ask a follow-up\u2026"
+
+
+def source_sites(
+    sources: Any, limit: int = 3
+) -> List[Tuple[str, str]]:
+    try:
+        count = int(limit)
+    except (TypeError, ValueError):
+        return []
+    if count <= 0:
+        return []
+    sites: List[Tuple[str, str]] = []
+    try:
+        items = list(sources or ())
+    except TypeError:
+        return []
+    for source in items:
+        url = getattr(source, "url", None)
+        if not isinstance(url, str) or not url:
+            continue
+        try:
+            host = urlsplit(url).hostname or ""
+        except ValueError:
+            host = ""
+        if host.lower().startswith("www."):
+            host = host[4:]
+        label = host or getattr(source, "title", None) or url
+        if not isinstance(label, str) or not label:
+            label = url
+        sites.append((label, url))
+        if len(sites) >= count:
+            break
+    return sites
+
+
+def sources_text(sites: List[Tuple[str, str]]) -> str:
+    names = [name for name, _url in sites if isinstance(name, str) and name]
+    if not names:
+        return ""
+    return "Sources: " + " \u00b7 ".join(names)
+
+
+def thumbnail_size(
+    size: Any, max_width: int, max_height: int = 96
+) -> Optional[Tuple[int, int]]:
+    try:
+        width, height = int(size[0]), int(size[1])
+        max_w, max_h = int(max_width), int(max_height)
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
+    if width <= 0 or height <= 0 or max_w <= 0 or max_h <= 0:
+        return None
+    scale = min(max_w / float(width), max_h / float(height), 1.0)
+    return max(1, int(round(width * scale))), max(1, int(round(height * scale)))
+
+
+def _unpack(event: Any) -> Tuple[Optional[str], Any]:
+    if isinstance(event, str):
+        return event, None
+    if (
+        isinstance(event, (tuple, list))
+        and len(event) == 2
+        and isinstance(event[0], str)
+    ):
+        return event[0], event[1]
+    return None, None
+
+
+def reduce(view: PanelView, event: Any) -> PanelView:
+    kind, payload = _unpack(event)
+    if kind == "open":
+        conversation = payload if isinstance(payload, AskConversation) else None
+        return PanelView(mode="compact", conversation=conversation)
+    if kind == "notice":
+        message = payload.strip() if isinstance(payload, str) else ""
+        return PanelView(mode="compact", notice=message or NOTICE_TEXT)
+    if kind == "close":
+        return PanelView()
+    if view.mode == "closed":
+        return view
+    if kind == "typed_submit":
+        if view.busy or not isinstance(payload, str):
+            return view
+        question = payload.strip()
+        if not question:
+            return view
+        return replace(
+            view,
+            pending=question,
+            busy=True,
+            replacing=False,
+            listening=False,
+            error=None,
+            copied=False,
+        )
+    if kind == "voice_started":
+        if view.conversation is None:
+            return view
+        return replace(
+            view,
+            pending=None,
+            busy=True,
+            replacing=False,
+            listening=True,
+            error=None,
+            copied=False,
+        )
+    if kind == "thinking":
+        if not isinstance(payload, str):
+            return view
+        question = payload.strip()
+        if not question:
+            return view
+        return replace(
+            view,
+            pending=question,
+            busy=True,
+            replacing=False,
+            listening=False,
+            error=None,
+            copied=False,
+        )
+    if kind == "replace_started":
+        if view.busy or not view.can_replace:
+            return view
+        return replace(
+            view,
+            busy=True,
+            replacing=True,
+            listening=False,
+            error=None,
+            copied=False,
+        )
+    if kind == "answered":
+        conversation = (
+            payload if isinstance(payload, AskConversation) else view.conversation
+        )
+        return replace(
+            view,
+            conversation=conversation,
+            pending=None,
+            busy=False,
+            replacing=False,
+            listening=False,
+            error=None,
+            copied=False,
+        )
+    if kind == "replace_failed":
+        return replace(
+            view,
+            busy=False,
+            replacing=False,
+            listening=False,
+            error=REPLACE_NOT_COPIED_TEXT if payload is False else REPLACE_ERROR_TEXT,
+            copied=False,
+        )
+    if kind == "failed":
+        message = payload.strip() if isinstance(payload, str) else ""
+        return replace(
+            view,
+            busy=False,
+            replacing=False,
+            listening=False,
+            error=message or ERROR_TEXT,
+            copied=False,
+        )
+    if kind == "expand":
+        if view.conversation is None:
+            return view
+        return replace(view, mode="expanded")
+    if kind == "compact":
+        if view.mode == "expanded":
+            return replace(view, mode="compact")
+        return view
+    if kind == "copy_done":
+        flag = payload if isinstance(payload, bool) else True
+        if flag and view.latest_turn is None:
+            return view
+        return replace(view, copied=flag)
+    return view
+
+
+def _clamp(value: int, low: int, high: int) -> int:
+    if high < low:
+        return low
+    return min(max(value, low), high)
+
+
+def place_compact(
+    pointer: Tuple[int, int],
+    size: Tuple[int, int],
+    work_area: Tuple[int, int, int, int],
+    margin: int,
+) -> Tuple[int, int, int, int]:
+    width = max(0, int(size[0]))
+    height = max(0, int(size[1]))
+    left, top, right, bottom = (int(value) for value in work_area)
+    pointer_x, pointer_y = int(pointer[0]), int(pointer[1])
+    gap = max(0, int(margin))
+    x = pointer_x + gap
+    y = pointer_y + gap
+    if y + height > bottom - gap:
+        y = pointer_y - gap - height
+    x_low = left + gap
+    x_high = right - gap - width
+    if x_high < x_low:
+        x = left
+    else:
+        x = _clamp(x, x_low, x_high)
+    y_low = top + gap
+    y_high = bottom - gap - height
+    if y_high < y_low:
+        y = top
+    else:
+        y = _clamp(y, y_low, y_high)
+    return x, y, width, height
+
+
+def place_anchored(
+    rect: Tuple[int, int, int, int],
+    size: Tuple[int, int],
+    work_area: Tuple[int, int, int, int],
+    margin: int,
+    bottom_anchored: bool,
+) -> Tuple[int, int, int, int]:
+    """Resize an open panel in place: keep x and the edge nearest the pointer.
+
+    Following the pointer on every update made the panel jump when the user
+    clicked into it to type a follow-up.
+    """
+    x, y, _old_width, old_height = (int(value) for value in rect)
+    width = max(0, int(size[0]))
+    height = max(0, int(size[1]))
+    left, top, right, bottom = (int(value) for value in work_area)
+    gap = max(0, int(margin))
+    if bottom_anchored:
+        y = y + old_height - height
+    x = _clamp(x, left + gap, right - gap - width)
+    y = _clamp(y, top + gap, bottom - gap - height)
+    return x, y, width, height
+
+
+def place_expanded(
+    size: Tuple[int, int],
+    work_area: Tuple[int, int, int, int],
+    margin: int = PANEL_MARGIN,
+) -> Tuple[int, int, int, int]:
+    requested_width = max(0, int(size[0]))
+    left, top, right, bottom = (int(value) for value in work_area)
+    gap = max(0, int(margin))
+    available_width = max(0, (right - left) - 2 * gap)
+    width = min(requested_width, available_width) if available_width else 0
+    height = max(0, (bottom - top) - 2 * gap)
+    x = right - gap - width
+    if x < left + gap:
+        x = left + gap
+    y = top + gap
+    return x, y, width, height
+
+
+def ease_out_cubic(progress: float) -> float:
+    clamped = min(1.0, max(0.0, float(progress)))
+    return 1.0 - (1.0 - clamped) ** 3
+
+
+def next_frame_delay_ms(
+    start: float, now: float, duration_ms: float, fps: int = ANIM_FPS
+) -> int:
+    elapsed_ms = max(0.0, (now - start) * 1000.0)
+    frame_ms = 1000.0 / max(1, int(fps))
+    frame = int(math.floor(elapsed_ms / frame_ms + 0.5))
+    end = start + max(0.0, float(duration_ms)) / 1000.0
+    deadline = min(end, start + (frame + 1) * frame_ms / 1000.0)
+    return max(1, int(math.ceil((deadline - now) * 1000.0)))
+
+
+def wave_delay_ms(start: float, now: float, fps: int = WAVE_FPS) -> int:
+    elapsed = max(0.0, now - start)
+    frame = int(math.floor(elapsed * max(1, int(fps)) + 0.5))
+    deadline = start + (frame + 1) / max(1, int(fps))
+    return max(1, int(math.ceil((deadline - now) * 1000.0)))
+
+
+def wave_heights(
+    elapsed: float,
+    bars: int = WAVE_BARS,
+    rate: float = 1.6,
+    phase: float = 0.0,
+    low: float = 0.22,
+    high: float = 1.0,
+) -> Tuple[float, ...]:
+    heights = []
+    count = max(1, int(bars))
+    for index in range(count):
+        angle = 2.0 * math.pi * rate * elapsed + phase - index * 0.85
+        value = 0.5 + 0.5 * math.sin(angle)
+        heights.append(low + (high - low) * value)
+    return tuple(heights)
+
+
+def selection_quote(
+    text: str,
+    limit: int = QUOTE_CHARS,
+    measure: Optional[Callable[[str], int]] = None,
+    width: Optional[int] = None,
+) -> str:
+    collapsed = " ".join(str(text or "").split())
+    if limit > 0 and len(collapsed) > limit:
+        quote = collapsed[:limit].rstrip() + "\u2026"
+    else:
+        quote = collapsed
+    if measure is None or width is None or width <= 0:
+        return quote
+    if measure(quote) <= width:
+        return quote
+    ellipsis = "\u2026"
+    if measure(ellipsis) > width:
+        return ""
+    low, high = 0, len(quote) - 1
+    while low < high:
+        middle = (low + high + 1) // 2
+        if measure(quote[:middle].rstrip() + ellipsis) <= width:
+            low = middle
+        else:
+            high = middle - 1
+    return quote[:low].rstrip() + ellipsis
+
+
+def _animations_enabled() -> bool:
+    if not _IS_WINDOWS:
+        return True
+    try:
+        enabled = ctypes.c_int(1)
+        if _user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0):
+            return bool(enabled.value)
+    except Exception:
+        pass
+    return True
+
+
+def _empty(frame: tk.Misc) -> None:
+    """Destroy a frame's children; Tk keeps the old size unless asked to shrink."""
+    for child in list(frame.winfo_children()):
+        child.destroy()
+    try:
+        frame.configure(width=1, height=1)
+    except tk.TclError:
+        pass
+
+
+def _mouse_buttons_down() -> bool:
+    try:
+        return any(_user32.GetAsyncKeyState(vk) & 0x8000 for vk in (0x01, 0x02, 0x04))
+    except Exception:
+        return False
+
+
+def _cursor_pos() -> Optional[Tuple[int, int]]:
+    class _Point(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    point = _Point()
+    try:
+        if not _user32.GetCursorPos(ctypes.byref(point)):
+            return None
+    except Exception:
+        return None
+    return point.x, point.y
+
+
+def _fine_timer(on: bool) -> None:
+    """Tk timers follow the 15.6 ms system tick; 1 ms lets animation frames hit 60 fps."""
+    if not _IS_WINDOWS:
+        return
+    try:
+        winmm = ctypes.windll.winmm
+        (winmm.timeBeginPeriod if on else winmm.timeEndPeriod)(1)
+    except Exception:
+        pass
+
+
+if _IS_WINDOWS:
+    try:
+        _user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    except Exception:
+        pass
+
+
+_WM_SETREDRAW = 0x000B
+_redraw_user32: Any = None
+if _IS_WINDOWS:
+    try:
+        _redraw_user32 = ctypes.WinDLL("user32")
+        _redraw_user32.SendMessageW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        ]
+        _redraw_user32.SendMessageW.restype = ctypes.c_ssize_t
+    except Exception:
+        _redraw_user32 = None
+
+
+def _set_redraw(hwnd: Optional[int], on: bool) -> None:
+    """Hold painting while Tk rebuilds the panel (WM_SETREDRAW)."""
+    if _redraw_user32 is None or not hwnd:
+        return
+    try:
+        _redraw_user32.SendMessageW(hwnd, _WM_SETREDRAW, 1 if on else 0, 0)
+    except Exception:
+        pass
+
+
+def _dwm_flush() -> None:
+    """Wait for the next desktop composition so a repaint gets a whole frame."""
+    if not _IS_WINDOWS:
+        return
+    try:
+        ctypes.windll.dwmapi.DwmFlush()
+    except Exception:
+        pass
+
+
+def _repaint_now(top: tk.Misc) -> None:
+    """Redraw every widget synchronously.
+
+    Tk answers WM_PAINT by queueing Expose events and drawing later, so after a
+    frozen rebuild the window would show old pixels mixed with new ones for a
+    frame or two. Exposing each widget and running the idle redraws paints the
+    new layout in one pass.
+    """
+    try:
+        top.update_idletasks()  # settle geometry first so nothing moves after paint
+    except tk.TclError:
+        return
+    stack = [top]
+    while stack:
+        widget = stack.pop()
+        try:
+            widget.event_generate(
+                "<Expose>",
+                x=0,
+                y=0,
+                width=max(1, widget.winfo_width()),
+                height=max(1, widget.winfo_height()),
+            )
+            stack.extend(widget.winfo_children())
+        except tk.TclError:
+            continue
+    try:
+        top.update_idletasks()
+    except tk.TclError:
+        pass
+
+
+def _new_thread(previous: PanelView, view: PanelView) -> bool:
+    """True when the panel now shows a different selection or screen area."""
+    new, old = view.conversation, previous.conversation
+    if new is None:
+        return False
+    if old is None:
+        return True
+    return new.original_text != old.original_text or new.image is not old.image
+
+
+class _PanelGuard:
+    """Keep the panel passive until the input is clicked or the hotkey opens it."""
+
+    def __init__(self) -> None:
+        self._handles: List[int] = []
+        self._wrapper: Optional[int] = None
+
+    @property
+    def wrapper(self) -> Optional[int]:
+        return self._wrapper
+
+    def attach(self, top: tk.Toplevel) -> None:
+        if not _IS_WINDOWS:
+            return
+        try:
+            client = int(top.winfo_id())
+            parent = int(_user32.GetParent(client) or 0)
+        except Exception:
+            return
+        self._handles = [hwnd for hwnd in (parent, client) if hwnd]
+        self._wrapper = parent or client or None
+        for hwnd in self._handles:
+            try:
+                exstyle = int(_user32.GetWindowLongPtrW(hwnd, _GWL_EXSTYLE) or 0)
+                _user32.SetWindowLongPtrW(
+                    hwnd,
+                    _GWL_EXSTYLE,
+                    exstyle | _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW | _WS_EX_TOPMOST,
+                )
+            except Exception:
+                continue
+
+    def set_activate(self, allowed: bool) -> None:
+        if not _IS_WINDOWS:
+            return
+        for hwnd in self._handles:
+            try:
+                exstyle = int(_user32.GetWindowLongPtrW(hwnd, _GWL_EXSTYLE) or 0)
+                if allowed:
+                    exstyle &= ~_WS_EX_NOACTIVATE
+                else:
+                    exstyle |= _WS_EX_NOACTIVATE
+                _user32.SetWindowLongPtrW(hwnd, _GWL_EXSTYLE, exstyle)
+            except Exception:
+                continue
+
+    def _hwnd(self, top: tk.Toplevel) -> int:
+        if self._wrapper:
+            return self._wrapper
+        try:
+            return int(_user32.GetParent(top.winfo_id()) or top.winfo_id())
+        except Exception:
+            return 0
+
+    def show_no_activate(self, top: tk.Toplevel) -> None:
+        if not _IS_WINDOWS:
+            try:
+                top.deiconify()
+            except Exception:
+                pass
+            return
+        hwnd = self._hwnd(top)
+        if not hwnd:
+            return
+        try:
+            self.set_activate(False)
+            _user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE)
+            _user32.SetWindowPos(
+                hwnd, -1, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010 | 0x0040
+            )
+        except Exception:
+            pass
+
+    def activate(self, top: tk.Toplevel) -> None:
+        if not _IS_WINDOWS:
+            try:
+                top.deiconify()
+                top.focus_force()
+            except Exception:
+                pass
+            return
+        hwnd = self._hwnd(top)
+        if not hwnd:
+            return
+        try:
+            self.set_activate(True)
+            _user32.ShowWindow(hwnd, 5)
+            _user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
+    def restore(self) -> None:
+        if not _IS_WINDOWS:
+            return
+        for hwnd in self._handles:
+            try:
+                exstyle = int(_user32.GetWindowLongPtrW(hwnd, _GWL_EXSTYLE) or 0)
+                _user32.SetWindowLongPtrW(
+                    hwnd,
+                    _GWL_EXSTYLE,
+                    exstyle & ~(_WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW),
+                )
+            except Exception:
+                continue
+        self._handles = []
+        self._wrapper = None
+
+
+class AskPanel:
+    """Tk panel driven only by PanelView; actions leave through on_action."""
+
+    def __init__(
+        self,
+        root: tk.Misc,
+        on_action: Callable[[str, Any], None],
+        scale: Optional[float] = None,
+    ) -> None:
+        self._root = root
+        self._on_action = on_action
+        if scale is None:
+            scale = float(root.winfo_fpixels("1i")) / 96.0
+        self._scale = max(0.75, float(scale))
+        self._view = PanelView()
+        self._top: Optional[tk.Toplevel] = None
+        self._body: Optional[tk.Frame] = None
+        self._content: Optional[tk.Frame] = None
+        self._guard = _PanelGuard()
+        self._animations = _animations_enabled()
+        self._anim_id: Optional[str] = None
+        self._anim: Optional[Dict[str, Any]] = None
+        self._wave_id: Optional[str] = None
+        self._wave_canvas: Optional[tk.Canvas] = None
+        self._wave_bars: List[Tuple[int, float]] = []
+        self._wave_bar_width = 3.0
+        self._wave_height = 1.0
+        self._wave_start = 0.0
+        self._wave_rate = 1.6
+        self._copy_id: Optional[str] = None
+        self._click_id: Optional[str] = None
+        self._buttons_down = False
+        self._notice_id: Optional[str] = None
+        self._fade_id: Optional[str] = None
+        self._fade: Optional[Dict[str, Any]] = None
+        self._visible = False
+        self._alpha = 0.0
+        self._rect: Optional[Tuple[int, int, int, int]] = None
+        self._target_rect: Optional[Tuple[int, int, int, int]] = None
+        # Rect and edge the open compact panel resizes around; None follows the pointer.
+        self._anchor: Optional[Tuple[Tuple[int, int, int, int], bool]] = None
+        self._entry: Optional[tk.Entry] = None
+        self._entry_var: Optional[tk.StringVar] = None
+        self._hint: Optional[tk.Label] = None
+        self._entry_conversation: Any = None
+        self._input_frame: Optional[tk.Frame] = None
+        self._turn_canvas: Optional[tk.Canvas] = None
+        self._panel_content: Optional[tk.Frame] = None
+        self._notice_content: Optional[tk.Frame] = None
+        self._notice_label: Optional[tk.Label] = None
+        self._notice_badge_w = 0
+        self._source_label: Optional[tk.Label] = None
+        self._expand_button: Optional[tk.Label] = None
+        self._close_button: Optional[tk.Label] = None
+        self._quote_label: Optional[tk.Label] = None
+        self._thumb_label: Optional[tk.Label] = None
+        self._thumb_key: Any = None
+        self._turns_host: Optional[tk.Frame] = None
+        self._turns_key: Any = None
+        self._actions: Optional[tk.Frame] = None
+        self._actions_key: Any = None
+        self._show_all: Optional[tk.Misc] = None
+        self._footer: Optional[tk.Frame] = None
+        self._footer_key: Any = None
+        self._latest_answer_widget: Optional[tk.Text] = None
+        self._texts: List[Tuple[tk.Text, tk.Frame, str, Optional[int]]] = []
+        self._photos: List[Any] = []
+        self._fonts: Dict[str, tkfont.Font] = {}
+
+    def px(self, value: float) -> int:
+        return int(round(float(value) * self._scale))
+
+    def bounds(self) -> Optional[Tuple[int, int, int, int]]:
+        return self._rect if self._visible else None
+
+    def _ensure_window(self) -> None:
+        if self._top is not None:
+            return
+        top = tk.Toplevel(self._root)
+        top.withdraw()
+        top.overrideredirect(True)
+        top.configure(bg=CARD_BG)
+        try:
+            top.wm_attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        try:
+            top.wm_attributes("-toolwindow", True)
+        except tk.TclError:
+            pass
+        body = tk.Frame(top, bg=CARD_BG)
+        body.pack(fill="both", expand=True)
+        body.pack_propagate(False)
+        self._top = top
+        self._body = body
+        self._fonts = self._build_fonts(top)
+        top.update_idletasks()
+        self._guard.attach(top)
+        self._apply_dwm(top)
+        top.bind("<Escape>", self._on_escape)
+
+    def _apply_dwm(self, top: tk.Toplevel) -> None:
+        if not _IS_WINDOWS:
+            return
+        try:
+            top.update_idletasks()
+            client = int(top.winfo_id())
+            parent = int(_user32.GetParent(client) or 0)
+            hwnd = parent or client
+            if not hwnd:
+                return
+            dwmapi = ctypes.windll.dwmapi
+            dwmapi.DwmSetWindowAttribute.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.c_uint,
+            ]
+            dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+            pref = ctypes.c_int(2)
+            dwmapi.DwmSetWindowAttribute(
+                hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref)
+            )
+            red, green, blue = _rgb(CARD_BORDER)
+            color = ctypes.c_int(red | (green << 8) | (blue << 16))
+            dwmapi.DwmSetWindowAttribute(
+                hwnd, 34, ctypes.byref(color), ctypes.sizeof(color)
+            )
+        except Exception:
+            pass
+
+    def _build_fonts(self, top: tk.Toplevel) -> Dict[str, tkfont.Font]:
+        families = set(tkfont.families(root=top))
+        if "Segoe UI Semibold" in families:
+            strong_family, strong_weight = "Segoe UI Semibold", "normal"
+        else:
+            strong_family, strong_weight = "Segoe UI", "bold"
+        answer_family = (
+            "Segoe UI Variable Text"
+            if "Segoe UI Variable Text" in families
+            else "Segoe UI"
+        )
+        symbol_family = "Segoe UI Symbol" if "Segoe UI Symbol" in families else "Segoe UI"
+        families_map = {
+            "title": (strong_family, 13, strong_weight, "roman"),
+            "source": ("Segoe UI", 12, "normal", "roman"),
+            "question": ("Segoe UI", 14, "normal", "roman"),
+            "answer": (answer_family, 15, "normal", "roman"),
+            "answer_strong": (answer_family, 15, "bold", "roman"),
+            "muted": ("Segoe UI", 12, "normal", "roman"),
+            "quote": ("Segoe UI", 12, "normal", "italic"),
+            "badge": (strong_family, 10, strong_weight, "roman"),
+            "button": (strong_family, 12, strong_weight, "roman"),
+            "input": ("Segoe UI", 14, "normal", "roman"),
+            "glyph": (symbol_family, 13, "normal", "roman"),
+            "icon": (symbol_family, 14, "normal", "roman"),
+        }
+        fonts = {}
+        for name, (family, size, weight, slant) in families_map.items():
+            fonts[name] = tkfont.Font(
+                root=top,
+                family=family,
+                size=-max(1, self.px(size)),
+                weight=weight,
+                slant=slant,
+            )
+        fonts["link"] = tkfont.Font(
+            root=top,
+            family="Segoe UI",
+            size=-max(1, self.px(12)),
+            weight="normal",
+            slant="roman",
+            underline=True,
+        )
+        return fonts
+
+    def show(self, view: PanelView, activate: bool = False) -> None:
+        previous = self._view
+        self._view = view
+        if view.mode == "closed":
+            self._cancel_timers()
+            if self._visible:
+                self._hide_animated()
+            return
+        self._ensure_window()
+        self._cancel_timers()
+        if self._visible and previous.mode == "closed":
+            self._cancel_anim()
+            self._finish_hide()
+        first = not self._visible
+        mode_changed = previous.mode not in ("closed", view.mode)
+        if first or _new_thread(previous, view):
+            self._anchor = None
+        # Freeze the client window, not the wrapper: WM_SETREDRAW on the wrapper
+        # makes Tk treat the toplevel as unmapped and skip layout.
+        client = 0
+        if not first and self._top is not None:
+            try:
+                client = int(self._top.winfo_id())
+            except tk.TclError:
+                client = 0
+        frozen = bool(client)
+        if frozen:
+            _set_redraw(client, False)
+        try:
+            self._show_frame(view, previous, first, mode_changed, activate)
+        finally:
+            if frozen:
+                _set_redraw(client, True)
+                if self._top is not None:
+                    _dwm_flush()
+                    _repaint_now(self._top)
+        if self._visible:
+            self._maybe_fade_answer(view, previous)
+            if view.notice is not None:
+                self._notice_id = self._root.after(NOTICE_MS, self._notice_expired)
+                self._cancel_copy_timer()
+            elif view.copied:
+                self._copy_id = self._root.after(COPIED_MS, self._copy_expired)
+            if self._wave_canvas is not None and self._wave_bars:
+                self._start_wave()
+            if activate:
+                self._focus_entry()
+
+    def _show_frame(
+        self,
+        view: PanelView,
+        previous: PanelView,
+        first: bool,
+        mode_changed: bool,
+        activate: bool,
+    ) -> None:
+        if first and self._top is not None:
+            # Map it transparent before layout: an unmapped Text has no width,
+            # so the answer's display-line count (and the panel height) is wrong.
+            if self._guard.wrapper is None:
+                self._guard.attach(self._top)
+            self._apply_dwm(self._top)
+            self._alpha = 0.0
+            self._set_alpha(0.0)
+            self._guard.show_no_activate(self._top)
+        self._build(view)
+        target = self._target_rect
+        if target is None or self._top is None:
+            if first:
+                self._finish_hide()
+            return
+        if first:
+            slide = self.px(SLIDE_PX)
+            start_rect = (target[0], target[1] + slide, target[2], target[3])
+            self._rect = start_rect
+            self._apply_rect(start_rect)
+            self._visible = True
+            _fine_timer(True)
+            self._start_click_watch()
+            if activate:
+                self.activate()
+            if self._animations:
+                self._start_anim("open", start_rect, target, OPEN_FADE_MS)
+            else:
+                self._rect = target
+                self._apply_rect(target)
+                self._alpha = 1.0
+                self._set_alpha(1.0)
+        else:
+            if activate:
+                self.activate()
+            current = self._rect or target
+            if current != target:
+                duration = MORPH_ANIM_MS if mode_changed else HEIGHT_ANIM_MS
+                if self._animations and duration > 0:
+                    self._start_anim("move", current, target, duration)
+                else:
+                    self._rect = target
+                    self._apply_rect(target)
+                    self._set_alpha(1.0)
+            else:
+                self._apply_rect(target)
+                self._set_alpha(1.0)
+
+    def close(self) -> None:
+        self._cancel_timers()
+        self._cancel_anim()
+        self._stop_wave()
+        self._wave_canvas = None
+        self._wave_bars = []
+        if self._visible:
+            _fine_timer(False)
+        self._stop_click_watch()
+        self._visible = False
+        self._anchor = None
+        if self._top is not None:
+            try:
+                self._top.destroy()
+            except Exception:
+                pass
+        self._top = None
+        self._body = None
+        self._content = None
+        self._panel_content = None
+        self._notice_content = None
+        self._notice_label = None
+        self._notice_badge_w = 0
+        self._source_label = None
+        self._expand_button = None
+        self._close_button = None
+        self._quote_label = None
+        self._thumb_label = None
+        self._thumb_key = None
+        self._turns_host = None
+        self._turns_key = None
+        self._actions = None
+        self._actions_key = None
+        self._footer = None
+        self._footer_key = None
+        self._entry = None
+        self._entry_var = None
+        self._hint = None
+        self._entry_conversation = None
+        self._input_frame = None
+        self._turn_canvas = None
+        self._latest_answer_widget = None
+        self._texts = []
+        self._photos = []
+        self._guard.restore()
+
+    def activate(self) -> None:
+        if self._top is None:
+            return
+        self._guard.activate(self._top)
+        self._focus_entry()
+
+    def _focus_entry(self) -> None:
+        if self._top is None:
+            return
+        try:
+            self._top.focus_force()
+        except Exception:
+            pass
+        entry = self._entry
+        if entry is None:
+            return
+        try:
+            if str(entry.cget("state")) != "disabled":
+                entry.focus_set()
+        except Exception:
+            pass
+
+    def _set_alpha(self, value: float) -> None:
+        self._alpha = min(1.0, max(0.0, float(value)))
+        if self._top is None:
+            return
+        try:
+            self._top.wm_attributes("-alpha", self._alpha)
+        except Exception:
+            pass
+
+    def _apply_rect(self, rect: Optional[Tuple[int, int, int, int]]) -> None:
+        if self._top is None or rect is None:
+            return
+        x, y, width, height = rect
+        self._top.geometry(f"{width}x{height}+{x}+{y}")
+        if self._body is not None:
+            self._body.configure(width=max(1, width), height=max(1, height))
+
+    def _cancel_anim(self) -> None:
+        if self._anim_id is not None:
+            try:
+                self._root.after_cancel(self._anim_id)
+            except Exception:
+                pass
+            self._anim_id = None
+        self._anim = None
+
+    def _start_anim(
+        self,
+        kind: str,
+        from_rect: Tuple[int, int, int, int],
+        to_rect: Tuple[int, int, int, int],
+        duration_ms: int,
+    ) -> None:
+        self._cancel_anim()
+        start = time.monotonic()
+        self._anim = {
+            "kind": kind,
+            "start": start,
+            "from": from_rect,
+            "to": to_rect,
+            "ms": max(1, int(duration_ms)),
+        }
+        self._tick_anim()
+
+    def _tick_anim(self) -> None:
+        self._anim_id = None
+        anim = self._anim
+        if anim is None:
+            return
+        now = time.monotonic()
+        duration = float(anim["ms"])
+        progress = min(1.0, max(0.0, (now - anim["start"]) * 1000.0 / duration))
+        eased = ease_out_cubic(progress)
+        kind = anim["kind"]
+        if kind == "fadeout":
+            self._set_alpha(anim.get("from_alpha", 1.0) * (1.0 - eased))
+            if progress >= 1.0:
+                self._anim = None
+                self._finish_hide()
+                return
+        else:
+            from_rect = anim["from"]
+            to_rect = anim["to"]
+            rect = tuple(
+                int(round(a + (b - a) * eased))
+                for a, b in zip(from_rect, to_rect)
+            )
+            self._rect = rect
+            self._apply_rect(rect)
+            if kind == "open":
+                self._set_alpha(eased)
+            if progress >= 1.0:
+                self._anim = None
+                if kind == "open":
+                    self._set_alpha(1.0)
+                return
+        delay = next_frame_delay_ms(anim["start"], now, duration, ANIM_FPS)
+        self._anim_id = self._root.after(delay, self._tick_anim)
+
+    def _hide_animated(self) -> None:
+        self._stop_wave()
+        if not self._animations or self._top is None or self._rect is None:
+            self._finish_hide()
+            return
+        self._cancel_anim()
+        start = time.monotonic()
+        self._anim = {
+            "kind": "fadeout",
+            "start": start,
+            "from": self._rect,
+            "to": self._rect,
+            "ms": CLOSE_FADE_MS,
+            "from_alpha": self._alpha,
+        }
+        self._tick_anim()
+
+    def _finish_hide(self) -> None:
+        self._cancel_anim()
+        self._stop_wave()
+        if self._visible:
+            _fine_timer(False)
+        self._stop_click_watch()
+        self._visible = False
+        self._alpha = 0.0
+        self._anchor = None
+        if self._top is not None:
+            try:
+                self._top.withdraw()
+            except Exception:
+                pass
+        self._guard.set_activate(False)
+
+    def _cancel_copy_timer(self) -> None:
+        if self._copy_id is not None:
+            try:
+                self._root.after_cancel(self._copy_id)
+            except Exception:
+                pass
+            self._copy_id = None
+
+    def _start_click_watch(self) -> None:
+        """Close on a mouse press outside the panel; it never has focus to lose."""
+        if not _IS_WINDOWS:
+            return
+        self._stop_click_watch()
+        self._buttons_down = _mouse_buttons_down()
+        self._click_id = self._root.after(CLICK_POLL_MS, self._tick_click_watch)
+
+    def _stop_click_watch(self) -> None:
+        if self._click_id is not None:
+            try:
+                self._root.after_cancel(self._click_id)
+            except Exception:
+                pass
+            self._click_id = None
+
+    def _tick_click_watch(self) -> None:
+        self._click_id = None
+        rect = self.bounds()
+        if rect is None:
+            return
+        down = _mouse_buttons_down()
+        pressed = down and not self._buttons_down
+        self._buttons_down = down
+        if pressed:
+            point = _cursor_pos()
+            x, y, width, height = rect
+            if point is not None and not (
+                x <= point[0] < x + width and y <= point[1] < y + height
+            ):
+                self._on_action("close", None)
+                return
+        self._click_id = self._root.after(CLICK_POLL_MS, self._tick_click_watch)
+
+    def _cancel_timers(self) -> None:
+        self._stop_wave()
+        self._cancel_copy_timer()
+        self._cancel_fade()
+        if self._notice_id is not None:
+            try:
+                self._root.after_cancel(self._notice_id)
+            except Exception:
+                pass
+            self._notice_id = None
+
+    def _cancel_fade(self) -> None:
+        if self._fade_id is not None:
+            try:
+                self._root.after_cancel(self._fade_id)
+            except Exception:
+                pass
+            self._fade_id = None
+        fade = self._fade
+        self._fade = None
+        if fade is None:
+            return
+        widget = fade.get("widget")
+        try:
+            if widget is not None and widget.winfo_exists():
+                widget.configure(fg=ANSWER_TEXT)
+        except Exception:
+            pass
+
+    def _answer_is_new(self, previous: PanelView, view: PanelView) -> bool:
+        latest = view.latest_turn
+        if latest is None:
+            return False
+        if previous.mode == "closed" or previous.latest_turn is None:
+            return True
+        if previous.busy and not view.busy:
+            return True
+        return previous.latest_turn.answer != latest.answer
+
+    def _maybe_fade_answer(self, view: PanelView, previous: PanelView) -> None:
+        widget = self._latest_answer_widget
+        if widget is None or view.latest_turn is None or not self._animations:
+            return
+        if not self._answer_is_new(previous, view):
+            return
+        answer = view.latest_turn.answer
+        try:
+            lines = self._display_lines(widget, answer)
+        except Exception:
+            return
+        if lines > ANSWER_FADE_MAX_LINES:
+            return
+        self._cancel_fade()
+        try:
+            widget.configure(fg=CARD_BG)
+        except tk.TclError:
+            return
+        self._fade = {
+            "widget": widget,
+            "start": time.monotonic(),
+            "ms": ANSWER_FADE_MS,
+        }
+        self._tick_fade()
+
+    def _tick_fade(self) -> None:
+        self._fade_id = None
+        fade = self._fade
+        if fade is None:
+            return
+        start = float(fade["start"])
+        duration = float(fade["ms"])
+        now = time.monotonic()
+        progress = min(1.0, max(0.0, (now - start) * 1000.0 / duration))
+        eased = ease_out_cubic(progress)
+        widget = fade.get("widget")
+        try:
+            if widget is not None and widget.winfo_exists():
+                widget.configure(fg=_mix_color(CARD_BG, ANSWER_TEXT, eased))
+        except tk.TclError:
+            self._fade = None
+            return
+        if progress >= 1.0:
+            self._fade = None
+            try:
+                if widget is not None and widget.winfo_exists():
+                    widget.configure(fg=ANSWER_TEXT)
+            except tk.TclError:
+                pass
+            return
+        delay = next_frame_delay_ms(start, now, duration, ANIM_FPS)
+        self._fade_id = self._root.after(delay, self._tick_fade)
+
+    def _copy_expired(self) -> None:
+        self._copy_id = None
+        self._on_action("copy_reset", None)
+
+    def _notice_expired(self) -> None:
+        self._notice_id = None
+        if self._view.notice is not None:
+            self._on_action("close", None)
+
+    def _stop_wave(self) -> None:
+        if self._wave_id is not None:
+            try:
+                self._root.after_cancel(self._wave_id)
+            except Exception:
+                pass
+            self._wave_id = None
+
+    def _drop_wave(self, region: tk.Misc) -> None:
+        canvas = self._wave_canvas
+        if canvas is None or not str(canvas).startswith(str(region) + "."):
+            return
+        self._stop_wave()
+        self._wave_canvas = None
+        self._wave_bars = []
+
+    def _start_wave(self) -> None:
+        if self._wave_canvas is None or not self._wave_bars:
+            return
+        self._stop_wave()
+        self._wave_start = time.monotonic()
+        self._update_wave()
+        delay = wave_delay_ms(self._wave_start, time.monotonic(), WAVE_FPS)
+        self._wave_id = self._root.after(delay, self._tick_wave)
+
+    def _tick_wave(self) -> None:
+        self._wave_id = None
+        if self._wave_canvas is None or not self._wave_bars:
+            return
+        self._update_wave()
+        delay = wave_delay_ms(self._wave_start, time.monotonic(), WAVE_FPS)
+        self._wave_id = self._root.after(delay, self._tick_wave)
+
+    def _update_wave(self) -> None:
+        canvas = self._wave_canvas
+        if canvas is None or not self._wave_bars:
+            return
+        elapsed = time.monotonic() - self._wave_start
+        heights = wave_heights(elapsed, len(self._wave_bars), self._wave_rate)
+        half = self._wave_height / 2.0
+        minimum = max(self.px(1), self._wave_bar_width / 2.0)
+        max_half = max(minimum, half - self.px(1))
+        for (item, x), value in zip(self._wave_bars, heights):
+            span = max(minimum, max_half * value)
+            try:
+                canvas.coords(
+                    item,
+                    round(x),
+                    round(half - span),
+                    round(x),
+                    round(half + span),
+                )
+            except tk.TclError:
+                return
+
+    def _bar_canvas(
+        self,
+        parent: tk.Misc,
+        height: int,
+        bar_width: int,
+        step: int,
+    ) -> Tuple[tk.Canvas, int]:
+        width = int(round(bar_width + step * (WAVE_BARS - 1)))
+        canvas = tk.Canvas(
+            parent,
+            width=width,
+            height=height,
+            bg=CARD_BG,
+            highlightthickness=0,
+            bd=0,
+        )
+        return canvas, width
+
+    def _make_wave(self, parent: tk.Misc, rate: float) -> tk.Canvas:
+        height = max(8, self.px(18))
+        bar_width = max(3, self.px(3))
+        step = max(bar_width + 3, self.px(6))
+        canvas, _width = self._bar_canvas(parent, height, bar_width, step)
+        items = []
+        middle = height / 2.0
+        for index in range(WAVE_BARS):
+            x = bar_width / 2.0 + index * step
+            item = canvas.create_line(
+                round(x),
+                round(middle - bar_width),
+                round(x),
+                round(middle + bar_width),
+                width=bar_width,
+                capstyle="round",
+                fill=WAVE,
+            )
+            items.append((item, x))
+        self._wave_canvas = canvas
+        self._wave_bars = items
+        self._wave_bar_width = float(bar_width)
+        self._wave_height = float(height)
+        self._wave_rate = rate
+        return canvas
+
+    def _rounded_photo(
+        self, width: int, height: int, radius: int, color: str
+    ) -> Any:
+        from PIL import Image, ImageDraw, ImageTk
+
+        width = max(1, int(width))
+        height = max(1, int(height))
+        ss = SUPERSAMPLE
+        big = Image.new("RGBA", (width * ss, height * ss), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(big)
+        corner = max(0, min(int(radius), min(width, height) // 2)) * ss
+        draw.rounded_rectangle(
+            (0, 0, width * ss - 1, height * ss - 1), radius=corner, fill=color
+        )
+        small = big.resize((width, height), Image.LANCZOS)
+        photo = ImageTk.PhotoImage(small, master=self._root)
+        self._photos.append(photo)
+        return photo
+
+    def _thumbnail_photo(self, image: Any, inner_width: int) -> Any:
+        from PIL import Image, ImageDraw, ImageTk
+
+        data = getattr(image, "data", None)
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            return None
+        try:
+            decoded = Image.open(io.BytesIO(bytes(data)))
+            decoded.load()
+            decoded = decoded.convert("RGB")
+        except Exception:
+            return None
+        dims = thumbnail_size(decoded.size, inner_width, self.px(96))
+        if dims is None:
+            return None
+        try:
+            width, height = dims
+            ss = SUPERSAMPLE
+            big = decoded.resize((width * ss, height * ss), Image.LANCZOS).convert(
+                "RGBA"
+            )
+            mask = Image.new("L", big.size, 0)
+            corner = max(0, min(self.px(6), min(width, height) // 2)) * ss
+            ImageDraw.Draw(mask).rounded_rectangle(
+                (0, 0, big.size[0] - 1, big.size[1] - 1),
+                radius=corner,
+                fill=255,
+            )
+            out = Image.new("RGBA", big.size, (0, 0, 0, 0))
+            out.paste(big, (0, 0), mask)
+            ImageDraw.Draw(out).rounded_rectangle(
+                (0, 0, big.size[0] - 1, big.size[1] - 1),
+                radius=corner,
+                outline=CARD_BORDER,
+                width=ss,
+            )
+            small = out.resize((width, height), Image.LANCZOS)
+            photo = ImageTk.PhotoImage(small, master=self._root)
+            self._photos.append(photo)
+            return photo
+        except Exception:
+            return None
+
+    def _badge(self, parent: tk.Misc) -> tk.Canvas:
+        size = self.px(22)
+        canvas = tk.Canvas(
+            parent, width=size, height=size, bg=CARD_BG, highlightthickness=0, bd=0
+        )
+        photo = self._rounded_photo(size, size, self.px(6), BADGE_BG)
+        canvas.create_image(0, 0, anchor="nw", image=photo)
+        canvas.create_text(
+            size / 2.0,
+            size / 2.0,
+            text="AP",
+            font=self._fonts["badge"],
+            fill=BADGE_TEXT,
+        )
+        return canvas
+
+    def _icon_button(
+        self,
+        parent: tk.Misc,
+        glyph: str,
+        command: Callable[[], None],
+    ) -> tk.Label:
+        label = tk.Label(
+            parent,
+            text=glyph,
+            font=self._fonts["icon"],
+            bg=CARD_BG,
+            fg=ICON_TEXT,
+            cursor="hand2",
+            padx=self.px(6),
+            pady=self.px(2),
+            bd=0,
+        )
+        label.bind("<Button-1>", lambda _event: command())
+        label.bind("<Enter>", lambda _event: label.configure(fg=ICON_HOVER))
+        label.bind("<Leave>", lambda _event: label.configure(fg=ICON_TEXT))
+        return label
+
+    def _button(
+        self,
+        parent: tk.Misc,
+        text: str,
+        kind: str,
+        command: Callable[[], None],
+    ) -> tk.Canvas:
+        font = self._fonts["button"]
+        pad_x = self.px(12)
+        pad_y = self.px(8)
+        width = font.measure(text) + 2 * pad_x
+        height = font.metrics("linespace") + 2 * pad_y
+        if kind == "primary":
+            base = PRIMARY_BG
+            hover = "#ffffff"
+            foreground = PRIMARY_TEXT
+        else:
+            base = SECONDARY_BG
+            hover = "#3a4d6c"
+            foreground = SECONDARY_TEXT
+        canvas = tk.Canvas(
+            parent,
+            width=width,
+            height=height,
+            bg=CARD_BG,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        radius = self.px(8)
+        photo = self._rounded_photo(width, height, radius, base)
+        hover_photo = self._rounded_photo(width, height, radius, hover)
+        item = canvas.create_image(0, 0, anchor="nw", image=photo)
+        canvas.create_text(
+            width / 2.0,
+            height / 2.0,
+            text=text,
+            font=font,
+            fill=foreground,
+        )
+        canvas.bind(
+            "<Enter>", lambda _event: canvas.itemconfigure(item, image=hover_photo)
+        )
+        canvas.bind(
+            "<Leave>", lambda _event: canvas.itemconfigure(item, image=photo)
+        )
+        canvas.bind("<Button-1>", lambda _event: command())
+        return canvas
+
+    def _static_wave(self, parent: tk.Misc) -> tk.Canvas:
+        height = max(8, self.px(14))
+        bar_width = max(3, self.px(3))
+        step = max(bar_width + 3, self.px(6))
+        canvas, _width = self._bar_canvas(parent, height, bar_width, step)
+        middle = height / 2.0
+        max_half = max(2.0, middle - 1.0)
+        pattern = (0.35, 0.7, 1.0, 0.7, 0.35)
+        for index, factor in enumerate(pattern):
+            x = bar_width / 2.0 + index * step
+            half = max(bar_width / 2.0, max_half * factor)
+            canvas.create_line(
+                round(x),
+                round(middle - half),
+                round(x),
+                round(middle + half),
+                width=bar_width,
+                capstyle="round",
+                fill=WAVE,
+            )
+        return canvas
+
+    def _answer_spacing(self) -> int:
+        return max(1, self.px(3))
+
+    def _answer_line_px(self) -> int:
+        try:
+            line = self._fonts["answer"].metrics("linespace")
+        except Exception:
+            line = self.px(20)
+        return max(1, line + self._answer_spacing())
+
+    def _compact_max_lines(self) -> int:
+        return max(1, self.px(COMPACT_ANSWER_MAX) // self._answer_line_px())
+
+    def _display_lines(self, widget: tk.Text, answer: str) -> int:
+        try:
+            count = widget.count("1.0", "end-1c", "displaylines")
+            if count:
+                return max(1, int(count[0]) + 1)
+        except (tk.TclError, TypeError, ValueError, IndexError):
+            pass
+        try:
+            return max(1, int(widget.index("end-1c").split(".")[0]))
+        except (tk.TclError, ValueError):
+            return max(1, answer.count("\n") + 1)
+
+    def _on_answer_wheel(self, event: Any) -> str:
+        widget = event.widget
+        try:
+            delta = int(event.delta)
+        except Exception:
+            return "break"
+        if delta:
+            try:
+                widget.yview_scroll(-1 if delta > 0 else 1, "units")
+            except tk.TclError:
+                pass
+        return "break"
+
+    def _fit_texts(self) -> None:
+        line_px = self._answer_line_px()
+        cap = self.px(COMPACT_ANSWER_MAX)
+        clipped = False
+        for widget, holder, answer, max_lines in self._texts:
+            lines = self._display_lines(widget, answer)
+            clipped = clipped or (max_lines is not None and lines > max_lines)
+            shown = lines if max_lines is None else min(lines, max_lines)
+            height = max(line_px, shown * line_px + 1)
+            if max_lines is not None:
+                height = min(height, cap)
+            try:
+                holder.configure(height=height)
+            except tk.TclError:
+                continue
+            try:
+                if max_lines is not None and lines > max_lines:
+                    widget.bind("<MouseWheel>", self._on_answer_wheel)
+                    widget.yview_moveto(0.0)
+                else:
+                    widget.unbind("<MouseWheel>")
+            except tk.TclError:
+                pass
+        button = self._show_all
+        if button is not None:
+            try:
+                if clipped:
+                    button.pack(side="left", padx=(self.px(8), 0))
+                else:
+                    button.pack_forget()
+            except tk.TclError:
+                pass
+
+    def _copy_selection(self, widget: tk.Text) -> str:
+        try:
+            text = widget.get("sel.first", "sel.last")
+        except tk.TclError:
+            return "break"
+        try:
+            self._root.clipboard_clear()
+            self._root.clipboard_append(text)
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _divider(self, parent: tk.Misc) -> None:
+        line = tk.Frame(parent, bg=DIVIDER, height=1)
+        line.pack(fill="x", pady=self.px(8))
+
+    def _open_source(self, url: str) -> str:
+        def open_url() -> None:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=open_url, daemon=True).start()
+        except Exception:
+            pass
+        return "break"
+
+    def _add_sources(
+        self, parent: tk.Misc, sites: List[Tuple[str, str]]
+    ) -> None:
+        row = tk.Frame(parent, bg=CARD_BG)
+        row.pack(fill="x", pady=(self.px(4), 0))
+        tk.Label(
+            row,
+            text="Sources: ",
+            font=self._fonts["muted"],
+            bg=CARD_BG,
+            fg=MUTED_TEXT,
+            padx=0,
+            pady=0,
+            bd=0,
+        ).pack(side="left")
+        link_font = self._fonts.get("link")
+        for index, (name, url) in enumerate(sites):
+            if index:
+                tk.Label(
+                    row,
+                    text=" \u00b7 ",
+                    font=self._fonts["muted"],
+                    bg=CARD_BG,
+                    fg=MUTED_TEXT,
+                    padx=0,
+                    pady=0,
+                    bd=0,
+                ).pack(side="left")
+            link = tk.Label(
+                row,
+                text=name,
+                font=self._fonts["muted"],
+                bg=CARD_BG,
+                fg=MUTED_TEXT,
+                cursor="hand2",
+                padx=0,
+                pady=0,
+                bd=0,
+            )
+            link.pack(side="left")
+            link.bind(
+                "<Button-1>", lambda _event, target=url: self._open_source(target)
+            )
+            if link_font is not None:
+                link.bind(
+                    "<Enter>",
+                    lambda _event, w=link, f=link_font: w.configure(font=f),
+                )
+                link.bind(
+                    "<Leave>",
+                    lambda _event, w=link, m=self._fonts["muted"]: w.configure(font=m),
+                )
+
+    def _add_turn(
+        self,
+        parent: tk.Misc,
+        turn: AskTurn,
+        width: int,
+        max_lines: Optional[int],
+    ) -> tk.Text:
+        row = tk.Frame(parent, bg=CARD_BG)
+        row.pack(fill="x")
+        question_row = tk.Frame(row, bg=CARD_BG)
+        question_row.pack(fill="x")
+        glyph_space = self.px(22)
+        if turn.typed:
+            glyph = tk.Label(
+                question_row,
+                text="\u2328",
+                font=self._fonts["glyph"],
+                bg=CARD_BG,
+                fg=QUESTION_TEXT,
+                padx=0,
+                pady=0,
+                bd=0,
+                width=2,
+                anchor="w",
+            )
+            glyph.pack(side="left", anchor="n", padx=(0, self.px(4)))
+        else:
+            glyph = self._static_wave(question_row)
+            glyph.pack(side="left", anchor="n", padx=(0, self.px(8)))
+        question = tk.Label(
+            question_row,
+            text=turn.question,
+            font=self._fonts["question"],
+            bg=CARD_BG,
+            fg=QUESTION_TEXT,
+            anchor="w",
+            justify="left",
+            wraplength=max(1, width - glyph_space),
+            padx=0,
+            pady=0,
+            bd=0,
+        )
+        question.pack(side="left", fill="x", expand=True)
+        holder = tk.Frame(row, bg=CARD_BG, height=self._answer_line_px())
+        holder.pack_propagate(False)
+        holder.pack(fill="x", pady=(self.px(4), 0))
+        answer = tk.Text(
+            holder,
+            bg=CARD_BG,
+            fg=ANSWER_TEXT,
+            font=self._fonts["answer"],
+            bd=0,
+            highlightthickness=0,
+            relief="flat",
+            wrap="word",
+            width=1,
+            height=1,
+            padx=0,
+            pady=0,
+            spacing1=0,
+            spacing3=self._answer_spacing(),
+            spacing2=self._answer_spacing(),
+            insertwidth=0,
+            selectbackground=SELECT_BG,
+            selectforeground="#ffffff",
+        )
+        answer.tag_configure("strong", font=self._fonts["answer_strong"])
+        for run, bold in answer_spans(turn.answer):
+            answer.insert("end", run, ("strong",) if bold else ())
+        answer.configure(state="disabled")
+        answer.pack(fill="both", expand=True)
+        answer.bind("<Control-c>", lambda _event, w=answer: self._copy_selection(w))
+        self._texts.append((answer, holder, plain_answer(turn.answer), max_lines))
+        if turn.mode == "answer":
+            sites = source_sites(getattr(turn, "sources", ()))
+            if sites:
+                self._add_sources(row, sites)
+        return answer
+
+    def _add_pending(self, parent: tk.Misc, view: PanelView, width: int) -> None:
+        frame = tk.Frame(parent, bg=CARD_BG)
+        frame.pack(fill="x")
+        if view.pending:
+            question = tk.Label(
+                frame,
+                text=view.pending,
+                font=self._fonts["question"],
+                bg=CARD_BG,
+                fg=QUESTION_TEXT,
+                anchor="w",
+                justify="left",
+                wraplength=max(1, width),
+                padx=0,
+                pady=0,
+                bd=0,
+            )
+            question.pack(fill="x")
+        status = tk.Frame(frame, bg=CARD_BG)
+        status.pack(fill="x", pady=(self.px(6), 0))
+        wave = self._make_wave(status, 1.6)
+        wave.pack(side="left")
+        label = tk.Label(
+            status,
+            text="Thinking\u2026",
+            font=self._fonts["muted"],
+            bg=CARD_BG,
+            fg=MUTED_TEXT,
+            padx=0,
+            pady=0,
+            bd=0,
+        )
+        label.pack(side="left", padx=(self.px(8), 0))
+
+    def _on_wheel(self, event: Any) -> None:
+        canvas = self._turn_canvas
+        if canvas is None:
+            return
+        try:
+            delta = int(event.delta)
+        except Exception:
+            return
+        if delta == 0:
+            return
+        steps = -int(round(delta / 120.0))
+        if steps == 0:
+            steps = -1 if delta > 0 else 1
+        try:
+            canvas.yview_scroll(steps, "units")
+        except tk.TclError:
+            pass
+
+    def _ensure_content(self) -> None:
+        if self._body is None or self._panel_content is not None:
+            return
+        gap = self.px(10)
+        panel = tk.Frame(self._body, bg=CARD_BG)
+        self._panel_content = panel
+        header = tk.Frame(panel, bg=CARD_BG)
+        header.pack(fill="x")
+        self._badge(header).pack(side="left")
+        tk.Label(
+            header,
+            text="Ask Passport",
+            font=self._fonts["title"],
+            bg=CARD_BG,
+            fg=TITLE_TEXT,
+            padx=0,
+            pady=0,
+            bd=0,
+        ).pack(side="left", padx=(self.px(8), 0))
+        self._source_label = tk.Label(
+            header,
+            text="",
+            font=self._fonts["source"],
+            bg=CARD_BG,
+            fg=SOURCE_TEXT,
+            padx=0,
+            pady=0,
+            bd=0,
+        )
+        self._source_label.pack(side="left", padx=(self.px(8), 0))
+        right = tk.Frame(header, bg=CARD_BG)
+        right.pack(side="right")
+        self._expand_button = self._icon_button(
+            right,
+            "\u2922",
+            lambda: self._on_action(
+                "compact" if self._view.mode == "expanded" else "expand", None
+            ),
+        )
+        self._expand_button.pack(side="left", padx=(0, self.px(4)))
+        self._close_button = self._icon_button(
+            right, "\u00d7", lambda: self._on_action("close", None)
+        )
+        self._close_button.pack(side="left")
+        self._turns_host = tk.Frame(panel, bg=CARD_BG)
+        self._turns_host.pack(fill="x", pady=(gap, 0))
+        self._actions = tk.Frame(panel, bg=CARD_BG)
+        self._actions.pack(fill="x")
+        self._footer = tk.Frame(panel, bg=CARD_BG)
+        self._footer.pack(fill="x", pady=(gap, 0))
+        notice = tk.Frame(self._body, bg=CARD_BG)
+        self._notice_content = notice
+        row = tk.Frame(notice, bg=CARD_BG)
+        row.pack(fill="x")
+        badge = self._badge(row)
+        badge.pack(side="left", anchor="n")
+        self._notice_badge_w = max(1, badge.winfo_reqwidth())
+        self._notice_label = tk.Label(
+            row,
+            text="",
+            font=self._fonts["question"],
+            bg=CARD_BG,
+            fg=ANSWER_TEXT,
+            wraplength=1,
+            justify="left",
+            anchor="w",
+            padx=0,
+            pady=0,
+            bd=0,
+        )
+        self._notice_label.pack(
+            side="left", fill="x", expand=True, padx=(self.px(8), 0)
+        )
+
+    def _ensure_input(self) -> None:
+        if self._input_frame is not None or self._panel_content is None:
+            return
+        wrap = tk.Frame(self._panel_content, bg=INPUT_BORDER, padx=1, pady=1)
+        inner = tk.Frame(wrap, bg=INPUT_BG, padx=self.px(12))
+        inner.pack(fill="x")
+        entry = tk.Entry(
+            inner,
+            font=self._fonts["input"],
+            bg=INPUT_BG,
+            fg=INPUT_TEXT,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            insertbackground=INPUT_TEXT,
+            insertwidth=self.px(1),
+            disabledbackground=INPUT_BG,
+            disabledforeground=INPUT_PLACEHOLDER,
+            selectbackground=SELECT_BG,
+            selectforeground=INPUT_TEXT,
+            exportselection=False,
+        )
+        entry.pack(fill="x", ipady=self.px(8))
+        var = tk.StringVar(master=self._root, value="")
+        entry.configure(textvariable=var)
+        hint = tk.Label(
+            inner,
+            font=self._fonts["input"],
+            bg=INPUT_BG,
+            fg=INPUT_PLACEHOLDER,
+            padx=0,
+            pady=0,
+            bd=0,
+            cursor="xterm",
+        )
+        hint.bind("<Button-1>", self._on_entry_click)
+        self._entry = entry
+        self._entry_var = var
+        self._hint = hint
+        self._input_frame = wrap
+        var.trace_add("write", lambda *_args: self._sync_hint())
+        entry.bind("<FocusIn>", self._on_entry_focus_in)
+        entry.bind("<FocusOut>", self._on_entry_focus_out)
+        entry.bind("<Button-1>", self._on_entry_click, add="+")
+        entry.bind("<Return>", self._on_entry_return)
+
+    def _render_turns(self, view: PanelView, inner_w: int, gap: int) -> None:
+        host = self._turns_host
+        if host is None:
+            return
+        self._drop_wave(host)
+        _empty(host)
+        self._texts = []
+        self._turn_canvas = None
+        self._latest_answer_widget = None
+        try:
+            if self._top is not None:
+                self._top.unbind("<MouseWheel>")
+        except tk.TclError:
+            pass
+        conversation = view.conversation
+        turns = conversation.turns if conversation is not None else ()
+        thinking = view.busy and not view.listening and not view.replacing
+        if view.mode == "expanded" and conversation is not None:
+            wrap = tk.Frame(host, bg=CARD_BG)
+            wrap.pack(fill="both", expand=True)
+            canvas = tk.Canvas(
+                wrap,
+                bg=CARD_BG,
+                highlightthickness=0,
+                bd=0,
+                height=self.px(120),
+            )
+            inner = tk.Frame(canvas, bg=CARD_BG)
+            canvas.create_window((0, 0), window=inner, anchor="nw", width=inner_w)
+            canvas.pack(fill="both", expand=True)
+            inner.bind(
+                "<Configure>",
+                lambda event, widget=canvas: widget.configure(
+                    scrollregion=widget.bbox("all")
+                ),
+            )
+            self._turn_canvas = canvas
+            if self._top is not None:
+                self._top.bind("<MouseWheel>", self._on_wheel)
+            for index, turn in enumerate(turns):
+                if index:
+                    self._divider(inner)
+                widget = self._add_turn(inner, turn, inner_w, None)
+                if index == len(turns) - 1:
+                    self._latest_answer_widget = widget
+            if thinking:
+                if turns:
+                    self._divider(inner)
+                self._add_pending(inner, view, inner_w)
+        else:
+            max_lines = self._compact_max_lines()
+            if turns:
+                holder = tk.Frame(host, bg=CARD_BG)
+                holder.pack(fill="x")
+                self._latest_answer_widget = self._add_turn(
+                    holder, turns[-1], inner_w, max_lines
+                )
+            if thinking:
+                holder = tk.Frame(host, bg=CARD_BG)
+                holder.pack(fill="x", pady=(gap if turns else 0, 0))
+                self._add_pending(holder, view, inner_w)
+
+    def _render_actions(self, view: PanelView, inner_w: int, gap: int) -> None:
+        actions = self._actions
+        if actions is None:
+            return
+        latest = view.latest_turn if not view.busy or view.replacing else None
+        allow_retry = view.error is not None and view.error not in REPLACE_ERRORS
+        key = (
+            view.error,
+            allow_retry,
+            view.replacing,
+            latest.mode if latest is not None else None,
+            latest.answer if latest is not None else None,
+            view.copied,
+            view.can_replace,
+            view.mode,
+            inner_w,
+        )
+        has_actions = bool(
+            view.error is not None or view.replacing or latest is not None
+        )
+        if key == self._actions_key:
+            actions.pack_configure(pady=(gap, 0) if has_actions else (0, 0))
+            return
+        self._actions_key = key
+        self._show_all = None
+        _empty(actions)
+        if view.error is not None:
+            error = tk.Label(
+                actions,
+                text=view.error,
+                font=self._fonts["muted"],
+                bg=CARD_BG,
+                fg=ERROR,
+                anchor="w",
+                justify="left",
+                wraplength=max(80, inner_w - self.px(90)),
+                padx=0,
+                pady=0,
+                bd=0,
+            )
+            error.pack(side="left", fill="x", expand=True)
+            if allow_retry:
+                retry = self._button(
+                    actions, "Retry", "secondary", lambda: self._on_action("retry", None)
+                )
+                retry.pack(side="right")
+        elif view.replacing:
+            tk.Label(
+                actions,
+                text="Replacing\u2026",
+                font=self._fonts["muted"],
+                bg=CARD_BG,
+                fg=MUTED_TEXT,
+                anchor="w",
+                padx=0,
+                pady=0,
+                bd=0,
+            ).pack(side="left")
+        elif latest is not None:
+            if latest.mode == "replace":
+                tk.Label(
+                    actions,
+                    text="Replaced the selection",
+                    font=self._fonts["muted"],
+                    bg=CARD_BG,
+                    fg=MUTED_TEXT,
+                    anchor="w",
+                    padx=0,
+                    pady=0,
+                    bd=0,
+                ).pack(side="left")
+            else:
+                copy_label = "\u2713 Copied" if view.copied else "Copy"
+                copy_button = self._button(
+                    actions,
+                    copy_label,
+                    "primary",
+                    lambda answer=plain_answer(latest.answer): self._on_action("copy", answer),
+                )
+                copy_button.pack(side="left")
+                if view.can_replace:
+                    replace_button = self._button(
+                        actions,
+                        "Replace selection",
+                        "secondary",
+                        lambda: self._on_action("replace", None),
+                    )
+                    replace_button.pack(side="left", padx=(self.px(8), 0))
+                if view.mode != "expanded":
+                    self._show_all = self._button(
+                        actions,
+                        "Show all",
+                        "secondary",
+                        lambda: self._on_action("expand", None),
+                    )
+        actions.pack_configure(pady=(gap, 0) if has_actions else (0, 0))
+
+    def _render_footer(self, view: PanelView) -> None:
+        footer = self._footer
+        if footer is None:
+            return
+        listening = bool(view.busy and view.listening)
+        if self._footer_key == listening:
+            return
+        self._footer_key = listening
+        self._drop_wave(footer)
+        _empty(footer)
+        if listening:
+            wave = self._make_wave(footer, 1.2)
+            wave.pack(side="left")
+            tk.Label(
+                footer,
+                text="Listening\u2026",
+                font=self._fonts["muted"],
+                bg=CARD_BG,
+                fg=WAVE,
+                padx=0,
+                pady=0,
+                bd=0,
+            ).pack(side="left", padx=(self.px(8), 0))
+        else:
+            dot_size = max(4, self.px(6))
+            dot = tk.Canvas(
+                footer,
+                width=dot_size,
+                height=dot_size,
+                bg=CARD_BG,
+                highlightthickness=0,
+                bd=0,
+            )
+            dot.create_oval(
+                0, 0, dot_size, dot_size, fill=HINT_DOT, outline=HINT_DOT
+            )
+            dot.pack(side="left")
+            tk.Label(
+                footer,
+                text="Press \u25bc to ask by voice \u00b7 Esc to close",
+                font=self._fonts["muted"],
+                bg=CARD_BG,
+                fg=MUTED_TEXT,
+                padx=0,
+                pady=0,
+                bd=0,
+            ).pack(side="left", padx=(self.px(8), 0))
+
+    def _build(self, view: PanelView) -> None:
+        if self._top is None or self._body is None:
+            return
+        self._ensure_content()
+        panel = self._panel_content
+        notice = self._notice_content
+        if panel is None or notice is None:
+            return
+        width = (
+            self.px(NOTICE_WIDTH)
+            if view.notice is not None
+            else self.px(EXPANDED_WIDTH if view.mode == "expanded" else COMPACT_WIDTH)
+        )
+        pad_x = self.px(20)
+        pad_y = self.px(16)
+        gap = self.px(10)
+        inner_w = max(1, width - 2 * pad_x)
+        if view.notice is not None:
+            panel.pack_forget()
+            self._content = notice
+            if self._notice_label is not None:
+                self._notice_label.configure(
+                    text=view.notice,
+                    wraplength=max(
+                        1, inner_w - self._notice_badge_w - self.px(8)
+                    ),
+                )
+            self._layout_and_place(notice, view, width, pad_x, pad_y)
+            return
+        notice.pack_forget()
+        self._content = panel
+        conversation = view.conversation
+        if self._source_label is not None:
+            if conversation is None:
+                self._source_label.configure(text="")
+            else:
+                if getattr(conversation, "image", None) is not None:
+                    source_text = "\u00b7 Screen area"
+                elif conversation.editable:
+                    source_text = "\u00b7 Selected text"
+                else:
+                    source_text = "\u00b7 Read-only page"
+                self._source_label.configure(text=source_text)
+        if self._expand_button is not None and self._close_button is not None:
+            if conversation is None:
+                self._expand_button.pack_forget()
+            else:
+                self._expand_button.configure(
+                    text="\u2921" if view.mode == "expanded" else "\u2922"
+                )
+                try:
+                    managed = bool(self._expand_button.winfo_manager())
+                except tk.TclError:
+                    managed = True
+                if not managed:
+                    self._expand_button.pack(
+                        side="left",
+                        padx=(0, self.px(4)),
+                        before=self._close_button,
+                    )
+        image = (
+            getattr(conversation, "image", None)
+            if conversation is not None
+            else None
+        )
+        if image is not None:
+            thumb_key = (id(image), inner_w)
+            if thumb_key != self._thumb_key or self._thumb_label is None:
+                photo = self._thumbnail_photo(image, inner_w)
+                if photo is None:
+                    self._thumb_key = None
+                    if self._thumb_label is not None:
+                        self._thumb_label.pack_forget()
+                else:
+                    if self._thumb_label is None:
+                        self._thumb_label = tk.Label(
+                            panel, bg=CARD_BG, bd=0, padx=0, pady=0
+                        )
+                    self._thumb_label.configure(image=photo, bg=CARD_BG)
+                    self._thumb_label.image = photo
+                    self._thumb_key = thumb_key
+                    try:
+                        managed = bool(self._thumb_label.winfo_manager())
+                    except tk.TclError:
+                        managed = True
+                    if not managed:
+                        self._thumb_label.pack(
+                            anchor="w", pady=(gap, 0), before=self._turns_host
+                        )
+        elif self._thumb_label is not None:
+            self._thumb_label.pack_forget()
+            self._thumb_key = None
+        quote_text = ""
+        if image is None and conversation is not None and conversation.original_text:
+            quote_text = selection_quote(
+                conversation.original_text,
+                measure=self._fonts["quote"].measure,
+                width=inner_w,
+            )
+        if quote_text:
+            if self._quote_label is None:
+                self._quote_label = tk.Label(
+                    panel,
+                    text=quote_text,
+                    font=self._fonts["quote"],
+                    bg=CARD_BG,
+                    fg=QUOTE_TEXT,
+                    anchor="w",
+                    justify="left",
+                    wraplength=0,
+                    padx=0,
+                    pady=0,
+                    bd=0,
+                )
+            else:
+                self._quote_label.configure(text=quote_text)
+            try:
+                managed = bool(self._quote_label.winfo_manager())
+            except tk.TclError:
+                managed = True
+            if not managed:
+                self._quote_label.pack(
+                    fill="x", pady=(gap, 0), before=self._turns_host
+                )
+        elif self._quote_label is not None:
+            self._quote_label.pack_forget()
+        turns_key = (
+            view.mode,
+            conversation,
+            view.busy,
+            view.listening,
+            view.pending,
+            inner_w,
+        )
+        expanded = view.mode == "expanded" and conversation is not None
+        if self._turns_host is not None:
+            self._turns_host.pack_configure(
+                fill="both" if expanded else "x",
+                expand=bool(expanded),
+                pady=(gap, 0),
+            )
+        if turns_key != self._turns_key:
+            self._turns_key = turns_key
+            self._render_turns(view, inner_w, gap)
+        self._render_actions(view, inner_w, gap)
+        if conversation is not None:
+            self._ensure_input()
+            frame = self._input_frame
+            if frame is not None:
+                try:
+                    managed = bool(frame.winfo_manager())
+                except tk.TclError:
+                    managed = True
+                if not managed and self._footer is not None:
+                    frame.pack(fill="x", pady=(gap, 0), before=self._footer)
+            if self._entry is not None and conversation is not self._entry_conversation:
+                self._entry_conversation = conversation
+                try:
+                    self._entry.configure(state="normal")
+                    self._entry.delete(0, "end")
+                except tk.TclError:
+                    pass
+            self._apply_entry_state()
+        elif self._input_frame is not None:
+            self._input_frame.pack_forget()
+        self._render_footer(view)
+        self._layout_and_place(panel, view, width, pad_x, pad_y)
+
+    def _layout_and_place(
+        self,
+        content: tk.Frame,
+        view: PanelView,
+        width: int,
+        pad_x: int,
+        pad_y: int,
+    ) -> None:
+        if self._top is None or self._body is None:
+            return
+        work = _work_area(self._top)
+        margin = self.px(PANEL_MARGIN)
+        avail_h = max(1, (work[3] - work[1]) - 2 * margin)
+        if view.mode == "expanded":
+            temp_h = avail_h
+        else:
+            temp_h = self.px(2000)
+        # Measure with the body placed at full size: packed, it only gets the
+        # window's current height, so after a short notice or when content grows
+        # the packer squeezes the last rows to nothing and the answer is
+        # measured at 1 px wide. Packed again before anything is painted.
+        self._body.pack_forget()
+        self._body.place(x=0, y=0, width=max(1, width), height=max(1, temp_h))
+        # Compact content stays still while the window edge animates, so a resize
+        # is a clean reveal with no native widgets moving each frame.
+        if view.mode == "expanded":
+            content.pack(fill="both", expand=True, padx=pad_x, pady=pad_y)
+        else:
+            content.pack(anchor="nw", fill="x", padx=pad_x, pady=pad_y)
+        self._top.update_idletasks()
+        if self._texts:
+            self._fit_texts()
+            self._top.update_idletasks()
+        natural = content.winfo_reqheight() + 2 * pad_y
+        self._body.place_forget()
+        self._body.pack(fill="both", expand=True)
+        if view.mode == "expanded":
+            canvas = self._turn_canvas
+            if canvas is not None:
+                bbox = canvas.bbox("all")
+                if bbox:
+                    canvas.configure(scrollregion=bbox)
+                canvas.yview_moveto(1.0)
+            self._target_rect = place_expanded((width, avail_h), work, margin)
+        else:
+            size_h = min(natural, avail_h)
+            if self._anchor is None:
+                pointer = self._root.winfo_pointerxy()
+                rect = place_compact(pointer, (width, size_h), work, margin)
+                bottom_anchored = rect[1] < int(pointer[1])
+            else:
+                bottom_anchored = self._anchor[1]
+                rect = place_anchored(
+                    self._anchor[0], (width, size_h), work, margin, bottom_anchored
+                )
+            self._anchor = (rect, bottom_anchored)
+            self._target_rect = rect
+
+    def _apply_entry_state(self) -> None:
+        entry = self._entry
+        if entry is None:
+            return
+        try:
+            entry.configure(state="disabled" if self._view.busy else "normal")
+        except tk.TclError:
+            pass
+        self._sync_hint()
+
+    def _sync_hint(self) -> None:
+        entry, hint, var = self._entry, self._hint, self._entry_var
+        if entry is None or hint is None or var is None:
+            return
+        try:
+            if var.get():
+                hint.place_forget()
+            else:
+                hint.configure(text=self._view.placeholder)
+                hint.place(in_=entry, x=self.px(3), rely=0.5, anchor="w")
+        except tk.TclError:
+            pass
+
+    def _on_entry_focus_in(self, _event: Any = None) -> None:
+        if self._input_frame is not None:
+            try:
+                self._input_frame.configure(bg=INPUT_FOCUS)
+            except tk.TclError:
+                pass
+
+    def _on_entry_focus_out(self, _event: Any = None) -> None:
+        if self._input_frame is not None:
+            try:
+                self._input_frame.configure(bg=INPUT_BORDER)
+            except tk.TclError:
+                pass
+
+    def _on_entry_click(self, _event: Any = None) -> None:
+        self.activate()
+        entry = self._entry
+        if entry is not None and not self._view.busy:
+            try:
+                entry.focus_set()
+            except tk.TclError:
+                pass
+        return None
+
+    def _on_entry_return(self, _event: Any = None) -> str:
+        entry = self._entry
+        if entry is None or self._view.busy:
+            return "break"
+        try:
+            text = entry.get().strip()
+        except tk.TclError:
+            return "break"
+        if not text:
+            return "break"
+        try:
+            entry.delete(0, "end")
+        except tk.TclError:
+            pass
+        self._on_action("typed_submit", text)
+        return "break"
+
+    def _on_escape(self, _event: Any = None) -> None:
+        self._on_action("close", None)
+
+
+SAMPLE_SELECTION = (
+    "When several requests arrive for the same key, the first starts a fetch. "
+    "The others wait for its result. Once the fetch ends, we remove the entry."
+)
+SAMPLE_EDITABLE = "hey team the deploy is delayed cause the db migration failed again"
+
+
+def _demo_conversation(
+    text: str,
+    editable: bool,
+    turns: Tuple[Tuple[str, str, str, bool], ...] = (),
+) -> AskConversation:
+    from types import SimpleNamespace
+
+    conversation = AskConversation.start(
+        SimpleNamespace(text=text, editable=editable)
+    )
+    for question, answer, mode, typed in turns:
+        conversation = conversation.after(
+            question, AskResult(mode, answer), typed=typed
+        )
+    return conversation
+
+
+def _demo_image() -> AskImage:
+    from PIL import Image, ImageDraw
+
+    picture = Image.new("RGB", (360, 220), "#22334d")
+    draw = ImageDraw.Draw(picture)
+    draw.rectangle((24, 28, 180, 92), fill="#638cfb")
+    draw.ellipse((210, 40, 320, 150), fill="#6be3b6")
+    draw.line((30, 170, 330, 170), fill="#edf2fa", width=6)
+    buffer = io.BytesIO()
+    picture.save(buffer, format="PNG")
+    return AskImage("image/png", buffer.getvalue())
+
+
+def _demo_states() -> List[Tuple[str, PanelView, bool]]:
+    first_question = "Is this the same as caching?"
+    first_answer = (
+        "This is singleflight. It shares a fetch while it is running. "
+        "A cache keeps the result for later. The giveaway is: we remove the entry."
+    )
+    second_question = "What if the fetch hangs?"
+    second_answer = (
+        "Callers without a timeout can get stuck. Give the shared fetch a "
+        "deadline, let each caller stop waiting on its own, and clear the entry "
+        "on failure so the next request can retry."
+    )
+    one_turn = _demo_conversation(
+        SAMPLE_SELECTION, False, ((first_question, first_answer, "answer", False),)
+    )
+    two_turns = _demo_conversation(
+        SAMPLE_SELECTION,
+        False,
+        (
+            (first_question, first_answer, "answer", False),
+            (second_question, second_answer, "answer", True),
+        ),
+    )
+    translate_question = "Translate this into Indonesian."
+    translate_answer = "Hai tim, deploy tertunda karena migrasi db gagal lagi."
+    editable_turn = _demo_conversation(
+        SAMPLE_EDITABLE,
+        True,
+        ((translate_question, translate_answer, "answer", True),),
+    )
+    empty_editable = _demo_conversation(SAMPLE_EDITABLE, True)
+    area_conversation = AskConversation.from_image(_demo_image()).after(
+        "What is shown here?",
+        AskResult(
+            "answer",
+            "A blue bar, a green circle, and a line below them.",
+        ),
+        typed=True,
+    )
+    demo_sources = (
+        AskSource("Python", "https://www.python.org/doc/"),
+        AskSource("Example", "https://example.com/guide"),
+        AskSource("MDN", "https://developer.mozilla.org/en-US/docs/Web"),
+    )
+    sourced_conversation = _demo_conversation(
+        SAMPLE_SELECTION,
+        False,
+        ((first_question, first_answer, "answer", False),),
+    ).after(
+        "Where can I read more?",
+        AskResult("answer", second_answer, sources=demo_sources),
+        typed=True,
+    )
+    return [
+        (
+            "01-thinking",
+            PanelView(
+                mode="compact",
+                conversation=_demo_conversation(SAMPLE_SELECTION, False),
+                pending=first_question,
+                busy=True,
+            ),
+            False,
+        ),
+        ("02-answer", PanelView(mode="compact", conversation=one_turn), False),
+        (
+            "03-typed-followup",
+            PanelView(
+                mode="compact",
+                conversation=one_turn,
+                pending=second_question,
+                busy=True,
+            ),
+            False,
+        ),
+        ("04-followup-answer", PanelView(mode="compact", conversation=two_turns), False),
+        ("05-expanded", PanelView(mode="expanded", conversation=two_turns), False),
+        ("06-editable", PanelView(mode="compact", conversation=editable_turn), False),
+        (
+            "07-failed",
+            PanelView(
+                mode="compact", conversation=editable_turn, error=ERROR_TEXT
+            ),
+            False,
+        ),
+        (
+            "08-hotkey-empty",
+            PanelView(mode="compact", conversation=empty_editable),
+            True,
+        ),
+        (
+            "09-no-selection",
+            PanelView(mode="compact", notice=NOTICE_TEXT),
+            False,
+        ),
+        (
+            "10-screen-area",
+            PanelView(mode="compact", conversation=area_conversation),
+            False,
+        ),
+        (
+            "11-sources",
+            PanelView(mode="compact", conversation=sourced_conversation),
+            False,
+        ),
+    ]
+
+
+def _pump(root: tk.Tk, milliseconds: int) -> None:
+    end = time.monotonic() + max(0, milliseconds) / 1000.0
+    while time.monotonic() < end:
+        try:
+            root.update()
+        except tk.TclError:
+            return
+        time.sleep(0.01)
+
+
+def run_demo(shots_dir: Optional[str] = None) -> None:
+    enable_dpi_awareness()
+    root = tk.Tk()
+    root.withdraw()
+    panel = AskPanel(root, lambda _name, _payload=None: None)
+    if shots_dir:
+        os.makedirs(shots_dir, exist_ok=True)
+    try:
+        for name, view, activate in _demo_states():
+            panel.show(view, activate=bool(activate))
+            _pump(root, 750)
+            if shots_dir:
+                rect = panel.bounds()
+                if rect:
+                    from PIL import ImageGrab
+
+                    x, y, width, height = rect
+                    image = ImageGrab.grab(
+                        bbox=(x, y, x + width, y + height),
+                        all_screens=True,
+                    )
+                    image.save(os.path.join(shots_dir, f"{name}.png"))
+            panel.show(PanelView())
+            _pump(root, 250)
+    finally:
+        panel.close()
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Ask Passport answer panel demo")
+    parser.add_argument("--demo", action="store_true")
+    parser.add_argument("--shots", metavar="DIR")
+    args = parser.parse_args(argv)
+    if args.demo:
+        run_demo(args.shots)
+        return 0
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+
+
+__all__ = [
+    "ANSWER_TEXT",
+    "AskPanel",
+    "CARD_BG",
+    "CARD_BORDER",
+    "ERROR",
+    "ERROR_TEXT",
+    "MODES",
+    "NOTICE_TEXT",
+    "PANEL_MARGIN",
+    "PanelView",
+    "REPLACE_ERRORS",
+    "REPLACE_ERROR_TEXT",
+    "REPLACE_NOT_COPIED_TEXT",
+    "STARTING_TEXT",
+    "ease_out_cubic",
+    "next_frame_delay_ms",
+    "place_compact",
+    "place_expanded",
+    "reduce",
+    "selection_quote",
+    "source_sites",
+    "sources_text",
+    "thumbnail_size",
+    "wave_delay_ms",
+    "wave_heights",
+]

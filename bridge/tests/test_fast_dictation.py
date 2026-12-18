@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from bridge.audio import AudioError
 from bridge.direct import DirectControl, DirectPipeline, DirectSink
-from bridge.fast import FastDictation
+from bridge.fast import FAIL_EMPTY_RESULT, FAIL_POWER, FAIL_WORKER_LOAD, FastDictation
 from bridge.status import status_from_direct_event
 from bridge.worker import WorkerCancelled, WorkerError, WorkerSettings
 
@@ -514,7 +514,7 @@ class FastDictationTests(unittest.TestCase):
         self.assertEqual(len(self.factory.instances[0].runs), 1)
         self.assertGreater(len(self.factory.instances[0].runs[0]["pcm"]), 0)
 
-    def test_blank_middle_segment_invalidates_whole_result(self):
+    def test_wordless_middle_segment_is_heard_again_with_the_next(self):
         factory = WorkerFactory(responses=["first", "", "third"])
         engine = self.build_engine(
             factory=factory,
@@ -526,15 +526,41 @@ class FastDictationTests(unittest.TestCase):
         for frame in speech(4) + [Z] + speech(4) + [Z] + speech(4):
             session.append(frame)
         session.finalize()
-        result = session.wait_result(3.0)
+        self.assertEqual(session.wait_result(3.0), "first third")
+        runs = factory.instances[0].runs
+        self.assertEqual(len(runs), 3)
+        self.assertTrue(runs[2]["pcm"].startswith(runs[1]["pcm"]))
+        self.assertGreater(len(runs[2]["pcm"]), len(runs[1]["pcm"]))
+
+    def test_wordless_tail_is_heard_again_with_the_last_segment(self):
+        factory = WorkerFactory(responses=["make this", "", "make this shorter"])
+        engine = self.build_engine(
+            factory=factory,
+            min_segment_seconds=0.2,
+            pause_seconds=0.06,
+            max_segment_seconds=5.0,
+        )
+        session = engine.begin_session()
+        for frame in speech(4) + [Z] + speech(4):
+            session.append(frame)
+        session.finalize()
+        self.assertEqual(session.wait_result(3.0), "make this shorter")
+        runs = factory.instances[0].runs
+        self.assertEqual(runs[2]["pcm"], runs[0]["pcm"] + runs[1]["pcm"])
+
+    def test_only_wordless_audio_falls_back(self):
+        factory = WorkerFactory(responses=["", "", ""])
+        engine = self.build_engine(factory=factory)
+        session, result = self.run_session(engine, speech(2))
         self.assertIsNone(result)
-        self.assertEqual(len(factory.instances[0].runs), 2)
+        self.assertEqual(session.failure, FAIL_EMPTY_RESULT)
 
     def test_failures_and_bad_results_fail_back(self):
         factory = WorkerFactory(load_error=WorkerError("load"))
         engine = self.build_engine(factory=factory)
-        _, result = self.run_session(engine, speech(2))
+        session, result = self.run_session(engine, speech(2))
         self.assertIsNone(result)
+        self.assertEqual(session.failure, FAIL_WORKER_LOAD)
         self.assertTrue(factory.instances[0].closed_event.wait(2.0))
 
         factory = WorkerFactory(error_on_run=2, error=WorkerError("run"))
@@ -629,8 +655,9 @@ class RecordingPipeline:
         self.calls.append((tuple(frames), token, expected_hwnd, validator, session))
         return self.accepted
 
-    def submit_edit(self, frames, token, snapshot, validator=None):
-        self.edit_calls.append((tuple(frames), token, snapshot, validator))
+    def submit_edit(self, frames, token, snapshot, validator=None, session=None):
+        self.edit_calls.append((tuple(frames), token, snapshot, validator, session))
+        return self.accepted
 
 
 class DirectSinkFastWiringTests(unittest.TestCase):
@@ -682,16 +709,27 @@ class DirectSinkFastWiringTests(unittest.TestCase):
         sink.flush()
         self.assertEqual(pipeline.calls, [])
 
-    def test_edit_does_not_use_fast_session(self):
+    def test_edit_streams_into_fast_session(self):
         fast = RecordingFast()
         pipeline = RecordingPipeline(accepted=True)
         sink = DirectSink(pipeline, fast=fast)
         sink.begin_edit(2, "snapshot", lambda token: True)
         sink.write(b"\x01")
         sink.flush()
-        self.assertEqual(fast.begin_calls, 0)
-        self.assertEqual(len(pipeline.edit_calls), 1)
+        session = fast.sessions[0]
+        self.assertEqual(session.appended, [b"\x01"])
+        self.assertEqual(session.finalized, 1)
+        self.assertEqual(session.cancelled, 0)
+        self.assertIs(pipeline.edit_calls[0][4], session)
         self.assertEqual(pipeline.calls, [])
+
+    def test_rejected_edit_cancels_fast_session(self):
+        fast = RecordingFast()
+        sink = DirectSink(RecordingPipeline(accepted=False), fast=fast)
+        sink.begin_edit(2, "snapshot", lambda token: True)
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertEqual(fast.sessions[0].cancelled, 1)
 
 
 class PipelineFastIntegrationTests(unittest.TestCase):
@@ -745,6 +783,66 @@ class PipelineFastIntegrationTests(unittest.TestCase):
         self.assertIn(("pasted", len("s1 s2")), statuses)
         self.assertEqual(os.listdir(tmp.name), [])
 
+    def make_edit_pipeline(self, engine, transcriber, editor, selection, tmp):
+        statuses = []
+        pipeline = DirectPipeline(
+            FakeDecoder(),
+            transcriber,
+            FakePaster(),
+            FakeFocus(),
+            on_status=lambda name, number: statuses.append((name, number)),
+            temp_dir=tmp,
+            editor=editor,
+            selection=selection,
+        )
+        self.addCleanup(pipeline.close)
+        return pipeline, DirectSink(pipeline, fast=engine), statuses
+
+    def test_edit_instruction_comes_from_warm_worker(self):
+        from bridge.tests.test_edit import FakeEditor, FakeSelection
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        engine = FastDictationTests.build_engine(self)
+        transcriber = FakeTranscriber("cold")
+        editor = FakeEditor(result="Hi.")
+        selection = FakeSelection("hello")
+        pipeline, sink, statuses = self.make_edit_pipeline(
+            engine, transcriber, editor, selection, tmp.name
+        )
+        sink.begin_edit(1, selection.snapshot, lambda token: token == 1)
+        for frame in speech(2):
+            sink.write(frame)
+        sink.flush()
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual(editor.calls, [("hello", "s1")])
+        self.assertEqual(transcriber.paths, [])
+        self.assertIn(("fast_segments", 1), statuses)
+        self.assertIn(("updated", len("Hi.")), statuses)
+        self.assertEqual(os.listdir(tmp.name), [])
+
+    def test_edit_falls_back_to_full_file_when_fast_fails(self):
+        from bridge.tests.test_edit import FakeEditor, FakeSelection
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        engine = FastDictationTests.build_engine(self, power_check=lambda: False)
+        transcriber = FakeTranscriber("cold")
+        editor = FakeEditor(result="Hi.")
+        selection = FakeSelection("hello")
+        pipeline, sink, statuses = self.make_edit_pipeline(
+            engine, transcriber, editor, selection, tmp.name
+        )
+        sink.begin_edit(1, selection.snapshot, lambda token: token == 1)
+        for frame in speech(2):
+            sink.write(frame)
+        sink.flush()
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual(editor.calls, [("hello", "cold")])
+        self.assertEqual(transcriber.existed, [True])
+        self.assertIn(("fast_fallback", FAIL_POWER), statuses)
+        self.assertEqual(os.listdir(tmp.name), [])
+
     def test_polish_runs_on_fast_result(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -791,7 +889,7 @@ class PipelineFastIntegrationTests(unittest.TestCase):
         self.assertEqual(paster.texts, ["fallback"])
         self.assertEqual(len(transcriber.paths), 1)
         self.assertEqual(transcriber.existed, [True])
-        self.assertIn(("fast_fallback", 0), statuses)
+        self.assertIn(("fast_fallback", FAIL_POWER), statuses)
         self.assertIsNone(status_from_direct_event("fast_fallback", 0))
         self.assertIn(("pasted", len("fallback")), statuses)
 

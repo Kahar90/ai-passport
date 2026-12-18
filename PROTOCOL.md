@@ -42,7 +42,7 @@ Each characteristic value is one packet. Little endian `<BHI>` header: type `u8`
 
 The device only accepts EDIT_ENABLE after HELLO on the same connection, and resets the permission on disconnect. Before that, or without it, holding DOWN does nothing and all other controls keep their normal behavior.
 
-When edit is enabled and the device is idle, hold DOWN to start an edit session immediately. Release DOWN to send the instruction regardless of the **Talk** tap/hold setting. UP or OK cancels an edit, including while sending. Edit sessions use EDIT_START instead of START and otherwise have the same audio, retransmit, DONE and CANCEL rules. UP still talks and OK still opens the menu when no edit is active.
+When edit is enabled and the device is idle, pressing DOWN starts an edit session immediately. DOWN follows the **Talk** setting like UP: in hold mode, releasing DOWN sends the instruction; in tap mode, the next DOWN press sends it and the release does nothing. UP or OK cancels an edit, including while sending. Edit sessions use EDIT_START instead of START and otherwise have the same audio, retransmit, DONE and CANCEL rules. UP still talks and OK still opens the menu when no edit is active.
 
 ### STATUS
 
@@ -59,6 +59,7 @@ The computer sends STATUS after DONE so the device can show what happens to the 
 | 8 | SELECT_TEXT_FIRST | 0 | No text was selected; nothing changed. |
 | 9 | EDIT_FAILED | reason (0 if unknown) | Edit failed; the original text was kept. |
 | 10 | READY_TO_COPY | 0 | Edited text is ready to copy. |
+| 11 | ANSWERED | answer length | The answer is shown on the computer; the selection is unchanged. |
 
 FAILED reasons: 1 timed out, 2 Minutes not found, 3 window changed, 4 no speech, 5 audio error, 6 paste error, 7 other. After FAILED the computer keeps the audio so the dictation can be retried.
 

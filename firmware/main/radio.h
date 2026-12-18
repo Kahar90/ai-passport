@@ -35,6 +35,7 @@ typedef enum {
     RADIO_RESULT_EDIT_FAILED = 9,
     RADIO_RESULT_READY_TO_COPY = 10,
     RADIO_RESULT_EDIT_READY_TO_COPY = RADIO_RESULT_READY_TO_COPY,
+    RADIO_RESULT_ANSWERED = 11,
 } radio_result_kind_t;
 
 typedef struct {

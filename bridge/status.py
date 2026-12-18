@@ -57,6 +57,8 @@ def status_from_direct_event(event: str, number: int = 0) -> Optional[DictationS
         return DictationStatus.EDIT_FAILED(reason)
     if name in ("ready_to_copy", "edit_ready_to_copy"):
         return DictationStatus.READY_TO_COPY
+    if name == "answered":
+        return DictationStatus.ANSWERED(value)
     return DictationStatus.FAILED(FAILED_OTHER)
 
 

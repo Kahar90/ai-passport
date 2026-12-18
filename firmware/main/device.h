@@ -34,7 +34,8 @@ typedef enum {
     HS_ACT_EDIT_START = HS_ACT_START_EDIT,
 } hs_action_t;
 
-// HOLD records while UP is down. TAP starts on one press and sends on the next.
+// HOLD records while the key is down. TAP starts on one press and sends on the
+// next. Both UP (dictation) and DOWN (edit) follow the same mode.
 typedef enum {
     HS_TALK_HOLD = 0,
     HS_TALK_TAP = 1,
@@ -126,7 +127,7 @@ static inline hs_action_t hs_handle(hs_ctx_t *ctx, hs_event_t ev)
         return hs_finish(ctx);
     case HS_EV_DOWN_PRESS:
         if (ctx->editing) {
-            return HS_ACT_NONE;
+            return ctx->talk == HS_TALK_TAP ? hs_finish(ctx) : HS_ACT_NONE;
         }
         if (ctx->capture != HS_CAP_IDLE) {
             ctx->capture = HS_CAP_IDLE;
@@ -143,7 +144,7 @@ static inline hs_action_t hs_handle(hs_ctx_t *ctx, hs_event_t ev)
         }
         return HS_ACT_NONE;
     case HS_EV_DOWN_RELEASE:
-        if (ctx->editing && ctx->capture == HS_CAP_RECORDING) {
+        if (ctx->editing && ctx->talk == HS_TALK_HOLD) {
             return hs_finish(ctx);
         }
         return HS_ACT_NONE;
@@ -516,11 +517,12 @@ typedef enum {
     HS_SCREEN_SELECT_TEXT,
     HS_SCREEN_EDIT_FAILED,
     HS_SCREEN_EDIT_READY_COPY,
+    HS_SCREEN_ANSWERED,
     HS_SCREEN_SELECT_TEXT_FIRST = HS_SCREEN_SELECT_TEXT,
     HS_SCREEN_READY_TO_COPY = HS_SCREEN_EDIT_READY_COPY,
 } hs_screen_t;
 
-#define HS_SCREEN_COUNT (HS_SCREEN_EDIT_READY_COPY + 1)
+#define HS_SCREEN_COUNT (HS_SCREEN_ANSWERED + 1)
 
 typedef struct {
     hs_capture_state_t capture;
@@ -659,6 +661,16 @@ static inline bool hs_result_screen(const hs_view_t *v, hs_screen_t *out)
             return true;
         }
         return false;
+    case RADIO_RESULT_ANSWERED:
+        if (hs_result_predates_done(v)) {
+            return hs_transcribing_screen(v, out);
+        }
+        if (hs_elapsed_within(v->now_ms, v->result_changed_ms, HS_RESULT_SENT_MS) &&
+            !hs_pressed_since(v, v->result_changed_ms)) {
+            *out = HS_SCREEN_ANSWERED;
+            return true;
+        }
+        return false;
     case RADIO_RESULT_TRANSCRIBING:
     case RADIO_RESULT_NONE:
         return hs_transcribing_screen(v, out);
@@ -775,6 +787,7 @@ static inline hs_intent_t hs_press_intent(hs_screen_t screen, hs_button_t btn)
     case HS_SCREEN_SELECT_TEXT:
     case HS_SCREEN_EDIT_FAILED:
     case HS_SCREEN_EDIT_READY_COPY:
+    case HS_SCREEN_ANSWERED:
         if (btn == HS_BTN_DOWN) {
             return HS_INTENT_NONE;
         }

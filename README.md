@@ -111,7 +111,7 @@ window, so it follows you between monitors. It never takes focus.
 | Hold ▲ and talk | **Recording** and the seconds so far |
 | Let go of ▲ | **Transcribing**, then **Polishing** if AI polishing is on, each with its own timer. After 5 seconds of polishing, **Use original** types the transcript without waiting. |
 | Hold ▼ and speak an edit | **Recording edit**, **Transcribing command**, then **Applying edit** |
-| Finish | **Typed** or **Updated** with the total time. A failed edit says what to do next, such as **Select text first** or **Hold ▼ to retry**. |
+| Finish | **Typed** or **Updated** with the total time. A failed edit says what to do next, such as **Select text first** or **Press ▼ to retry**. |
 
 The app window keeps the times of the last dictation or edit.
 
@@ -173,7 +173,8 @@ only with the official DeepSeek endpoint.
 2. Highlight text in an editable Windows control. Hold ▼ and say what to
    change, for example "Make this shorter and keep the deadline."
 3. Release ▼ to apply the edit. Keep the selection and focus in place.
-   Press ▲ or OK while recording to cancel. Editing always uses hold mode.
+   Press ▲ or OK while recording to cancel. With **Talk** set to press mode,
+   ▼ works like ▲: press ▼ once to start and again to apply.
 
 Minutes transcribes the instruction locally. It sends the selected text and
 the instruction along with saved Custom Words to DeepSeek. Avoid selecting sensitive material. Passport
@@ -194,6 +195,34 @@ If the target changes or Passport cannot safely paste, use **Copy last edit**
 in the tray. Check the document first if a paste was slow. Use the editor's
 Undo command or **Copy original** to recover the previous text. Passport
 keeps only the latest edit pair in memory. Closing the app clears it.
+
+### Ask Passport
+
+With Minutes set up for editing by voice (the Custom provider at
+`https://api.deepseek.com`), Passport can answer questions about your
+screen. Ask works only with **Type directly**.
+
+Select text in any app and hold ▼ to ask a question instead of saying an
+edit, or press Ctrl+Alt+/ to open the Ask panel for the selection. Type a
+question in the panel or hold ▼ and say it. The panel shows the answer.
+Follow-ups, spoken or typed, refer to the same selection until the panel
+closes. **Replace** puts the answer into the editable selection, **Copy**
+copies the answer, and Esc closes the panel.
+
+To ask about a screen area instead of text, select nothing and press
+Ctrl+Alt+/. Drag a rectangle over the part of the screen you want to ask
+about; press Esc or right-click to cancel. Type a question in the panel or
+hold ▼ and say it.
+
+Ask can search the web. It starts on, and you can turn **Ask can search the
+web** off or on in the tray under **Advanced**; Passport remembers the
+choice. When an answer uses the web, up to three source sites appear under
+the answer. Click a site to open it in your browser. The Ctrl+Alt+/ shortcut
+can also be turned off under **Advanced**.
+
+Ask sends the selected text, or the captured screen area as an image, to
+DeepSeek. With **Ask can search the web** on, DeepSeek may search the web or
+open links for the question. Audio never leaves the computer.
 
 ### Remember a spelling
 

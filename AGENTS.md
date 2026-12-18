@@ -19,6 +19,9 @@ explain a step to the user. For development work in this repository, see the
   Passport** window. Don't click through that window for them.
 - Turn on **Polish dictation with AI** or **Edit selected text by voice** only
   when the user asks. Both send text to DeepSeek.
+- Ask is on by default. Ask sends the selected text, or the captured screen
+  area as an image, to DeepSeek. With **Ask can search the web** on, DeepSeek
+  may search the web or open links for the question.
 - Stop and report when a check fails. Don't skip a check.
 
 ## 1. Check the computer
@@ -210,7 +213,17 @@ to enable **Settings → Advanced → Experimental Features**, turn on
 Then ask the user to right-click the Passport tray icon, open **Advanced**,
 and check the features they want. Polishing sends each transcript to
 DeepSeek. Editing by voice sends the selected text and the spoken
-instruction. Audio never leaves the computer.
+instruction. Ask sends the selected text, or the captured screen area as an
+image, to DeepSeek. With **Ask can search the web** on, DeepSeek may search
+the web or open links for the question. Audio never leaves the computer.
+
+**Ask with Ctrl+Alt+/** is on by default in **Advanced**, and so is **Ask can
+search the web**. With text selected the user holds ▼ and asks a question, or
+presses Ctrl+Alt+/ to open the Ask panel and type or speak the question. With
+nothing selected, Ctrl+Alt+/ starts a drag-to-capture overlay for a screen
+area. Answers appear in a panel, with up to three clickable source sites when
+web search was used. Turn **Ask can search the web** off if the user does not
+want DeepSeek to search the web or open links.
 
 To test editing by voice, the user selects a word in Notepad, holds ▼, says
 "change this to hello", and lets go. The Passport shows **Updated**, and the

@@ -29,7 +29,8 @@ from .worker import (
     s16le_to_f32le,
 )
 
-IDLE_EXPIRE_SECONDS = 120.0
+# Keep the model loaded between occasional ▼ presses; it holds about 2.4 GB.
+IDLE_EXPIRE_SECONDS = 600.0
 POWER_CHECK_INTERVAL = 5.0
 MIN_SEGMENT_SECONDS = 4.0
 PAUSE_SECONDS = 0.24
@@ -40,6 +41,21 @@ ENERGY_BLOCK_BYTES = ENERGY_BLOCK_SAMPLES * SAMPLE_WIDTH
 QUIET_RMS_THRESHOLD = 100.0
 CLOSE_JOIN_SECONDS = 5.0
 MAX_FAST_RESULT_CHARS = MAX_TEXT_CHARS
+
+# Why a session fell back to the full-file pass; logged as `fast_fallback <code>`.
+FAIL_UNKNOWN = 0
+FAIL_POWER = 1
+FAIL_SETTINGS = 2
+FAIL_WORKER_LOAD = 3
+FAIL_DECODE = 4
+FAIL_TOO_LONG = 5
+FAIL_EMPTY_SEGMENT = 6
+FAIL_EMPTY_JOIN = 7
+FAIL_WORKER = 8
+FAIL_BAD_OUTPUT = 9
+FAIL_EMPTY_RESULT = 10
+FAIL_TIMEOUT = 11
+FAIL_INTERNAL = 12
 
 
 class _SystemPowerStatus(ctypes.Structure):
@@ -157,6 +173,9 @@ class FastSession:
         self._boundary: Optional[Tuple[str, bytes]] = None
         self._quiet_samples = 0
         self._decoded_bytes = 0
+        self._carry = b""
+        self._last_audio = b""
+        self.failure = FAIL_UNKNOWN
 
     @property
     def cancel_event(self) -> threading.Event:
@@ -232,13 +251,16 @@ class FastSession:
             self._levels.clear()
             self._boundary = None
             self._quiet_samples = 0
+            self._carry = b""
+            self._last_audio = b""
             self._decoder = None
 
-    def fail(self) -> None:
+    def fail(self, reason: int = FAIL_UNKNOWN) -> None:
         notify = False
         with self._lock:
             if self._state == "active":
                 self._state = "failed"
+                self.failure = reason
                 self._cancel_event.set()
                 self._pending = []
                 self._texts = []
@@ -299,6 +321,7 @@ class FastSession:
             with self._lock:
                 if self._state == "active":
                     self._state = "failed"
+                    self.failure = FAIL_TIMEOUT
                     self._cancel_event.set()
                     self._pending = []
                     self._texts = []
@@ -434,7 +457,7 @@ class FastDictation:
                 self._start_thread_locked()
                 self._active_sessions.add(session)
         if closing:
-            session.fail()
+            session.fail(FAIL_INTERNAL)
             return session
         self._enqueue(("prepare", session))
         return session
@@ -495,7 +518,7 @@ class FastDictation:
                 except Exception:
                     self._close_worker()
                     if isinstance(session, FastSession):
-                        session.fail()
+                        session.fail(FAIL_INTERNAL)
         finally:
             self._close_worker()
 
@@ -519,17 +542,17 @@ class FastDictation:
         with self._lock:
             sessions = list(self._active_sessions)
         for session in sessions:
-            session.fail()
+            session.fail(FAIL_POWER)
 
     def _lose_power(self) -> None:
         self._close_worker()
         self._mark_power_lost()
 
-    def _fail_session(self, session: FastSession) -> None:
+    def _fail_session(self, session: FastSession, reason: int) -> None:
         if session.is_terminal():
             return
         self._close_worker()
-        session.fail()
+        session.fail(reason)
 
     def _poll_worker_io(self, session: FastSession) -> None:
         if session.is_terminal():
@@ -561,7 +584,7 @@ class FastDictation:
             return
         if self._power_status() is not True:
             self._close_worker()
-            session.fail()
+            session.fail(FAIL_POWER)
             return
         try:
             settings = self._settings_loader()
@@ -578,7 +601,7 @@ class FastDictation:
             or any(not isinstance(word, str) for word in vocabulary)
         ):
             self._close_worker()
-            session.fail()
+            session.fail(FAIL_SETTINGS)
             return
         if session.is_terminal():
             return
@@ -608,7 +631,7 @@ class FastDictation:
                 )
                 if self._power_status() is not True:
                     self._close_worker()
-                    session.fail()
+                    session.fail(FAIL_POWER)
                     return
                 with self._lock:
                     self._worker_loaded = True
@@ -622,7 +645,7 @@ class FastDictation:
                 self._next_power_check = now + self._power_interval
         except Exception:
             self._close_worker()
-            session.fail()
+            session.fail(FAIL_WORKER_LOAD)
             return
 
     def _decode_frames(self, session: FastSession, frames: List[bytes]) -> bool:
@@ -637,22 +660,22 @@ class FastDictation:
                     return False
             decoder = session._decoder
             if decoder is None:
-                self._fail_session(session)
+                self._fail_session(session, FAIL_DECODE)
                 return False
             try:
                 chunk = decoder.decode(frame)
             except Exception:
-                self._fail_session(session)
+                self._fail_session(session, FAIL_DECODE)
                 return False
             if not isinstance(chunk, (bytes, bytearray, memoryview)):
-                self._fail_session(session)
+                self._fail_session(session, FAIL_DECODE)
                 return False
             data = bytes(chunk)
             if len(data) % SAMPLE_WIDTH:
-                self._fail_session(session)
+                self._fail_session(session, FAIL_DECODE)
                 return False
             if session._decoded_bytes + len(data) > MAX_PCM_BYTES:
-                self._fail_session(session)
+                self._fail_session(session, FAIL_TOO_LONG)
                 return False
             session._decoded_bytes += len(data)
             if session.is_terminal():
@@ -713,6 +736,10 @@ class FastDictation:
         )
         previous = session._boundary
         session._boundary = None
+        if session._carry:
+            pcm = session._carry + pcm
+            session._carry = b""
+            peak = max(peak, self._quiet_rms + 1.0)
         if peak == 0:
             return True
         text = self._recognize(session, pcm)
@@ -721,8 +748,13 @@ class FastDictation:
         if not text.strip():
             if peak <= self._quiet_rms:
                 return True
-            self._fail_session(session)
-            return False
+            if len(pcm) > 2 * self._max_samples * SAMPLE_WIDTH:
+                self._fail_session(session, FAIL_EMPTY_SEGMENT)
+                return False
+            # A breath, click or noise with no words. Hear it again with its
+            # neighbour, so a word that was in it is not lost.
+            session._carry = pcm
+            return True
 
         # Only a forced boundary needs a recheck. Keep at most one prior
         # segment, never a growing history of joined audio.
@@ -738,11 +770,13 @@ class FastDictation:
                 if joined is None:
                     joined = self._recognize(session, audio + pcm)
                 if not joined or not joined.strip():
-                    self._fail_session(session)
+                    self._fail_session(session, FAIL_EMPTY_JOIN)
                     return False
+                session._last_audio = audio + pcm
                 return session.add_text(joined, replace_last=True)
         if session._levels and words:
             session._boundary = (text, pcm)
+        session._last_audio = pcm
         return session.add_text(text, replace_last=False)
 
     def _recognize(self, session: FastSession, pcm_s16: bytes) -> Optional[str]:
@@ -751,22 +785,22 @@ class FastDictation:
         if self._power_status() is not True:
             self._lose_power()
             if not session.is_terminal():
-                session.fail()
+                session.fail(FAIL_POWER)
             return None
         if not session.is_ready():
-            self._fail_session(session)
+            self._fail_session(session, FAIL_WORKER)
             return None
         with self._lock:
             worker = self._worker
             loaded = self._worker_loaded
             model = self._worker_model
         if worker is None or not loaded or model != session._model_path:
-            self._fail_session(session)
+            self._fail_session(session, FAIL_WORKER)
             return None
         try:
             f32 = s16le_to_f32le(pcm_s16)
         except Exception:
-            self._fail_session(session)
+            self._fail_session(session, FAIL_INTERNAL)
             return None
         audio_seconds = len(pcm_s16) / (SAMPLE_WIDTH * float(SAMPLE_RATE))
         try:
@@ -780,7 +814,7 @@ class FastDictation:
         except Exception:
             self._close_worker()
             if not session.is_terminal():
-                session.fail()
+                session.fail(FAIL_WORKER)
             return None
         if session.is_terminal():
             return None
@@ -789,12 +823,27 @@ class FastDictation:
             or len(text) > MAX_FAST_RESULT_CHARS
             or not _is_supported_text(text)
         ):
-            self._fail_session(session)
+            self._fail_session(session, FAIL_BAD_OUTPUT)
             return None
         now = self._clock()
         with self._lock:
             self._last_used = now
         return text
+
+    def _resolve_tail(self, session: FastSession) -> bool:
+        """Hear a wordless final chunk again together with the chunk before it."""
+        tail = session._carry
+        session._carry = b""
+        with session._lock:
+            has_text = bool(session._texts)
+        if not has_text or not session._last_audio:
+            return True
+        text = self._recognize(session, session._last_audio + tail)
+        if text is None:
+            return False
+        if text.strip():
+            return session.add_text(text, replace_last=True)
+        return True
 
     def _finalize_session(self, session: FastSession) -> None:
         if session.is_terminal():
@@ -811,12 +860,15 @@ class FastDictation:
         session._analysis_pending = bytearray()
         if leftover:
             if len(leftover) % SAMPLE_WIDTH:
-                self._fail_session(session)
+                self._fail_session(session, FAIL_DECODE)
                 session.discard_audio()
                 return
             session._segment_pcm.extend(leftover)
             session._levels.append(_rms(leftover))
         if session._levels and not self._send_prefix(session, len(session._levels)):
+            session.discard_audio()
+            return
+        if session._carry and not self._resolve_tail(session):
             session.discard_audio()
             return
         if session.is_terminal():
@@ -831,7 +883,7 @@ class FastDictation:
             or len(text) > MAX_FAST_RESULT_CHARS
             or not _is_supported_text(text)
         ):
-            self._fail_session(session)
+            self._fail_session(session, FAIL_EMPTY_RESULT)
             session.discard_audio()
             return
         session.finish_success(text)

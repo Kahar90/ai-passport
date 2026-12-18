@@ -1,5 +1,6 @@
 import contextlib
 import ctypes
+import dataclasses
 import io
 import json
 import os
@@ -173,6 +174,7 @@ class SelectionCaptureTests(unittest.TestCase):
                 with mock.patch.object(selection, "_uia_session", return_value=FakeSession([live])):
                     snapshot = selection.WindowsSelection().capture()
                 self.assertEqual(snapshot.text, "target")
+                self.assertIs(snapshot.editable, True)
 
     def test_capture_rejects_invalid_live_states(self):
         invalid = [
@@ -288,6 +290,455 @@ class SelectionOffsetTests(unittest.TestCase):
                     self._offset(0, move_hr=fail, move_out_of_range=True)
                 else:
                     self._offset(moved, move_out_of_range=True)
+
+
+class _FakeOleAut32:
+    def __init__(self):
+        self.freed = []
+
+    def SafeArrayGetLBound(self, array, dimension, out):
+        out._obj.value = 0
+        return 0
+
+    def SafeArrayGetUBound(self, array, dimension, out):
+        out._obj.value = 0
+        return 0
+
+    def SafeArrayGetElement(self, array, index, out):
+        out._obj.value = 42
+        return 0
+
+    def SafeArrayDestroy(self, array):
+        return 0
+
+    def SysFreeString(self, value):
+        self.freed.append(value)
+
+
+class _FakeUser32:
+    def __init__(self, foreground):
+        self.foreground = foreground
+
+    def GetForegroundWindow(self):
+        return self.foreground
+
+
+class _FakeReadOnlyUia:
+    AUTOMATION = 0x100
+    WALKER = 0x200
+    ARRAY = 0x300
+
+    def __init__(self, foreground=0xF000, pid=4242):
+        self.foreground = foreground
+        self.pid = pid
+        self.focused = 0
+        self.oleaut = _FakeOleAut32()
+        self.elements = {}
+        self.parents = {}
+        self.text_patterns = {}
+        self.value_patterns = {}
+        self.ranges = {}
+        self.buffers = []
+        self.released = []
+        self.pattern_requests = []
+        self.text_requests = []
+        self.fail_calls = set()
+        self.parent_calls = 0
+        self._next_element = 0x1000
+        self._next_pattern = 0x2000
+        self._next_value_pattern = 0x2800
+        self._next_range = 0x3000
+        self._selection_count = 0
+        self._selection_ranges = []
+
+    def add_element(
+        self,
+        *,
+        parent=None,
+        hwnd=0,
+        control_type=50020,
+        password=0,
+        enabled=1,
+        focusable=1,
+        focused=1,
+        process_id=None
+    ):
+        ptr = self._next_element
+        self._next_element += 0x10
+        self.elements[ptr] = {
+            "control_type": control_type,
+            "process_id": self.pid if process_id is None else process_id,
+            "password": int(bool(password)),
+            "enabled": int(bool(enabled)),
+            "focusable": int(bool(focusable)),
+            "focused": int(bool(focused)),
+            "hwnd": hwnd,
+            "value_pattern": 0,
+            "text_pattern": 0,
+        }
+        if parent is not None:
+            self.parents[ptr] = parent
+        return ptr
+
+    def add_range(
+        self,
+        text,
+        *,
+        vt=selection._VT_BOOL,
+        bool_val=selection._VARIANT_TRUE,
+        hr=0,
+        fail=None
+    ):
+        ptr = self._next_range
+        self._next_range += 0x10
+        self.ranges[ptr] = {
+            "text": text,
+            "vt": vt,
+            "bool_val": bool_val,
+            "hr": hr,
+            "fail": fail,
+        }
+        return ptr
+
+    def add_pattern(self, element, ranges, *, count=None):
+        ptr = self._next_pattern
+        self._next_pattern += 0x10
+        self.elements[element]["text_pattern"] = ptr
+        self.text_patterns[ptr] = {
+            "count": len(ranges) if count is None else count,
+            "ranges": list(ranges),
+        }
+        return ptr
+
+    def add_value_pattern(self, element, read_only):
+        ptr = self._next_value_pattern
+        self._next_value_pattern += 0x10
+        self.elements[element]["value_pattern"] = ptr
+        self.value_patterns[ptr] = bool(read_only)
+        return ptr
+
+    @staticmethod
+    def _arg(arg):
+        if hasattr(arg, "_obj"):
+            return arg._obj.value
+        if hasattr(arg, "value"):
+            return arg.value
+        return arg
+
+    def _com_call(self, ptr, index, restype, argtypes, *args):
+        if index == 2:
+            self.released.append(ptr)
+            return 0
+        if (ptr, index) in self.fail_calls:
+            raise RuntimeError("fake COM failure")
+        if ptr == self.AUTOMATION:
+            if index == 8:
+                args[0]._obj.value = self.focused
+                return 0
+            if index == 14:
+                args[0]._obj.value = self.WALKER
+                return 0
+        if ptr == self.WALKER and index == 3:
+            self.parent_calls += 1
+            element = self._arg(args[0])
+            args[1]._obj.value = self.parents.get(element)
+            return 0
+        if ptr in self.elements:
+            info = self.elements[ptr]
+            if index == 4:
+                args[0]._obj.value = self.ARRAY
+                return 0
+            if index == 20:
+                args[0]._obj.value = info["process_id"]
+                return 0
+            if index == 21:
+                args[0]._obj.value = info["control_type"]
+                return 0
+            if index == 26:
+                args[0]._obj.value = info["focused"]
+                return 0
+            if index == 27:
+                args[0]._obj.value = info["focusable"]
+                return 0
+            if index == 28:
+                args[0]._obj.value = info["enabled"]
+                return 0
+            if index == 35:
+                args[0]._obj.value = info["password"]
+                return 0
+            if index == 36:
+                args[0]._obj.value = info["hwnd"]
+                return 0
+            if index == 16:
+                pattern_id = self._arg(args[0])
+                self.pattern_requests.append((ptr, pattern_id))
+                out = args[1]._obj
+                if pattern_id == selection._UIA_VALUE_PATTERN_ID:
+                    out.value = info["value_pattern"]
+                elif pattern_id == selection._UIA_TEXT_PATTERN_ID:
+                    out.value = info["text_pattern"]
+                else:
+                    out.value = 0
+                return 0
+        if ptr in self.text_patterns:
+            info = self.text_patterns[ptr]
+            if index == 5:
+                self._selection_count = info["count"]
+                self._selection_ranges = list(info["ranges"])
+                args[0]._obj.value = self.ARRAY
+                return 0
+            if index == 8:
+                args[0]._obj.value = 1
+                return 0
+        if ptr == self.ARRAY:
+            if index == 3:
+                args[0]._obj.value = self._selection_count
+                return 0
+            if index == 4:
+                position = self._arg(args[0])
+                if 0 <= position < len(self._selection_ranges):
+                    args[1]._obj.value = self._selection_ranges[position]
+                else:
+                    args[1]._obj.value = None
+                return 0
+        if ptr in self.value_patterns and index == 5:
+            args[0]._obj.value = 1 if self.value_patterns[ptr] else 0
+            return 0
+        if ptr in self.ranges:
+            info = self.ranges[ptr]
+            if info["fail"] is not None:
+                raise info["fail"]
+            if index == 12:
+                self.text_requests.append(ptr)
+                max_length = self._arg(args[0])
+                text = info["text"]
+                if max_length >= 0:
+                    text = text[:max_length]
+                buffer = ctypes.create_unicode_buffer(text)
+                self.buffers.append(buffer)
+                args[1]._obj.value = ctypes.addressof(buffer)
+                return 0
+            if index == 9:
+                attribute_id = self._arg(args[0])
+                variant = args[1]._obj
+                if attribute_id == selection._UIA_IS_READ_ONLY_ATTRIBUTE_ID:
+                    variant.vt = info["vt"]
+                    variant.boolVal = info["bool_val"]
+                else:
+                    variant.vt = 0
+                    variant.boolVal = 0
+                return info["hr"]
+        raise AssertionError("unexpected COM call %#x %s" % (ptr, index))
+
+    def read_focused(self):
+        session = selection._UiaSession()
+        session._automation = self.AUTOMATION
+        with mock.patch.object(
+            selection, "_USER32", _FakeUser32(self.foreground), create=True
+        ), mock.patch.object(
+            selection, "_OLEAUT32", self.oleaut, create=True
+        ), mock.patch.object(
+            selection, "_foreground_process_id", return_value=self.pid
+        ), mock.patch.object(
+            selection, "_com_call", side_effect=self._com_call
+        ):
+            return session.read_focused()
+
+    def capture(self):
+        live = self.read_focused()
+        if live is None:
+            return selection.SelectionSnapshot()
+        return selection._snapshot_from_live(live)
+
+
+class ReadOnlySelectionTests(unittest.TestCase):
+    def test_read_only_ancestor_selection_is_captured_with_editable_false(self):
+        uia = _FakeReadOnlyUia()
+        ancestor = uia.add_element(hwnd=0x5002)
+        focused = uia.add_element(parent=ancestor, hwnd=0x5001)
+        uia.focused = focused
+        uia.add_pattern(ancestor, [uia.add_range("read only selection")])
+        snapshot = uia.capture()
+        self.assertEqual(snapshot.text, "read only selection")
+        self.assertIs(snapshot.editable, False)
+        self.assertTrue(snapshot._final)
+        self.assertFalse(snapshot._valid)
+        self.assertEqual(uia.parent_calls, 1)
+
+    def test_read_only_selection_on_focused_non_editable_control_is_captured(self):
+        uia = _FakeReadOnlyUia()
+        focused = uia.add_element(hwnd=0x5101)
+        uia.focused = focused
+        uia.add_pattern(focused, [uia.add_range("focused read only")])
+        snapshot = uia.capture()
+        self.assertEqual(snapshot.text, "focused read only")
+        self.assertIs(snapshot.editable, False)
+        self.assertTrue(snapshot._final)
+        self.assertEqual(uia.parent_calls, 0)
+
+    def test_read_only_attribute_false_falls_through_to_today_result(self):
+        uia = _FakeReadOnlyUia()
+        parent = uia.add_element(hwnd=0x5202)
+        focused = uia.add_element(
+            parent=parent, hwnd=0x5201, control_type=selection._UIA_DOCUMENT_CONTROL_TYPE
+        )
+        uia.focused = focused
+        uia.add_pattern(parent, [uia.add_range("parent read only")])
+        uia.add_pattern(focused, [uia.add_range("rich selection", bool_val=0)])
+        snapshot = uia.capture()
+        self.assertIsNone(snapshot.text)
+        self.assertIsNone(snapshot.editable)
+        self.assertFalse(snapshot._final)
+        self.assertEqual(uia.parent_calls, 0)
+        text_requests = [
+            ptr
+            for ptr, pattern_id in uia.pattern_requests
+            if pattern_id == selection._UIA_TEXT_PATTERN_ID
+        ]
+        self.assertIn(focused, text_requests)
+        self.assertNotIn(parent, text_requests)
+
+    def test_read_only_attribute_mixed_unsupported_or_error_falls_through(self):
+        cases = (
+            (selection._VT_BOOL, 0, 0),
+            (0, 0, 0),
+            (13, 0, 0),
+            (selection._VT_BOOL, selection._VARIANT_TRUE, -1),
+        )
+        for vt, bool_val, hr in cases:
+            with self.subTest(vt=vt, bool_val=bool_val, hr=hr):
+                uia = _FakeReadOnlyUia()
+                focused = uia.add_element(
+                    hwnd=0x5301, control_type=selection._UIA_DOCUMENT_CONTROL_TYPE
+                )
+                uia.focused = focused
+                uia.add_pattern(
+                    focused, [uia.add_range("rich selection", vt=vt, bool_val=bool_val, hr=hr)]
+                )
+                snapshot = uia.capture()
+                self.assertIsNone(snapshot.text)
+                self.assertIsNone(snapshot.editable)
+                self.assertFalse(snapshot._final)
+
+    def _depth_chain(self, count, selection_depth):
+        uia = _FakeReadOnlyUia()
+        elements = [uia.add_element(hwnd=0x6000 + index) for index in range(count)]
+        for depth in range(1, count):
+            uia.parents[elements[depth - 1]] = elements[depth]
+        uia.focused = elements[0]
+        uia.add_pattern(elements[selection_depth], [uia.add_range("read only at depth")])
+        return uia, elements
+
+    def test_read_only_walk_depth_limit_allows_twelve_and_rejects_thirteen(self):
+        allowed, _ = self._depth_chain(13, 12)
+        snapshot = allowed.capture()
+        self.assertEqual(snapshot.text, "read only at depth")
+        self.assertIs(snapshot.editable, False)
+        self.assertTrue(snapshot._final)
+        self.assertEqual(allowed.parent_calls, 12)
+        rejected, elements = self._depth_chain(14, 13)
+        snapshot = rejected.capture()
+        self.assertIsNone(snapshot.text)
+        self.assertIsNone(snapshot.editable)
+        self.assertFalse(snapshot._final)
+        self.assertEqual(rejected.parent_calls, 12)
+        text_requests = [
+            ptr
+            for ptr, pattern_id in rejected.pattern_requests
+            if pattern_id == selection._UIA_TEXT_PATTERN_ID
+        ]
+        self.assertNotIn(elements[13], text_requests)
+
+    def test_read_only_walk_stops_at_foreground_window(self):
+        uia = _FakeReadOnlyUia(foreground=0xF000)
+        above = uia.add_element(hwnd=0x7001)
+        foreground = uia.add_element(parent=above, hwnd=0xF000)
+        focused = uia.add_element(parent=foreground, hwnd=0x7002)
+        uia.focused = focused
+        uia.add_pattern(above, [uia.add_range("above foreground")])
+        snapshot = uia.capture()
+        self.assertIsNone(snapshot.text)
+        self.assertIsNone(snapshot.editable)
+        self.assertFalse(snapshot._final)
+        self.assertEqual(uia.parent_calls, 1)
+        text_requests = [
+            ptr
+            for ptr, pattern_id in uia.pattern_requests
+            if pattern_id == selection._UIA_TEXT_PATTERN_ID
+        ]
+        self.assertIn(focused, text_requests)
+        self.assertIn(foreground, text_requests)
+        self.assertNotIn(above, text_requests)
+
+    def test_read_only_text_limit_accepts_max_and_rejects_one_over(self):
+        allowed = "x" * selection.MAX_TEXT_CHARS
+        rejected = "x" * (selection.MAX_TEXT_CHARS + 1)
+        for text, expected in ((allowed, allowed), (rejected, None)):
+            with self.subTest(length=len(text)):
+                uia = _FakeReadOnlyUia()
+                focused = uia.add_element(hwnd=0x7101)
+                uia.focused = focused
+                uia.add_pattern(focused, [uia.add_range(text)])
+                snapshot = uia.capture()
+                self.assertEqual(snapshot.text, expected)
+                if expected is not None:
+                    self.assertIs(snapshot.editable, False)
+                    self.assertTrue(snapshot._final)
+                else:
+                    self.assertIsNone(snapshot.editable)
+                    self.assertFalse(snapshot._final)
+
+    def test_read_only_password_field_is_refused(self):
+        uia = _FakeReadOnlyUia()
+        focused = uia.add_element(hwnd=0x7201, password=1)
+        uia.focused = focused
+        uia.add_pattern(focused, [uia.add_range("password secret")])
+        snapshot = uia.capture()
+        self.assertIsNone(snapshot.text)
+        self.assertIsNone(snapshot.editable)
+        self.assertTrue(snapshot._final)
+        self.assertEqual(uia.text_requests, [])
+
+        ancestor_uia = _FakeReadOnlyUia()
+        ancestor = ancestor_uia.add_element(hwnd=0x7211, password=1)
+        ancestor_focused = ancestor_uia.add_element(parent=ancestor, hwnd=0x7210)
+        ancestor_uia.focused = ancestor_focused
+        ancestor_uia.add_pattern(ancestor, [ancestor_uia.add_range("ancestor password secret")])
+        ancestor_snapshot = ancestor_uia.capture()
+        self.assertIsNone(ancestor_snapshot.text)
+        self.assertIsNone(ancestor_snapshot.editable)
+        self.assertFalse(ancestor_snapshot._final)
+        self.assertEqual(ancestor_uia.text_requests, [])
+
+    def test_read_only_empty_selection_is_skipped_for_non_empty_ancestor(self):
+        uia = _FakeReadOnlyUia()
+        ancestor = uia.add_element(hwnd=0x7302)
+        focused = uia.add_element(parent=ancestor, hwnd=0x7301)
+        uia.focused = focused
+        uia.add_pattern(focused, [uia.add_range("")])
+        uia.add_pattern(ancestor, [uia.add_range("non empty")])
+        snapshot = uia.capture()
+        self.assertEqual(snapshot.text, "non empty")
+        self.assertIs(snapshot.editable, False)
+        self.assertTrue(snapshot._final)
+
+    def test_read_only_walk_error_is_fail_closed_without_leaking_text(self):
+        uia = _FakeReadOnlyUia()
+        ancestor = uia.add_element(hwnd=0x7411)
+        focused = uia.add_element(parent=ancestor, hwnd=0x7401)
+        uia.focused = focused
+        uia.add_pattern(ancestor, [uia.add_range("secret error text")])
+        uia.fail_calls.add((uia.AUTOMATION, 14))
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            snapshot = uia.capture()
+        self.assertIsNone(snapshot.text)
+        self.assertIsNone(snapshot.editable)
+        self.assertFalse(snapshot._final)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "")
+        self.assertNotIn("secret", repr(snapshot))
 
 
 class _FakeClipboardApi:
@@ -559,6 +1010,17 @@ class SelectionReplaceTests(unittest.TestCase):
             snapshot = selection.WindowsSelection().capture()
         self.assertEqual(snapshot.text, live.text)
         return snapshot
+
+    def test_replace_rejects_non_editable_snapshot_without_touching_uia_or_clipboard(self):
+        snapshot = self._snapshot()
+        read_only = dataclasses.replace(snapshot, editable=False)
+        with mock.patch.object(selection, "_uia_session") as uia_mock, mock.patch.object(
+            selection, "_Clipboard"
+        ) as clipboard_mock:
+            result = selection.WindowsSelection().replace(read_only, "new")
+        self.assertFalse(result)
+        uia_mock.assert_not_called()
+        clipboard_mock.assert_not_called()
 
     def test_replace_rejects_bad_inputs_without_touching_uia_or_clipboard(self):
         snapshot = self._snapshot()

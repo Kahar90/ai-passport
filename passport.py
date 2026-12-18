@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import ctypes
 import faulthandler
 import inspect
+import json
 import os
 import sys
 import threading
 import time
+from ctypes import wintypes
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from bridge import cli, config, install, lifecycle, protocol, single_instance, vocabulary
 
@@ -48,6 +51,16 @@ DETAILS = {
     "not_paired": "This Passport does not know this computer yet. Choose Set up Passport.",
     "stopped": "Choose Try again to reconnect.",
 }
+HOTKEY_MOD_ALT = 0x0001
+HOTKEY_MOD_CONTROL = 0x0002
+HOTKEY_MOD_NOREPEAT = 0x4000
+# Ctrl+Alt+/ : the / key is the ? key, so it reads as "ask".
+HOTKEY_VK = 0xBF
+HOTKEY_LABEL = "Ctrl+Alt+/"
+HOTKEY_ID = 1
+STARTING_TEXT = "Passport is still starting."
+WM_HOTKEY = 0x0312
+WM_QUIT = 0x0012
 DEFAULT_ICON_COLOUR = (24, 94, 168, 255)
 FAILURE_MESSAGES = {
     protocol.FAILED_TIMEOUT: "Minutes took too long",
@@ -183,6 +196,7 @@ class _ActiveSession:
         on_dictation_event: Optional[Callable[[str, int], None]] = None,
         on_edit_recovery: Optional[Callable[[str, Optional[str]], None]] = None,
         progress: Optional["DictationProgress"] = None,
+        on_conversation: Any = None,
     ) -> None:
         self._bridge_cli = bridge_cli
         self._args = args
@@ -191,6 +205,7 @@ class _ActiveSession:
         self._on_dictation_status = on_dictation_status
         self._on_dictation_event = on_dictation_event
         self._on_edit_recovery = on_edit_recovery
+        self._on_conversation = on_conversation
         self.progress = progress
         self.loop = asyncio.new_event_loop()
         self.stop_event = asyncio.Event()
@@ -226,6 +241,10 @@ class _ActiveSession:
                 self._bridge_cli._run_bridge, "on_edit_recovery"
             ):
                 kwargs["on_edit_recovery"] = self._on_edit_recovery
+            if self._on_conversation is not None and _accepts_kwarg(
+                self._bridge_cli._run_bridge, "on_conversation"
+            ):
+                kwargs["on_conversation"] = self._on_conversation
             if self.progress is not None and _accepts_kwarg(
                 self._bridge_cli._run_bridge, "progress"
             ):
@@ -292,12 +311,16 @@ class TrayLauncher:
         on_notify: Optional[Callable[[str, str], None]] = None,
         clipboard_factory: Optional[Callable[[], Any]] = None,
         progress_factory: Optional[Callable[[], Any]] = None,
+        ask_controller: Any = None,
     ) -> None:
         self._bridge_cli = bridge_cli
         self._sounddevice_factory = sounddevice_factory
         self._stop_timeout = float(stop_timeout)
         self._failed_wav_exists = failed_wav_exists
         self._retry_runner = retry_runner
+        self._ask_controller = ask_controller
+        self._ask = True
+        self._ask_web = True
         self._clipboard_factory = clipboard_factory
         self._progress_factory = progress_factory
         self._op_lock = threading.RLock()
@@ -367,6 +390,16 @@ class TrayLauncher:
     def polish(self) -> bool:
         args = self._args
         return bool(getattr(args, "polish", False)) if args is not None else False
+
+    @property
+    def ask(self) -> bool:
+        with self._state_lock:
+            return bool(self._ask)
+
+    @property
+    def ask_web(self) -> bool:
+        with self._state_lock:
+            return bool(self._ask_web)
 
     @property
     def edit(self) -> bool:
@@ -836,6 +869,7 @@ class TrayLauncher:
             on_dictation_event=self._make_dictation_event_handler(generation),
             on_edit_recovery=self._make_edit_recovery_handler(generation),
             progress=progress,
+            on_conversation=self._ask_controller,
         )
         with self._state_lock:
             self._session = session
@@ -911,6 +945,20 @@ class TrayLauncher:
             self._args.edit = bool(enabled)
             return True
 
+    def set_ask(self, enabled: bool) -> bool:
+        with self._state_lock:
+            self._ask = bool(enabled)
+        return True
+
+    def set_ask_web(self, enabled: bool) -> bool:
+        with self._state_lock:
+            self._ask_web = bool(enabled)
+        return True
+
+    def set_ask_controller(self, controller: Any) -> None:
+        with self._state_lock:
+            self._ask_controller = controller
+
     def stop(self) -> bool:
         with self._op_lock:
             stopped = self._stop_current()
@@ -954,21 +1002,105 @@ def needs_setup() -> bool:
         return True
 
 
+ASK_CONFIG_KEYS = ("ask", "ask_web")
+
+
+def _saved_ask_keys() -> Dict[str, Any]:
+    try:
+        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: data[key] for key in ASK_CONFIG_KEYS if key in data}
+
+
+def _restore_ask_keys(values: Any) -> None:
+    if not isinstance(values, dict) or not values:
+        return
+    try:
+        path = Path(config.config_path())
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        for key in ASK_CONFIG_KEYS:
+            if key in values:
+                data[key] = values[key]
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(temp, path)
+    except Exception:
+        pass
+
+
+def _load_ask_flag(key: str) -> bool:
+    try:
+        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
+    except Exception:
+        return True
+    if not isinstance(data, dict):
+        return True
+    return data.get(key) is not False
+
+
+def load_ask() -> bool:
+    return _load_ask_flag("ask")
+
+
+def load_ask_web() -> bool:
+    return _load_ask_flag("ask_web")
+
+
+def _save_ask_flag(key: str, enabled: bool) -> None:
+    path = Path(config.config_path())
+    data: Optional[dict] = None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = dict(loaded)
+    except Exception:
+        data = None
+    if data is None:
+        data = {
+            "name": config.default_name(),
+            "mode": DEFAULT_MODE,
+            "polish": False,
+            "edit": False,
+        }
+    data[key] = bool(enabled)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(temp, path)
+
+
+def save_ask(enabled: bool) -> None:
+    _save_ask_flag("ask", enabled)
+
+
+def save_ask_web(enabled: bool) -> None:
+    _save_ask_flag("ask_web", enabled)
+
+
 def save_mode(mode: str) -> None:
+    ask_keys = _saved_ask_keys()
     saved = config.load()
     if saved is not None:
         config.save(replace(saved, mode=mode))
     else:
         config.save(config.Config(name=config.default_name(), mode=mode))
+    _restore_ask_keys(ask_keys)
 
 
 def save_polish(enabled: bool) -> None:
+    ask_keys = _saved_ask_keys()
     try:
         saved = config.load()
     except Exception:
         saved = None
     if saved is not None:
         config.save(replace(saved, polish=bool(enabled)))
+        _restore_ask_keys(ask_keys)
         return
     config.save(
         config.Config(
@@ -977,15 +1109,18 @@ def save_polish(enabled: bool) -> None:
             polish=bool(enabled),
         )
     )
+    _restore_ask_keys(ask_keys)
 
 
 def save_edit(enabled: bool) -> None:
+    ask_keys = _saved_ask_keys()
     try:
         saved = config.load()
     except Exception:
         saved = None
     if saved is not None:
         config.save(replace(saved, edit=bool(enabled)))
+        _restore_ask_keys(ask_keys)
         return
     config.save(
         config.Config(
@@ -994,6 +1129,7 @@ def save_edit(enabled: bool) -> None:
             edit=bool(enabled),
         )
     )
+    _restore_ask_keys(ask_keys)
 
 
 class _PolishingTranscriber:
@@ -1044,6 +1180,447 @@ class SignIn:
             install.clear_start_at_signin()
 
 
+class AskHotkey:
+    """Registers Ctrl+Alt+/ with RegisterHotKey on its own message-loop thread."""
+
+    def __init__(
+        self, on_trigger: Callable[[], Any], hotkey_id: int = HOTKEY_ID
+    ) -> None:
+        self._on_trigger = on_trigger
+        self._hotkey_id = hotkey_id
+        self._thread: Optional[threading.Thread] = None
+        self._thread_id: Optional[int] = None
+        self._ready = threading.Event()
+        self._registered = False
+        self._failed = False
+        self._lock = threading.Lock()
+
+    @property
+    def registered(self) -> bool:
+        return self._registered
+
+    @property
+    def failed(self) -> bool:
+        return self._failed
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._ready.clear()
+            self._registered = False
+            self._failed = False
+            self._thread = threading.Thread(
+                target=self._run, name="passport-hotkey", daemon=True
+            )
+            self._thread.start()
+        self._ready.wait(2.0)
+
+    def _run(self) -> None:
+        try:
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            self._thread_id = int(kernel32.GetCurrentThreadId())
+            ok = bool(
+                user32.RegisterHotKey(
+                    None,
+                    self._hotkey_id,
+                    HOTKEY_MOD_ALT | HOTKEY_MOD_CONTROL | HOTKEY_MOD_NOREPEAT,
+                    HOTKEY_VK,
+                )
+            )
+        except Exception:
+            ok = False
+        if not ok:
+            self._failed = True
+            self._registered = False
+            self._ready.set()
+            return
+        self._registered = True
+        self._ready.set()
+        msg = wintypes.MSG()
+        try:
+            while True:
+                result = int(user32.GetMessageW(ctypes.byref(msg), None, 0, 0))
+                if result <= 0 or msg.message == WM_QUIT:
+                    break
+                if msg.message == WM_HOTKEY and int(msg.wParam) == self._hotkey_id:
+                    try:
+                        self._on_trigger()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        finally:
+            try:
+                user32.UnregisterHotKey(None, self._hotkey_id)
+            except Exception:
+                pass
+            self._registered = False
+
+    def stop(self) -> None:
+        with self._lock:
+            thread = self._thread
+            thread_id = self._thread_id
+            self._thread = None
+        if thread is None:
+            return
+        if thread_id:
+            try:
+                ctypes.windll.user32.PostThreadMessageW(int(thread_id), WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        if thread is not threading.current_thread():
+            thread.join(1.0)
+        self._thread_id = None
+
+
+class AskPanelController:
+    """Feeds the Tk Ask panel from pipeline callbacks and panel actions."""
+
+    def __init__(
+        self,
+        root: Any = None,
+        scale: Optional[float] = None,
+        *,
+        panel_factory: Optional[Callable[[Callable[[str, Any], None]], Any]] = None,
+        load_selection: Optional[Callable[[], Any]] = None,
+        clipboard_factory: Optional[Callable[[], Any]] = None,
+        post: Optional[Callable[[Callable[[], None]], None]] = None,
+        snip_factory: Optional[Callable[[Any, Optional[float]], Any]] = None,
+        web_enabled: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        self._root = root
+        self._scale = scale
+        self._panel_factory = panel_factory
+        self._load_selection = load_selection
+        self._clipboard_factory = clipboard_factory
+        self._post = post
+        self._snip_factory = snip_factory
+        self._snip: Any = None
+        self._web_enabled = web_enabled
+        self._lock = threading.Lock()
+        self._panel: Any = None
+        self._view: Any = None
+        self._pipeline: Any = None
+        self._last_question: Optional[str] = None
+        self._epoch = 0
+        self._replacing = False
+
+    def web_enabled(self) -> bool:
+        callback = self._web_enabled
+        if callback is None:
+            return True
+        try:
+            return bool(callback())
+        except Exception:
+            return False
+
+    def _view_state(self) -> Any:
+        if self._view is None:
+            from bridge.ask_panel import PanelView
+
+            self._view = PanelView()
+        return self._view
+
+    def attach_pipeline(self, pipeline: Any) -> None:
+        with self._lock:
+            self._pipeline = pipeline
+
+    def _current_pipeline(self) -> Any:
+        with self._lock:
+            return self._pipeline
+
+    def _ensure_panel(self) -> Any:
+        if self._panel is not None:
+            return self._panel
+        if self._panel_factory is not None:
+            self._panel = self._panel_factory(self._on_action)
+            return self._panel
+        if self._root is not None:
+            from bridge.ask_panel import AskPanel
+
+            self._panel = AskPanel(self._root, self._on_action, scale=self._scale)
+        return self._panel
+
+    def _schedule(self, work: Callable[[], None]) -> None:
+        post = self._post
+        if post is not None:
+            try:
+                post(work)
+                return
+            except Exception:
+                pass
+        root = self._root
+        if root is not None:
+            try:
+                root.after(0, work)
+                return
+            except Exception:
+                pass
+        work()
+
+    def _show(self, view: Any, activate: bool = False) -> None:
+        self._view = view
+        if view.mode == "closed" and self._panel is None:
+            return
+        panel = self._ensure_panel()
+        if panel is None:
+            return
+        panel.show(view, activate=activate)
+
+    def _apply(self, event: Any, activate: bool = False) -> None:
+        from bridge.ask_panel import reduce
+
+        self._show(reduce(self._view_state(), event), activate)
+
+    def on_conversation(self, conversation: Any, result: Any = None) -> None:
+        epoch = self._epoch
+
+        def work() -> None:
+            from bridge.ask_panel import reduce
+
+            if self._epoch != epoch:
+                return
+            pipeline = self._current_pipeline()
+            if (
+                pipeline is not None
+                and getattr(pipeline, "conversation", conversation) is not conversation
+            ):
+                return
+            view = self._view_state()
+            mode = getattr(result, "mode", None)
+            if (view.mode == "closed" or view.notice is not None) and mode in (
+                None,
+                "answer",
+            ):
+                view = reduce(view, ("open", conversation))
+            self._show(reduce(view, ("answered", conversation)), False)
+
+        self._schedule(work)
+
+    def __call__(self, conversation: Any, result: Any = None) -> None:
+        self.on_conversation(conversation, result)
+
+    def on_ask_state(self, state: str, question: Optional[str] = None) -> None:
+        if state == "listening":
+            event: Any = ("voice_started", None)
+        elif state == "thinking":
+            event = ("thinking", question)
+        elif state == "failed":
+            event = ("failed", None)
+        else:
+            return
+        epoch = self._epoch
+
+        def work() -> None:
+            if self._epoch != epoch:
+                return
+            if state == "thinking" and isinstance(question, str) and question.strip():
+                self._last_question = question.strip()
+            self._apply(event, False)
+
+        self._schedule(work)
+
+    def trigger(self) -> None:
+        snapshot = None
+        try:
+            if self._load_selection is not None:
+                adapter = self._load_selection()
+            else:
+                adapter = cli._load_selection_adapter()
+            if adapter is not None:
+                snapshot = adapter.capture()
+        except Exception:
+            snapshot = None
+        text = getattr(snapshot, "text", None)
+        if not isinstance(text, str) or not text.strip():
+            self._schedule(self._start_snip)
+            return
+        self._schedule(lambda: self._open_snapshot(snapshot))
+
+    def _start_snip(self) -> None:
+        if self._snip is not None:
+            return
+        try:
+            factory = self._snip_factory
+            if factory is not None:
+                overlay = factory(self._root, self._scale)
+            else:
+                from bridge.snip import SnipOverlay
+
+                overlay = SnipOverlay(self._root, self._scale)
+            if overlay is None:
+                return
+            self._snip = overlay
+            overlay.capture(self._on_snip_done)
+        except Exception:
+            self._snip = None
+
+    def _on_snip_done(self, image: Any) -> None:
+        self._snip = None
+        if image is None:
+            return
+        self._schedule(lambda: self._open_image(image))
+
+    def _open_image(self, image: Any) -> None:
+        pipeline = self._current_pipeline()
+        if pipeline is None:
+            self._apply(("notice", STARTING_TEXT), False)
+            return
+        starter = getattr(pipeline, "start_image_conversation", None)
+        if not callable(starter):
+            return
+        try:
+            started = bool(starter(image))
+        except Exception:
+            started = False
+        if not started:
+            return
+        conversation = getattr(pipeline, "conversation", None)
+        if conversation is None:
+            return
+        self._epoch += 1
+        self._apply(("open", conversation), True)
+
+    def _open_snapshot(self, snapshot: Any) -> None:
+        pipeline = self._current_pipeline()
+        if pipeline is None:
+            self._apply(("notice", STARTING_TEXT), False)
+            return
+        try:
+            started = bool(pipeline.start_conversation(snapshot))
+        except Exception:
+            started = False
+        if not started:
+            return
+        conversation = getattr(pipeline, "conversation", None)
+        if conversation is None:
+            return
+        self._epoch += 1
+        self._apply(("open", conversation), True)
+
+    def _submit(self, question: str) -> None:
+        pipeline = self._current_pipeline()
+        if pipeline is None:
+            self._schedule(lambda: self._apply(("failed", None), False))
+            return
+        try:
+            accepted = bool(pipeline.submit_typed(question))
+        except Exception:
+            accepted = False
+        if not accepted:
+            self._schedule(lambda: self._apply(("failed", None), False))
+
+    def _copy_text(self, text: str) -> bool:
+        try:
+            if self._clipboard_factory is not None:
+                clipboard = self._clipboard_factory()
+            else:
+                from bridge.direct import WindowsClipboard
+
+                clipboard = WindowsClipboard()
+            clipboard.set_text(text)
+        except Exception:
+            return False
+        return True
+
+    def _replace(self) -> None:
+        pipeline = self._current_pipeline()
+        if pipeline is None:
+            return
+        if self._replacing or not self._view_state().replacing:
+            return
+        self._replacing = True
+        epoch = self._epoch
+        turn = self._view_state().latest_turn
+        answer = turn.answer if turn is not None else None
+
+        def work() -> None:
+            try:
+                try:
+                    applied = bool(pipeline.apply_answer())
+                except Exception:
+                    applied = False
+                if applied or self._epoch != epoch:
+                    return
+                copied = isinstance(answer, str) and bool(answer) and self._copy_text(answer)
+
+                def failed() -> None:
+                    if self._epoch != epoch:
+                        return
+                    self._apply(("replace_failed", copied), False)
+
+                self._schedule(failed)
+            finally:
+                self._replacing = False
+
+        threading.Thread(
+            target=work, name="passport-ask-replace", daemon=True
+        ).start()
+
+    def _close_conversation(self) -> None:
+        self._epoch += 1
+        pipeline = self._current_pipeline()
+        if pipeline is not None:
+            try:
+                pipeline.end_conversation()
+            except Exception:
+                pass
+        self._last_question = None
+        self._apply(("close", None), False)
+
+    def _on_action(self, action: str, payload: Any) -> None:
+        if action == "typed_submit":
+            if not isinstance(payload, str) or not payload.strip():
+                return
+            question = payload.strip()
+            self._last_question = question
+            self._apply(("typed_submit", question), False)
+            self._submit(question)
+        elif action == "retry":
+            from bridge.ask_panel import REPLACE_ERRORS
+
+            if self._view_state().error in REPLACE_ERRORS:
+                return
+            question = self._last_question
+            if question:
+                self._apply(("typed_submit", question), False)
+                self._submit(question)
+        elif action == "copy":
+            if not isinstance(payload, str) or not payload:
+                return
+            if not self._copy_text(payload):
+                return
+            self._apply(("copy_done", True), False)
+        elif action == "copy_reset":
+            self._apply(("copy_done", False), False)
+        elif action == "replace":
+            view = self._view_state()
+            if view.busy or view.replacing or not view.can_replace:
+                return
+            self._apply(("replace_started", None), False)
+            if not self._view_state().replacing:
+                return
+            self._replace()
+        elif action == "expand":
+            self._apply("expand", False)
+        elif action == "compact":
+            self._apply("compact", False)
+        elif action == "close":
+            self._close_conversation()
+
+    def close(self) -> None:
+        panel = self._panel
+        self._view = None
+        self._panel = None
+        if panel is not None:
+            try:
+                panel.close()
+            except Exception:
+                pass
+
+
 def _in_thread(work: Callable[[], Any], name: str) -> None:
     def run() -> None:
         try:
@@ -1069,6 +1646,15 @@ def run_tray(
     save_mode: Callable[[str], None] = save_mode,
     save_polish: Callable[[bool], None] = save_polish,
     save_edit: Callable[[bool], None] = save_edit,
+    save_ask: Callable[[bool], None] = save_ask,
+    load_ask: Callable[[], bool] = load_ask,
+    save_ask_web: Callable[[bool], None] = save_ask_web,
+    load_ask_web: Callable[[], bool] = load_ask_web,
+    hotkey: Any = None,
+    ask_controller: Any = None,
+    panel_factory: Any = None,
+    load_selection: Any = None,
+    clipboard_factory: Any = None,
     last_window: Any = None,
 ) -> int:
     """Tk owns the main thread; the tray icon runs on its own thread."""
@@ -1083,6 +1669,37 @@ def run_tray(
 
     if launcher is None:
         launcher = TrayLauncher(bridge_cli)
+    ui_root = getattr(ui, "root", None)
+    if ask_controller is None:
+        ask_controller = AskPanelController(
+            ui_root,
+            getattr(ui, "scale", None),
+            panel_factory=panel_factory,
+            load_selection=load_selection,
+            clipboard_factory=clipboard_factory,
+            post=getattr(ui, "post", None),
+            web_enabled=lambda: bool(getattr(launcher, "ask_web", True)),
+        )
+    launcher.set_ask_controller(ask_controller)
+    ask_enabled = True
+    try:
+        ask_enabled = bool(load_ask())
+    except Exception:
+        ask_enabled = True
+    launcher.set_ask(ask_enabled)
+    ask_web_enabled = True
+    try:
+        ask_web_enabled = bool(load_ask_web())
+    except Exception:
+        ask_web_enabled = True
+    launcher.set_ask_web(ask_web_enabled)
+    if hotkey is None and ui_root is not None:
+        hotkey = AskHotkey(ask_controller.trigger)
+    if hotkey is not None and ask_enabled:
+        try:
+            hotkey.start()
+        except Exception:
+            pass
     if sign_in is None:
         sign_in = SignIn()
     progress_source = lambda: getattr(launcher, "dictation_progress", None)
@@ -1249,6 +1866,64 @@ def run_tray(
                 "Custom Words to DeepSeek for voice edits."
             )
 
+    def hotkey_failed() -> bool:
+        return bool(hotkey is not None and getattr(hotkey, "failed", False))
+
+    def ask_label(_item: Any = None) -> str:
+        if hotkey_failed():
+            return f"Ask with {HOTKEY_LABEL} (shortcut in use)"
+        return f"Ask with {HOTKEY_LABEL}"
+
+    def toggle_ask() -> None:
+        enabled = not launcher.ask
+        try:
+            save_ask(enabled)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            if enabled:
+                notify("Could not save the Ask shortcut setting. Ask stays off.")
+                return
+            launcher.set_ask(False)
+            if hotkey is not None:
+                try:
+                    hotkey.stop()
+                except Exception:
+                    pass
+            notify("Ask is off for this session. Restart restores the saved setting.")
+            return
+        launcher.set_ask(enabled)
+        if enabled:
+            if hotkey is not None:
+                try:
+                    hotkey.start()
+                except Exception:
+                    pass
+                if hotkey_failed():
+                    notify(f"{HOTKEY_LABEL} is in use by another program.")
+        elif hotkey is not None:
+            try:
+                hotkey.stop()
+            except Exception:
+                pass
+
+    def toggle_ask_web() -> None:
+        enabled = not launcher.ask_web
+        try:
+            save_ask_web(enabled)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            if enabled:
+                notify(
+                    "Could not save the web search setting. Web search stays off."
+                )
+                return
+            launcher.set_ask_web(False)
+            notify(
+                "Web search is off for this session. Restart restores the saved setting."
+            )
+            return
+        launcher.set_ask_web(enabled)
+
     tracker = last_window if last_window is not None else vocabulary.LastAppWindow()
     tracker.start()
 
@@ -1295,6 +1970,13 @@ def run_tray(
                      checked=lambda _: launcher.mode == "direct", radio=True),
                 item("Send audio to VB-Cable", lambda *_: switch_mode("cable"),
                      checked=lambda _: launcher.mode == "cable", radio=True),
+                item(ask_label, lambda *_: toggle_ask(),
+                     checked=lambda _: launcher.ask,
+                     enabled=lambda _: not hotkey_failed(),
+                     visible=lambda _: launcher.mode == "direct"),
+                item("Ask can search the web", lambda *_: toggle_ask_web(),
+                     checked=lambda _: launcher.ask_web,
+                     visible=lambda _: launcher.mode == "direct"),
             ),
         ),
         item("Quit", on_quit),
@@ -1318,6 +2000,15 @@ def run_tray(
     try:
         ui.run()
     finally:
+        if hotkey is not None:
+            try:
+                hotkey.stop()
+            except Exception:
+                pass
+        try:
+            ask_controller.close()
+        except Exception:
+            pass
         icon.stop()
         tracker.stop()
         launcher.stop()

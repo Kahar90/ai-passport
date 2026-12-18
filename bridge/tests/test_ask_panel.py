@@ -1,0 +1,721 @@
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+import unittest
+from dataclasses import FrozenInstanceError
+from types import SimpleNamespace
+
+from bridge.ask import AskConversation, AskImage, AskResult, AskSource, AskTurn
+from bridge.ask_panel import (
+    ERROR_TEXT,
+    NOTICE_TEXT,
+    REPLACE_ERROR_TEXT,
+    REPLACE_NOT_COPIED_TEXT,
+    STARTING_TEXT,
+    AskPanel,
+    PanelView,
+    _demo_image,
+    _demo_states,
+    ease_out_cubic,
+    next_frame_delay_ms,
+    _new_thread,
+    place_anchored,
+    place_compact,
+    place_expanded,
+    reduce,
+    selection_quote,
+    source_sites,
+    sources_text,
+    thumbnail_size,
+    wave_delay_ms,
+    wave_heights,
+)
+
+
+def make_conversation(text="hello", editable=True, turns=()):
+    conversation = AskConversation.start(SimpleNamespace(text=text, editable=editable))
+    for turn in turns:
+        conversation = conversation.after(turn.question, AskResult(turn.mode, turn.answer))
+    return conversation
+
+
+class AskTurnFieldTests(unittest.TestCase):
+    def test_turn_defaults_and_after_records_mode_and_typed(self):
+        self.assertEqual(AskTurn("q", "a").mode, "answer")
+        self.assertFalse(AskTurn("q", "a").typed)
+        conversation = make_conversation()
+        answer = conversation.after("what?", AskResult("answer", "this"))
+        self.assertEqual(answer.turns[-1].mode, "answer")
+        self.assertFalse(answer.turns[-1].typed)
+        replaced = conversation.after("fix", AskResult("replace", "fixed"), typed=True)
+        self.assertEqual(replaced.turns[-1].mode, "replace")
+        self.assertTrue(replaced.turns[-1].typed)
+        with self.assertRaises(ValueError):
+            AskTurn("q", "a", mode="edit")
+        with self.assertRaises(ValueError):
+            AskTurn("q", "a", typed="yes")
+
+
+class PanelViewTests(unittest.TestCase):
+    def test_defaults_and_validation(self):
+        view = PanelView()
+        self.assertEqual(view.mode, "closed")
+        self.assertIsNone(view.conversation)
+        self.assertIsNone(view.pending)
+        self.assertFalse(view.busy)
+        self.assertIsNone(view.error)
+        self.assertFalse(view.copied)
+        self.assertFalse(view.listening)
+        with self.assertRaises(ValueError):
+            PanelView(mode="other")
+        with self.assertRaises(FrozenInstanceError):
+            view.mode = "compact"
+
+    def test_properties(self):
+        conversation = make_conversation(editable=True)
+        view = PanelView(mode="compact", conversation=conversation)
+        self.assertIsNone(view.latest_turn)
+        self.assertFalse(view.can_replace)
+        self.assertEqual(view.placeholder, "Ask about the selection\u2026")
+        answer = PanelView(
+            mode="compact",
+            conversation=conversation.after("q", AskResult("answer", "a")),
+        )
+        self.assertEqual(answer.latest_turn, AskTurn("q", "a"))
+        self.assertTrue(answer.can_replace)
+        self.assertEqual(answer.placeholder, "Ask a follow-up\u2026")
+        read_only = PanelView(
+            mode="compact",
+            conversation=make_conversation(editable=False).after(
+                "q", AskResult("answer", "a")
+            ),
+        )
+        self.assertFalse(read_only.can_replace)
+        replaced = PanelView(
+            mode="compact",
+            conversation=make_conversation().after("q", AskResult("replace", "b")),
+        )
+        self.assertFalse(replaced.can_replace)
+        self.assertEqual(replaced.latest_turn.mode, "replace")
+
+    def test_image_conversation_placeholder_and_read_only(self):
+        image = AskImage("image/png", b"\x89PNG\r\n\x1a\n" + b"0" * 8)
+        conversation = AskConversation.from_image(image)
+        view = PanelView(mode="compact", conversation=conversation)
+        self.assertIs(view.conversation.image, image)
+        self.assertFalse(view.conversation.editable)
+        self.assertEqual(view.placeholder, "Ask about this area\u2026")
+        self.assertFalse(view.can_replace)
+        answered = PanelView(
+            mode="compact",
+            conversation=conversation.after("what?", AskResult("answer", "this")),
+        )
+        self.assertEqual(answered.placeholder, "Ask a follow-up\u2026")
+        self.assertFalse(answered.can_replace)
+        self.assertEqual(answered.latest_turn, AskTurn("what?", "this"))
+        self.assertEqual(reduce(answered, "replace_started"), answered)
+
+
+class SourceSitesTests(unittest.TestCase):
+    def test_source_sites_hosts_order_and_limit(self):
+        sources = (
+            AskSource("Python", "https://www.python.org/doc/"),
+            AskSource("Example", "https://example.com/guide"),
+            AskSource("MDN", "https://developer.mozilla.org/en-US/docs/Web"),
+            AskSource("Extra", "https://extra.example/other"),
+        )
+        self.assertEqual(
+            source_sites(sources),
+            [
+                ("python.org", "https://www.python.org/doc/"),
+                ("example.com", "https://example.com/guide"),
+                (
+                    "developer.mozilla.org",
+                    "https://developer.mozilla.org/en-US/docs/Web",
+                ),
+            ],
+        )
+        self.assertEqual(
+            source_sites(sources, limit=1),
+            [("python.org", "https://www.python.org/doc/")],
+        )
+        self.assertEqual(source_sites(sources, limit="2")[1][0], "example.com")
+        self.assertEqual(
+            source_sites(sources[:1], limit=5),
+            [("python.org", "https://www.python.org/doc/")],
+        )
+
+    def test_source_sites_empty_and_invalid_input(self):
+        self.assertEqual(source_sites(()), [])
+        self.assertEqual(source_sites(None), [])
+        self.assertEqual(source_sites("not sources"), [])
+        self.assertEqual(source_sites(42), [])
+        one = (AskSource("Python", "https://www.python.org/doc/"),)
+        for limit in (0, -1, "x", None):
+            with self.subTest(limit=limit):
+                self.assertEqual(source_sites(one, limit=limit), [])
+
+    def test_source_sites_bad_entries_are_skipped(self):
+        sources = (
+            SimpleNamespace(title="Broken", url=None),
+            SimpleNamespace(title="Number", url=42),
+            SimpleNamespace(title="Empty", url=""),
+            SimpleNamespace(title="Empty title", url="https://Example.com/x"),
+            SimpleNamespace(title="", url="https://[bad"),
+        )
+        self.assertEqual(
+            source_sites(sources),
+            [
+                ("example.com", "https://Example.com/x"),
+                ("https://[bad", "https://[bad"),
+            ],
+        )
+
+    def test_sources_text(self):
+        self.assertEqual(sources_text([]), "")
+        self.assertEqual(
+            sources_text([("Python", "https://www.python.org/doc/")]),
+            "Sources: Python",
+        )
+        self.assertEqual(
+            sources_text(
+                [("python.org", "a"), ("example.com", "b"), ("MDN", "c")]
+            ),
+            "Sources: python.org \u00b7 example.com \u00b7 MDN",
+        )
+        self.assertEqual(
+            sources_text([("", "a"), ("Python", "b"), (None, "c")]),
+            "Sources: Python",
+        )
+
+
+class ThumbnailSizeTests(unittest.TestCase):
+    def test_thumbnail_size_keeps_aspect_and_never_upscales(self):
+        self.assertEqual(thumbnail_size((36, 22), 348), (36, 22))
+        self.assertEqual(thumbnail_size((1000, 100), 300), (300, 30))
+        self.assertEqual(thumbnail_size((1000, 400), 300), (240, 96))
+        self.assertEqual(thumbnail_size((100, 1000), 300), (10, 96))
+        self.assertEqual(thumbnail_size((1000, 1), 300), (300, 1))
+        self.assertEqual(thumbnail_size((360, 220), 348, 96), (157, 96))
+        self.assertEqual(thumbnail_size((1000, 100), 300, max_height=40), (300, 30))
+
+    def test_thumbnail_size_invalid_inputs_return_none(self):
+        cases = (
+            (None, 300, 96),
+            ("abc", 300, 96),
+            ((10,), 300, 96),
+            ((0, 10), 300, 96),
+            ((10, 0), 300, 96),
+            ((-5, 10), 300, 96),
+            ((10, 10), 0, 96),
+            ((10, 10), 300, 0),
+            ((10, 10), None, 96),
+        )
+        for size, max_width, max_height in cases:
+            with self.subTest(size=size, max_width=max_width, max_height=max_height):
+                self.assertIsNone(thumbnail_size(size, max_width, max_height))
+
+
+class DemoStateTests(unittest.TestCase):
+    def test_demo_image_is_png(self):
+        image = _demo_image()
+        self.assertIsInstance(image, AskImage)
+        self.assertEqual(image.mime, "image/png")
+        self.assertTrue(image.data.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_demo_states_cover_screen_area_and_sources(self):
+        states = {name: (view, activate) for name, view, activate in _demo_states()}
+        self.assertEqual(len(states), 11)
+        area, area_activate = states["10-screen-area"]
+        self.assertFalse(area_activate)
+        self.assertEqual(area.mode, "compact")
+        self.assertIsNotNone(area.conversation.image)
+        self.assertEqual(area.placeholder, "Ask a follow-up\u2026")
+        self.assertFalse(area.can_replace)
+        sources, sources_activate = states["11-sources"]
+        self.assertFalse(sources_activate)
+        last = sources.conversation.turns[-1]
+        self.assertEqual(
+            source_sites(last.sources),
+            [
+                ("python.org", "https://www.python.org/doc/"),
+                ("example.com", "https://example.com/guide"),
+                (
+                    "developer.mozilla.org",
+                    "https://developer.mozilla.org/en-US/docs/Web",
+                ),
+            ],
+        )
+
+
+class ReduceTests(unittest.TestCase):
+    def test_open_with_conversation_and_without(self):
+        conversation = make_conversation()
+        opened = reduce(PanelView(), ("open", conversation))
+        self.assertEqual(opened.mode, "compact")
+        self.assertIs(opened.conversation, conversation)
+        self.assertFalse(opened.busy)
+        empty = reduce(PanelView(mode="expanded"), "open")
+        self.assertEqual(empty.mode, "compact")
+        self.assertIsNone(empty.conversation)
+        invalid = reduce(PanelView(), ("open", "not a conversation"))
+        self.assertIsNone(invalid.conversation)
+
+    def test_typed_submit_sets_pending_and_busy(self):
+        view = PanelView(mode="compact", conversation=make_conversation())
+        submitted = reduce(view, ("typed_submit", "  why?  "))
+        self.assertEqual(submitted.pending, "why?")
+        self.assertTrue(submitted.busy)
+        self.assertFalse(submitted.listening)
+        self.assertIsNone(submitted.error)
+        self.assertFalse(submitted.copied)
+        self.assertEqual(reduce(submitted, ("typed_submit", "again")), submitted)
+        self.assertEqual(reduce(view, ("typed_submit", "   ")), view)
+        self.assertEqual(reduce(view, ("typed_submit", 5)), view)
+        self.assertEqual(reduce(PanelView(), ("typed_submit", "why?")), PanelView())
+
+    def test_voice_started_and_thinking(self):
+        conversation = make_conversation()
+        view = PanelView(mode="compact", conversation=conversation)
+        listening = reduce(view, "voice_started")
+        self.assertTrue(listening.listening)
+        self.assertTrue(listening.busy)
+        self.assertIsNone(listening.pending)
+        self.assertFalse(listening.copied)
+        thinking = reduce(listening, ("thinking", "  compare? "))
+        self.assertFalse(thinking.listening)
+        self.assertTrue(thinking.busy)
+        self.assertEqual(thinking.pending, "compare?")
+        self.assertEqual(reduce(thinking, ("thinking", "")), thinking)
+        self.assertEqual(reduce(thinking, ("thinking", 5)), thinking)
+        self.assertEqual(
+            reduce(PanelView(mode="compact"), "voice_started"),
+            PanelView(mode="compact"),
+        )
+        self.assertEqual(reduce(PanelView(), "voice_started"), PanelView())
+
+    def test_answered_updates_conversation_and_clears_progress(self):
+        conversation = make_conversation()
+        updated = conversation.after("why?", AskResult("answer", "because"))
+        view = PanelView(
+            mode="compact",
+            conversation=conversation,
+            pending="why?",
+            busy=True,
+            listening=True,
+            error=ERROR_TEXT,
+            copied=True,
+        )
+        done = reduce(view, ("answered", updated))
+        self.assertIs(done.conversation, updated)
+        self.assertIs(done.latest_turn, updated.turns[-1])
+        self.assertIsNone(done.pending)
+        self.assertFalse(done.busy)
+        self.assertFalse(done.listening)
+        self.assertIsNone(done.error)
+        self.assertFalse(done.copied)
+        cleared = reduce(view, "answered")
+        self.assertIs(cleared.conversation, conversation)
+        self.assertFalse(cleared.busy)
+        closed = PanelView()
+        self.assertEqual(reduce(closed, ("answered", updated)), closed)
+
+    def test_failed_keeps_question_and_sets_error(self):
+        conversation = make_conversation()
+        view = PanelView(
+            mode="compact",
+            conversation=conversation,
+            pending="why?",
+            busy=True,
+            listening=True,
+            copied=True,
+        )
+        failed = reduce(view, "failed")
+        self.assertFalse(failed.busy)
+        self.assertFalse(failed.listening)
+        self.assertEqual(failed.error, ERROR_TEXT)
+        self.assertEqual(failed.pending, "why?")
+        self.assertFalse(failed.copied)
+        custom = reduce(view, ("failed", "  offline  "))
+        self.assertEqual(custom.error, "offline")
+        blank = reduce(view, ("failed", "   "))
+        self.assertEqual(blank.error, ERROR_TEXT)
+        self.assertEqual(reduce(PanelView(), "failed"), PanelView())
+
+    def test_expand_and_compact(self):
+        conversation = make_conversation()
+        compact = PanelView(mode="compact", conversation=conversation)
+        expanded = reduce(compact, "expand")
+        self.assertEqual(expanded.mode, "expanded")
+        self.assertEqual(reduce(expanded, "expand"), expanded)
+        self.assertEqual(reduce(expanded, "compact").mode, "compact")
+        self.assertEqual(reduce(compact, "compact"), compact)
+        self.assertEqual(reduce(PanelView(mode="compact"), "expand"), PanelView(mode="compact"))
+        self.assertEqual(reduce(PanelView(), "expand"), PanelView())
+        self.assertEqual(reduce(PanelView(), "compact"), PanelView())
+
+    def test_copy_done_flag_and_reset(self):
+        conversation = make_conversation().after("q", AskResult("answer", "a"))
+        view = PanelView(mode="compact", conversation=conversation)
+        copied = reduce(view, "copy_done")
+        self.assertTrue(copied.copied)
+        self.assertFalse(reduce(copied, ("copy_done", False)).copied)
+        empty = PanelView(mode="compact", conversation=make_conversation())
+        self.assertEqual(reduce(empty, "copy_done"), empty)
+        self.assertEqual(reduce(PanelView(), "copy_done"), PanelView())
+
+    def test_replace_started_and_failed(self):
+        conversation = make_conversation().after("q", AskResult("answer", "a"))
+        view = PanelView(
+            mode="compact",
+            conversation=conversation,
+            error=ERROR_TEXT,
+            copied=True,
+            listening=True,
+        )
+        started = reduce(view, "replace_started")
+        self.assertTrue(started.busy)
+        self.assertTrue(started.replacing)
+        self.assertFalse(started.listening)
+        self.assertIsNone(started.error)
+        self.assertFalse(started.copied)
+        self.assertEqual(reduce(started, "replace_started"), started)
+        self.assertEqual(reduce(PanelView(), "replace_started"), PanelView())
+
+        read_only = PanelView(
+            mode="compact",
+            conversation=make_conversation(editable=False).after(
+                "q", AskResult("answer", "a")
+            ),
+        )
+        self.assertEqual(reduce(read_only, "replace_started"), read_only)
+        no_answer = PanelView(mode="compact", conversation=make_conversation())
+        self.assertEqual(reduce(no_answer, "replace_started"), no_answer)
+        busy = PanelView(
+            mode="compact",
+            conversation=conversation,
+            busy=True,
+            pending="q",
+        )
+        self.assertEqual(reduce(busy, "replace_started"), busy)
+
+        failed = reduce(started, "replace_failed")
+        self.assertEqual(failed.error, REPLACE_ERROR_TEXT)
+        self.assertFalse(failed.busy)
+        self.assertFalse(failed.replacing)
+        self.assertFalse(failed.listening)
+        self.assertFalse(failed.copied)
+        self.assertTrue(failed.can_replace)
+        self.assertEqual(reduce(PanelView(), "replace_failed"), PanelView())
+        not_copied = reduce(started, ("replace_failed", False))
+        self.assertEqual(not_copied.error, REPLACE_NOT_COPIED_TEXT)
+
+    def test_replace_flag_clears_on_new_activity(self):
+        conversation = make_conversation().after("q", AskResult("answer", "a"))
+        started = reduce(
+            PanelView(mode="compact", conversation=conversation),
+            "replace_started",
+        )
+        self.assertTrue(reduce(started, "expand").replacing)
+        self.assertTrue(reduce(started, "compact").replacing)
+        self.assertFalse(reduce(started, "voice_started").replacing)
+        self.assertFalse(reduce(started, ("thinking", "next")).replacing)
+        self.assertEqual(reduce(started, ("typed_submit", "next")), started)
+        self.assertFalse(reduce(started, "answered").replacing)
+        self.assertFalse(reduce(started, "failed").replacing)
+        self.assertFalse(reduce(started, "close").replacing)
+
+    def test_close_and_unknown_events(self):
+        conversation = make_conversation()
+        view = PanelView(
+            mode="expanded",
+            conversation=conversation,
+            pending="q",
+            busy=True,
+            error=ERROR_TEXT,
+            copied=True,
+            listening=True,
+        )
+        self.assertEqual(reduce(view, "close"), PanelView())
+        for event in ("unknown", None, 42, ("unknown", "x"), ("open",), () ):
+            with self.subTest(event=event):
+                self.assertEqual(reduce(view, event), view)
+
+
+class AnswerFadeTests(unittest.TestCase):
+    def test_answer_is_new_for_fresh_answer_and_changed_text(self):
+        panel = AskPanel.__new__(AskPanel)
+        conversation = make_conversation().after("q", AskResult("answer", "a"))
+        answered = PanelView(mode="compact", conversation=conversation)
+        self.assertTrue(panel._answer_is_new(PanelView(), answered))
+        self.assertTrue(
+            panel._answer_is_new(PanelView(mode="compact"), answered)
+        )
+        self.assertFalse(panel._answer_is_new(answered, answered))
+        changed = PanelView(
+            mode="compact",
+            conversation=conversation.after("q2", AskResult("answer", "b")),
+        )
+        self.assertTrue(panel._answer_is_new(answered, changed))
+        busy = PanelView(
+            mode="compact", conversation=make_conversation(), busy=True
+        )
+        self.assertTrue(panel._answer_is_new(busy, answered))
+        self.assertFalse(
+            panel._answer_is_new(answered, PanelView(mode="compact"))
+        )
+
+    def test_notice_and_replace_error_text(self):
+        self.assertEqual(
+            REPLACE_ERROR_TEXT,
+            "Couldn't replace the selection. Answer copied.",
+        )
+        self.assertEqual(STARTING_TEXT, "Passport is still starting.")
+
+
+class PlacementTests(unittest.TestCase):
+    WORK = (0, 0, 1920, 1080)
+    SIZE = (440, 300)
+
+    def test_open_panel_keeps_its_top_edge_when_it_grows(self):
+        self.assertEqual(
+            place_anchored((512, 412, 440, 300), (440, 380), self.WORK, 12, False),
+            (512, 412, 440, 380),
+        )
+
+    def test_panel_opened_above_pointer_keeps_its_bottom_edge(self):
+        self.assertEqual(
+            place_anchored((512, 767, 440, 300), (440, 250), self.WORK, 12, True),
+            (512, 817, 440, 250),
+        )
+
+    def test_anchored_panel_moves_only_to_stay_on_screen(self):
+        self.assertEqual(
+            place_anchored((512, 700, 440, 300), (440, 500), self.WORK, 12, False),
+            (512, 568, 440, 500),
+        )
+        self.assertEqual(
+            place_anchored((512, 100, 440, 200), (440, 400), self.WORK, 12, True),
+            (512, 12, 440, 400),
+        )
+
+    def test_follow_up_keeps_the_thread_and_a_new_selection_starts_one(self):
+        first = make_conversation("hello")
+        later = first.after("why", AskResult("answer", "because"))
+        other = make_conversation("other text")
+        open_view = PanelView(mode="compact", conversation=first)
+        self.assertFalse(_new_thread(open_view, PanelView(mode="compact", conversation=later)))
+        self.assertTrue(_new_thread(open_view, PanelView(mode="compact", conversation=other)))
+        self.assertTrue(_new_thread(PanelView(mode="compact", notice="x"), open_view))
+        self.assertFalse(_new_thread(open_view, PanelView(mode="compact", notice="x")))
+
+    def test_compact_below_right_of_pointer(self):
+        self.assertEqual(
+            place_compact((500, 400), self.SIZE, self.WORK, 12),
+            (512, 412, 440, 300),
+        )
+
+    def test_compact_flips_above_when_bottom_has_no_room(self):
+        x, y, width, height = place_compact((500, 1079), self.SIZE, self.WORK, 12)
+        self.assertEqual((x, y, width, height), (512, 767, 440, 300))
+
+    def test_compact_clamps_at_each_screen_edge(self):
+        cases = (
+            ((0, 0), (12, 12)),
+            ((1919, 400), (1468, 412)),
+            ((500, 0), (512, 12)),
+            ((1919, 1079), (1468, 767)),
+            ((0, 1079), (12, 767)),
+        )
+        for pointer, expected in cases:
+            with self.subTest(pointer=pointer):
+                result = place_compact(pointer, self.SIZE, self.WORK, 12)
+                self.assertEqual(result, (expected[0], expected[1], 440, 300))
+
+    def test_compact_multi_monitor_negative_coordinates(self):
+        work = (-1920, 0, 0, 1080)
+        self.assertEqual(
+            place_compact((-1500, 200), self.SIZE, work, 12),
+            (-1488, 212, 440, 300),
+        )
+        at_left = place_compact((-1920, 0), self.SIZE, work, 12)
+        self.assertEqual(at_left, (-1908, 12, 440, 300))
+        at_right = place_compact((-10, 100), self.SIZE, work, 12)
+        self.assertEqual(at_right, (-452, 112, 440, 300))
+        work_above = (-1920, -1080, 0, 0)
+        placed = place_compact((-1000, -10), self.SIZE, work_above, 12)
+        self.assertEqual(placed, (-988, -322, 440, 300))
+
+    def test_compact_tiny_work_area_stays_at_origin(self):
+        self.assertEqual(
+            place_compact((100, 100), self.SIZE, (0, 0, 300, 200), 12),
+            (0, 0, 440, 300),
+        )
+
+    def test_expanded_docks_right_full_height(self):
+        self.assertEqual(
+            place_expanded((420, 600), self.WORK),
+            (1488, 12, 420, 1056),
+        )
+        self.assertEqual(
+            place_expanded((420, 600), self.WORK, margin=20),
+            (1480, 20, 420, 1040),
+        )
+
+    def test_expanded_multi_monitor_and_narrow_work_area(self):
+        self.assertEqual(
+            place_expanded((420, 600), (-1920, 0, 0, 1080)),
+            (-432, 12, 420, 1056),
+        )
+        self.assertEqual(
+            place_expanded((500, 600), (0, 0, 340, 200)),
+            (12, 12, 316, 176),
+        )
+
+
+class MotionHelperTests(unittest.TestCase):
+    def test_ease_out_cubic_bounds(self):
+        self.assertEqual(ease_out_cubic(-1.0), 0.0)
+        self.assertEqual(ease_out_cubic(0.0), 0.0)
+        self.assertEqual(ease_out_cubic(1.0), 1.0)
+        self.assertEqual(ease_out_cubic(2.0), 1.0)
+        self.assertAlmostEqual(ease_out_cubic(0.5), 0.875)
+
+    def test_next_frame_delay_reaches_deadline(self):
+        delay = next_frame_delay_ms(1.0, 1.0, 140, 60)
+        self.assertGreaterEqual(delay, 1)
+        self.assertLessEqual(delay, 17)
+        late = next_frame_delay_ms(1.0, 1.2, 140, 60)
+        self.assertEqual(late, 1)
+        final = next_frame_delay_ms(1.0, 1.0 + 130.0 / 1000.0, 140, 60)
+        self.assertAlmostEqual(final, 10, delta=1)
+
+    def test_wave_delay_stays_positive(self):
+        delay = wave_delay_ms(2.0, 2.0, 30)
+        self.assertGreaterEqual(delay, 1)
+        self.assertLessEqual(delay, 34)
+        self.assertEqual(wave_delay_ms(2.0, 5.0, 30) >= 1, True)
+
+    def test_wave_heights_bounded_and_move(self):
+        first = wave_heights(0.0)
+        self.assertEqual(len(first), 5)
+        for value in first:
+            self.assertGreaterEqual(value, 0.22)
+            self.assertLessEqual(value, 1.0)
+        later = wave_heights(0.2)
+        self.assertNotEqual(first, later)
+        self.assertEqual(len(wave_heights(0.0, bars=3)), 3)
+
+    def test_selection_quote_collapses_and_truncates(self):
+        self.assertEqual(selection_quote("  hello\n  world  "), "hello world")
+        long_text = "a" * 120
+        quote = selection_quote(long_text)
+        self.assertEqual(quote, "a" * 90 + "\u2026")
+        self.assertEqual(len(selection_quote("short", limit=10)), 5)
+
+    def test_notice_event_opens_small_view(self):
+        view = reduce(PanelView(), ("notice", "  Pick some text.  "))
+        self.assertEqual(view.mode, "compact")
+        self.assertEqual(view.notice, "Pick some text.")
+        self.assertIsNone(view.conversation)
+        blank = reduce(PanelView(), ("notice", "   "))
+        self.assertEqual(blank.notice, NOTICE_TEXT)
+        closed = reduce(view, "close")
+        self.assertEqual(closed.mode, "closed")
+        self.assertIsNone(closed.notice)
+
+
+class DisplayHeightTests(unittest.TestCase):
+    class FakeText:
+        def __init__(self, count=None, index="1.0"):
+            self._count = count
+            self._index = index
+
+        def count(self, *args):
+            return self._count
+
+        def index(self, *args):
+            return self._index
+
+    def test_three_line_answer_counts_display_breaks_plus_one(self):
+        panel = AskPanel.__new__(AskPanel)
+        widget = self.FakeText((2,), "3.0")
+        self.assertEqual(panel._display_lines(widget, "one\ntwo\nthree"), 3)
+        self.assertEqual(panel._display_lines(self.FakeText((0,), "1.5"), "one"), 1)
+        self.assertEqual(panel._display_lines(self.FakeText((4,), "5.0"), "x"), 5)
+
+    def test_display_lines_fallbacks(self):
+        panel = AskPanel.__new__(AskPanel)
+        self.assertEqual(
+            panel._display_lines(self.FakeText(None, "3.4"), "a\nb\nc"), 3
+        )
+        self.assertEqual(
+            panel._display_lines(self.FakeText(None, ""), "a\nb\nc"), 3
+        )
+
+
+
+class ClickOutsideTests(unittest.TestCase):
+    class FakeRoot:
+        def __init__(self):
+            self.scheduled = []
+
+        def after(self, _ms, callback):
+            self.scheduled.append(callback)
+            return "after#1"
+
+        def after_cancel(self, _id):
+            pass
+
+    def panel(self, held):
+        from unittest import mock
+        import bridge.ask_panel as ask_panel
+
+        actions = []
+        panel = AskPanel.__new__(AskPanel)
+        panel._root = self.FakeRoot()
+        panel._on_action = lambda name, payload: actions.append(name)
+        panel._visible = True
+        panel._rect = (100, 100, 400, 300)
+        panel._click_id = None
+        state = {"down": held, "pos": (0, 0)}
+        for name, value in (
+            ("_IS_WINDOWS", True),
+            ("_mouse_buttons_down", lambda: state["down"]),
+            ("_cursor_pos", lambda: state["pos"]),
+        ):
+            patcher = mock.patch.object(ask_panel, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        panel._start_click_watch()
+        return panel, state, actions
+
+    def test_new_press_outside_closes(self):
+        panel, state, actions = self.panel(held=False)
+        state.update(down=True, pos=(50, 50))
+        panel._tick_click_watch()
+        self.assertEqual(actions, ["close"])
+
+    def test_press_inside_keeps_panel_open(self):
+        panel, state, actions = self.panel(held=False)
+        state.update(down=True, pos=(250, 200))
+        panel._tick_click_watch()
+        self.assertEqual(actions, [])
+        self.assertIsNotNone(panel._click_id)
+
+    def test_button_held_when_panel_opened_does_not_close(self):
+        panel, state, actions = self.panel(held=True)
+        state.update(down=True, pos=(50, 50))
+        panel._tick_click_watch()
+        self.assertEqual(actions, [])
+        state.update(down=False)
+        panel._tick_click_watch()
+        state.update(down=True)
+        panel._tick_click_watch()
+        self.assertEqual(actions, ["close"])
+
+
+if __name__ == "__main__":
+    unittest.main()

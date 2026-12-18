@@ -227,7 +227,7 @@ class PresenterTests(unittest.TestCase):
         self.assertEqual(updated.hold_ms, 0)
         for phase, outcome, label, hint in (
             ("edit_failed", "select_text", "Select text first", "then hold \u25bc"),
-            ("edit_failed", "error", "Edit failed", "Hold \u25bc to retry"),
+            ("edit_failed", "error", "Edit failed", "Press \u25bc to retry"),
             ("edited", "copied", "Edit ready", "Copy it from the tray"),
         ):
             with self.subTest(outcome=outcome):

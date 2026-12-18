@@ -94,6 +94,7 @@ class FakeBridge:
         self.on_dictation_status = None
         self.on_dictation_event = None
         self.on_edit_recovery = None
+        self.on_conversation = None
         self.last_args = None
 
     async def _run_bridge(
@@ -105,11 +106,13 @@ class FakeBridge:
         on_dictation_status=None,
         on_dictation_event=None,
         on_edit_recovery=None,
+        on_conversation=None,
     ):
         self.on_event = on_event
         self.on_dictation_status = on_dictation_status
         self.on_dictation_event = on_dictation_event
         self.on_edit_recovery = on_edit_recovery
+        self.on_conversation = on_conversation
         self.last_args = args
         call = RecordedCall(args)
         call.stop_event = stop_event
@@ -207,6 +210,7 @@ class ProgressBridge(FakeBridge):
         on_dictation_event=None,
         on_edit_recovery=None,
         progress=None,
+        on_conversation=None,
     ):
         self.progress_args.append(progress)
         return await super()._run_bridge(
@@ -216,6 +220,7 @@ class ProgressBridge(FakeBridge):
             on_dictation_status=on_dictation_status,
             on_dictation_event=on_dictation_event,
             on_edit_recovery=on_edit_recovery,
+            on_conversation=on_conversation,
         )
 
 
@@ -377,6 +382,10 @@ def run_fake_tray(args, play, **kwargs):
     kwargs.setdefault("save_mode", lambda mode: None)
     kwargs.setdefault("save_polish", lambda enabled: None)
     kwargs.setdefault("save_edit", lambda enabled: None)
+    kwargs.setdefault("save_ask", lambda enabled: None)
+    kwargs.setdefault("load_ask", lambda: True)
+    kwargs.setdefault("save_ask_web", lambda enabled: None)
+    kwargs.setdefault("load_ask_web", lambda: True)
     kwargs.setdefault("last_window", FakeLastWindow())
     code = passport.run_tray(
         args, pystray_module=pystray, pil_module=FAKE_PIL, ui=ui, **kwargs
@@ -1846,6 +1855,84 @@ class VoiceEditConfigTests(unittest.TestCase):
         self.assertTrue(args.edit)
         self.assertFalse(args.polish)
 
+    def test_save_config_keep_ask_preserves_ask_key(self):
+        from bridge.ui import save_config_keep_ask
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.json"
+            target.write_text(
+                json.dumps(
+                    {
+                        "name": "Old",
+                        "mode": "direct",
+                        "polish": False,
+                        "edit": False,
+                        "ask": False,
+                        "ask_web": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(passport.config, "config_path", return_value=target):
+                save_config_keep_ask(
+                    passport.config.Config("Desk PC", "direct", False, False)
+                )
+            data = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(data["name"], "Desk PC")
+            self.assertEqual(data["mode"], "direct")
+            self.assertIs(data["ask"], False)
+            self.assertIs(data["ask_web"], False)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["config.json"])
+
+    def test_save_ask_web_persists_and_is_preserved_by_other_saves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.json"
+            with patch.object(passport.config, "config_path", return_value=target):
+                self.assertTrue(passport.load_ask_web())
+                passport.save_ask_web(False)
+                self.assertFalse(passport.load_ask_web())
+                data = json.loads(target.read_text(encoding="utf-8"))
+                self.assertIs(data["ask_web"], False)
+                self.assertEqual(data["mode"], "direct")
+                passport.save_ask(True)
+                passport.save_mode("cable")
+                data = json.loads(target.read_text(encoding="utf-8"))
+                self.assertEqual(data["mode"], "cable")
+                self.assertIs(data["ask_web"], False)
+                self.assertIs(data["ask"], True)
+                passport.save_polish(True)
+                data = json.loads(target.read_text(encoding="utf-8"))
+                self.assertIs(data["ask_web"], False)
+                self.assertIs(data["ask"], True)
+                passport.save_edit(True)
+                data = json.loads(target.read_text(encoding="utf-8"))
+                self.assertIs(data["ask_web"], False)
+                self.assertIs(data["ask"], True)
+                passport.save_ask_web(True)
+                self.assertTrue(passport.load_ask_web())
+                target.write_text("{broken", encoding="utf-8")
+                self.assertTrue(passport.load_ask_web())
+                target.write_text("[]", encoding="utf-8")
+                self.assertTrue(passport.load_ask_web())
+
+    def test_save_config_keep_ask_without_ask_key(self):
+        from bridge.ui import save_config_keep_ask
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.json"
+            target.write_text(
+                json.dumps({"name": "Old", "mode": "direct", "polish": True}),
+                encoding="utf-8",
+            )
+            with patch.object(passport.config, "config_path", return_value=target):
+                save_config_keep_ask(
+                    passport.config.Config("Desk PC", "direct", True, False)
+                )
+            data = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(data["name"], "Desk PC")
+            self.assertTrue(data["polish"])
+            self.assertNotIn("ask", data)
+
     def test_onboarding_name_update_preserves_edit(self):
         from bridge.onboarding import SetupController, SubmitName
 
@@ -2344,6 +2431,956 @@ class VoiceEditTrayTests(unittest.TestCase):
         )
         self.assertEqual(launcher._last_edit_original, "private original")
         self.assertEqual(launcher._last_edit_result, "private result")
+
+
+class FakeSelectionSource:
+    def __init__(self, snapshot=None):
+        self.snapshot = snapshot
+
+    def capture(self):
+        return self.snapshot
+
+
+class FakeClipboard:
+    def __init__(self):
+        self.copied = []
+
+    def set_text(self, text):
+        self.copied.append(text)
+
+
+class FakeAskPanel:
+    def __init__(self, on_action):
+        self.on_action = on_action
+        self.shows = []
+        self.view = None
+        self.closed = False
+
+    def show(self, view, activate=False):
+        self.view = view
+        self.shows.append((view, activate))
+
+    def close(self):
+        self.closed = True
+
+
+class FakeAskPipeline:
+    def __init__(self):
+        self.conversation = None
+        self.started = []
+        self.images = []
+        self.submitted = []
+        self.replace_calls = 0
+        self.end_calls = 0
+        self.accept = True
+        self.apply_result = True
+        self.web_callback = None
+
+    def start_conversation(self, snapshot):
+        if not self.accept:
+            return False
+        from bridge.ask import AskConversation
+
+        self.started.append(snapshot)
+        self.conversation = AskConversation.start(snapshot)
+        return True
+
+    def start_image_conversation(self, image):
+        if not self.accept:
+            return False
+        from bridge.ask import AskConversation
+
+        self.images.append(image)
+        self.conversation = AskConversation.from_image(image)
+        return True
+
+    def submit_typed(self, question):
+        self.submitted.append(question)
+        return self.accept
+
+    def apply_answer(self):
+        self.replace_calls += 1
+        return self.apply_result
+
+    def end_conversation(self):
+        self.end_calls += 1
+        self.conversation = None
+
+
+class FakeHotkey:
+    def __init__(self, trigger=None, failed=False):
+        self.trigger_callback = trigger
+        self.failed = failed
+        self.registered = False
+        self.starts = 0
+        self.stops = 0
+
+    def start(self):
+        self.starts += 1
+        if not self.failed:
+            self.registered = True
+
+    def stop(self):
+        self.stops += 1
+        self.registered = False
+
+    def trigger(self):
+        if self.trigger_callback is not None:
+            self.trigger_callback()
+
+
+class FakeRoot:
+    def __init__(self):
+        self.jobs = []
+
+    def after(self, delay, work):
+        self.jobs.append((delay, work))
+        return len(self.jobs)
+
+    def drain(self):
+        while self.jobs:
+            _delay, work = self.jobs.pop(0)
+            work()
+
+
+class FakeSnip:
+    def __init__(self, root=None, scale=None):
+        self.root = root
+        self.scale = scale
+        self.on_done = None
+        self.captured = False
+
+    def capture(self, on_done):
+        self.captured = True
+        self.on_done = on_done
+
+    def finish(self, image):
+        if self.on_done is not None:
+            self.on_done(image)
+
+    def cancel(self):
+        if self.on_done is not None:
+            self.on_done(None)
+
+
+def ask_controller(
+    selection=None,
+    clipboard=None,
+    root=None,
+    post=None,
+    snip_factory=None,
+    web_enabled=None,
+):
+    state = {"panels": []}
+
+    def factory(on_action):
+        panel = FakeAskPanel(on_action)
+        state["panels"].append(panel)
+        return panel
+
+    controller = passport.AskPanelController(
+        root,
+        1.0,
+        panel_factory=factory,
+        load_selection=lambda: selection,
+        clipboard_factory=(lambda: clipboard) if clipboard is not None else None,
+        post=post,
+        snip_factory=snip_factory,
+        web_enabled=web_enabled,
+    )
+    return controller, state
+
+
+class AskTrayTests(unittest.TestCase):
+    def test_hotkey_to_panel_opens_with_selection_and_focus(self):
+        from bridge.ask import AskConversation
+
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        snapshot = SimpleNamespace(text="hello world", editable=True)
+        selection = FakeSelectionSource(snapshot)
+        controller, state = ask_controller(selection)
+        hotkey = FakeHotkey(controller.trigger)
+        pipeline = FakeAskPipeline()
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            observed["wired"] = fake.on_conversation is controller
+            controller.attach_pipeline(pipeline)
+            hotkey.trigger()
+            panel = state["panels"][0]
+            view, activate = panel.shows[-1]
+            observed["mode"] = view.mode
+            observed["conversation"] = view.conversation
+            observed["activate"] = activate
+            observed["started"] = list(pipeline.started)
+
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+            ask_controller=controller,
+            hotkey=hotkey,
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(observed["wired"])
+        self.assertEqual(pipeline.started, [snapshot])
+        self.assertIsInstance(observed["conversation"], AskConversation)
+        self.assertEqual(observed["conversation"].text, "hello world")
+        self.assertEqual(observed["mode"], "compact")
+        self.assertTrue(observed["activate"])
+        self.assertEqual(hotkey.starts, 1)
+        self.assertEqual(hotkey.stops, 1)
+        self.assertTrue(state["panels"][0].closed)
+
+    def test_hotkey_without_selection_starts_snip_done_opens_image(self):
+        from bridge.ask import AskConversation, AskImage
+
+        selection = FakeSelectionSource(None)
+        snips = []
+
+        def factory(root, scale):
+            snip = FakeSnip(root, scale)
+            snips.append(snip)
+            return snip
+
+        controller, state = ask_controller(selection, snip_factory=factory)
+        pipeline = FakeAskPipeline()
+        controller.attach_pipeline(pipeline)
+        hotkey = FakeHotkey(controller.trigger)
+
+        hotkey.trigger()
+        self.assertEqual(len(snips), 1)
+        self.assertTrue(snips[0].captured)
+        self.assertEqual(state["panels"], [])
+        self.assertEqual(pipeline.started, [])
+        snips[0].cancel()
+        self.assertEqual(state["panels"], [])
+        self.assertEqual(pipeline.images, [])
+        self.assertEqual(pipeline.started, [])
+
+        selection.snapshot = SimpleNamespace(text="   ", editable=True)
+        hotkey.trigger()
+        self.assertEqual(len(snips), 2)
+        image = AskImage("image/png", b"\x89PNG\r\n\x1a\n" + b"0" * 8)
+        snips[1].finish(image)
+        self.assertEqual(pipeline.images, [image])
+        panel = state["panels"][0]
+        view, activate = panel.shows[-1]
+        self.assertEqual(view.mode, "compact")
+        self.assertTrue(activate)
+        self.assertIsInstance(view.conversation, AskConversation)
+        self.assertIs(view.conversation.image, image)
+        self.assertEqual(view.placeholder, "Ask about this area\u2026")
+        self.assertFalse(view.can_replace)
+        self.assertEqual(view.conversation.editable, False)
+        self.assertEqual(pipeline.started, [])
+
+    def test_snip_done_without_pipeline_shows_starting_notice(self):
+        from bridge.ask import AskImage
+        from bridge.ask_panel import STARTING_TEXT
+
+        selection = FakeSelectionSource(None)
+        snips = []
+        controller, state = ask_controller(
+            selection,
+            snip_factory=lambda root, scale: snips.append(FakeSnip(root, scale))
+            or snips[-1],
+        )
+        controller.trigger()
+        self.assertEqual(len(snips), 1)
+        image = AskImage("image/png", b"\x89PNG\r\n\x1a\n" + b"0" * 8)
+        snips[0].finish(image)
+        panel = state["panels"][0]
+        view, activate = panel.shows[-1]
+        self.assertEqual(view.notice, STARTING_TEXT)
+        self.assertFalse(activate)
+
+    def test_snip_start_failure_and_repeated_hotkey_do_nothing(self):
+        attempts = []
+
+        def factory(root, scale):
+            attempts.append((root, scale))
+            raise RuntimeError("no display")
+
+        selection = FakeSelectionSource(None)
+        controller, state = ask_controller(selection, snip_factory=factory)
+        controller.attach_pipeline(FakeAskPipeline())
+        controller.trigger()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(state["panels"], [])
+
+        snips = []
+        controller, state = ask_controller(
+            selection,
+            snip_factory=lambda root, scale: snips.append(FakeSnip(root, scale))
+            or snips[-1],
+        )
+        controller.attach_pipeline(FakeAskPipeline())
+        controller.trigger()
+        controller.trigger()
+        self.assertEqual(len(snips), 1)
+        self.assertEqual(state["panels"], [])
+
+    def test_controller_web_enabled_callback(self):
+        controller, _state = ask_controller()
+        self.assertTrue(controller.web_enabled())
+        flag = {"on": False}
+        controller, _state = ask_controller(web_enabled=lambda: flag["on"])
+        self.assertFalse(controller.web_enabled())
+        flag["on"] = True
+        self.assertTrue(controller.web_enabled())
+
+        def boom():
+            raise RuntimeError("bad")
+
+        controller, _state = ask_controller(web_enabled=boom)
+        self.assertFalse(controller.web_enabled())
+
+    def test_ask_web_item_checked_by_default_and_saves(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        saved = []
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            web = icon.menu.find("Advanced").action.find("Ask can search the web")
+            observed["visible"] = web.visible()
+            observed["checked_initial"] = web.checked()
+            web.action(icon, web)
+            observed["checked_off"] = web.checked()
+            observed["saved_off"] = list(saved)
+            observed["live_off"] = launcher.ask_web
+            web.action(icon, web)
+            observed["checked_on"] = web.checked()
+            observed["saved_on"] = list(saved)
+            observed["live_on"] = launcher.ask_web
+
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+            save_ask_web=saved.append,
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(observed["visible"])
+        self.assertTrue(observed["checked_initial"])
+        self.assertFalse(observed["checked_off"])
+        self.assertEqual(observed["saved_off"], [False])
+        self.assertFalse(observed["live_off"])
+        self.assertTrue(observed["checked_on"])
+        self.assertEqual(observed["saved_on"], [False, True])
+        self.assertTrue(observed["live_on"])
+
+    def test_ask_web_loads_saved_value_and_save_failure_stays_off(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        observed = {}
+
+        def fail_save(enabled):
+            raise OSError("read only")
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            web = icon.menu.find("Advanced").action.find("Ask can search the web")
+            observed["checked"] = web.checked()
+            web.action(icon, web)
+            observed["checked_after"] = web.checked()
+            observed["live_after"] = launcher.ask_web
+            observed["notifications"] = list(icon.notifications)
+
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+            load_ask_web=lambda: False,
+            save_ask_web=fail_save,
+        )
+        self.assertEqual(code, 0)
+        self.assertFalse(observed["checked"])
+        self.assertFalse(observed["checked_after"])
+        self.assertFalse(observed["live_after"])
+        self.assertIn("Could not save", observed["notifications"][0][0])
+
+    def test_ask_web_hidden_in_cable_mode(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            observed["visible"] = icon.menu.find("Advanced").action.find(
+                "Ask can search the web"
+            ).visible()
+
+        run_fake_tray(
+            passport.parse_tray_args(cli, ["--mode", "cable", "--audio-device", "1"]),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+        )
+        self.assertFalse(observed["visible"])
+
+    def test_voice_answer_opens_closed_panel_but_edit_does_not(self):
+        from bridge.ask import AskConversation, AskResult
+
+        snapshot = SimpleNamespace(text="hello", editable=True)
+        conversation = AskConversation.start(snapshot)
+        answered = conversation.after("what?", AskResult("answer", "this"))
+
+        controller, state = ask_controller()
+        controller.attach_pipeline(FakeAskPipeline())
+        controller._current_pipeline().conversation = answered
+        controller.on_conversation(answered, AskResult("answer", "this"))
+        panel = state["panels"][0]
+        view, activate = panel.shows[-1]
+        self.assertEqual(view.mode, "compact")
+        self.assertIs(view.conversation, answered)
+        self.assertFalse(activate)
+        self.assertEqual(len(panel.shows), 1)
+
+        edited = conversation.after("fix", AskResult("replace", "fixed"))
+        edited_controller, edited_state = ask_controller()
+        edited_controller.attach_pipeline(FakeAskPipeline())
+        edited_controller._current_pipeline().conversation = edited
+        edited_controller.on_conversation(edited, AskResult("replace", "fixed"))
+        self.assertEqual(edited_state["panels"], [])
+        self.assertEqual(edited_controller._view_state().mode, "closed")
+
+        notice_controller, notice_state = ask_controller()
+        notice_controller.attach_pipeline(FakeAskPipeline())
+        notice_controller._apply(("notice", None), False)
+        notice_controller._current_pipeline().conversation = answered
+        notice_controller.on_conversation(answered, AskResult("answer", "this"))
+        notice_panel = notice_state["panels"][0]
+        view = notice_panel.view
+        self.assertIs(view.conversation, answered)
+        self.assertIsNone(view.notice)
+
+    def test_controller_is_callable_as_conversation_callback(self):
+        from bridge.ask import AskConversation, AskResult
+
+        snapshot = SimpleNamespace(text="hello", editable=True)
+        conversation = AskConversation.start(snapshot)
+        result = AskResult("answer", "this")
+        answered = conversation.after("what?", result)
+        controller, state = ask_controller()
+        self.assertTrue(callable(controller))
+        controller.attach_pipeline(FakeAskPipeline())
+        controller._current_pipeline().conversation = answered
+        controller(answered, result)
+        panel = state["panels"][0]
+        self.assertEqual(panel.view.mode, "compact")
+        self.assertIs(panel.view.conversation, answered)
+        self.assertEqual(panel.view.latest_turn.answer, "this")
+        self.assertFalse(panel.shows[-1][1])
+
+        edited = conversation.after("fix", AskResult("replace", "fixed"))
+        edited_controller, edited_state = ask_controller()
+        edited_controller.attach_pipeline(FakeAskPipeline())
+        edited_controller(edited, AskResult("replace", "fixed"))
+        self.assertEqual(edited_state["panels"], [])
+
+    def test_callbacks_are_fed_through_root_after(self):
+        from bridge.ask import AskConversation, AskResult
+
+        root = FakeRoot()
+        selection = FakeSelectionSource(SimpleNamespace(text="hello", editable=True))
+        controller, state = ask_controller(selection, root=root)
+        pipeline = FakeAskPipeline()
+        controller.attach_pipeline(pipeline)
+        controller.trigger()
+        self.assertEqual(state["panels"], [])
+        root.drain()
+        panel = state["panels"][0]
+        self.assertEqual(panel.view.mode, "compact")
+        conversation = panel.view.conversation
+        updated = conversation.after("why?", AskResult("answer", "because"))
+        controller.on_ask_state("thinking", "why?")
+        controller._current_pipeline().conversation = updated
+        controller.on_conversation(updated, AskResult("answer", "because"))
+        self.assertEqual(len(root.jobs), 2)
+        root.drain()
+        self.assertEqual(panel.view.latest_turn.answer, "because")
+        self.assertFalse(panel.view.busy)
+
+    def test_starting_notice_without_pipeline(self):
+        from bridge.ask_panel import STARTING_TEXT
+
+        selection = FakeSelectionSource(SimpleNamespace(text="hello", editable=True))
+        controller, state = ask_controller(selection)
+        controller.trigger()
+        panel = state["panels"][0]
+        view, activate = panel.shows[-1]
+        self.assertEqual(view.notice, STARTING_TEXT)
+        self.assertFalse(activate)
+        self.assertFalse(view.busy)
+
+    def test_callbacks_are_posted_through_ui_post(self):
+        from bridge.ask import AskResult
+
+        posted = []
+        selection = FakeSelectionSource(SimpleNamespace(text="hello", editable=True))
+        controller, state = ask_controller(selection, post=posted.append)
+        pipeline = FakeAskPipeline()
+        controller.attach_pipeline(pipeline)
+        controller.trigger()
+        self.assertEqual(state["panels"], [])
+        self.assertEqual(len(posted), 1)
+        posted.pop(0)()
+        panel = state["panels"][0]
+        conversation = panel.view.conversation
+        updated = conversation.after("why?", AskResult("answer", "because"))
+        controller.on_ask_state("thinking", "why?")
+        controller._current_pipeline().conversation = updated
+        controller.on_conversation(updated, AskResult("answer", "because"))
+        self.assertEqual(len(posted), 2)
+        self.assertIsNone(panel.view.latest_turn)
+        self.assertFalse(panel.view.busy)
+        posted.pop(0)()
+        self.assertEqual(panel.view.pending, "why?")
+        self.assertTrue(panel.view.busy)
+        posted.pop(0)()
+        self.assertEqual(panel.view.latest_turn.answer, "because")
+        self.assertFalse(panel.view.busy)
+
+        def broken(work):
+            raise RuntimeError("closed")
+
+        root = FakeRoot()
+        fallback, fallback_state = ask_controller(selection, root=root, post=broken)
+        fallback.attach_pipeline(FakeAskPipeline())
+        fallback.trigger()
+        self.assertEqual(fallback_state["panels"], [])
+        root.drain()
+        self.assertEqual(fallback_state["panels"][0].view.mode, "compact")
+
+    def test_late_callbacks_after_close_are_dropped(self):
+        from bridge.ask import AskResult
+
+        root = FakeRoot()
+        snapshot = SimpleNamespace(text="hello", editable=True)
+        controller, state = ask_controller(FakeSelectionSource(snapshot), root=root)
+        pipeline = FakeAskPipeline()
+        controller.attach_pipeline(pipeline)
+        controller.trigger()
+        root.drain()
+        panel = state["panels"][0]
+        conversation = panel.view.conversation
+        updated = conversation.after("why?", AskResult("answer", "because"))
+        controller.on_ask_state("thinking", "why?")
+        controller._current_pipeline().conversation = updated
+        controller.on_conversation(updated, AskResult("answer", "because"))
+        self.assertEqual(len(root.jobs), 2)
+        controller._on_action("close", None)
+        self.assertEqual(pipeline.end_calls, 1)
+        closed_view = panel.view
+        self.assertEqual(closed_view.mode, "closed")
+        shows = len(panel.shows)
+        root.drain()
+        self.assertIs(panel.view, closed_view)
+        self.assertEqual(panel.view.mode, "closed")
+        self.assertEqual(len(panel.shows), shows)
+        self.assertIsNone(controller._last_question)
+
+    def test_panel_notice_names_the_registered_shortcut(self):
+        import passport
+        from bridge.ask_panel import NOTICE_TEXT
+
+        self.assertIn(passport.HOTKEY_LABEL, NOTICE_TEXT)
+
+    def test_answer_for_ended_conversation_never_reopens_panel(self):
+        from bridge.ask import AskConversation, AskResult
+
+        snapshot = SimpleNamespace(text="hello", editable=False)
+        answered = AskConversation.start(snapshot).after(
+            "what?", AskResult("answer", "this")
+        )
+        root = FakeRoot()
+        controller, state = ask_controller(root=root)
+        pipeline = FakeAskPipeline()
+        controller.attach_pipeline(pipeline)
+        pipeline.conversation = answered
+        controller._on_action("close", None)
+        controller.on_conversation(answered, AskResult("answer", "this"))
+        root.drain()
+        self.assertEqual(controller._view_state().mode, "closed")
+        self.assertTrue(all(panel.view.mode == "closed" for panel in state["panels"]))
+
+    def test_replace_failure_without_clipboard_does_not_claim_copy(self):
+        from bridge.ask import AskResult
+        from bridge.ask_panel import REPLACE_NOT_COPIED_TEXT
+
+        class BrokenClipboard:
+            def set_text(self, text):
+                raise OSError("clipboard busy")
+
+        snapshot = SimpleNamespace(text="hello", editable=True)
+        controller, state = ask_controller(
+            FakeSelectionSource(snapshot), clipboard=BrokenClipboard()
+        )
+        pipeline = FakeAskPipeline()
+        controller.attach_pipeline(pipeline)
+        controller.trigger()
+        controller._on_action("typed_submit", "explain")
+        answered = pipeline.conversation.after("explain", AskResult("answer", "because"))
+        pipeline.conversation = answered
+        controller.on_conversation(answered, AskResult("answer", "because"))
+        pipeline.apply_result = False
+        controller._on_action("replace", None)
+        panel = state["panels"][0]
+        self.assertTrue(wait_until(lambda: panel.view.error == REPLACE_NOT_COPIED_TEXT))
+        submitted = list(pipeline.submitted)
+        controller._on_action("retry", None)
+        self.assertEqual(pipeline.submitted, submitted)
+
+    def test_replace_is_single_flight_and_failure_copies_answer(self):
+        from bridge.ask import AskResult
+        from bridge.ask_panel import REPLACE_ERROR_TEXT
+
+        clipboard = FakeClipboard()
+        snapshot = SimpleNamespace(text="hello", editable=True)
+        selection = FakeSelectionSource(snapshot)
+        controller, state = ask_controller(selection, clipboard=clipboard)
+        pipeline = FakeAskPipeline()
+        controller.attach_pipeline(pipeline)
+        controller.trigger()
+        panel = state["panels"][0]
+        controller._on_action("typed_submit", "explain")
+        conversation = pipeline.conversation
+        answered = conversation.after("explain", AskResult("answer", "because"))
+        controller._current_pipeline().conversation = answered
+        controller.on_conversation(answered, AskResult("answer", "because"))
+
+        entered = threading.Event()
+        release = threading.Event()
+        pipeline.apply_result = False
+
+        def blocking_apply():
+            entered.set()
+            release.wait(5.0)
+            pipeline.replace_calls += 1
+            return pipeline.apply_result
+
+        pipeline.apply_answer = blocking_apply
+        controller._on_action("replace", None)
+        self.assertTrue(entered.wait(5.0))
+        self.assertTrue(panel.view.busy)
+        self.assertTrue(panel.view.replacing)
+        controller._on_action("replace", None)
+        release.set()
+        self.assertTrue(wait_until(lambda: panel.view.error == REPLACE_ERROR_TEXT))
+        self.assertTrue(wait_until(lambda: not controller._replacing))
+        self.assertEqual(pipeline.replace_calls, 1)
+        self.assertEqual(clipboard.copied, ["because"])
+        self.assertFalse(panel.view.busy)
+        self.assertFalse(panel.view.replacing)
+        self.assertTrue(panel.view.can_replace)
+        submitted = list(pipeline.submitted)
+        controller._on_action("retry", None)
+        self.assertEqual(pipeline.submitted, submitted)
+        self.assertEqual(panel.view.error, REPLACE_ERROR_TEXT)
+
+    def test_replace_success_clears_replacing_after_answer(self):
+        from bridge.ask import AskResult
+
+        snapshot = SimpleNamespace(text="hello", editable=True)
+        selection = FakeSelectionSource(snapshot)
+        controller, state = ask_controller(selection)
+        pipeline = FakeAskPipeline()
+        controller.attach_pipeline(pipeline)
+        controller.trigger()
+        panel = state["panels"][0]
+        controller._on_action("typed_submit", "explain")
+        conversation = pipeline.conversation
+        answered = conversation.after("explain", AskResult("answer", "because"))
+        controller._current_pipeline().conversation = answered
+        controller.on_conversation(answered, AskResult("answer", "because"))
+        controller._on_action("replace", None)
+        self.assertTrue(wait_until(lambda: pipeline.replace_calls == 1))
+        self.assertTrue(panel.view.replacing)
+        replaced = answered.after("explain", AskResult("replace", "because"))
+        controller._current_pipeline().conversation = replaced
+        controller.on_conversation(replaced, AskResult("replace", "because"))
+        self.assertFalse(panel.view.busy)
+        self.assertFalse(panel.view.replacing)
+        self.assertEqual(panel.view.latest_turn.mode, "replace")
+        self.assertEqual(
+            panel.view.latest_turn.answer,
+            "Replaced the selection with: because",
+        )
+
+    def test_panel_actions_submit_copy_replace_retry_and_close(self):
+        from bridge.ask import AskConversation, AskResult
+
+        clipboard = FakeClipboard()
+        snapshot = SimpleNamespace(text="hello", editable=True)
+        selection = FakeSelectionSource(snapshot)
+        controller, state = ask_controller(selection, clipboard=clipboard)
+        pipeline = FakeAskPipeline()
+        controller.attach_pipeline(pipeline)
+        controller.trigger()
+        panel = state["panels"][0]
+        controller._on_action("typed_submit", "  explain  ")
+        self.assertEqual(pipeline.submitted, ["explain"])
+        self.assertEqual(panel.view.pending, "explain")
+        self.assertTrue(panel.view.busy)
+        controller.on_ask_state("thinking", " explain ")
+        self.assertEqual(panel.view.pending, "explain")
+        conversation = pipeline.conversation
+        answered = conversation.after("explain", AskResult("answer", "because"))
+        controller._current_pipeline().conversation = answered
+        controller.on_conversation(answered, AskResult("answer", "because"))
+        self.assertEqual(panel.view.latest_turn.answer, "because")
+        self.assertFalse(panel.view.busy)
+
+        controller._on_action("copy", "because")
+        self.assertEqual(clipboard.copied, ["because"])
+        self.assertTrue(panel.view.copied)
+        controller._on_action("copy_reset", None)
+        self.assertFalse(panel.view.copied)
+
+        controller._on_action("replace", None)
+        self.assertTrue(wait_until(lambda: pipeline.replace_calls == 1))
+        self.assertEqual(controller._last_question, "explain")
+        replaced = answered.after("explain", AskResult("replace", "because"))
+        controller._current_pipeline().conversation = replaced
+        controller.on_conversation(replaced, AskResult("replace", "because"))
+        self.assertFalse(panel.view.busy)
+        self.assertFalse(panel.view.replacing)
+
+        pipeline.accept = False
+        controller._on_action("typed_submit", "again")
+        self.assertEqual(panel.view.error, "Couldn't get an answer. Try again.")
+        self.assertFalse(panel.view.busy)
+        pipeline.accept = True
+        controller._on_action("retry", None)
+        self.assertEqual(pipeline.submitted, ["explain", "again", "again"])
+        self.assertEqual(panel.view.pending, "again")
+
+        controller._on_action("close", None)
+        self.assertEqual(pipeline.end_calls, 1)
+        self.assertEqual(panel.view.mode, "closed")
+        self.assertIsNone(controller._last_question)
+
+    def test_ask_item_under_advanced_is_checked_and_toggles_hotkey(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        hotkey = FakeHotkey()
+        saved = []
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            advanced = icon.menu.find("Advanced")
+            ask = advanced.action.find("Ask with Ctrl+Alt+/")
+            observed["initial"] = (ask.label(), ask.visible(), ask.enabled(), ask.checked())
+            observed["starts_initial"] = hotkey.starts
+            ask.action(icon, ask)
+            observed["off"] = (ask.checked(), launcher.ask, hotkey.stops, list(saved))
+            ask.action(icon, ask)
+            observed["on"] = (ask.checked(), launcher.ask, hotkey.starts, list(saved))
+
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+            hotkey=hotkey,
+            save_ask=saved.append,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            observed["initial"], ("Ask with Ctrl+Alt+/", True, True, True)
+        )
+        self.assertEqual(observed["starts_initial"], 1)
+        self.assertEqual(observed["off"], (False, False, 1, [False]))
+        self.assertEqual(observed["on"], (True, True, 2, [False, True]))
+
+    def test_saved_off_ask_starts_with_hotkey_unregistered(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        hotkey = FakeHotkey()
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            ask = icon.menu.find("Advanced").action.find("Ask with Ctrl+Alt+/")
+            observed["checked"] = ask.checked()
+            observed["starts"] = hotkey.starts
+            observed["stops"] = hotkey.stops
+
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+            hotkey=hotkey,
+            load_ask=lambda: False,
+        )
+        self.assertEqual(code, 0)
+        self.assertFalse(observed["checked"])
+        self.assertEqual(observed["starts"], 0)
+        self.assertEqual(observed["stops"], 0)
+        self.assertFalse(launcher.ask)
+
+    def test_ask_item_shortcut_in_use_is_disabled_and_hidden_in_cable(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            ask = icon.menu.find("Advanced").action.find(
+                "Ask with Ctrl+Alt+/ (shortcut in use)"
+            )
+            observed["label"] = ask.label()
+            observed["enabled"] = ask.enabled()
+            observed["checked"] = ask.checked()
+
+        run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+            hotkey=FakeHotkey(failed=True),
+        )
+        self.assertEqual(observed["label"], "Ask with Ctrl+Alt+/ (shortcut in use)")
+        self.assertFalse(observed["enabled"])
+        self.assertTrue(observed["checked"])
+
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        observed = {}
+
+        def play_cable(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            ask = icon.menu.find("Advanced").action.find("Ask with Ctrl+Alt+/")
+            observed["visible"] = ask.visible()
+
+        run_fake_tray(
+            passport.parse_tray_args(cli, ["--mode", "cable", "--audio-device", "1"]),
+            play_cable,
+            bridge_cli=fake,
+            launcher=launcher,
+        )
+        self.assertFalse(observed["visible"])
+
+    def test_enabling_failed_registration_notifies_and_saves(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        hotkey = FakeHotkey()
+        saved = []
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            ask = icon.menu.find("Advanced").action.find("Ask with Ctrl+Alt+/")
+            ask.action(icon, ask)
+            hotkey.failed = True
+            ask.action(icon, ask)
+            observed["label"] = ask.label()
+            observed["enabled"] = ask.enabled()
+            observed["checked"] = ask.checked()
+            observed["notifications"] = [m for m, _ in icon.notifications]
+
+        run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+            hotkey=hotkey,
+            save_ask=saved.append,
+        )
+        self.assertEqual(saved, [False, True])
+        self.assertTrue(launcher.ask)
+        self.assertEqual(hotkey.starts, 2)
+        self.assertEqual(observed["label"], "Ask with Ctrl+Alt+/ (shortcut in use)")
+        self.assertFalse(observed["enabled"])
+        self.assertTrue(observed["checked"])
+        self.assertEqual(
+            observed["notifications"], ["Ctrl+Alt+/ is in use by another program."]
+        )
+
+    def test_ask_save_failure_keeps_previous_setting(self):
+        def fail_save(enabled):
+            if enabled:
+                raise OSError("read only")
+
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        hotkey = FakeHotkey()
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            ask = icon.menu.find("Advanced").action.find("Ask with Ctrl+Alt+/")
+            ask.action(icon, ask)
+            observed["off"] = (ask.checked(), launcher.ask, hotkey.stops)
+            ask.action(icon, ask)
+            observed["failed_on"] = (ask.checked(), launcher.ask, hotkey.starts)
+            observed["notifications"] = [m for m, _ in icon.notifications]
+
+        run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play,
+            bridge_cli=fake,
+            launcher=launcher,
+            hotkey=hotkey,
+            save_ask=fail_save,
+        )
+        self.assertEqual(observed["off"], (False, False, 1))
+        self.assertEqual(observed["failed_on"], (False, False, 1))
+        self.assertEqual(
+            observed["notifications"],
+            ["Could not save the Ask shortcut setting. Ask stays off."],
+        )
+
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        hotkey = FakeHotkey()
+        observed = {}
+
+        def fail_disable(enabled):
+            raise OSError("read only")
+
+        def play_disable(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            ask = icon.menu.find("Advanced").action.find("Ask with Ctrl+Alt+/")
+            ask.action(icon, ask)
+            observed["checked"] = ask.checked()
+            observed["notifications"] = [m for m, _ in icon.notifications]
+
+        run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play_disable,
+            bridge_cli=fake,
+            launcher=launcher,
+            hotkey=hotkey,
+            save_ask=fail_disable,
+        )
+        self.assertFalse(observed["checked"])
+        self.assertFalse(launcher.ask)
+        self.assertEqual(
+            observed["notifications"],
+            ["Ask is off for this session. Restart restores the saved setting."],
+        )
 
 
 if __name__ == "__main__":

@@ -1043,8 +1043,14 @@ static void test_edit_statuses(void)
 
     make_status(&p, 0x1234, 5, 0);
     assert(!radio_session_on_packet(&s, &p, 0));
-    make_status(&p, 0x1234, 11, 0);
-    assert(!radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, RADIO_RESULT_ANSWERED, 0);
+    assert(radio_session_on_packet(&s, &p, 0));
+    r = radio_session_result(&s);
+    assert(r.kind == RADIO_RESULT_ANSWERED && r.value == 0u && r.serial == 6u);
+    make_status(&p, 0x1234, RADIO_RESULT_ANSWERED, 0xFFFFFFu);
+    assert(radio_session_on_packet(&s, &p, 0));
+    r = radio_session_result(&s);
+    assert(r.kind == RADIO_RESULT_ANSWERED && r.value == 0xFFFFFFu && r.serial == 7u);
     make_status(&p, 0x1234, RADIO_RESULT_EDITING, 1);
     assert(!radio_session_on_packet(&s, &p, 0));
     make_status(&p, 0x1234, RADIO_RESULT_SELECT_TEXT, 1);
@@ -1056,18 +1062,19 @@ static void test_edit_statuses(void)
     make_status(&p, 0x1234, RADIO_RESULT_EDIT_FAILED, 0);
     assert(radio_session_on_packet(&s, &p, 0));
     r = radio_session_result(&s);
-    assert(r.kind == RADIO_RESULT_EDIT_FAILED && r.value == 0u && r.serial == 6u);
+    assert(r.kind == RADIO_RESULT_EDIT_FAILED && r.value == 0u && r.serial == 8u);
     make_status(&p, 0x1234, RADIO_RESULT_EDITING, 0);
     p.payload_len = 1;
     assert(!radio_session_on_packet(&s, &p, 0));
     r = radio_session_result(&s);
-    assert(r.serial == 6u);
+    assert(r.serial == 8u);
 
     assert(RADIO_RESULT_EDITING == 6);
     assert(RADIO_RESULT_UPDATED == 7);
     assert(RADIO_RESULT_SELECT_TEXT_FIRST == 8);
     assert(RADIO_RESULT_EDIT_FAILED == 9);
     assert(RADIO_RESULT_EDIT_READY_TO_COPY == 10);
+    assert(RADIO_RESULT_ANSWERED == 11);
 }
 
 static void test_connect_window_policy(void)

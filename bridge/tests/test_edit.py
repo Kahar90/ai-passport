@@ -1395,13 +1395,13 @@ class CliEditTests(unittest.TestCase):
             calls=calls,
         )
         try:
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe"])
+            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
             self.assertTrue(control.edit_available())
             args.edit = False
             self.assertFalse(control.edit_available())
             args.edit = True
             self.assertTrue(control.edit_available())
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe"])
+            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
         finally:
             close()
 
@@ -1416,11 +1416,11 @@ class CliEditTests(unittest.TestCase):
             calls=calls,
         )
         try:
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe"])
+            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
             self.assertFalse(control.edit_available())
             args.edit = True
             self.assertTrue(control.edit_available())
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe"])
+            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
         finally:
             close()
 
@@ -1453,6 +1453,39 @@ class CliEditTests(unittest.TestCase):
         try:
             self.assertEqual(calls, [])
             self.assertFalse(control.edit_available())
+        finally:
+            close()
+
+    def test_direct_runtime_wires_asker_only_when_ask_supported(self):
+        selection = FakeSelection()
+        args = cli.build_parser().parse_args(["--mode", "direct", "--edit"])
+        calls = []
+        sink, control, close = self._build_direct_runtime_patched(
+            args,
+            selection=selection,
+            find_exe="C:/Minutes/Minutes.exe",
+            calls=calls,
+        )
+        try:
+            self.assertIsNotNone(control._pipeline._asker)
+            self.assertEqual(
+                calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"]
+            )
+        finally:
+            close()
+        calls = []
+        sink, control, close = self._build_direct_runtime_patched(
+            args,
+            selection=selection,
+            find_exe="C:/Minutes/Minutes.exe",
+            supports=lambda exe, flag: flag == "--edit-selection",
+            calls=calls,
+        )
+        try:
+            self.assertIsNone(control._pipeline._asker)
+            self.assertEqual(
+                calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"]
+            )
         finally:
             close()
 

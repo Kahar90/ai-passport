@@ -434,6 +434,13 @@ static void build_screen_edit_ready_copy(lv_obj_t *scr)
                   26, 116, 188, true, true);
 }
 
+static void build_screen_answered(lv_obj_t *scr)
+{
+    lv_obj_t *r = ui_screen_begin(scr, HS_SCREEN_ANSWERED);
+    ui_label_init(&s_main[HS_SCREEN_ANSWERED], r, &lv_font_montserrat_28, UI_GREEN,
+                  26, 116, 188, true, true);
+}
+
 static void build_shared_ui(lv_obj_t *scr)
 {
     ui_label_init(&s_top_ctx, scr, &lv_font_montserrat_14, UI_GREY, 26, 18, 112, false, false);
@@ -528,6 +535,7 @@ static void build_ui(void)
         build_screen_select_text(scr);
         build_screen_edit_failed(scr);
         build_screen_edit_ready_copy(scr);
+        build_screen_answered(scr);
         build_shared_ui(scr);
         lv_screen_load(scr);
     }
@@ -783,7 +791,9 @@ static void update_ui(int64_t now_ms)
         format_elapsed(elapsed_ms, main_text, sizeof(main_text));
         if (s_ctx.editing) {
             snprintf(hint, sizeof(hint), "%s",
-                     "Release " LV_SYMBOL_DOWN " send  " LV_SYMBOL_UP "/OK cancel");
+                     s_ctx.talk == HS_TALK_TAP
+                         ? LV_SYMBOL_DOWN " send  " LV_SYMBOL_UP "/OK cancel"
+                         : "Release " LV_SYMBOL_DOWN " send  " LV_SYMBOL_UP "/OK cancel");
         } else {
             snprintf(hint, sizeof(hint), "%s",
                      s_ctx.talk == HS_TALK_TAP ? LV_SYMBOL_UP " send     " LV_SYMBOL_DOWN " cancel"
@@ -839,7 +849,9 @@ static void update_ui(int64_t now_ms)
     case HS_SCREEN_SELECT_TEXT:
         snprintf(main_text, sizeof(main_text), "%s", "Select text first");
         snprintf(sub, sizeof(sub), "%s",
-                 "Highlight text, then hold " LV_SYMBOL_DOWN " to edit");
+                 s_ctx.talk == HS_TALK_TAP
+                     ? "Highlight text, then press " LV_SYMBOL_DOWN " to edit"
+                     : "Highlight text, then hold " LV_SYMBOL_DOWN " to edit");
         break;
     case HS_SCREEN_EDIT_FAILED:
         snprintf(main_text, sizeof(main_text), "%s", "Edit failed");
@@ -849,6 +861,9 @@ static void update_ui(int64_t now_ms)
     case HS_SCREEN_EDIT_READY_COPY:
         snprintf(main_text, sizeof(main_text), "%s", "Ready to copy");
         snprintf(hint, sizeof(hint), "%s", "Copy last edit in tray");
+        break;
+    case HS_SCREEN_ANSWERED:
+        snprintf(main_text, sizeof(main_text), "%s", "Answer on screen");
         break;
     case HS_SCREEN_MENU:
         snprintf(ctx, sizeof(ctx), "%s", "Menu");
@@ -1597,7 +1612,7 @@ static void button_cb(bsp_btn_t btn, bsp_btn_ev_t ev, void *user)
 static const char *const k_screen_names[] = {
     "SETUP", "PAIR_WAIT", "PAIR_CODE", "CONNECTING", "READY", "RECORDING", "SENDING",
     "TRANSCRIBING", "TYPED", "SENT", "FAILED", "REFUSED", "MENU", "ERROR",
-    "EDITING", "UPDATED", "SELECT_TEXT", "EDIT_FAILED", "EDIT_READY_COPY",
+    "EDITING", "UPDATED", "SELECT_TEXT", "EDIT_FAILED", "EDIT_READY_COPY", "ANSWERED",
 };
 static volatile bool s_console_report;
 

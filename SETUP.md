@@ -139,7 +139,7 @@ uses another provider, the edit fails and your text stays as it was.
 | Button | What it does |
 |---|---|
 | ▲ | Hold, talk, and let go. Your words appear where the cursor is. |
-| ▼ | Select text, hold ▼, say how to change it, and let go. Passport replaces the selected text. |
+| ▼ | Select text, hold ▼, say how to change it, and let go. Passport replaces the selected text. In press mode, press ▼ to start and again to finish, like ▲. |
 | OK | Open the menu. Use it to switch computers or pair another computer. |
 
 To save a spelling, select the correct word or name in an editor, then

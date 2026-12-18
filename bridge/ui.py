@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ctypes
 import faulthandler
+import json
+import os
 import queue
 import sys
 import time
@@ -55,6 +57,34 @@ DOT = {
     "elsewhere": "#185ea8",
     "pairing": "#185ea8",
 }
+
+
+def save_config_keep_ask(cfg: Any) -> None:
+    from . import config as config_store
+
+    target = Path(config_store.config_path())
+    kept: dict = {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for key in ("ask", "ask_web"):
+                if key in raw:
+                    kept[key] = raw[key]
+    except Exception:
+        kept = {}
+    config_store.save(cfg, target)
+    if not kept:
+        return
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        data.update(kept)
+        temp = target.with_name(target.name + ".tmp")
+        temp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(temp, target)
+    except Exception:
+        pass
 
 
 def screens_dir() -> Path:
@@ -766,7 +796,10 @@ class SetupWindow:
         self._step: Optional[Step] = None
         self._view: Optional[HomeView] = None
         self._controller = make_controller(
-            post=ui.post, on_change=self._render, on_paired=on_paired
+            post=ui.post,
+            on_change=self._render,
+            on_paired=on_paired,
+            save_config=save_config_keep_ask,
         )
         self._render(self._controller.state)
 

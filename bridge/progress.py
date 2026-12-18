@@ -26,7 +26,7 @@ _ACTIVE_PHASES = _RECORDING_PHASES + _FIRST_STAGES + _SECOND_STAGES
 _TERMINAL_PHASES = ("typed", "failed", "edited", "edit_failed")
 _OUTCOMES = (
     "empty", "polished", "skipped", "timeout", "fallback", "off",
-    "updated", "copied", "select_text", "error",
+    "updated", "answered", "copied", "select_text", "error",
 )
 
 

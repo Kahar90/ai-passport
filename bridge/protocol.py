@@ -63,6 +63,7 @@ STATUS_UPDATED = 7
 STATUS_SELECT_TEXT_FIRST = 8
 STATUS_EDIT_FAILED = 9
 STATUS_READY_TO_COPY = 10
+STATUS_ANSWERED = 11
 STATUS_CODES = frozenset(
     {
         STATUS_TRANSCRIBING,
@@ -74,6 +75,7 @@ STATUS_CODES = frozenset(
         STATUS_SELECT_TEXT_FIRST,
         STATUS_EDIT_FAILED,
         STATUS_READY_TO_COPY,
+        STATUS_ANSWERED,
     }
 )
 _ZERO_VALUE_STATUSES = frozenset(
@@ -182,6 +184,12 @@ def _status_edit_failed(reason: int = 0) -> DictationStatus:
     return DictationStatus(STATUS_EDIT_FAILED, reason)
 
 
+def _status_answered(chars: int) -> DictationStatus:
+    if isinstance(chars, bool) or not isinstance(chars, int) or chars < 0:
+        raise ValueError("answer characters must be a non-negative integer")
+    return DictationStatus(STATUS_ANSWERED, chars)
+
+
 DictationStatus.TRANSCRIBING = DictationStatus(STATUS_TRANSCRIBING, 0)  # type: ignore[attr-defined]
 DictationStatus.SENT = DictationStatus(STATUS_SENT, 0)  # type: ignore[attr-defined]
 DictationStatus.EDITING = DictationStatus(STATUS_EDITING, 0)  # type: ignore[attr-defined]
@@ -195,6 +203,7 @@ DictationStatus.TYPED = _status_typed  # type: ignore[attr-defined]
 DictationStatus.FAILED = _status_failed  # type: ignore[attr-defined]
 DictationStatus.UPDATED = _status_updated  # type: ignore[attr-defined]
 DictationStatus.EDIT_FAILED = _status_edit_failed  # type: ignore[attr-defined]
+DictationStatus.ANSWERED = _status_answered  # type: ignore[attr-defined]
 
 
 def status_sequence(code: int, value: int = 0) -> int:
@@ -355,6 +364,7 @@ __all__ = [
     "STATUS_SELECT_TEXT",
     "STATUS_EDIT_FAILED",
     "STATUS_READY_TO_COPY",
+    "STATUS_ANSWERED",
     "STATUS_CODES",
     "MAX_STATUS_VALUE",
     "FAILED_TIMEOUT",

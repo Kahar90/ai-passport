@@ -68,13 +68,20 @@ PHASES = frozenset(
 OUTCOMES = frozenset(
     (
         "empty", "polished", "skipped", "timeout", "fallback", "off",
-        "updated", "copied", "select_text", "error",
+        "updated", "answered", "copied", "select_text", "error",
     )
 )
 
 # Finished voice edits: (pill label, pill hint, warning, home detail, outcome).
 EDIT_RESULTS = {
     "updated": ("Updated", "", False, "Replaced the selected text.", "Updated"),
+    "answered": (
+        "Answer ready",
+        "On screen",
+        False,
+        "The answer is shown on the computer.",
+        "Answered",
+    ),
     "copied": (
         "Edit ready",
         "Copy it from the tray",
@@ -91,9 +98,9 @@ EDIT_RESULTS = {
     ),
     "error": (
         "Edit failed",
-        "Hold \u25bc to retry",
+        "Press \u25bc to retry",
         True,
-        "Nothing was changed. Hold \u25bc to try again.",
+        "Nothing was changed. Press \u25bc to try again.",
         "Failed",
     ),
 }
@@ -583,6 +590,7 @@ def _edit_breakdown(phase: str, outcome: str, snapshot: Any) -> BreakdownView:
     command_ran = outcome != "select_text"
     edit_ran = _number(_field(snapshot, "polishing_s", 0.0)) > 0.0 or outcome in (
         "updated",
+        "answered",
         "copied",
     )
     if edit_ran:

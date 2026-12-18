@@ -42,6 +42,7 @@ _LINE_COPY_FORMATS = ("MSDEVLineSelect", "VisualStudioEditorOperationsLineCutCop
 @dataclass(frozen=True, slots=True)
 class CopiedSelection:
     text: Optional[str] = None
+    editable: Optional[bool] = None
     _foreground_hwnd: int = 0
     _focus_hwnd: int = 0
 
@@ -144,9 +145,15 @@ class CopySelection:
         text = _backup_text(after)
         if not text or len(text) > _uia.MAX_TEXT_CHARS:
             return CopiedSelection()
-        return CopiedSelection(text, target.foreground_hwnd, target.focus_hwnd)
+        return CopiedSelection(
+            text=text,
+            _foreground_hwnd=target.foreground_hwnd,
+            _focus_hwnd=target.focus_hwnd,
+        )
 
     def _replace(self, snapshot: Any, text: Any) -> bool:
+        if getattr(snapshot, "editable", None) is False:
+            return False
         if not isinstance(snapshot, CopiedSelection) or not snapshot.text:
             return False
         if not isinstance(text, str) or not text or "\x00" in text or len(text) > _uia.MAX_TEXT_CHARS:

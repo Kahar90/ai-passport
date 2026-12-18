@@ -96,6 +96,27 @@ class CopySelectionTests(unittest.TestCase):
         app = FakeApp()
         snapshot = app.adapter().capture()
         self.assertEqual(snapshot.text, "target")
+        self.assertIsNone(snapshot.editable)
+        self.assertEqual(app.clipboard_text(), "USER")
+
+    def test_replace_refuses_non_editable_snapshot_without_touching_anything(self):
+        app = FakeApp()
+        snapshot = app.adapter().capture()
+        read_only = cs.CopiedSelection(
+            text=snapshot.text,
+            editable=False,
+            _foreground_hwnd=snapshot._foreground_hwnd,
+            _focus_hwnd=snapshot._focus_hwnd,
+        )
+        calls = []
+        adapter = cs.CopySelection(
+            clipboard=lambda: calls.append("clipboard") or app,
+            send_ctrl=lambda letter: calls.append(letter),
+            target=lambda: calls.append("target") or app.target,
+        )
+        self.assertFalse(adapter.replace(read_only, "REPLACED"))
+        self.assertEqual(calls, [])
+        self.assertEqual(app.field, "alpha target omega")
         self.assertEqual(app.clipboard_text(), "USER")
 
     def test_capture_without_selection_finds_nothing_and_restores_clipboard(self):
@@ -177,6 +198,7 @@ class AnySelectionTests(unittest.TestCase):
         any_selection = cs.AnySelection(_Uia(SelectionSnapshot()), app.adapter())
         snapshot = any_selection.capture()
         self.assertEqual(snapshot.text, "target")
+        self.assertIsNone(snapshot.editable)
         self.assertTrue(any_selection.replace(snapshot, "REPLACED"))
         self.assertEqual(app.field, "alpha REPLACED omega")
 

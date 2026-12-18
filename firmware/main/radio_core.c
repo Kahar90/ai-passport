@@ -329,6 +329,7 @@ static bool radio_status_valid(uint8_t code, uint32_t value)
     case RADIO_RESULT_READY_TO_COPY:
         return value == 0u;
     case RADIO_RESULT_UPDATED:
+    case RADIO_RESULT_ANSWERED:
         return true;
     case RADIO_RESULT_EDIT_FAILED:
         return value == 0u || (value >= 1u && value <= 7u);
