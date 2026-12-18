@@ -18,9 +18,16 @@ from typing import Callable, NamedTuple, Optional
 SKIP_AFTER_SECONDS = 5.0
 
 _RECORDING_PHASES = ("recording", "recording_edit")
-_ACTIVE_PHASES = ("recording", "recording_edit", "transcribing", "polishing")
-_TERMINAL_PHASES = ("typed", "failed")
-_OUTCOMES = ("empty", "polished", "skipped", "timeout", "fallback", "off")
+# A voice edit runs the same two timed stages as dictation: the spoken command
+# is transcribed locally, then DeepSeek applies it to the selection.
+_FIRST_STAGES = ("transcribing", "edit_transcribing")
+_SECOND_STAGES = ("polishing", "applying")
+_ACTIVE_PHASES = _RECORDING_PHASES + _FIRST_STAGES + _SECOND_STAGES
+_TERMINAL_PHASES = ("typed", "failed", "edited", "edit_failed")
+_OUTCOMES = (
+    "empty", "polished", "skipped", "timeout", "fallback", "off",
+    "updated", "copied", "select_text", "error",
+)
 
 
 class ProgressSnapshot(NamedTuple):
@@ -96,12 +103,12 @@ class DictationProgress:
                     total_s = self._elapsed(self._recording_started, now)
                 transcription_s = 0.0
                 polishing_s = 0.0
-            elif phase == "transcribing":
+            elif phase in _FIRST_STAGES:
                 if not self._transcription_frozen and self._transcription_started is not None:
                     transcription_s = self._elapsed(self._transcription_started, now)
                 polishing_s = 0.0
                 total_s = transcription_s
-            elif phase == "polishing":
+            elif phase in _SECOND_STAGES:
                 if self._polishing_started is not None:
                     polishing_s = self._elapsed(self._polishing_started, now)
                 total_s = transcription_s + polishing_s
@@ -193,9 +200,11 @@ class DictationProgress:
             if self._recording_started is not None:
                 self._total_s = self._elapsed(self._recording_started, now)
             self._recording_started = None
-            if handoff and self._phase == "recording":
+            if handoff:
                 # Keep the same job active until the worker begins transcription.
-                self._phase = "transcribing"
+                self._phase = (
+                    "transcribing" if self._phase == "recording" else "edit_transcribing"
+                )
                 self._outcome = ""
                 self._transcription_s = 0.0
                 self._polishing_s = 0.0
@@ -212,38 +221,24 @@ class DictationProgress:
 
     _stop_recording = _end_recording
 
-    def _begin_transcription(self) -> int:
+    def _begin_transcription(self, edit: bool = False) -> int:
+        """Start the first timed stage, adopting the handed-off recording job."""
+
+        phase = "edit_transcribing" if edit else "transcribing"
+        recording = "recording_edit" if edit else "recording"
         with self._lock:
-            if self._phase in _RECORDING_PHASES and self._job_id > 0:
-                self._recording_started = None
-                self._finish_recording_handoff_locked()
-                return self._job_id
-            if (
-                self._phase == "transcribing"
-                and self._job_id > 0
-                and self._transcription_started is None
-            ):
-                self._finish_recording_handoff_locked()
-                return self._job_id
-            self._next_job_id += 1
-            self._job_id = self._next_job_id
-            self._phase = "transcribing"
-            self._outcome = ""
-            self._transcription_s = 0.0
-            self._polishing_s = 0.0
-            self._total_s = 0.0
-            now = self._clock()
-            self._recording_started = None
-            self._transcription_started = now
-            self._polishing_started = None
-            self._transcription_frozen = False
-            self._skip_requested = False
-            self._skip_closed = False
-            self._skip_event = threading.Event()
+            handed_off = self._job_id > 0 and (
+                self._phase == recording
+                or (self._phase == phase and self._transcription_started is None)
+            )
+            if not handed_off:
+                self._next_job_id += 1
+                self._job_id = self._next_job_id
+            self._start_first_stage_locked(phase)
             return self._job_id
 
-    def _finish_recording_handoff_locked(self) -> None:
-        self._phase = "transcribing"
+    def _start_first_stage_locked(self, phase: str) -> None:
+        self._phase = phase
         self._outcome = ""
         self._transcription_s = 0.0
         self._polishing_s = 0.0
@@ -263,15 +258,21 @@ class DictationProgress:
             return self._skip_event
 
     def _enter_polishing(self, job_id: int) -> bool:
+        return self._enter_second_stage(job_id, "transcribing", "polishing")
+
+    def _enter_applying(self, job_id: int) -> bool:
+        return self._enter_second_stage(job_id, "edit_transcribing", "applying")
+
+    def _enter_second_stage(self, job_id: int, current: str, target: str) -> bool:
         with self._lock:
-            if self._job_id != job_id or self._phase != "transcribing":
+            if self._job_id != job_id or self._phase != current:
                 return False
             now = self._clock()
             if not self._transcription_frozen and self._transcription_started is not None:
                 self._transcription_s = self._elapsed(self._transcription_started, now)
             self._transcription_frozen = True
             self._transcription_started = None
-            self._phase = "polishing"
+            self._phase = target
             self._outcome = ""
             self._recording_started = None
             self._polishing_s = 0.0
@@ -289,14 +290,14 @@ class DictationProgress:
 
     def _finish(self, job_id: int, phase: str, outcome: str) -> None:
         if phase not in _TERMINAL_PHASES:
-            raise ValueError("phase must be typed or failed")
+            raise ValueError("phase must be a terminal phase")
         if outcome not in _OUTCOMES and outcome != "":
             raise ValueError("unsupported outcome")
         with self._lock:
             if self._job_id != job_id:
                 return
             now = self._clock()
-            if self._phase == "polishing":
+            if self._phase in _SECOND_STAGES:
                 if self._polishing_started is not None:
                     self._polishing_s = self._elapsed(self._polishing_started, now)
                 self._polishing_started = None

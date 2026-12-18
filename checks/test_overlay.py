@@ -175,8 +175,12 @@ class PresenterTests(unittest.TestCase):
                 self.assertEqual(home.outcome_label, "In progress")
                 self.assertEqual(home.transcription, "4s")
                 self.assertEqual(home.transcription_icon, "recording")
-                self.assertNotEqual(home.polishing, "Pending")
-                self.assertEqual(home.polishing_icon, "off")
+                if phase == "recording":
+                    self.assertNotEqual(home.polishing, "Pending")
+                    self.assertEqual(home.polishing_icon, "off")
+                else:
+                    self.assertEqual(home.polishing, "Pending")
+                    self.assertEqual(home.polishing_label, "Edit \u00b7 DeepSeek")
                 self.assertTrue(home.live)
                 self.assertFalse(hasattr(home, "text"))
 
@@ -190,6 +194,70 @@ class PresenterTests(unittest.TestCase):
         )
         self.assertEqual(bad_home.total, "0s total")
         self.assertEqual(bad_home.transcription, "0s")
+
+    def test_edit_command_states_reuse_pill_stages_with_edit_words(self):
+        command = overlay.pill_view(
+            snap(phase="edit_transcribing", job_id=9, transcription_s=1.6)
+        )
+        self.assertEqual(
+            (command.stage, command.label, command.timer),
+            ("transcribing", "Transcribing command", "1s"),
+        )
+        applying = overlay.pill_view(
+            snap(
+                phase="applying",
+                job_id=9,
+                transcription_s=1.6,
+                polishing_s=6.2,
+                can_skip=True,
+            )
+        )
+        self.assertEqual(
+            (applying.stage, applying.previous, applying.label, applying.timer),
+            ("polishing", "Command 1s", "Applying edit", "6s"),
+        )
+        self.assertFalse(applying.show_skip)
+        updated = overlay.pill_view(
+            snap(phase="edited", job_id=9, total_s=7.8, outcome="updated")
+        )
+        self.assertEqual(
+            (updated.stage, updated.label, updated.timer, updated.warning),
+            ("typed", "Updated", "7s total", False),
+        )
+        self.assertEqual(updated.hold_ms, 0)
+        for phase, outcome, label, hint in (
+            ("edit_failed", "select_text", "Select text first", "then hold \u25bc"),
+            ("edit_failed", "error", "Edit failed", "Hold \u25bc to retry"),
+            ("edited", "copied", "Edit ready", "Copy it from the tray"),
+        ):
+            with self.subTest(outcome=outcome):
+                pill = overlay.pill_view(
+                    snap(phase=phase, job_id=9, total_s=3.0, outcome=outcome)
+                )
+                self.assertEqual(
+                    (pill.stage, pill.label, pill.timer, pill.warning),
+                    ("typed", label, hint, True),
+                )
+                self.assertEqual(pill.hold_ms, overlay.RECOVERY_MS)
+                home = overlay.breakdown_view(
+                    snap(phase=phase, job_id=9, total_s=3.0, outcome=outcome)
+                )
+                self.assertEqual(home.heading, "Last edit")
+                self.assertFalse(home.live)
+                self.assertEqual(home.transcription_label, "Command \u00b7 Local")
+        no_selection = overlay.breakdown_view(
+            snap(phase="edit_failed", job_id=9, outcome="select_text")
+        )
+        self.assertEqual(
+            (no_selection.transcription, no_selection.polishing), ("Not run", "Not run")
+        )
+        live = overlay.breakdown_view(
+            snap(phase="applying", job_id=9, transcription_s=1.0, polishing_s=2.0, total_s=3.0)
+        )
+        self.assertEqual(
+            (live.heading, live.transcription, live.polishing, live.live),
+            ("Applying edit", "1s", "2s", True),
+        )
 
     def test_home_breakdown_mirrors_live_times_total_and_outcome(self):
         live = overlay.breakdown_view(

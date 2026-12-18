@@ -49,7 +49,7 @@ class FakePipeline:
         if self.error is not None:
             raise self.error
         self.edits.append(args)
-        return True
+        return self.accepted
 
 
 class RecordingProgressTests(unittest.TestCase):
@@ -166,13 +166,14 @@ class DirectSinkRecordingTests(unittest.TestCase):
         clock.advance(1.2)
         self.assertAlmostEqual(progress.snapshot().transcription_s, 1.2)
 
-    def test_begin_edit_records_then_flush_clears_to_idle(self):
+    def test_begin_edit_records_then_flush_hands_off_to_command_stage(self):
         clock, progress, pipeline, events, sink = self.make()
         snapshot = SimpleNamespace(text="hello")
         sink.begin_edit(4, snapshot, lambda token: token == 4)
         snap = progress.snapshot()
         self.assertEqual(snap.phase, "recording_edit")
-        self.assertGreater(snap.job_id, 0)
+        job = snap.job_id
+        self.assertGreater(job, 0)
         self.assertEqual(events[-1], ("recording_edit", 0))
         sink.write(b"\x01")
         clock.advance(1.7)
@@ -183,9 +184,28 @@ class DirectSinkRecordingTests(unittest.TestCase):
         sink.flush()
         self.assertEqual(len(pipeline.edits), 1)
         snap = progress.snapshot()
-        self.assertEqual(snap.phase, "idle")
-        self.assertEqual(snap.job_id, 0)
+        self.assertEqual(snap.phase, "edit_transcribing")
+        self.assertEqual(snap.job_id, job)
+        self.assertEqual(snap.total_s, 0.0)
         self.assertEqual(events[-1], ("recording_stopped", 0))
+        self.assertEqual(progress._begin_transcription(edit=True), job)
+        clock.advance(0.8)
+        self.assertAlmostEqual(progress.snapshot().transcription_s, 0.8)
+
+    def test_rejected_edit_flush_clears_the_handoff(self):
+        for accepted, error in ((False, None), (True, RuntimeError("boom"))):
+            with self.subTest(accepted=accepted, error=error):
+                _clock, progress, _pipeline, _events, sink = self.make(
+                    accepted=accepted, error=error
+                )
+                sink.begin_edit(4, SimpleNamespace(text="hello"), lambda token: True)
+                sink.write(b"\x01")
+                if error is None:
+                    sink.flush()
+                else:
+                    with self.assertRaises(RuntimeError):
+                        sink.flush()
+                self.assertEqual(progress.snapshot().phase, "idle")
 
     def test_cancel_disconnect_and_empty_flush_clear_recording(self):
         clock, progress, pipeline, _events, sink = self.make()

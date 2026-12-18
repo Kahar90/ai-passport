@@ -40,6 +40,8 @@ BUTTON_BORDER = "#4c607f"
 TRANSPARENT = "#010203"
 
 TYPED_MS = 2000
+# Recovery messages stay up long enough to read the next step.
+RECOVERY_MS = 4500
 SPIN_FPS = 60
 SPIN_MS = 1000.0 / SPIN_FPS
 SPIN_PERIOD_S = 1.0
@@ -58,10 +60,43 @@ SUPERSAMPLE = 4
 
 ORIGINAL_OUTCOMES = frozenset(("fallback", "skipped", "timeout"))
 RECORDING_PHASES = frozenset(("recording", "recording_edit"))
+EDIT_ACTIVE_PHASES = frozenset(("edit_transcribing", "applying"))
+EDIT_DONE_PHASES = frozenset(("edited", "edit_failed"))
 PHASES = frozenset(
     ("idle", "recording", "recording_edit", "transcribing", "polishing", "typed", "failed")
+) | EDIT_ACTIVE_PHASES | EDIT_DONE_PHASES
+OUTCOMES = frozenset(
+    (
+        "empty", "polished", "skipped", "timeout", "fallback", "off",
+        "updated", "copied", "select_text", "error",
+    )
 )
-OUTCOMES = frozenset(("empty", "polished", "skipped", "timeout", "fallback", "off"))
+
+# Finished voice edits: (pill label, pill hint, warning, home detail, outcome).
+EDIT_RESULTS = {
+    "updated": ("Updated", "", False, "Replaced the selected text.", "Updated"),
+    "copied": (
+        "Edit ready",
+        "Copy it from the tray",
+        True,
+        "The text could not be replaced. Choose Copy last edit in the tray.",
+        "Ready to copy",
+    ),
+    "select_text": (
+        "Select text first",
+        "then hold \u25bc",
+        True,
+        "Nothing was selected. Select the text, then hold \u25bc and speak.",
+        "No selection",
+    ),
+    "error": (
+        "Edit failed",
+        "Hold \u25bc to retry",
+        True,
+        "Nothing was changed. Hold \u25bc to try again.",
+        "Failed",
+    ),
+}
 
 OUTCOME_LABELS = {
     "empty": "Empty",
@@ -97,6 +132,7 @@ if _IS_WINDOWS:
     _MA_NOACTIVATE = 3
     _SW_SHOWNOACTIVATE = 4
     _SPI_GETWORKAREA = 0x0030
+    _MONITOR_DEFAULTTOPRIMARY = 1
     _LRESULT = ctypes.c_ssize_t
     _WNDPROC = ctypes.WINFUNCTYPE(
         _LRESULT,
@@ -113,6 +149,21 @@ if _IS_WINDOWS:
             ("right", wintypes.LONG),
             ("bottom", wintypes.LONG),
         ]
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", _RECT),
+            ("rcWork", _RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    _user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+    _user32.GetMonitorInfoW.restype = wintypes.BOOL
 
     _user32.GetParent.argtypes = [wintypes.HWND]
     _user32.GetParent.restype = wintypes.HWND
@@ -200,6 +251,8 @@ class PillView:
     show_skip: bool = False
     job_id: int = 0
     outcome: str = ""
+    # How long a finished pill stays up; 0 keeps the standard TYPED_MS hold.
+    hold_ms: int = 0
 
 
 @dataclass(frozen=True)
@@ -217,6 +270,8 @@ class BreakdownView:
     transcription_icon: str
     polishing_icon: str
     live: bool
+    transcription_label: str = "Transcription \u00b7 Local"
+    polishing_label: str = "Polishing \u00b7 DeepSeek"
 
 
 def _field(snapshot: Any, name: str, default: Any) -> Any:
@@ -296,6 +351,39 @@ def pill_view(snapshot: Any) -> PillView:
             job_id=job_id,
             outcome=outcome,
         )
+    if phase == "edit_transcribing":
+        return PillView(
+            visible=True,
+            stage="transcribing",
+            label="Transcribing command",
+            timer=_seconds(_field(snapshot, "transcription_s", 0.0)),
+            job_id=job_id,
+            outcome=outcome,
+        )
+    if phase == "applying":
+        return PillView(
+            visible=True,
+            stage="polishing",
+            previous=f"Command {_seconds(_field(snapshot, 'transcription_s', 0.0))}",
+            label="Applying edit",
+            timer=_seconds(_field(snapshot, "polishing_s", 0.0)),
+            job_id=job_id,
+            outcome=outcome,
+        )
+    if phase in EDIT_DONE_PHASES:
+        label, hint, warning, _detail, _name = EDIT_RESULTS.get(
+            outcome, EDIT_RESULTS["error"]
+        )
+        return PillView(
+            visible=True,
+            stage="typed",
+            label=label,
+            timer=hint or f"{_seconds(_field(snapshot, 'total_s', 0.0))} total",
+            warning=warning,
+            job_id=job_id,
+            outcome=outcome,
+            hold_ms=RECOVERY_MS if warning else 0,
+        )
     if phase == "typed":
         original = outcome in ORIGINAL_OUTCOMES
         return PillView(
@@ -321,6 +409,8 @@ def breakdown_view(snapshot: Any) -> Optional[BreakdownView]:
     transcribed = _seconds(_field(snapshot, "transcription_s", 0.0))
     polished = _seconds(_field(snapshot, "polishing_s", 0.0))
 
+    if phase == "recording_edit" or phase in EDIT_ACTIVE_PHASES or phase in EDIT_DONE_PHASES:
+        return _edit_breakdown(phase, outcome, snapshot)
     if phase in RECORDING_PHASES:
         editing = phase == "recording_edit"
         elapsed = _seconds(_field(snapshot, "total_s", 0.0))
@@ -433,6 +523,90 @@ def breakdown_view(snapshot: Any) -> Optional[BreakdownView]:
     )
 
 
+def _edit_breakdown(phase: str, outcome: str, snapshot: Any) -> BreakdownView:
+    """Home-window rows for a voice edit: the spoken command, then the edit."""
+
+    command = _seconds(_field(snapshot, "transcription_s", 0.0))
+    applied = _seconds(_field(snapshot, "polishing_s", 0.0))
+    total = f"{_seconds(_field(snapshot, 'total_s', 0.0))} total"
+    labels = {
+        "transcription_label": "Command \u00b7 Local",
+        "polishing_label": "Edit \u00b7 DeepSeek",
+    }
+    if phase == "recording_edit":
+        elapsed = _seconds(_field(snapshot, "total_s", 0.0))
+        return BreakdownView(
+            phase=phase,
+            outcome=outcome,
+            heading="Recording edit",
+            total=f"{elapsed} total",
+            detail="Listening for your instruction to edit the selection.",
+            outcome_label="In progress",
+            transcription=elapsed,
+            polishing="Pending",
+            transcription_icon="recording",
+            polishing_icon="pending",
+            live=True,
+            **labels,
+        )
+    if phase == "edit_transcribing":
+        return BreakdownView(
+            phase=phase,
+            outcome=outcome,
+            heading="Transcribing command",
+            total=total,
+            detail="Reading your instruction on this PC.",
+            outcome_label="In progress",
+            transcription=command,
+            polishing="Pending",
+            transcription_icon="spinner",
+            polishing_icon="pending",
+            live=True,
+            **labels,
+        )
+    if phase == "applying":
+        return BreakdownView(
+            phase=phase,
+            outcome=outcome,
+            heading="Applying edit",
+            total=total,
+            detail="Waiting for DeepSeek to edit the selection.",
+            outcome_label="In progress",
+            transcription=command,
+            polishing=applied,
+            transcription_icon="check",
+            polishing_icon="spinner",
+            live=True,
+            **labels,
+        )
+    _label, _hint, warning, detail, name = EDIT_RESULTS.get(outcome, EDIT_RESULTS["error"])
+    command_ran = outcome != "select_text"
+    edit_ran = _number(_field(snapshot, "polishing_s", 0.0)) > 0.0 or outcome in (
+        "updated",
+        "copied",
+    )
+    if edit_ran:
+        command_icon = "check"
+        edit_text, edit_icon = applied, ("warning" if warning else "check")
+    else:
+        command_icon = "warning" if command_ran else "off"
+        edit_text, edit_icon = "Not run", "off"
+    return BreakdownView(
+        phase=phase,
+        outcome=outcome,
+        heading="Last edit",
+        total=total,
+        detail=detail,
+        outcome_label=name,
+        transcription=command if command_ran else "Not run",
+        polishing=edit_text,
+        transcription_icon=command_icon,
+        polishing_icon=edit_icon,
+        live=False,
+        **labels,
+    )
+
+
 class _WindowGuard:
     """Keep a Tk toplevel passive on Windows and restore its WndProc on close."""
 
@@ -541,9 +715,26 @@ class _WindowGuard:
 
 
 def _work_area(top: tk.Toplevel) -> Tuple[int, int, int, int]:
-    """Return the desktop work area (left, top, right, bottom) in pixels."""
+    """Return the work area (left, top, right, bottom) of the active monitor.
+
+    The active monitor is the one showing the foreground window, which is
+    where the user is typing.  The overlay never takes focus, so it is never
+    the foreground window itself.
+    """
 
     if _IS_WINDOWS:
+        try:
+            info = _MONITORINFO()
+            info.cbSize = ctypes.sizeof(_MONITORINFO)
+            monitor = _user32.MonitorFromWindow(
+                _user32.GetForegroundWindow(), _MONITOR_DEFAULTTOPRIMARY
+            )
+            if monitor and _user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                rect = info.rcWork
+                if rect.right > rect.left and rect.bottom > rect.top:
+                    return rect.left, rect.top, rect.right, rect.bottom
+        except Exception:
+            pass
         try:
             rect = _RECT()
             if _user32.SystemParametersInfoW(
@@ -635,6 +826,8 @@ class OverlayWindow:
         self._canvas: Optional[tk.Canvas] = None
         self._guard = _WindowGuard()
         self._view: Optional[PillView] = None
+        # Work area of the monitor the pill sits on, fixed for one job.
+        self._area: Optional[Tuple[int, int, int, int]] = None
         self._spin_after: Optional[str] = None
         self._spin_angle = 0.0
         self._spin_item: Optional[int] = None
@@ -1272,7 +1465,9 @@ class OverlayWindow:
         if top is None:
             return
         px = self._ui.px
-        left, top_y, right, bottom = _work_area(top)
+        if self._area is None:
+            self._area = _work_area(top)
+        left, top_y, right, bottom = self._area
         margin = px(14)
         x = left + max(0, (right - left - width) // 2)
         y = max(top_y, bottom - margin - height)
@@ -1295,6 +1490,9 @@ class OverlayWindow:
             was_mapped = bool(top.winfo_ismapped())
         except tk.TclError:
             was_mapped = False
+        if not was_mapped or (self._view is not None and self._view.job_id != view.job_id):
+            # Follow the monitor the user is typing on when a new job appears.
+            self._area = None
         if (
             was_mapped
             and self._view is not None
@@ -1663,6 +1861,7 @@ class OverlayWindow:
         self._cancel_spin()
         self._cancel_fade()
         self._cancel_transition()
+        self._area = None
         self._view = None
         self._pill_item = None
         self._label_item = None

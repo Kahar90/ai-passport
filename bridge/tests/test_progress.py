@@ -671,27 +671,77 @@ class PipelineProgressTests(unittest.TestCase):
         self.assertAlmostEqual(snap.polishing_s, 0.6)
         self.assertAlmostEqual(snap.total_s, 2.0)
 
-    def test_edit_job_does_not_touch_dictation_progress(self):
+    def test_edit_job_times_command_then_edit_as_a_new_job(self):
         clock = FakeClock()
         progress = DictationProgress(clock=clock)
-        pipeline, _, _ = self.make(
+        seen = []
+
+        class SlowEditor:
+            def edit(self, selected, instruction):
+                seen.append(progress.snapshot())
+                clock.advance(2.0)
+                return "edited text"
+
+        pipeline, events, _ = self.make(
             progress,
             transcriber=FakeTranscriber(
                 "hello", on_transcribe=lambda: clock.advance(1.0)
             ),
-            editor=FakeEditor(),
+            editor=SlowEditor(),
             selection=FakeSelection(),
         )
         self.run_job(pipeline)
-        before = progress.snapshot()
-        self.assertEqual(before.phase, "typed")
+        dictation_job = progress.snapshot().job_id
         self.assertTrue(
             pipeline.submit_edit(
                 [b"\x01"], 2, SimpleNamespace(text="hello"), lambda token: True
             )
         )
         self.assertTrue(pipeline.wait_idle(5.0))
-        self.assertEqual(progress.snapshot(), before)
+        self.assertEqual(seen[0].phase, "applying")
+        self.assertAlmostEqual(seen[0].transcription_s, 1.0)
+        self.assertFalse(seen[0].can_skip)
+        snap = progress.snapshot()
+        self.assertEqual((snap.phase, snap.outcome), ("edited", "updated"))
+        self.assertNotEqual(snap.job_id, dictation_job)
+        self.assertAlmostEqual(snap.transcription_s, 1.0)
+        self.assertAlmostEqual(snap.polishing_s, 2.0)
+        self.assertAlmostEqual(snap.total_s, 3.0)
+        self.assertEqual(events[-1][0], "updated")
+
+    def test_edit_job_finishes_with_the_outcome_the_user_must_act_on(self):
+        class RaisingEditor:
+            def edit(self, selected, instruction):
+                raise RuntimeError("network")
+
+        class NoReplace:
+            def replace(self, snapshot, result):
+                return False
+
+        cases = (
+            ("select_text", "", FakeEditor(), FakeSelection(), True, ("edit_failed", "select_text")),
+            ("error", "hello", RaisingEditor(), FakeSelection(), True, ("edit_failed", "error")),
+            ("copied", "hello", FakeEditor(), NoReplace(), True, ("edited", "copied")),
+            ("cancelled", "hello", FakeEditor(), FakeSelection(), False, ("idle", "")),
+        )
+        for name, selected, editor, selection, valid, expected in cases:
+            with self.subTest(name):
+                progress = DictationProgress(clock=FakeClock())
+                pipeline, _, _ = self.make(
+                    progress, editor=editor, selection=selection
+                )
+                self.assertTrue(
+                    pipeline.submit_edit(
+                        [b"\x01"],
+                        2,
+                        SimpleNamespace(text=selected),
+                        lambda token, valid=valid: valid,
+                    )
+                )
+                self.assertTrue(pipeline.wait_idle(5.0))
+                snap = progress.snapshot()
+                self.assertEqual((snap.phase, snap.outcome), expected)
+                self.assertFalse(snap.can_skip)
 
     def test_abort_during_transcription_clears_live_progress_without_paste_or_revival(self):
         for action in ("abort", "link_lost"):

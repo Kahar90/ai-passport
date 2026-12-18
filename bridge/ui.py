@@ -15,6 +15,7 @@ from tkinter import ttk
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from .overlay import (
+    EDIT_ACTIVE_PHASES,
     PROGRESS_TICK_MS,
     RECORDING_PHASES,
     TYPED_MS,
@@ -372,7 +373,7 @@ class Ui:
             if self._pill_seen_key != key:
                 self._pill_seen_key = key
                 self._show_overlay(pill)
-                self._schedule_typed_hide(key)
+                self._schedule_typed_hide(key, pill.hold_ms)
         elif phase == "failed":
             self._cancel_progress_timer()
             self._cancel_typed_hide()
@@ -443,10 +444,10 @@ class Ui:
         self._progress_after = None
         self._sync_progress(render=True)
 
-    def _schedule_typed_hide(self, key: Tuple[Any, ...]) -> None:
+    def _schedule_typed_hide(self, key: Tuple[Any, ...], hold_ms: int = 0) -> None:
         self._cancel_typed_hide()
         self._typed_hide_after = self.root.after(
-            TYPED_MS, lambda: self._typed_hide_tick(key)
+            hold_ms or TYPED_MS, lambda: self._typed_hide_tick(key)
         )
 
     def _cancel_typed_hide(self) -> None:
@@ -581,6 +582,7 @@ class HomeWindow:
             and (
                 view.state in ("transcribing", "recording", "recording_edit")
                 or view.breakdown.phase in RECORDING_PHASES
+                or view.breakdown.phase in EDIT_ACTIVE_PHASES
             )
         )
         self.title.configure(text="Connected" if live else view.title)
@@ -612,6 +614,8 @@ class HomeWindow:
         self._breakdown_total.configure(text=breakdown.total)
         self._breakdown_detail.configure(text=breakdown.detail)
         self._breakdown_outcome.configure(text=breakdown.outcome_label)
+        self._breakdown_label_transcription.configure(text=breakdown.transcription_label)
+        self._breakdown_label_polishing.configure(text=breakdown.polishing_label)
         colors = {
             "check": GREEN,
             "spinner": LINK,

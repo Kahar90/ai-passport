@@ -1184,23 +1184,25 @@ class DirectPipeline:
         except Exception:
             return False
 
-    def _progress_begin(self) -> Optional[int]:
+    def _progress_begin(self, edit: bool = False) -> Optional[int]:
         progress = self._progress
         start = getattr(progress, "_begin_transcription", None)
         if not callable(start):
             return None
         try:
-            job_id = start()
+            job_id = start(edit=True) if edit else start()
         except Exception:
             return None
         if isinstance(job_id, bool) or not isinstance(job_id, int):
             return None
         return job_id
 
-    def _progress_enter_polishing(self, job_id: Optional[int]) -> bool:
+    def _progress_enter_polishing(
+        self, job_id: Optional[int], stage: str = "_enter_polishing"
+    ) -> bool:
         if job_id is None:
             return True
-        method = getattr(self._progress, "_enter_polishing", None)
+        method = getattr(self._progress, stage, None)
         if callable(method):
             try:
                 result = method(job_id)
@@ -1510,8 +1512,12 @@ class DirectPipeline:
         validator: Optional[Callable[[int], bool]],
     ) -> None:
         temp_path: Optional[str] = None
+        progress_job = self._progress_begin(edit=True)
+        last_event = ""
 
         def emit(event: str, number: int = 0) -> None:
+            nonlocal last_event
+            last_event = event
             # Edit failures are never saved to the normal dictation recovery folder.
             self._status(event, number)
 
@@ -1599,6 +1605,7 @@ class DirectPipeline:
             if self._editor is None:
                 fail()
                 return
+            self._progress_enter_polishing(progress_job, "_enter_applying")
             try:
                 edit = getattr(self._editor, "edit", None)
                 if edit is None:
@@ -1632,6 +1639,12 @@ class DirectPipeline:
         except Exception:
             fail()
         finally:
+            if progress_job is not None:
+                terminal = _EDIT_PROGRESS_OUTCOMES.get(last_event)
+                if terminal is None:
+                    self._progress_cancel(progress_job)
+                else:
+                    self._progress_finish(progress_job, *terminal)
             if temp_path is not None:
                 try:
                     os.unlink(temp_path)
@@ -1910,6 +1923,16 @@ class DirectPipeline:
             executor.shutdown(wait=wait)
 
 
+# Final edit events mapped to the (phase, outcome) the overlay shows.  Any other
+# last event, such as "cancelled", clears the pill instead.
+_EDIT_PROGRESS_OUTCOMES = {
+    "updated": ("edited", "updated"),
+    "ready_to_copy": ("edited", "copied"),
+    "select_text": ("edit_failed", "select_text"),
+    "edit_failed": ("edit_failed", "error"),
+}
+
+
 def _numeric_code(exc: BaseException) -> int:
     try:
         code = int(getattr(exc, "args", (0,))[-1]) if getattr(exc, "args", None) else 0
@@ -2155,10 +2178,15 @@ class DirectSink:
             return
         if kind == "edit":
             self._cancel_session(session)
-            self._stop_recording()
+            handoff_job = self._stop_recording(handoff=True)
             submit_edit = getattr(self._pipeline, "submit_edit", None)
-            if submit_edit is not None:
-                submit_edit(frames, token, snapshot, validator)
+            accepted = False
+            try:
+                if submit_edit is not None:
+                    accepted = submit_edit(frames, token, snapshot, validator)
+            finally:
+                if accepted is False:
+                    self._cancel_progress(handoff_job)
             return
         if session is not None:
             try:
