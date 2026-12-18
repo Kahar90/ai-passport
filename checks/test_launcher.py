@@ -1,4 +1,4 @@
-﻿"""Deterministic launcher tests using fakes and only the standard library."""
+"""Deterministic launcher tests using fakes and only the standard library."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import time
 import unittest
 from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -147,6 +148,77 @@ class FakeBridge:
         return call
 
 
+class FakeProgress:
+    def __init__(self):
+        self._snapshot = self._idle()
+        self.reset_count = 0
+        self.use_calls = []
+
+    @staticmethod
+    def _idle():
+        return SimpleNamespace(
+            phase="idle",
+            job_id=0,
+            transcription_s=0.0,
+            polishing_s=0.0,
+            total_s=0.0,
+            outcome="",
+            can_skip=False,
+        )
+
+    def snapshot(self):
+        return self._snapshot
+
+    def set_snapshot(self, **fields):
+        self._snapshot = SimpleNamespace(**fields)
+        return self._snapshot
+
+    def use_original(self, job_id):
+        self.use_calls.append(job_id)
+        return job_id == self._snapshot.job_id and self._snapshot.can_skip
+
+    def reset(self):
+        self.reset_count += 1
+        self._snapshot = self._idle()
+
+
+class FakeProgressFactory:
+    def __init__(self):
+        self.instances = []
+
+    def __call__(self):
+        progress = FakeProgress()
+        self.instances.append(progress)
+        return progress
+
+
+class ProgressBridge(FakeBridge):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.progress_args = []
+
+    async def _run_bridge(
+        self,
+        args,
+        *,
+        stop_event=None,
+        on_event=None,
+        on_dictation_status=None,
+        on_dictation_event=None,
+        on_edit_recovery=None,
+        progress=None,
+    ):
+        self.progress_args.append(progress)
+        return await super()._run_bridge(
+            args,
+            stop_event=stop_event,
+            on_event=on_event,
+            on_dictation_status=on_dictation_status,
+            on_dictation_event=on_dictation_event,
+            on_edit_recovery=on_edit_recovery,
+        )
+
+
 class MainRecorder:
     def __init__(self, result=0):
         self.calls = []
@@ -241,6 +313,7 @@ class FakeUi:
         self.setups = []
         self.views = []
         self.quit_count = 0
+        self.progress_source = None
 
     def post(self, work):
         work()
@@ -259,6 +332,9 @@ class FakeUi:
 
     def status_changed(self, view):
         self.views.append(view)
+
+    def set_dictation_progress_source(self, source):
+        self.progress_source = source
 
 
 class FakeSignIn:
@@ -1142,6 +1218,112 @@ class RetryLastDictationTests(unittest.TestCase):
             self.assertTrue(launcher.retry_last_dictation())
             self.assertTrue(done.wait(3.0))
         self.assertFalse(calls["wrapped"])
+
+
+class ProgressWiringTests(unittest.TestCase):
+    def test_launcher_creates_fresh_progress_per_session_and_passes_it(self):
+        bridge = ProgressBridge()
+        factory = FakeProgressFactory()
+        launcher = passport.TrayLauncher(
+            bridge, stop_timeout=3.0, progress_factory=factory
+        )
+        self.addCleanup(launcher.stop)
+        args = passport.parse_tray_args(cli, [])
+        self.assertTrue(launcher.start(args))
+        bridge.wait_call(0)
+        self.assertEqual(len(factory.instances), 1)
+        first = factory.instances[0]
+        self.assertIs(launcher.dictation_progress, first)
+        self.assertIs(bridge.progress_args[0], first)
+
+        self.assertTrue(launcher.start(args))
+        bridge.wait_call(1)
+        self.assertEqual(len(factory.instances), 2)
+        second = factory.instances[1]
+        self.assertIsNot(first, second)
+        self.assertIs(launcher.dictation_progress, second)
+        self.assertIs(bridge.progress_args[1], second)
+        self.assertGreaterEqual(first.reset_count, 1)
+
+        self.assertTrue(launcher.stop())
+        self.assertGreaterEqual(second.reset_count, 1)
+
+    def test_progress_resets_when_session_ends_unexpectedly(self):
+        bridge = ProgressBridge(failures_remaining=1)
+        factory = FakeProgressFactory()
+        launcher = passport.TrayLauncher(
+            bridge, stop_timeout=3.0, progress_factory=factory
+        )
+        self.addCleanup(launcher.stop)
+        self.assertTrue(launcher.start(passport.parse_tray_args(cli, [])))
+        bridge.wait_call(0)
+        progress = factory.instances[0]
+        self.assertTrue(wait_until(lambda: progress.reset_count >= 1))
+        self.assertTrue(wait_until(lambda: launcher.state == "stopped"))
+
+    def test_unsupported_bridge_does_not_receive_progress_keyword(self):
+        bridge = FakeBridge()
+        factory = FakeProgressFactory()
+        launcher = passport.TrayLauncher(
+            bridge, stop_timeout=3.0, progress_factory=factory
+        )
+        self.addCleanup(launcher.stop)
+        self.assertTrue(launcher.start(passport.parse_tray_args(cli, [])))
+        bridge.wait_call(0)
+        self.assertEqual(len(factory.instances), 1)
+        self.assertIs(launcher.dictation_progress, factory.instances[0])
+        self.assertTrue(launcher.active)
+
+    def test_run_tray_wires_progress_source_and_home_breakdown(self):
+        bridge = ProgressBridge()
+        factory = FakeProgressFactory()
+        launcher = passport.TrayLauncher(
+            bridge, stop_timeout=3.0, progress_factory=factory
+        )
+        self.addCleanup(launcher.stop)
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(
+                wait_until(
+                    lambda: launcher.status == "Ready"
+                    and ui.progress_source is not None
+                    and launcher.dictation_progress is not None
+                )
+            )
+            progress = launcher.dictation_progress
+            observed["source"] = ui.progress_source() is progress
+            progress.set_snapshot(
+                phase="typed",
+                job_id=4,
+                transcription_s=3.0,
+                polishing_s=5.0,
+                total_s=8.0,
+                outcome="timeout",
+                can_skip=False,
+            )
+            bridge.on_dictation_status(protocol.DictationStatus.TYPED(42))
+            self.assertTrue(
+                wait_until(
+                    lambda: ui.views
+                    and ui.views[-1].breakdown is not None
+                    and ui.views[-1].breakdown.outcome == "timeout"
+                )
+            )
+            observed["breakdown"] = ui.views[-1].breakdown
+
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            play,
+            bridge_cli=bridge,
+            launcher=launcher,
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(observed["source"])
+        breakdown = observed["breakdown"]
+        self.assertEqual(breakdown.heading, "Last dictation")
+        self.assertEqual(breakdown.total, "8s total")
+        self.assertEqual(breakdown.outcome_label, "Timed out")
 
 
 class RunTrayTests(unittest.TestCase):
