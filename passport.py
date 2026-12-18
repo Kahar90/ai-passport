@@ -505,15 +505,21 @@ class TrayLauncher:
         self, generation: int
     ) -> Callable[[str, int], None]:
         def handler(event: str, number: int) -> None:
+            wake = False
             with self._state_lock:
                 if generation != self._generation:
                     return
-                if event != "polishing" or self._state != "transcribing":
+                if event.startswith("recording"):
+                    self._polishing = False
+                    wake = True
+                elif event != "polishing" or self._state != "transcribing":
                     self._polishing = False
                     return
-                self._polishing = True
-                self._status = "Polishing\u2026"
-            self._notify_change()
+                else:
+                    self._polishing = True
+                    self._status = "Polishing\u2026"
+            if wake or event == "polishing":
+                self._notify_change()
 
         return handler
 

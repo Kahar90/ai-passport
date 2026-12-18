@@ -1,10 +1,12 @@
 """Thread-safe progress and skip state for one direct dictation session.
 
-Timing starts only when final transcription begins (after the button is
-released), freezes the transcription duration when polishing starts, and keeps
-the final snapshot available until the next job starts.  All wall-clock math
-uses a monotonic clock supplied at construction (``time.monotonic`` by
-default); timestamps from callers are never trusted.
+Recording capture is timed separately and is never counted in the final
+transcription or polishing timers.  Transcription timing starts only when final
+transcription begins (after the button is released), freezes the transcription
+duration when polishing starts, and keeps the final snapshot available until
+the next job starts.  All wall-clock math uses a monotonic clock supplied at
+construction (``time.monotonic`` by default); timestamps from callers are
+never trusted.
 """
 
 from __future__ import annotations
@@ -15,7 +17,8 @@ from typing import Callable, NamedTuple, Optional
 
 SKIP_AFTER_SECONDS = 5.0
 
-_ACTIVE_PHASES = ("transcribing", "polishing")
+_RECORDING_PHASES = ("recording", "recording_edit")
+_ACTIVE_PHASES = ("recording", "recording_edit", "transcribing", "polishing")
 _TERMINAL_PHASES = ("typed", "failed")
 _OUTCOMES = ("empty", "polished", "skipped", "timeout", "fallback", "off")
 
@@ -70,6 +73,7 @@ class DictationProgress:
         self._transcription_s = 0.0
         self._polishing_s = 0.0
         self._total_s = 0.0
+        self._recording_started: Optional[float] = None
         self._transcription_started: Optional[float] = None
         self._polishing_started: Optional[float] = None
         self._transcription_frozen = False
@@ -87,7 +91,12 @@ class DictationProgress:
             transcription_s = self._transcription_s
             polishing_s = self._polishing_s
             total_s = self._total_s
-            if phase == "transcribing":
+            if phase in _RECORDING_PHASES:
+                if self._recording_started is not None:
+                    total_s = self._elapsed(self._recording_started, now)
+                transcription_s = 0.0
+                polishing_s = 0.0
+            elif phase == "transcribing":
                 if not self._transcription_frozen and self._transcription_started is not None:
                     transcription_s = self._elapsed(self._transcription_started, now)
                 polishing_s = 0.0
@@ -153,8 +162,69 @@ class DictationProgress:
     # ------------------------------------------------------------------
     # Pipeline-internal transitions (not part of the display contract)
     # ------------------------------------------------------------------
+    def _begin_recording(self, edit: bool = False) -> int:
+        with self._lock:
+            self._next_job_id += 1
+            self._job_id = self._next_job_id
+            self._phase = "recording_edit" if edit else "recording"
+            self._outcome = ""
+            self._transcription_s = 0.0
+            self._polishing_s = 0.0
+            self._total_s = 0.0
+            now = self._clock()
+            self._recording_started = now
+            self._transcription_started = None
+            self._polishing_started = None
+            self._transcription_frozen = False
+            self._skip_requested = False
+            self._skip_closed = False
+            self._skip_event = threading.Event()
+            return self._job_id
+
+    def _end_recording(
+        self, job_id: Optional[int] = None, *, handoff: bool = False
+    ) -> bool:
+        with self._lock:
+            if self._phase not in _RECORDING_PHASES:
+                return False
+            if job_id is not None and self._job_id != job_id:
+                return False
+            now = self._clock()
+            if self._recording_started is not None:
+                self._total_s = self._elapsed(self._recording_started, now)
+            self._recording_started = None
+            if handoff and self._phase == "recording":
+                # Keep the same job active until the worker begins transcription.
+                self._phase = "transcribing"
+                self._outcome = ""
+                self._transcription_s = 0.0
+                self._polishing_s = 0.0
+                self._total_s = 0.0
+                self._transcription_started = None
+                self._polishing_started = None
+                self._transcription_frozen = False
+                self._skip_requested = False
+                self._skip_closed = False
+                self._skip_event = threading.Event()
+                return True
+            self._clear_locked()
+            return True
+
+    _stop_recording = _end_recording
+
     def _begin_transcription(self) -> int:
         with self._lock:
+            if self._phase in _RECORDING_PHASES and self._job_id > 0:
+                self._recording_started = None
+                self._finish_recording_handoff_locked()
+                return self._job_id
+            if (
+                self._phase == "transcribing"
+                and self._job_id > 0
+                and self._transcription_started is None
+            ):
+                self._finish_recording_handoff_locked()
+                return self._job_id
             self._next_job_id += 1
             self._job_id = self._next_job_id
             self._phase = "transcribing"
@@ -163,6 +233,7 @@ class DictationProgress:
             self._polishing_s = 0.0
             self._total_s = 0.0
             now = self._clock()
+            self._recording_started = None
             self._transcription_started = now
             self._polishing_started = None
             self._transcription_frozen = False
@@ -170,6 +241,20 @@ class DictationProgress:
             self._skip_closed = False
             self._skip_event = threading.Event()
             return self._job_id
+
+    def _finish_recording_handoff_locked(self) -> None:
+        self._phase = "transcribing"
+        self._outcome = ""
+        self._transcription_s = 0.0
+        self._polishing_s = 0.0
+        self._total_s = 0.0
+        self._recording_started = None
+        self._transcription_started = self._clock()
+        self._polishing_started = None
+        self._transcription_frozen = False
+        self._skip_requested = False
+        self._skip_closed = False
+        self._skip_event = threading.Event()
 
     def _skip_event_for(self, job_id: int) -> Optional[threading.Event]:
         with self._lock:
@@ -188,6 +273,7 @@ class DictationProgress:
             self._transcription_started = None
             self._phase = "polishing"
             self._outcome = ""
+            self._recording_started = None
             self._polishing_s = 0.0
             self._polishing_started = now
             return True
@@ -216,6 +302,13 @@ class DictationProgress:
                 self._polishing_started = None
                 self._transcription_frozen = True
                 self._transcription_started = None
+            elif self._phase in _RECORDING_PHASES:
+                self._recording_started = None
+                self._transcription_frozen = True
+                self._transcription_started = None
+                self._polishing_started = None
+                self._transcription_s = 0.0
+                self._polishing_s = 0.0
             else:
                 if not self._transcription_frozen and self._transcription_started is not None:
                     self._transcription_s = self._elapsed(self._transcription_started, now)
@@ -223,6 +316,7 @@ class DictationProgress:
                 self._transcription_started = None
                 self._polishing_started = None
                 self._polishing_s = 0.0
+            self._recording_started = None
             self._total_s = self._transcription_s + self._polishing_s
             self._phase = phase
             self._outcome = outcome
@@ -258,6 +352,7 @@ class DictationProgress:
         self._transcription_s = 0.0
         self._polishing_s = 0.0
         self._total_s = 0.0
+        self._recording_started = None
         self._transcription_started = None
         self._polishing_started = None
         self._transcription_frozen = False
