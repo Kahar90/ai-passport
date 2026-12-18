@@ -1069,6 +1069,7 @@ class DirectPipeline:
         self._idle.set()
         self._last_edit_original: Optional[str] = None
         self._last_edit_result: Optional[str] = None
+        self._active_fast_session: Any = None
 
     @property
     def busy(self) -> bool:
@@ -1118,41 +1119,73 @@ class DirectPipeline:
         except Exception:
             pass
 
+    @staticmethod
+    def _cancel_session(session: Any) -> None:
+        if session is None:
+            return
+        cancel = getattr(session, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                pass
+
+    def cancel_fast(self) -> None:
+        with self._lock:
+            session = self._active_fast_session
+        self._cancel_session(session)
+
     def submit(
         self,
         frames: Iterable[bytes],
         token: int,
         expected_hwnd: int,
         validator: Optional[Callable[[int], bool]] = None,
+        session: Any = None,
     ) -> bool:
         try:
             snapshot = tuple(bytes(frame) for frame in frames)
         except (TypeError, ValueError):
+            self._cancel_session(session)
             return False
         if not snapshot:
+            self._cancel_session(session)
             return False
         if len(snapshot) > self._max_frames:
+            self._cancel_session(session)
             return False
         if any(not (1 <= len(frame) <= 120) for frame in snapshot):
+            self._cancel_session(session)
             return False
         with self._lock:
             if self._closed or self._busy:
-                self._status("overlap_skipped", 0)
-                return False
-            if self._executor is None:
-                self._executor = ThreadPoolExecutor(
-                    max_workers=1, thread_name_prefix="bridge-direct"
-                )
-            self._busy = True
-            self._idle.clear()
-            try:
-                self._executor.submit(
-                    self._run_job, snapshot, token, expected_hwnd, validator
-                )
-            except Exception:
+                rejected = True
+            else:
+                rejected = False
+                if self._executor is None:
+                    self._executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="bridge-direct"
+                    )
+                self._busy = True
+                self._idle.clear()
+        if rejected:
+            self._status("overlap_skipped", 0)
+            self._cancel_session(session)
+            return False
+        try:
+            with self._lock:
+                executor = self._executor
+            if executor is None:
+                raise RuntimeError("executor unavailable")
+            executor.submit(
+                self._run_job, snapshot, token, expected_hwnd, validator, session
+            )
+        except Exception:
+            self._cancel_session(session)
+            with self._lock:
                 self._busy = False
                 self._idle.set()
-                return False
+            return False
         return True
 
     def submit_edit(
@@ -1355,8 +1388,23 @@ class DirectPipeline:
         token: int,
         expected_hwnd: int,
         validator: Optional[Callable[[int], bool]],
+        session: Any = None,
     ) -> None:
         temp_path: Optional[str] = None
+
+        def cancel_session() -> None:
+            self._cancel_session(session)
+
+        def session_cancelled() -> bool:
+            if session is None:
+                return False
+            check = getattr(session, "is_cancelled", None)
+            if callable(check):
+                try:
+                    return bool(check())
+                except Exception:
+                    return False
+            return False
 
         def emit(event: str, number: int = 0) -> None:
             try:
@@ -1397,6 +1445,9 @@ class DirectPipeline:
                         pass
                 return False
 
+        accepted = False
+        with self._lock:
+            self._active_fast_session = session
         try:
             if validator is not None and not validator(token):
                 emit("cancelled", 0)
@@ -1432,17 +1483,40 @@ class DirectPipeline:
                 emit("focus_changed", 0)
                 return
             emit("transcribing", 0)
-            try:
-                text = self._transcriber.transcribe(temp_path)
-            except MinutesNotFoundError:
-                emit("minutes_not_found", 0)
-                return
-            except TranscriptionError as exc:
-                emit("transcribe_error", _numeric_code(exc))
-                return
-            except Exception:
-                emit("transcribe_error", 0)
-                return
+            text: Any = None
+            if session is not None:
+                if session_cancelled():
+                    emit("cancelled", 0)
+                    return
+                try:
+                    text = session.wait_result(timeout=MAX_TRANSCRIBE_TIMEOUT)
+                except Exception:
+                    text = None
+                if session_cancelled():
+                    emit("cancelled", 0)
+                    return
+                if validator is not None and not validator(token):
+                    emit("cancelled", 0)
+                    return
+                if (
+                    not isinstance(text, str)
+                    or not text
+                    or len(text) > MAX_TEXT_CHARS
+                    or not _is_supported_text(text)
+                ):
+                    text = None
+            if text is None:
+                try:
+                    text = self._transcriber.transcribe(temp_path)
+                except MinutesNotFoundError:
+                    emit("minutes_not_found", 0)
+                    return
+                except TranscriptionError as exc:
+                    emit("transcribe_error", _numeric_code(exc))
+                    return
+                except Exception:
+                    emit("transcribe_error", 0)
+                    return
             if not isinstance(text, str) or len(text) > MAX_TEXT_CHARS:
                 emit("invalid_text", 0)
                 return
@@ -1485,16 +1559,21 @@ class DirectPipeline:
             except Exception:
                 emit("paste_error", 0)
                 return
+            accepted = True
             emit("pasted", len(text))
         except Exception:
             emit("internal_error", 0)
         finally:
+            if not accepted:
+                cancel_session()
             if temp_path is not None:
                 try:
                     os.unlink(temp_path)
                 except OSError:
                     pass
             with self._lock:
+                if self._active_fast_session is session:
+                    self._active_fast_session = None
                 self._busy = False
                 self._idle.set()
 
@@ -1502,6 +1581,7 @@ class DirectPipeline:
         return self._idle.wait(timeout)
 
     def close(self, wait: bool = True) -> None:
+        self.cancel_fast()
         with self._lock:
             self._closed = True
             executor = self._executor
@@ -1535,10 +1615,12 @@ class DirectSink:
         *,
         max_frames: int = MAX_OPUS_FRAMES,
         max_bytes: int = MAX_OPUS_BYTES,
+        fast: Optional[Any] = None,
     ) -> None:
         if max_frames < 1 or max_bytes < 1:
             raise ValueError("buffer bounds must be positive")
         self._pipeline = pipeline
+        self._fast = fast
         self._max_frames = max_frames
         self._max_bytes = max_bytes
         self._capturing = False
@@ -1550,10 +1632,30 @@ class DirectSink:
         self._validator: Optional[Callable[[int], bool]] = None
         self._kind = "dictation"
         self._snapshot: Any = None
+        self._session: Any = None
 
     @property
     def buffered_frames(self) -> int:
         return len(self._frames)
+
+    @staticmethod
+    def _cancel_session(session: Any) -> None:
+        if session is None:
+            return
+        cancel = getattr(session, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                pass
+
+    def _new_session(self) -> Any:
+        if self._fast is None:
+            return None
+        try:
+            return self._fast.begin_session()
+        except Exception:
+            return None
 
     def begin(
         self,
@@ -1561,6 +1663,7 @@ class DirectSink:
         expected_hwnd: int,
         validator: Optional[Callable[[int], bool]] = None,
     ) -> None:
+        stale = self._session
         self._capturing = True
         self._frames = []
         self._bytes = 0
@@ -1570,6 +1673,9 @@ class DirectSink:
         self._validator = validator
         self._kind = "dictation"
         self._snapshot = None
+        self._session = None
+        self._cancel_session(stale)
+        self._session = self._new_session()
 
     def begin_edit(
         self,
@@ -1577,6 +1683,7 @@ class DirectSink:
         snapshot: Any,
         validator: Optional[Callable[[int], bool]] = None,
     ) -> None:
+        stale = self._session
         self._capturing = True
         self._frames = []
         self._bytes = 0
@@ -1586,6 +1693,8 @@ class DirectSink:
         self._validator = validator
         self._kind = "edit"
         self._snapshot = snapshot
+        self._session = None
+        self._cancel_session(stale)
 
     def write(self, payload: bytes) -> None:
         if not self._capturing or self._overflow:
@@ -1598,9 +1707,19 @@ class DirectSink:
             self._overflow = True
             self._frames = []
             self._bytes = 0
+            session = self._session
+            self._session = None
+            self._cancel_session(session)
             return
         self._frames.append(data)
         self._bytes += len(data)
+        session = self._session
+        if session is not None:
+            try:
+                session.append(data)
+            except Exception:
+                self._session = None
+                self._cancel_session(session)
 
     def flush(self) -> None:
         if not self._capturing:
@@ -1612,6 +1731,7 @@ class DirectSink:
         overflow = self._overflow
         kind = self._kind
         snapshot = self._snapshot
+        session = self._session
         self._capturing = False
         self._frames = []
         self._bytes = 0
@@ -1621,16 +1741,38 @@ class DirectSink:
         self._validator = None
         self._kind = "dictation"
         self._snapshot = None
+        self._session = None
         if overflow or not frames:
+            self._cancel_session(session)
             return
         if kind == "edit":
+            self._cancel_session(session)
             submit_edit = getattr(self._pipeline, "submit_edit", None)
             if submit_edit is not None:
                 submit_edit(frames, token, snapshot, validator)
             return
-        self._pipeline.submit(frames, token, hwnd, validator)
+        if session is not None:
+            try:
+                session.finalize()
+            except Exception:
+                self._cancel_session(session)
+                session = None
+        if session is None:
+            self._pipeline.submit(frames, token, hwnd, validator)
+            return
+        try:
+            accepted = self._pipeline.submit(
+                frames, token, hwnd, validator, session=session
+            )
+        except Exception:
+            self._cancel_session(session)
+            raise
+        if accepted is False:
+            self._cancel_session(session)
 
     def abort(self) -> None:
+        session = self._session
+        self._session = None
         self._capturing = False
         self._frames = []
         self._bytes = 0
@@ -1640,6 +1782,7 @@ class DirectSink:
         self._validator = None
         self._kind = "dictation"
         self._snapshot = None
+        self._cancel_session(session)
 
 
 class DirectControl:
@@ -1735,13 +1878,26 @@ class DirectControl:
         with self._session_lock:
             self._session = None
         self._sink.abort()
+        self._cancel_fast()
         self.aborts += 1
+
+    def _cancel_fast(self) -> None:
+        pipeline = self._pipeline
+        if pipeline is None:
+            return
+        cancel = getattr(pipeline, "cancel_fast", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                pass
 
     def link_lost(self) -> None:
         self._epoch += 1
         with self._session_lock:
             self._session = None
         self._sink.abort()
+        self._cancel_fast()
 
     def force_release(self) -> None:
         self.link_lost()

@@ -1,0 +1,824 @@
+import os
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from bridge.audio import AudioError
+from bridge.direct import DirectControl, DirectPipeline, DirectSink
+from bridge.fast import FastDictation
+from bridge.worker import WorkerCancelled, WorkerError, WorkerSettings
+
+MODEL_PATH = os.path.abspath("model.gguf")
+SAMPLE_FRAMES = 960  # 60 ms at 16 kHz
+S = bytes([1])
+Z = bytes([0])
+Q = bytes([2])
+
+
+class FakeDecoder:
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.resets = 0
+        self.decodes = 0
+        self.payloads = []
+
+    def reset(self):
+        self.resets += 1
+
+    def decode(self, payload):
+        if self.fail:
+            raise AudioError("bad frame")
+        self.decodes += 1
+        self.payloads.append(bytes(payload))
+        marker = payload[0] if payload else 0
+        value = {S[0]: 2000, Q[0]: 30, Z[0]: 0}.get(marker, 1000)
+        return struct.pack("<h", value) * SAMPLE_FRAMES
+
+
+class FakeWorker:
+    def __init__(self, exe=""):
+        self.exe = exe
+        self.ensure_calls = []
+        self.runs = []
+        self.closed = 0
+        self.interrupted = 0
+        self.load_error = None
+        self.error_on_run = None
+        self.error = None
+        self.responses = None
+        self.block = False
+        self.release = threading.Event()
+        self.run_started = threading.Event()
+        self.closed_event = threading.Event()
+
+    def ensure_loaded(self, model_path, *, cancel_event=None, poll=None):
+        self.ensure_calls.append(model_path)
+        if poll is not None:
+            poll()
+        if self.load_error is not None:
+            raise self.load_error
+
+    def transcribe(
+        self,
+        pcm_f32,
+        *,
+        vocabulary=(),
+        audio_seconds=None,
+        timeout=None,
+        cancel_event=None,
+        poll=None,
+    ):
+        self.runs.append(
+            {
+                "pcm": bytes(pcm_f32),
+                "vocabulary": tuple(vocabulary),
+                "audio_seconds": audio_seconds,
+                "timeout": timeout,
+            }
+        )
+        self.run_started.set()
+        index = len(self.runs)
+        if poll is not None:
+            poll()
+        if self.block:
+            while not self.release.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise WorkerCancelled("cancelled")
+                if poll is not None:
+                    poll()
+                time.sleep(0.01)
+            if cancel_event is not None and cancel_event.is_set():
+                raise WorkerCancelled("cancelled")
+        else:
+            if poll is not None:
+                poll()
+        if self.error_on_run is not None and index == self.error_on_run:
+            raise self.error or WorkerError("run failed")
+        if self.responses is not None and index - 1 < len(self.responses):
+            return self.responses[index - 1]
+        return "s%d" % index
+
+    def close(self):
+        self.closed += 1
+        self.closed_event.set()
+
+    def interrupt(self):
+        self.interrupted += 1
+
+
+class WorkerFactory:
+    def __init__(self, **config):
+        self.config = config
+        self.instances = []
+
+    def __call__(self, exe):
+        worker = FakeWorker(exe)
+        for key, value in self.config.items():
+            setattr(worker, key, value)
+        self.instances.append(worker)
+        return worker
+
+
+class FakeTranscriber:
+    def __init__(self, text="fallback", error=None):
+        self.text = text
+        self.error = error
+        self.paths = []
+        self.existed = []
+
+    def transcribe(self, path):
+        self.paths.append(path)
+        self.existed.append(os.path.isfile(path))
+        if self.error is not None:
+            raise self.error
+        return self.text
+
+
+class FakePaster:
+    def __init__(self, error=None):
+        self.error = error
+        self.texts = []
+
+    def paste(self, text):
+        if self.error is not None:
+            raise self.error
+        self.texts.append(text)
+
+
+class FakeFocus:
+    def __init__(self, hwnd=7):
+        self.hwnd = hwnd
+
+    def current(self):
+        return self.hwnd
+
+
+class FakePolisher:
+    def __init__(self, result="POLISHED"):
+        self.result = result
+        self.inputs = []
+
+    def polish(self, text):
+        self.inputs.append(text)
+        return self.result
+
+
+class FakeOutbound:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, packet):
+        self.sent.append(packet)
+
+
+def speech(count):
+    return [S] * count
+
+
+def silence(count):
+    return [Z] * count
+
+
+def quiet(count):
+    return [Q] * count
+
+
+def wait_until(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+class FastDictationTests(unittest.TestCase):
+    def build_engine(
+        self,
+        *,
+        power_check=None,
+        settings_loader=None,
+        factory=None,
+        **kwargs,
+    ):
+        self.decoders = []
+
+        def make_decoder():
+            decoder = FakeDecoder()
+            self.decoders.append(decoder)
+            return decoder
+
+        factory = factory if factory is not None else WorkerFactory()
+        self.factory = factory
+        settings_loader = settings_loader or (
+            lambda: WorkerSettings(MODEL_PATH, ("KPro",))
+        )
+        power_check = power_check or (lambda: True)
+        engine = FastDictation(
+            "C:/Apps/Minutes.exe",
+            decoder_factory=make_decoder,
+            settings_loader=settings_loader,
+            power_check=power_check,
+            worker_factory=factory,
+            **kwargs,
+        )
+        self.addCleanup(engine.close)
+        return engine
+
+    def run_session(self, engine, frames, timeout=5.0):
+        session = engine.begin_session()
+        for frame in frames:
+            session.append(frame)
+        session.finalize()
+        return session, session.wait_result(timeout)
+
+    def test_lazy_load_early_run_before_release_and_final_tail(self):
+        engine = self.build_engine()
+        self.assertEqual(self.factory.instances, [])
+        session = engine.begin_session()
+        self.assertEqual(len(self.decoders), 1)
+        for frame in speech(68) + silence(4):
+            session.append(frame)
+        self.assertTrue(wait_until(lambda: bool(self.factory.instances), 3.0))
+        worker = self.factory.instances[0]
+        self.assertTrue(worker.run_started.wait(3.0))
+        self.assertEqual(worker.ensure_calls, [MODEL_PATH])
+        self.assertEqual(len(worker.runs), 1)
+        self.assertFalse(session.is_terminal())
+        for frame in speech(10):
+            session.append(frame)
+        session.finalize()
+        result = session.wait_result(3.0)
+        self.assertEqual(result, "s1 s2")
+        self.assertEqual(len(worker.ensure_calls), 1)
+        self.assertEqual(len(self.decoders), 1)
+        self.assertEqual(self.decoders[0].payloads[0], S)
+
+    def test_reuses_worker_across_presses_with_a_new_decoder(self):
+        engine = self.build_engine()
+        _, first = self.run_session(engine, speech(5))
+        self.assertEqual(first, "s1")
+        worker = self.factory.instances[0]
+        self.assertEqual(len(worker.ensure_calls), 1)
+        self.assertEqual(worker.closed, 0)
+        _, second = self.run_session(engine, speech(3))
+        self.assertEqual(second, "s2")
+        self.assertEqual(len(self.factory.instances), 1)
+        self.assertEqual(worker.ensure_calls, [MODEL_PATH])
+        self.assertEqual(len(self.decoders), 2)
+        self.assertIsNot(self.decoders[0], self.decoders[1])
+        self.assertNotEqual(self.decoders[0].payloads, [])
+        self.assertNotEqual(self.decoders[1].payloads, [])
+        engine.close()
+        self.assertGreaterEqual(worker.closed, 1)
+
+    def test_only_known_ac_with_compatible_settings_uses_worker(self):
+        for power in (False, None):
+            with self.subTest(power=power):
+                factory = WorkerFactory()
+                engine = self.build_engine(
+                    factory=factory, power_check=lambda value=power: value
+                )
+                session, result = self.run_session(engine, speech(3))
+                self.assertIsNone(result)
+                self.assertEqual(factory.instances, [])
+                self.assertFalse(engine.warm)
+                self.assertTrue(session.is_terminal())
+                self.assertFalse(session.is_cancelled())
+
+        for loader in (
+            lambda: None,
+            lambda: (_ for _ in ()).throw(RuntimeError("bad settings")),
+        ):
+            with self.subTest(loader=loader):
+                factory = WorkerFactory()
+                engine = self.build_engine(factory=factory, settings_loader=loader)
+                _, result = self.run_session(engine, speech(3))
+                self.assertIsNone(result)
+                self.assertEqual(factory.instances, [])
+
+        factory = WorkerFactory()
+        engine = self.build_engine(factory=factory, settings_loader=lambda: None)
+        _, result = self.run_session(engine, speech(2))
+        self.assertIsNone(result)
+        self.assertEqual(factory.instances, [])
+
+    def test_idle_expiry_closes_worker_and_next_press_reloads(self):
+        factory = WorkerFactory()
+        engine = self.build_engine(
+            factory=factory, idle_seconds=0.15, power_interval=5.0
+        )
+        _, result = self.run_session(engine, speech(2))
+        self.assertEqual(result, "s1")
+        worker = factory.instances[0]
+        self.assertTrue(worker.closed_event.wait(2.0))
+        self.assertFalse(engine.warm)
+        _, result = self.run_session(engine, speech(2))
+        self.assertEqual(result, "s1")
+        self.assertEqual(len(factory.instances), 2)
+
+    def test_periodic_power_check_closes_worker_on_unplug_or_unknown(self):
+        for off_value in (False, None):
+            with self.subTest(off_value=off_value):
+                state = {"ac": True}
+                calls = []
+
+                def power():
+                    calls.append(state["ac"])
+                    return state["ac"]
+
+                factory = WorkerFactory()
+                engine = self.build_engine(
+                    factory=factory,
+                    power_check=power,
+                    power_interval=0.08,
+                    idle_seconds=10.0,
+                )
+                _, result = self.run_session(engine, speech(2))
+                self.assertEqual(result, "s1")
+                worker = factory.instances[0]
+                self.assertTrue(wait_until(lambda: len(calls) >= 2, 2.0))
+                self.assertEqual(worker.closed, 0)
+                state["ac"] = off_value
+                self.assertTrue(worker.closed_event.wait(2.0))
+                self.assertFalse(engine.warm)
+
+    def test_unplug_while_recording_cancels_active_session(self):
+        state = {"ac": True}
+        factory = WorkerFactory()
+        engine = self.build_engine(
+            factory=factory,
+            power_check=lambda: state["ac"],
+            power_interval=0.05,
+            idle_seconds=10.0,
+        )
+        session = engine.begin_session()
+        session.append(S)
+        self.assertTrue(wait_until(lambda: engine.warm, 2.0))
+        worker = factory.instances[0]
+        state["ac"] = False
+        self.assertTrue(wait_until(session.is_terminal, 2.0))
+        self.assertTrue(worker.closed_event.is_set())
+        session.finalize()
+        self.assertIsNone(session.wait_result(1.0))
+        self.assertTrue(worker.closed_event.wait(2.0))
+
+    def test_unplug_while_continuously_feeding_silence_closes_worker(self):
+        state = {"ac": True}
+        factory = WorkerFactory()
+        engine = self.build_engine(
+            factory=factory,
+            power_check=lambda: state["ac"],
+            power_interval=0.05,
+            idle_seconds=10.0,
+        )
+        session = engine.begin_session()
+        session.append(Z)
+        self.assertTrue(wait_until(lambda: engine.warm, 2.0))
+        worker = factory.instances[0]
+        stop = threading.Event()
+
+        def feed():
+            while not stop.is_set():
+                session.append(Z)
+
+        feeder = threading.Thread(target=feed, daemon=True)
+        feeder.start()
+        try:
+            state["ac"] = False
+            self.assertTrue(wait_until(session.is_terminal, 2.0))
+            self.assertTrue(worker.closed_event.is_set())
+        finally:
+            stop.set()
+            feeder.join(1.0)
+        session.finalize()
+        self.assertIsNone(session.wait_result(1.0))
+        self.assertTrue(worker.closed_event.wait(2.0))
+        self.assertFalse(engine.warm)
+
+    def test_overlong_unbroken_speech_fails_back_without_partial_text(self):
+        factory = WorkerFactory()
+        engine = self.build_engine(
+            factory=factory,
+            min_segment_seconds=0.2,
+            pause_seconds=0.06,
+            max_segment_seconds=0.5,
+        )
+        session = engine.begin_session()
+        for frame in speech(4) + [Z] + speech(10):
+            session.append(frame)
+        session.finalize()
+        result = session.wait_result(3.0)
+        self.assertIsNone(result)
+        worker = factory.instances[0]
+        self.assertEqual(len(worker.runs), 1)
+        self.assertTrue(worker.closed_event.is_set())
+        self.assertFalse(session.is_cancelled())
+
+    def test_silence_is_handled_and_quiet_speech_is_not_dropped(self):
+        engine = self.build_engine()
+        session, result = self.run_session(engine, silence(80))
+        self.assertIsNone(result)
+        worker = self.factory.instances[0]
+        self.assertEqual(worker.runs, [])
+
+        engine = self.build_engine()
+        session = engine.begin_session()
+        for frame in speech(5) + silence(85):
+            session.append(frame)
+        session.finalize()
+        self.assertEqual(session.wait_result(3.0), "s1")
+        self.assertEqual(len(self.factory.instances[0].runs), 1)
+
+        engine = self.build_engine()
+        session, result = self.run_session(engine, quiet(10))
+        self.assertEqual(result, "s1")
+        self.assertEqual(len(self.factory.instances[0].runs), 1)
+        self.assertGreater(len(self.factory.instances[0].runs[0]["pcm"]), 0)
+
+    def test_blank_middle_segment_invalidates_whole_result(self):
+        factory = WorkerFactory(responses=["first", "", "third"])
+        engine = self.build_engine(
+            factory=factory,
+            min_segment_seconds=0.2,
+            pause_seconds=0.06,
+            max_segment_seconds=5.0,
+        )
+        session = engine.begin_session()
+        for frame in speech(4) + [Z] + speech(4) + [Z] + speech(4):
+            session.append(frame)
+        session.finalize()
+        result = session.wait_result(3.0)
+        self.assertIsNone(result)
+        self.assertEqual(len(factory.instances[0].runs), 2)
+
+    def test_failures_and_bad_results_fail_back(self):
+        factory = WorkerFactory(load_error=WorkerError("load"))
+        engine = self.build_engine(factory=factory)
+        _, result = self.run_session(engine, speech(2))
+        self.assertIsNone(result)
+        self.assertTrue(factory.instances[0].closed_event.wait(2.0))
+
+        factory = WorkerFactory(error_on_run=2, error=WorkerError("run"))
+        engine = self.build_engine(
+            factory=factory,
+            min_segment_seconds=0.2,
+            pause_seconds=0.06,
+            max_segment_seconds=5.0,
+        )
+        session = engine.begin_session()
+        for frame in speech(4) + [Z] + speech(4):
+            session.append(frame)
+        session.finalize()
+        self.assertIsNone(session.wait_result(3.0))
+        self.assertEqual(len(factory.instances[0].runs), 2)
+        self.assertTrue(factory.instances[0].closed_event.wait(2.0))
+
+        for response in ("", "   ", "bad\x00text"):
+            with self.subTest(response=response):
+                engine = self.build_engine(
+                    factory=WorkerFactory(responses=[response])
+                )
+                _, result = self.run_session(engine, speech(2))
+                self.assertIsNone(result)
+
+    def test_wait_timeout_fails_back_and_cancels_work(self):
+        factory = WorkerFactory(block=True)
+        engine = self.build_engine(factory=factory)
+        session = engine.begin_session()
+        for frame in speech(2):
+            session.append(frame)
+        session.finalize()
+        self.assertTrue(wait_until(lambda: bool(factory.instances), 2.0))
+        worker = factory.instances[0]
+        self.assertTrue(worker.run_started.wait(2.0))
+        self.assertIsNone(session.wait_result(0.1))
+        self.assertFalse(session.is_cancelled())
+        self.assertTrue(wait_until(lambda: worker.closed > 0, 2.0))
+
+    def test_external_cancel_discards_partial_work_and_closes_worker(self):
+        factory = WorkerFactory(block=True)
+        engine = self.build_engine(factory=factory)
+        session = engine.begin_session()
+        for frame in speech(2):
+            session.append(frame)
+        session.finalize()
+        self.assertTrue(wait_until(lambda: bool(factory.instances), 2.0))
+        worker = factory.instances[0]
+        self.assertTrue(worker.run_started.wait(2.0))
+        session.cancel()
+        self.assertIsNone(session.wait_result(1.0))
+        self.assertTrue(session.is_cancelled())
+        self.assertTrue(wait_until(lambda: worker.closed > 0, 2.0))
+        self.assertFalse(engine.warm)
+
+
+class RecordingSession:
+    def __init__(self):
+        self.appended = []
+        self.finalized = 0
+        self.cancelled = 0
+
+    def append(self, payload):
+        self.appended.append(bytes(payload))
+
+    def finalize(self):
+        self.finalized += 1
+
+    def cancel(self):
+        self.cancelled += 1
+
+
+class RecordingFast:
+    def __init__(self):
+        self.sessions = []
+        self.begin_calls = 0
+
+    def begin_session(self):
+        self.begin_calls += 1
+        session = RecordingSession()
+        self.sessions.append(session)
+        return session
+
+
+class RecordingPipeline:
+    def __init__(self, accepted=True):
+        self.accepted = accepted
+        self.calls = []
+        self.edit_calls = []
+
+    def submit(self, frames, token, expected_hwnd, validator=None, session=None):
+        self.calls.append((tuple(frames), token, expected_hwnd, validator, session))
+        return self.accepted
+
+    def submit_edit(self, frames, token, snapshot, validator=None):
+        self.edit_calls.append((tuple(frames), token, snapshot, validator))
+
+
+class DirectSinkFastWiringTests(unittest.TestCase):
+    def test_flush_passes_session_and_finalizes(self):
+        fast = RecordingFast()
+        pipeline = RecordingPipeline(accepted=True)
+        sink = DirectSink(pipeline, fast=fast)
+        sink.begin(4, 9, lambda token: True)
+        sink.write(b"\x01")
+        sink.write(b"\x02")
+        sink.flush()
+        session = fast.sessions[0]
+        self.assertEqual(session.appended, [b"\x01", b"\x02"])
+        self.assertEqual(session.finalized, 1)
+        self.assertEqual(session.cancelled, 0)
+        self.assertEqual(len(pipeline.calls), 1)
+        frames, token, hwnd, _, passed = pipeline.calls[0]
+        self.assertEqual(frames, (b"\x01", b"\x02"))
+        self.assertEqual((token, hwnd), (4, 9))
+        self.assertIs(passed, session)
+
+    def test_rejected_overflow_and_abort_cancel_session(self):
+        fast = RecordingFast()
+        pipeline = RecordingPipeline(accepted=False)
+        sink = DirectSink(pipeline, fast=fast)
+        sink.begin(1, 7)
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertEqual(fast.sessions[-1].cancelled, 1)
+        self.assertEqual(fast.sessions[-1].finalized, 1)
+
+        fast = RecordingFast()
+        pipeline = RecordingPipeline(accepted=True)
+        sink = DirectSink(pipeline, fast=fast, max_frames=1)
+        sink.begin(1, 7)
+        sink.write(b"\x01")
+        sink.write(b"\x02")
+        self.assertEqual(fast.sessions[-1].cancelled, 1)
+        sink.flush()
+        self.assertEqual(pipeline.calls, [])
+
+        fast = RecordingFast()
+        pipeline = RecordingPipeline(accepted=True)
+        sink = DirectSink(pipeline, fast=fast)
+        sink.begin(1, 7)
+        sink.write(b"\x01")
+        sink.abort()
+        self.assertEqual(fast.sessions[-1].cancelled, 1)
+        sink.flush()
+        self.assertEqual(pipeline.calls, [])
+
+    def test_edit_does_not_use_fast_session(self):
+        fast = RecordingFast()
+        pipeline = RecordingPipeline(accepted=True)
+        sink = DirectSink(pipeline, fast=fast)
+        sink.begin_edit(2, "snapshot", lambda token: True)
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertEqual(fast.begin_calls, 0)
+        self.assertEqual(len(pipeline.edit_calls), 1)
+        self.assertEqual(pipeline.calls, [])
+
+
+class PipelineFastIntegrationTests(unittest.TestCase):
+    def make_pipeline(
+        self,
+        engine,
+        *,
+        transcriber=None,
+        paster=None,
+        focus=None,
+        temp_dir=None,
+        polisher=None,
+        polish_enabled=None,
+    ):
+        statuses = []
+        pipeline = DirectPipeline(
+            FakeDecoder(),
+            transcriber or FakeTranscriber(),
+            paster or FakePaster(),
+            focus or FakeFocus(),
+            on_status=lambda name, number: statuses.append((name, number)),
+            temp_dir=temp_dir,
+            polisher=polisher,
+            polish_enabled=polish_enabled,
+        )
+        self.addCleanup(pipeline.close)
+        sink = DirectSink(pipeline, fast=engine)
+        return pipeline, sink, statuses
+
+    def test_fast_result_replaces_transcriber_and_pastes_once(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        engine = FastDictationTests.build_engine(self)
+        transcriber = FakeTranscriber("fallback")
+        paster = FakePaster()
+        pipeline, sink, statuses = self.make_pipeline(
+            engine,
+            transcriber=transcriber,
+            paster=paster,
+            temp_dir=tmp.name,
+        )
+        sink.begin(1, 7, lambda token: token == 1)
+        for frame in speech(68) + silence(4) + speech(10):
+            sink.write(frame)
+        sink.flush()
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual(paster.texts, ["s1 s2"])
+        self.assertEqual(transcriber.paths, [])
+        self.assertIn(("pasted", len("s1 s2")), statuses)
+        self.assertEqual(os.listdir(tmp.name), [])
+
+    def test_polish_runs_on_fast_result(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        engine = FastDictationTests.build_engine(self)
+        transcriber = FakeTranscriber("fallback")
+        paster = FakePaster()
+        polisher = FakePolisher()
+        pipeline, sink, _ = self.make_pipeline(
+            engine,
+            transcriber=transcriber,
+            paster=paster,
+            temp_dir=tmp.name,
+            polisher=polisher,
+            polish_enabled=lambda: True,
+        )
+        sink.begin(1, 7, lambda token: token == 1)
+        for frame in speech(2):
+            sink.write(frame)
+        sink.flush()
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual(polisher.inputs, ["s1"])
+        self.assertEqual(paster.texts, ["POLISHED"])
+        self.assertEqual(transcriber.paths, [])
+
+    def test_power_or_fast_failure_uses_original_full_file_path(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        engine = FastDictationTests.build_engine(
+            self, power_check=lambda: False
+        )
+        transcriber = FakeTranscriber("fallback")
+        paster = FakePaster()
+        pipeline, sink, statuses = self.make_pipeline(
+            engine,
+            transcriber=transcriber,
+            paster=paster,
+            temp_dir=tmp.name,
+        )
+        sink.begin(1, 7, lambda token: token == 1)
+        for frame in speech(3):
+            sink.write(frame)
+        sink.flush()
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual(paster.texts, ["fallback"])
+        self.assertEqual(len(transcriber.paths), 1)
+        self.assertEqual(transcriber.existed, [True])
+        self.assertIn(("pasted", len("fallback")), statuses)
+
+    def test_overlong_fast_failure_closes_worker_before_fallback(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        factory = WorkerFactory()
+        engine = FastDictationTests.build_engine(
+            self,
+            factory=factory,
+            min_segment_seconds=0.2,
+            pause_seconds=0.06,
+            max_segment_seconds=0.5,
+        )
+        transcriber = FakeTranscriber("fallback")
+        closed_at_fallback = []
+        original = transcriber.transcribe
+
+        def transcribe(path):
+            closed_at_fallback.append(factory.instances[0].closed)
+            return original(path)
+
+        transcriber.transcribe = transcribe
+        paster = FakePaster()
+        pipeline, sink, _ = self.make_pipeline(
+            engine,
+            transcriber=transcriber,
+            paster=paster,
+            temp_dir=tmp.name,
+        )
+        sink.begin(1, 7, lambda token: token == 1)
+        for frame in speech(4) + [Z] + speech(10):
+            sink.write(frame)
+        sink.flush()
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual(paster.texts, ["fallback"])
+        self.assertEqual(len(closed_at_fallback), 1)
+        self.assertGreaterEqual(closed_at_fallback[0], 1)
+
+    def test_empty_fast_result_falls_back_not_empty_text(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        factory = WorkerFactory(responses=[""])
+        engine = FastDictationTests.build_engine(self, factory=factory)
+        transcriber = FakeTranscriber("fallback")
+        paster = FakePaster()
+        pipeline, sink, _ = self.make_pipeline(
+            engine,
+            transcriber=transcriber,
+            paster=paster,
+            temp_dir=tmp.name,
+        )
+        sink.begin(1, 7, lambda token: token == 1)
+        for frame in speech(2):
+            sink.write(frame)
+        sink.flush()
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual(transcriber.paths, [transcriber.paths[0]])
+        self.assertEqual(paster.texts, ["fallback"])
+
+    def test_abort_cancels_fast_job_never_pastes_or_falls_back(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        factory = WorkerFactory(block=True)
+        engine = FastDictationTests.build_engine(self, factory=factory)
+        transcriber = FakeTranscriber("fallback")
+        paster = FakePaster()
+        pipeline, sink, _ = self.make_pipeline(
+            engine,
+            transcriber=transcriber,
+            paster=paster,
+            temp_dir=tmp.name,
+        )
+        outbound = FakeOutbound()
+        control = DirectControl(
+            sink, FakeFocus(7), outbound, pipeline=pipeline
+        )
+        control.press()
+        for frame in speech(2):
+            sink.write(frame)
+        sink.flush()
+        self.assertTrue(wait_until(lambda: bool(factory.instances), 2.0))
+        worker = factory.instances[0]
+        self.assertTrue(worker.run_started.wait(2.0))
+        control.abort()
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual(paster.texts, [])
+        self.assertEqual(transcriber.paths, [])
+        self.assertTrue(wait_until(lambda: worker.closed > 0, 2.0))
+
+    def test_rejected_pipeline_job_cancels_explicit_session(self):
+        pipeline = DirectPipeline(
+            FakeDecoder(),
+            FakeTranscriber(),
+            FakePaster(),
+            FakeFocus(),
+        )
+        pipeline.close()
+        session = RecordingSession()
+        self.assertFalse(
+            pipeline.submit([b"\x01"], 1, 7, lambda token: True, session=session)
+        )
+        self.assertEqual(session.cancelled, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -123,6 +123,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--fast-ac",
+        action="store_true",
+        help=(
+            "direct mode: opt in to fast local dictation through Minutes' "
+            "worker while on AC power"
+        ),
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=DEFAULT_TIMEOUT,
@@ -611,7 +619,15 @@ def _build_direct_runtime(
         selection=selection,
         on_edit_recovery=on_edit_recovery,
     )
-    sink = DirectSink(pipeline)
+    fast = None
+    if bool(getattr(args, "fast_ac", False)):
+        try:
+            from .fast import FastDictation
+
+            fast = FastDictation(exe)
+        except Exception:
+            fast = None
+    sink = DirectSink(pipeline, fast=fast)
     control = DirectControl(
         sink,
         focus,
@@ -626,7 +642,14 @@ def _build_direct_runtime(
         try:
             control.shutdown()
         finally:
-            pipeline.close()
+            try:
+                pipeline.close()
+            finally:
+                if fast is not None:
+                    try:
+                        fast.close()
+                    except Exception:
+                        pass
 
     return sink, control, close
 
