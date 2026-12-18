@@ -23,6 +23,32 @@ def _numeric_error(exc: BaseException) -> int:
     return 1
 
 
+_ERROR_TYPE_CODES = {
+    "OverlapError": 2,
+    "TimeoutError": 3,
+    "OSError": 4,
+    "ValueError": 5,
+    "KeyError": 6,
+    "RuntimeError": 1,
+}
+
+
+def _is_overlap_error(exc: BaseException) -> bool:
+    return getattr(exc, "overlap", False) is True or type(exc).__name__ == "OverlapError"
+
+
+def _error_type_code(exc: BaseException) -> int:
+    """Small privacy-safe code for the exception class, never its message."""
+
+    if _is_overlap_error(exc):
+        return _ERROR_TYPE_CODES["OverlapError"]
+    for cls in type(exc).__mro__:
+        code = _ERROR_TYPE_CODES.get(cls.__name__)
+        if code is not None:
+            return code
+    return 1
+
+
 class BridgeRunner:
     """Connect, drain notifications and tick timers until the link ends."""
 
@@ -198,13 +224,19 @@ class BridgeRunner:
                     if data is not None and not self._receiver.feed(data, now):
                         self._emit("malformed", 1)
                     self._receiver.tick(now)
-                except Exception:
-                    self._emit("receive_error", 1)
-                    try:
-                        self._receiver.disconnect(now)
-                    except Exception:
-                        pass
-                    self._safe_force_release()
+                except Exception as exc:
+                    if _is_overlap_error(exc):
+                        # A busy rejection is not a link failure; never tear
+                        # down or invalidate the work already in flight.
+                        self._emit("overlap_skipped", 1)
+                    else:
+                        self._emit("receive_error", 1)
+                        self._emit("receive_error_type", _error_type_code(exc))
+                        try:
+                            self._receiver.disconnect(now)
+                        except Exception:
+                            pass
+                        self._safe_force_release()
                 if dropped[0]:
                     self._emit("notify_dropped", dropped[0])
                     dropped[0] = 0
