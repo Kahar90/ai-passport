@@ -563,6 +563,20 @@ def _rgb(color: str) -> Tuple[int, int, int]:
     return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
 
 
+def _mix_color(start: str, end: str, amount: float) -> str:
+    progress = min(1.0, max(0.0, float(amount)))
+    if progress <= 0.0:
+        return start
+    if progress >= 1.0:
+        return end
+    r0, g0, b0 = _rgb(start)
+    r1, g1, b1 = _rgb(end)
+    red = int(round(r0 + (r1 - r0) * progress))
+    green = int(round(g0 + (g1 - g0) * progress))
+    blue = int(round(b0 + (b1 - b0) * progress))
+    return f"#{red:02x}{green:02x}{blue:02x}"
+
+
 def _spin_frame_number(elapsed: float) -> int:
     return int(math.floor(max(0.0, elapsed) * SPIN_FPS + 0.5))
 
@@ -638,9 +652,20 @@ class OverlayWindow:
         self._transition_image_keys: List[Tuple[Any, ...]] = []
         self._pill_item: Optional[int] = None
         self._timer_item: Optional[int] = None
+        self._label_item: Optional[int] = None
+        self._stage_icon_item: Optional[int] = None
+        self._prev_check_item: Optional[int] = None
+        self._prev_text_item: Optional[int] = None
+        self._prev_sep_item: Optional[int] = None
+        self._previous_items: List[int] = []
+        self._previous_original: Dict[int, Tuple[str, str]] = {}
+        self._final_item_coords: Dict[int, Tuple[float, ...]] = {}
+        self._transition_layout: Optional[Dict[str, Any]] = None
+        self._final_button_box: Optional[Tuple[float, float, float, float]] = None
         self._button_box: Optional[Tuple[float, float, float, float]] = None
         self._button_items: List[int] = []
         self._button_bg_item: Optional[int] = None
+        self._button_text_item: Optional[int] = None
         self._button_geometry: Optional[Tuple[int, int, float]] = None
         self._button_job_id: Optional[int] = None
         self._button_hover = False
@@ -1014,9 +1039,20 @@ class OverlayWindow:
         self._spin_size = 0
         self._pill_item = None
         self._timer_item = None
+        self._label_item = None
+        self._stage_icon_item = None
+        self._prev_check_item = None
+        self._prev_text_item = None
+        self._prev_sep_item = None
+        self._previous_items = []
+        self._previous_original = {}
+        self._final_item_coords = {}
+        self._transition_layout = None
+        self._final_button_box = None
         self._button_box = None
         self._button_items = []
         self._button_bg_item = None
+        self._button_text_item = None
         self._button_geometry = None
         self._button_job_id = None
 
@@ -1035,11 +1071,18 @@ class OverlayWindow:
         icon = px(15)
         center_y = height / 2.0
         x = float(pad_x)
+        previous_width = 0.0
 
         if view.previous:
-            self._draw_check(canvas, x, center_y, icon)
+            previous_width = (
+                icon
+                + previous_gap
+                + self._font_previous.measure(view.previous)
+                + px(12)
+            )
+            self._prev_check_item = self._draw_check(canvas, x, center_y, icon)
             x += icon + previous_gap
-            canvas.create_text(
+            self._prev_text_item = canvas.create_text(
                 x,
                 center_y,
                 anchor="w",
@@ -1048,7 +1091,7 @@ class OverlayWindow:
                 font=self._font_previous,
             )
             x += self._font_previous.measure(view.previous) + px(12)
-            canvas.create_line(
+            self._prev_sep_item = canvas.create_line(
                 x,
                 center_y - px(8),
                 x,
@@ -1062,16 +1105,18 @@ class OverlayWindow:
             spin_color = (
                 SPIN_TRANSCRIBE if view.stage == "transcribing" else SPIN_POLISH
             )
-            self._draw_spinner(canvas, x, center_y, icon, spin_color)
+            self._stage_icon_item = self._draw_spinner(
+                canvas, x, center_y, icon, spin_color
+            )
         elif view.stage in RECORDING_PHASES:
-            self._draw_recording(canvas, x, center_y, icon)
+            self._stage_icon_item = self._draw_recording(canvas, x, center_y, icon)
         elif view.warning:
-            self._draw_warning(canvas, x, center_y, icon)
+            self._stage_icon_item = self._draw_warning(canvas, x, center_y, icon)
         else:
-            self._draw_check(canvas, x, center_y, icon)
+            self._stage_icon_item = self._draw_check(canvas, x, center_y, icon)
         x += icon + stage_gap
 
-        canvas.create_text(
+        self._label_item = canvas.create_text(
             x,
             center_y,
             anchor="w",
@@ -1095,9 +1140,9 @@ class OverlayWindow:
         )
         x += self._timer_slot_width(view.timer)
 
+        button_width = self._font_button.measure("Use original") + px(20)
         if view.show_skip:
             x += gap
-            button_width = self._font_button.measure("Use original") + px(20)
             button_height = px(24)
             y1 = center_y - button_height / 2.0
             y2 = center_y + button_height / 2.0
@@ -1112,7 +1157,7 @@ class OverlayWindow:
             )
             self._button_items = [self._button_bg_item]
             self._button_geometry = (button_width, button_height, radius_button)
-            canvas.create_text(
+            self._button_text_item = canvas.create_text(
                 x + button_width / 2.0,
                 center_y,
                 anchor="center",
@@ -1121,29 +1166,83 @@ class OverlayWindow:
                 font=self._font_button,
             )
             self._button_box = (x, y1, x + button_width, y2)
+            self._final_button_box = self._button_box
             self._button_job_id = view.job_id
+
+        self._previous_items = [
+            item
+            for item in (
+                self._prev_check_item,
+                self._prev_text_item,
+                self._prev_sep_item,
+            )
+            if item is not None
+        ]
+        for item in self._previous_items:
+            if canvas.type(item) == "image":
+                self._previous_original[item] = (
+                    "image",
+                    str(canvas.itemcget(item, "image")),
+                )
+            else:
+                self._previous_original[item] = (
+                    "fill",
+                    str(canvas.itemcget(item, "fill")),
+                )
+
+        self._final_item_coords = {}
+        for item in canvas.find_all():
+            if item == self._pill_item:
+                continue
+            coords = canvas.coords(item)
+            if coords:
+                self._final_item_coords[item] = tuple(
+                    float(value) for value in coords
+                )
+
+        stage_width = (
+            icon
+            + stage_gap
+            + self._font_stage.measure(view.label)
+            + stage_gap
+            + self._timer_slot_width(view.timer)
+        )
+        self._transition_layout = {
+            "stage_width": stage_width,
+            "previous_footprint": (
+                previous_width + px(1) if view.previous else 0.0
+            ),
+            "right_inset": float(
+                pad_x + (gap + button_width if view.show_skip else 0)
+            ),
+            "pad_x": float(pad_x),
+            "gap": float(gap),
+            "center_y": center_y,
+            "icon": float(icon),
+            "previous": bool(view.previous),
+        }
 
     def _draw_check(
         self, canvas: tk.Canvas, x: float, center_y: float, size: float
-    ) -> None:
+    ) -> int:
         photo = self._check_photo(max(1, int(round(size))), OK)
-        canvas.create_image(
+        return canvas.create_image(
             x + size / 2.0, center_y, image=photo, anchor="center"
         )
 
     def _draw_recording(
         self, canvas: tk.Canvas, x: float, center_y: float, size: float
-    ) -> None:
+    ) -> int:
         photo = self._recording_photo(max(1, int(round(size))), RECORDING)
-        canvas.create_image(
+        return canvas.create_image(
             x + size / 2.0, center_y, image=photo, anchor="center"
         )
 
     def _draw_warning(
         self, canvas: tk.Canvas, x: float, center_y: float, size: float
-    ) -> None:
+    ) -> int:
         photo = self._warn_photo(max(1, int(round(size))), WARN)
-        canvas.create_image(
+        return canvas.create_image(
             x + size / 2.0, center_y, image=photo, anchor="center"
         )
 
@@ -1154,7 +1253,7 @@ class OverlayWindow:
         center_y: float,
         size: float,
         color: str,
-    ) -> None:
+    ) -> int:
         icon = max(1, int(round(size)))
         self._spin_size = icon
         self._spin_color = color
@@ -1166,6 +1265,7 @@ class OverlayWindow:
         self._spin_item = canvas.create_image(
             x + size / 2.0, center_y, image=photo, anchor="center"
         )
+        return self._spin_item
 
     def _position_for(self, width: int, height: int) -> None:
         top = self._top
@@ -1287,6 +1387,78 @@ class OverlayWindow:
             return
         self._schedule_transition(self._transition_started)
 
+    def _shift_item(self, item: int, dx: float, dy: float) -> None:
+        canvas = self._canvas
+        if canvas is None:
+            return
+        coords = self._final_item_coords.get(item)
+        if not coords:
+            return
+        shifted = list(coords)
+        for index in range(0, len(shifted), 2):
+            shifted[index] += dx
+            shifted[index + 1] += dy
+        try:
+            canvas.coords(item, *shifted)
+        except tk.TclError:
+            pass
+
+    def _apply_previous_alpha(self, alpha: float, icon: float) -> None:
+        canvas = self._canvas
+        if canvas is None or not self._previous_items:
+            return
+        if alpha <= 0.0:
+            for item in self._previous_items:
+                try:
+                    canvas.itemconfigure(item, state="hidden")
+                except tk.TclError:
+                    pass
+            return
+        icon_size = max(1, int(round(icon)))
+        for item in self._previous_items:
+            try:
+                if item == self._prev_check_item:
+                    mixed = _mix_color(BACKGROUND, OK, alpha)
+                    key = ("check", icon_size, mixed)
+                    existed = key in self._images
+                    photo = self._check_photo(icon_size, mixed)
+                    if not existed and key not in self._transition_image_keys:
+                        self._transition_image_keys.append(key)
+                    canvas.itemconfigure(item, image=photo, state="normal")
+                elif item == self._prev_text_item:
+                    canvas.itemconfigure(
+                        item,
+                        fill=_mix_color(BACKGROUND, PREVIOUS, alpha),
+                        state="normal",
+                    )
+                elif item == self._prev_sep_item:
+                    canvas.itemconfigure(
+                        item,
+                        fill=_mix_color(BACKGROUND, SEPARATOR, alpha),
+                        state="normal",
+                    )
+            except tk.TclError:
+                pass
+
+    def _restore_transition_content(self) -> None:
+        canvas = self._canvas
+        if canvas is None:
+            return
+        for item, coords in self._final_item_coords.items():
+            try:
+                canvas.coords(item, *coords)
+            except tk.TclError:
+                pass
+        for item, (kind, value) in self._previous_original.items():
+            try:
+                if kind == "image":
+                    canvas.itemconfigure(item, image=value, state="normal")
+                else:
+                    canvas.itemconfigure(item, fill=value, state="normal")
+            except tk.TclError:
+                pass
+        self._button_box = self._final_button_box
+
     def _apply_transition(self, progress: float) -> None:
         if (
             not self._transition_active
@@ -1310,15 +1482,54 @@ class OverlayWindow:
         photo = self._pill_photo(width, height, radius)
         shift_x = max(0, (self._width - width) // 2)
         shift_y = max(0, (self._height - height) // 2)
-        self._canvas.itemconfigure(self._pill_item, image=photo)
-        self._canvas.coords(self._pill_item, shift_x, shift_y)
-        self._canvas.place_configure(
+        canvas = self._canvas
+        canvas.itemconfigure(self._pill_item, image=photo)
+        canvas.coords(self._pill_item, shift_x, shift_y)
+        canvas.place_configure(
             x=-shift_x,
             y=-shift_y,
             width=self._width,
             height=self._height,
         )
         self._position_for(width, height)
+
+        layout = self._transition_layout
+        if layout is None:
+            return
+        center_y = height / 2.0
+        dy = (center_y - float(layout["center_y"])) + shift_y
+        dx = (width - self._width) + shift_x
+        right_items = (
+            self._stage_icon_item,
+            self._label_item,
+            self._timer_item,
+            self._button_bg_item,
+            self._button_text_item,
+        )
+        for item in right_items:
+            if item is not None:
+                self._shift_item(item, dx, dy)
+        if self._final_button_box is not None:
+            bx1, by1, bx2, by2 = self._final_button_box
+            self._button_box = (bx1 + dx, by1 + dy, bx2 + dx, by2 + dy)
+        if layout["previous"] and self._previous_items:
+            for item in self._previous_items:
+                self._shift_item(item, shift_x, dy)
+            active_start = (
+                width
+                - float(layout["right_inset"])
+                - float(layout["stage_width"])
+            )
+            previous_edge = (
+                float(layout["pad_x"]) + float(layout["previous_footprint"])
+            )
+            gap = float(layout["gap"])
+            available = active_start - previous_edge
+            if gap > 0.0:
+                alpha = min(1.0, max(0.0, available / gap))
+            else:
+                alpha = 1.0 if available >= 0.0 else 0.0
+            self._apply_previous_alpha(alpha, float(layout["icon"]))
 
     def _schedule_transition(self, now: float) -> None:
         delay_ms = _next_transition_delay_ms(self._transition_started, now)
@@ -1369,6 +1580,7 @@ class OverlayWindow:
         for key in keys:
             if key != final_key:
                 self._images.pop(key, None)
+        self._restore_transition_content()
         if self._canvas is not None and self._pill_item is not None:
             try:
                 if final_key is not None:
@@ -1387,9 +1599,11 @@ class OverlayWindow:
                 )
             except tk.TclError:
                 pass
+        self._transition_layout = None
         self._position()
 
-    def _cancel_transition(self, *, restore: bool = False) -> None:
+    def _cancel_transition(self, *, restore: bool = True) -> None:
+        was_active = self._transition_active
         if self._transition_after is not None:
             try:
                 self._ui.root.after_cancel(self._transition_after)
@@ -1411,12 +1625,13 @@ class OverlayWindow:
                 self._images.pop(key, None)
         if (
             restore
+            and was_active
             and self._canvas is not None
             and self._pill_item is not None
-            and self._top is not None
             and self._width > 0
             and self._height > 0
         ):
+            self._restore_transition_content()
             try:
                 if final_key is not None:
                     self._canvas.itemconfigure(
@@ -1434,7 +1649,9 @@ class OverlayWindow:
                 )
             except tk.TclError:
                 pass
-            self._position()
+            if self._top is not None:
+                self._position()
+        self._transition_layout = None
 
     def update(self, view: PillView) -> None:
         if not view.visible:
@@ -1448,9 +1665,20 @@ class OverlayWindow:
         self._cancel_transition()
         self._view = None
         self._pill_item = None
+        self._label_item = None
+        self._stage_icon_item = None
+        self._prev_check_item = None
+        self._prev_text_item = None
+        self._prev_sep_item = None
+        self._previous_items = []
+        self._previous_original = {}
+        self._final_item_coords = {}
+        self._transition_layout = None
+        self._final_button_box = None
         self._button_box = None
         self._button_items = []
         self._button_bg_item = None
+        self._button_text_item = None
         self._button_geometry = None
         self._button_job_id = None
         self._timer_item = None
