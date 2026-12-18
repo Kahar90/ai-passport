@@ -392,6 +392,7 @@ class FastDictation:
         self._closing = False
         self._worker: Optional[Any] = None
         self._worker_model: Optional[str] = None
+        self._worker_device: Optional[str] = None
         self._worker_loaded = False
         self._active_sessions: Set[FastSession] = set()
         self._last_used = 0.0
@@ -567,6 +568,7 @@ class FastDictation:
         except Exception:
             settings = None
         model_path = getattr(settings, "model_path", None)
+        gpu_device = getattr(settings, "gpu_device", None)
         vocabulary = getattr(settings, "vocabulary", ())
         if (
             settings is None
@@ -580,8 +582,6 @@ class FastDictation:
             return
         if session.is_terminal():
             return
-        if session.is_terminal():
-            return
         try:
             with self._lock:
                 worker = self._worker
@@ -589,6 +589,7 @@ class FastDictation:
                     worker is not None
                     and self._worker_loaded
                     and self._worker_model == model_path
+                    and self._worker_device == gpu_device
                 )
             if not ready:
                 if worker is not None:
@@ -597,9 +598,11 @@ class FastDictation:
                 with self._lock:
                     self._worker = worker
                     self._worker_model = model_path
+                    self._worker_device = gpu_device
                     self._worker_loaded = False
                 worker.ensure_loaded(
                     model_path,
+                    gpu_device=gpu_device,
                     cancel_event=session.cancel_event,
                     poll=lambda: self._poll_worker_io(session),
                 )

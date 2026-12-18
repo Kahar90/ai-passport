@@ -72,6 +72,7 @@ class WorkerSettings:
 
     model_path: str
     vocabulary: Tuple[str, ...] = ()
+    gpu_device: Optional[str] = None
 
 
 def encode_frame(payload: Any, pcm: bytes = b"") -> bytes:
@@ -233,17 +234,25 @@ def _gpu_device_ok(value: Any) -> bool:
         device = json.loads(value)
     except (ValueError, TypeError):
         return False
-    return device == EXPECTED_GPU_DEVICE
+    return device == EXPECTED_GPU_DEVICE or (
+        isinstance(device, list)
+        and len(device) == 3
+        and device[:2] == ["vulkan", "id"]
+        and isinstance(device[2], str)
+        and bool(device[2])
+    )
 
 
 def _settings_compatible(settings: dict) -> bool:
-    if settings.get("transcribe_accelerator") != "gpu":
-        return False
     if settings.get("selected_language") != "auto":
         return False
     if settings.get("translate_to_english") is not False:
         return False
-    return _gpu_device_ok(settings.get("transcribe_gpu_device"))
+    accelerator = settings.get("transcribe_accelerator")
+    device = settings.get("transcribe_gpu_device")
+    if accelerator == "auto":
+        return device is None
+    return accelerator == "gpu" and _gpu_device_ok(device)
 
 
 def _read_vocabulary(raw: Any) -> Optional[Tuple[str, ...]]:
@@ -289,7 +298,10 @@ def load_worker_settings(
     vocabulary = _read_vocabulary(settings.get("custom_words"))
     if vocabulary is None:
         return None
-    return WorkerSettings(model_path=model_path, vocabulary=vocabulary)
+    return WorkerSettings(
+        model_path=model_path, vocabulary=vocabulary,
+        gpu_device=settings.get("transcribe_gpu_device"),
+    )
 
 
 def _kill_process(process: Any) -> None:
@@ -384,6 +396,7 @@ class TranscriptWorker:
         self._responses: Optional[queue.Queue] = None
         self._closed = False
         self._hello_done = False
+        self._vulkan_key: Optional[str] = None
         self._loaded_path: Optional[str] = None
         self._interrupt = threading.Event()
 
@@ -630,15 +643,26 @@ class TranscriptWorker:
             self._launch()
         if not self._hello_done:
             response = self._request(
-                {"Hello": {"list_devices": False}},
+                {"Hello": {"list_devices": True}},
                 b"",
                 timeout=self._hello_timeout,
                 cancel_event=cancel_event,
                 poll=poll,
             )
             self._check_error(response)
-            if "Hello" not in response:
-                raise WorkerError("worker hello failed")
+            hello = response.get("Hello")
+            devices = hello.get("devices") if isinstance(hello, dict) else None
+            if not isinstance(devices, list):
+                raise WorkerError("worker device list unavailable")
+            # Reject CPU-only systems before loading a second copy of the model.
+            self._vulkan_key = next((
+                d.get("key") for d in devices
+                if isinstance(d, dict) and d.get("kind") == "vulkan"
+                and d.get("name") == EXPECTED_GPU_BACKEND
+                and d.get("device_type") in ("Gpu", "Igpu")
+            ), None)
+            if not _gpu_device_ok(self._vulkan_key):
+                raise WorkerError("Vulkan0 unavailable")
             self._hello_done = True
 
     def start(self) -> None:
@@ -648,6 +672,7 @@ class TranscriptWorker:
         self,
         model_path: str,
         *,
+        gpu_device: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
         poll: Optional[Callable[[], None]] = None,
     ) -> None:
@@ -657,6 +682,11 @@ class TranscriptWorker:
             raise WorkerError("model path must be absolute")
         absolute = os.path.abspath(model_path)
         self._ensure_started(cancel_event, poll)
+        if gpu_device is not None and (
+            not _gpu_device_ok(gpu_device)
+            or json.loads(gpu_device) != json.loads(self._vulkan_key)
+        ):
+            raise WorkerError("selected GPU does not match Vulkan0")
         if self._loaded_path == absolute:
             return
         response = self._request(

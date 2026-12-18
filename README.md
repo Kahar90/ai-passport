@@ -4,22 +4,31 @@
 
 Talk into a FoloToy AI Passport and your words are typed on your Windows
 computer, wherever the cursor is. The Passport records and sends the audio
-over Bluetooth LE. A small tray app receives it, and
-[Minutes](https://github.com/Kahar90/minutes) turns it into text on your
-computer. Audio stays on your computer. If you turn on AI polishing,
-Minutes sends the transcript to your configured AI provider.
+over Bluetooth LE. A small tray app receives it, and Minutes turns it into
+text on your computer. On compatible laptops, Passport starts transcribing
+while you speak, even through long sentences. Audio stays local. Optional
+AI polishing and voice editing send text to the configured provider.
 
 <img src="assets/screens/ready.png" width="160" alt="The Passport ready to talk">
 <img src="assets/screens/menu-pair.png" width="160" alt="The Passport menu with Pair a computer selected">
 
-## What you need
-
-- A FoloToy AI Passport (ESP32-C3) and a USB-C data cable.
-- A Windows 10 or 11 computer with Bluetooth.
-- [Minutes](https://github.com/Kahar90/minutes), installed on that computer.
-- To build: Python 3.12 and [ESP-IDF 5.5](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32c3/get-started/).
-
 ## Set it up
+
+You need a FoloToy AI Passport (ESP32-C3), a USB-C data cable, and a Windows
+10 or 11 x64 computer with Bluetooth.
+
+- To install from the ready-made files, follow [SETUP.md](SETUP.md). You
+  don't need to build anything.
+- To have an AI coding agent install it for you, point the agent at
+  [AGENTS.md](AGENTS.md).
+- To build everything yourself, follow [Build from source](#build-from-source).
+
+## Build from source
+
+You need Python 3.12,
+[ESP-IDF 5.5](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32c3/get-started/),
+and Minutes from the
+[latest release](https://github.com/Kahar90/ai-passport/releases/latest).
 
 ### 1. Flash the firmware
 
@@ -98,12 +107,21 @@ Minutes:
 | | Type directly (default) | Send audio to VB-Cable |
 |---|---|---|
 | Extra driver | None | [VB-CABLE](https://vb-audio.com/Cable/) |
-| How Minutes gets audio | A finished recording file | A live virtual microphone |
-| Delay after you let go | Higher: Minutes loads its model for each recording | Lower: the running Minutes app already has its model loaded |
-| Minutes settings | No changes | Microphone **CABLE Output**, push-to-talk shortcut **F8**, hold mode |
+| How Minutes gets audio | Local chunks while speaking on supported setups, otherwise a finished recording | A live virtual microphone |
+| Minutes settings | See [fast dictation](SETUP.md#2-install-minutes) | Microphone **CABLE Output**, push-to-talk shortcut **F8**, hold mode |
 
-Start with **Type directly**. If the delay bothers you, install VB-CABLE and
-switch.
+### Fast local dictation
+
+Leave **Type directly** selected. With external power, Minutes 0.9.9 and
+the [supported Qwen and GPU settings](SETUP.md#2-install-minutes), the tray
+app starts processing ▲ audio during speech. It pastes once after release
+and keeps the worker ready for up to two idle minutes. On battery, with
+unsupported settings, or if the worker fails, Passport uses the complete
+recording. No API key is needed.
+
+To disable this for one session, quit the tray app and run
+`Passport.exe --tray --no-fast-ac`. The console bridge still requires
+`--fast-ac` to enable it.
 
 ### Polish dictation with AI
 
@@ -113,7 +131,7 @@ Passport, select **Advanced** and **Type directly**. Then right-click the
 tray icon and check **Polish dictation with AI**. It starts off and takes
 effect on the next dictation without reconnecting Bluetooth.
 
-Minutes sends the transcript to your chosen provider, including when you
+Minutes sends the transcript and saved Custom Words to your chosen provider, including when you
 recover a recording. Leave polishing off for private dictation. The audio
 stays local either way.
 
@@ -130,14 +148,11 @@ wrong app.
 
 ### Edit selected text by voice
 
-Use the matching Passport firmware and Windows app. In Minutes, choose the
-official DeepSeek provider with an OpenAI-compatible endpoint, model, and API
-key. The Minutes executable must support `--edit-selection --json`. If your
-installed Minutes is older, launch Passport with the matching engine.
-
-```powershell
-.\dist\Passport.exe --tray --minutes-exe "$PWD\dist\DictationEngine\minutes.exe"
-```
+Use the matching Passport firmware and Windows app, and Minutes from the
+[latest release](https://github.com/Kahar90/ai-passport/releases/latest). In
+Minutes, set **Post Processing** to the **Custom** provider with the base URL
+`https://api.deepseek.com`, a DeepSeek model, and your API key. Editing works
+only with the official DeepSeek endpoint.
 
 1. In the tray menu, choose **Advanced** and **Type directly**. Enable
    **Edit selected text by voice**. Voice editing is separate from polishing.
@@ -147,18 +162,31 @@ installed Minutes is older, launch Passport with the matching engine.
    Press ▲ or OK while recording to cancel. Editing always uses hold mode.
 
 Minutes transcribes the instruction locally. It sends the selected text and
-the instruction to DeepSeek. Avoid selecting sensitive material. Passport
+the instruction along with saved Custom Words to DeepSeek. Avoid selecting sensitive material. Passport
 never presses Enter. The replacement is plain text and can lose formatting.
 
-Passport needs Windows UI Automation to identify a single editable selection.
-Password fields and controls that do not expose the required selection and
-read-only information are unsupported. If you see **Select text first** with
-text highlighted, try a different editor.
+Passport reads the selection through Windows UI Automation when the app
+supports it. Other apps, such as Word, classic Outlook, and some Electron
+apps, don't expose their text that way. In those apps, Passport copies the
+selection with Ctrl+C. Before it pastes the edit, it copies again to confirm
+that the same text is still selected. Passport restores your clipboard after
+each step. A clipboard that holds an image isn't restored.
+
+Passport refuses password fields. It never sends Ctrl+C to a terminal
+window. If you see **Select text first** with text highlighted, click in the
+field, select the text again, and retry.
 
 If the target changes or Passport cannot safely paste, use **Copy last edit**
 in the tray. Check the document first if a paste was slow. Use the editor's
 Undo command or **Copy original** to recover the previous text. Passport
 keeps only the latest edit pair in memory. Closing the app clears it.
+
+### Remember a spelling
+
+Select a correctly spelled word or short name (up to 60 characters) in
+an editor. Right-click the Passport tray icon and choose **Remember spelling**.
+Minutes saves it in **Custom Words** for dictation and optional AI polishing.
+Terminals are unsupported.
 
 ## Troubleshooting
 

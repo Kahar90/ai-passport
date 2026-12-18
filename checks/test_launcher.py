@@ -1,4 +1,4 @@
-"""Deterministic launcher tests using fakes and only the standard library."""
+﻿"""Deterministic launcher tests using fakes and only the standard library."""
 
 from __future__ import annotations
 
@@ -54,13 +54,13 @@ def edit_support(
             raise RuntimeError("Minutes missing")
         return find_exe
 
-    def fake_support(exe, **kwargs):
+    def fake_support(exe, flag=None, **kwargs):
         calls["support"].append(exe)
         return supported
 
     adapter = object() if selection else None
     with patch.object(direct, "find_minutes_exe", side_effect=fake_find), \
-            patch.object(direct, "minutes_supports_edit", side_effect=fake_support), \
+            patch.object(direct, "minutes_supports", side_effect=fake_support), \
             patch.object(cli, "_load_selection_adapter", lambda: adapter):
         yield calls
 
@@ -276,6 +276,21 @@ class FakeSignIn:
         self.on = enabled
 
 
+class FakeLastWindow:
+    def __init__(self):
+        self.started = False
+        self.stopped = False
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.stopped = True
+
+    def bring_back(self, timeout=1.0):
+        return True
+
+
 def run_fake_tray(args, play, **kwargs):
     """Run passport.run_tray with fakes; play(icon, ui) runs while the tray is up."""
 
@@ -286,6 +301,7 @@ def run_fake_tray(args, play, **kwargs):
     kwargs.setdefault("save_mode", lambda mode: None)
     kwargs.setdefault("save_polish", lambda enabled: None)
     kwargs.setdefault("save_edit", lambda enabled: None)
+    kwargs.setdefault("last_window", FakeLastWindow())
     code = passport.run_tray(
         args, pystray_module=pystray, pil_module=FAKE_PIL, ui=ui, **kwargs
     )
@@ -367,6 +383,14 @@ class FakePystray:
 
 
 class ConfigDefaultsTests(unittest.TestCase):
+    def test_tray_uses_fast_dictation_by_default_with_explicit_opt_out(self):
+        with patch.object(passport.config, "load", return_value=None):
+            args = passport.parse_tray_args(cli, [])
+            self.assertEqual(args.mode, "direct")
+            self.assertTrue(args.fast_ac)
+            self.assertFalse(passport.parse_tray_args(cli, ["--no-fast-ac"]).fast_ac)
+            self.assertTrue(passport.parse_tray_args(cli, ["--fast-ac"]).fast_ac)
+
     def test_config_name_and_mode_are_tray_defaults(self):
         cfg = passport.config.Config("Office", "cable")
         with patch.object(passport.config, "load", return_value=cfg):
@@ -1657,6 +1681,63 @@ class VoiceEditConfigTests(unittest.TestCase):
         )
 
 
+class RememberSpellingTrayTests(unittest.TestCase):
+    def run_item(self, outcome, term):
+        from bridge import direct, vocabulary
+
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        tracker = FakeLastWindow()
+        seen = {}
+
+        def play(icon, ui):
+            labels = [item.label() for item in icon.menu.items]
+            seen["after_edit"] = labels.index("Remember spelling") == (
+                labels.index("Edit selected text by voice") + 1
+            )
+            item = icon.menu.find("Remember spelling")
+            seen["visible"] = item.visible()
+            item.action(icon, item)
+            seen["notified"] = wait_until(lambda: icon.notifications)
+            seen["notifications"] = list(icon.notifications)
+
+        def fake_remember(tracker_arg, selection, exe, **kwargs):
+            seen["tracker"] = tracker_arg
+            seen["exe"] = exe
+            return outcome, term
+
+        with patch.object(direct, "find_minutes_exe", return_value="C:/M/minutes.exe"), \
+                patch.object(vocabulary, "remember_spelling", fake_remember), \
+                patch("bridge.copy_selection.AnySelection", lambda: object()):
+            code, _pystray, _ui = run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                last_window=tracker,
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(tracker.started)
+        self.assertTrue(tracker.stopped)
+        self.assertIs(seen["tracker"], tracker)
+        self.assertEqual(seen["exe"], "C:/M/minutes.exe")
+        self.assertTrue(seen["after_edit"])
+        self.assertTrue(seen["visible"])
+        return seen["notifications"]
+
+    def test_item_notifies_the_saved_message(self):
+        notes = self.run_item(passport.vocabulary.Outcome.SAVED, "KPro")
+        self.assertEqual(
+            notes,
+            [('Remembered "KPro". Dictation and AI polishing will use this spelling.', "Passport")],
+        )
+
+    def test_item_notifies_when_nothing_is_selected(self):
+        notes = self.run_item(passport.vocabulary.Outcome.NO_SELECTION, None)
+        self.assertIn("Select a word or name", notes[0][0])
+
+
 class VoiceEditTrayTests(unittest.TestCase):
     def test_edit_opt_in_item_is_checkable_explains_privacy_and_toggles_live(self):
         fake = FakeBridge()
@@ -1712,6 +1793,7 @@ class VoiceEditTrayTests(unittest.TestCase):
         self.assertIn("selected text", message)
         self.assertIn("instruction", message)
         self.assertIn("DeepSeek", message)
+        self.assertIn("Custom Words", message)
         self.assertEqual(title, "Passport")
         self.assertFalse(observed["checked_off"])
         self.assertFalse(observed["live_off"])

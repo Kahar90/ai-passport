@@ -14,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 
-from bridge import cli, config, install, protocol, single_instance
+from bridge import cli, config, install, protocol, single_instance, vocabulary
 
 DEFAULT_MODE = "direct"
 DEFAULT_DEVICE = "Passport Minutes"
@@ -114,7 +114,7 @@ def _edit_support_error(args: Any) -> Optional[str]:
             "Make sure Minutes is installed or check --minutes-exe, then try again."
         )
     try:
-        supported = bool(direct.minutes_supports_edit(exe))
+        supported = bool(direct.minutes_supports(exe, "--edit-selection"))
     except Exception:
         supported = False
     if not supported:
@@ -128,6 +128,7 @@ def _edit_support_error(args: Any) -> Optional[str]:
 def with_tray_defaults(argv: List[str]) -> List[str]:
     mode, name, polish, edit = _config_defaults()
     defaults = [
+        "--fast-ac",
         "--mode",
         mode or DEFAULT_MODE,
         "--device",
@@ -1005,6 +1006,7 @@ def run_tray(
     save_mode: Callable[[str], None] = save_mode,
     save_polish: Callable[[bool], None] = save_polish,
     save_edit: Callable[[bool], None] = save_edit,
+    last_window: Any = None,
 ) -> int:
     """Tk owns the main thread; the tray icon runs on its own thread."""
 
@@ -1132,6 +1134,8 @@ def run_tray(
             notify("Polish is off for this session. Restart restores the saved setting.")
             return
         launcher.set_polish(enabled)
+        if enabled:
+            notify("Minutes sends dictation text and saved Custom Words to your AI provider.")
 
     def toggle_edit() -> None:
         enabled = not launcher.edit
@@ -1157,9 +1161,24 @@ def run_tray(
         launcher.set_edit(enabled)
         if enabled:
             notify(
-                "Voice edit sends your selected text and spoken instruction to "
-                "DeepSeek through Minutes. Select text before speaking your edit."
+                "Minutes sends selected text, your spoken instruction and saved "
+                "Custom Words to DeepSeek for voice edits."
             )
+
+    tracker = last_window if last_window is not None else vocabulary.LastAppWindow()
+    tracker.start()
+
+    def remember_spelling() -> None:
+        from bridge import direct
+        from bridge.copy_selection import AnySelection
+
+        try:
+            exe = direct.find_minutes_exe(getattr(args, "minutes_exe", None))
+        except direct.MinutesNotFoundError:
+            exe = None
+        outcome, term = vocabulary.remember_spelling(tracker, AnySelection(), exe)
+        print(f"vocabulary {outcome.name}", flush=True)
+        notify(vocabulary.message_for(outcome, term))
 
     def on_quit(icon: Any, item: Any) -> None:
         ui.quit()
@@ -1174,6 +1193,8 @@ def run_tray(
         item("Edit selected text by voice", lambda *_: toggle_edit(),
              checked=lambda _: launcher.edit,
              visible=lambda _: launcher.mode == "direct"),
+        item("Remember spelling",
+             lambda *_: _in_thread(remember_spelling, "remember")),
         item("Recover last dictation", lambda *_: launcher.retry_last_dictation(),
              visible=lambda _: launcher.can_retry_last),
         item("Copy last edit", lambda *_: launcher.copy_last_edit(),
@@ -1214,6 +1235,7 @@ def run_tray(
         ui.run()
     finally:
         icon.stop()
+        tracker.stop()
         launcher.stop()
     return 0
 

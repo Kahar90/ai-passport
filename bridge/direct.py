@@ -738,13 +738,14 @@ class EditError(DirectError):
     """A voice edit could not be produced safely; selection stays unchanged."""
 
 
-def minutes_supports_edit(
+def minutes_supports(
     exe: str,
+    flag: str,
     *,
     timeout: float = HELP_TIMEOUT,
     popen: Optional[Callable[..., Any]] = None,
 ) -> bool:
-    """Return True only when ``Minutes.exe --help`` advertises --edit-selection.
+    """Return True only when ``Minutes.exe --help`` advertises ``flag``.
 
     Bounded and fail-closed: launch errors, timeouts, oversized output and
     non-zero exits all return False.
@@ -801,7 +802,7 @@ def minutes_supports_edit(
         output = bytes(buffer).decode("utf-8", errors="replace")
     except Exception:
         return False
-    return "--edit-selection" in output
+    return flag in output
 
 
 class _EditOperation:
@@ -1960,7 +1961,7 @@ __all__ = [
     "find_minutes_exe",
     "latest_failed_wav",
     "list_failed_wavs",
-    "minutes_supports_edit",
+    "minutes_supports",
     "retry_latest_failed_wav",
     "save_failed_wav",
 ]

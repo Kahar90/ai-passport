@@ -109,7 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--polish",
         action="store_true",
-        help="direct mode: polish each dictation with Minutes --post-process",
+        help="direct mode: send text and Custom Words to the Minutes AI provider",
     )
     parser.add_argument(
         "--edit",
@@ -117,17 +117,18 @@ def build_parser() -> argparse.ArgumentParser:
         dest="edit",
         action="store_true",
         help=(
-            "direct mode: edit selected text by voice; the selected text and "
-            "spoken instruction are sent to DeepSeek through Minutes "
+            "direct mode: selected text, spoken instruction and Custom Words "
+            "are sent to DeepSeek through Minutes "
             "--edit-selection"
         ),
     )
     parser.add_argument(
         "--fast-ac",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help=(
-            "direct mode: opt in to fast local dictation through Minutes' "
-            "worker while on AC power"
+            "direct mode: reuse Minutes' worker while on AC power "
+            "(on by default in the tray app)"
         ),
     )
     parser.add_argument(
@@ -560,7 +561,7 @@ def _build_direct_runtime(
         WindowsForegroundTracker,
         failed_wav_dir,
         find_minutes_exe,
-        minutes_supports_edit,
+        minutes_supports,
     )
     from .keys import WindowsKeySink
 
@@ -575,7 +576,7 @@ def _build_direct_runtime(
     edit_supported = False
     if selection is not None:
         try:
-            edit_supported = bool(minutes_supports_edit(exe))
+            edit_supported = bool(minutes_supports(exe, "--edit-selection"))
         except Exception:
             edit_supported = False
 

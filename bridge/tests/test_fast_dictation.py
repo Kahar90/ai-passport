@@ -57,7 +57,8 @@ class FakeWorker:
         self.run_started = threading.Event()
         self.closed_event = threading.Event()
 
-    def ensure_loaded(self, model_path, *, cancel_event=None, poll=None):
+    def ensure_loaded(self, model_path, *, gpu_device=None, cancel_event=None, poll=None):
+        self.gpu_device = gpu_device
         self.ensure_calls.append(model_path)
         if poll is not None:
             poll()
@@ -277,6 +278,18 @@ class FastDictationTests(unittest.TestCase):
         self.assertNotEqual(self.decoders[1].payloads, [])
         engine.close()
         self.assertGreaterEqual(worker.closed, 1)
+
+    def test_changing_gpu_rechecks_device_before_reusing_model(self):
+        settings = [WorkerSettings(MODEL_PATH)]
+        factory = WorkerFactory()
+        engine = self.build_engine(factory=factory, settings_loader=lambda: settings[0])
+        self.run_session(engine, speech(3))
+        key = '["vulkan","id","first"]'
+        settings[0] = WorkerSettings(MODEL_PATH, gpu_device=key)
+        self.run_session(engine, speech(3))
+        self.assertEqual(len(factory.instances), 2)
+        self.assertGreaterEqual(factory.instances[0].closed, 1)
+        self.assertEqual(factory.instances[1].gpu_device, key)
 
     def test_only_known_ac_with_compatible_settings_uses_worker(self):
         for power in (False, None):

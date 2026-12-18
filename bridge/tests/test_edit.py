@@ -26,7 +26,7 @@ from bridge.direct import (
     MAX_TEXT_CHARS,
     MinutesEditor,
     OverlapError,
-    minutes_supports_edit,
+    minutes_supports,
 )
 from bridge.protocol import (
     DictationStatus,
@@ -254,7 +254,7 @@ class SupportsEditTests(unittest.TestCase):
     def test_detects_edit_selection_in_help(self):
         process = FakeProcess(stdout=b"usage: Minutes.exe --edit-selection --json")
         fake = FakePopen(process)
-        self.assertTrue(minutes_supports_edit("C:/Minutes/Minutes.exe", popen=fake))
+        self.assertTrue(minutes_supports("C:/Minutes/Minutes.exe", "--edit-selection", popen=fake))
         argv, kwargs = fake.calls[0]
         self.assertEqual(argv, ["C:/Minutes/Minutes.exe", "--help"])
         self.assertIs(kwargs["shell"], False)
@@ -269,14 +269,25 @@ class SupportsEditTests(unittest.TestCase):
             with self.subTest(process=process):
                 fake = FakePopen(process)
                 self.assertFalse(
-                    minutes_supports_edit("C:/Minutes/Minutes.exe", timeout=1.0, popen=fake)
+                    minutes_supports("C:/Minutes/Minutes.exe", "--edit-selection", timeout=1.0, popen=fake)
                 )
-        self.assertFalse(minutes_supports_edit("", popen=FakePopen()))
+        self.assertFalse(minutes_supports("", "--edit-selection", popen=FakePopen()))
         self.assertFalse(
-            minutes_supports_edit(
-                "C:/missing.exe", popen=FakePopen(launch_exc=OSError(2, "missing"))
+            minutes_supports(
+                "C:/missing.exe", "--edit-selection", popen=FakePopen(launch_exc=OSError(2, "missing"))
             )
         )
+
+
+class SupportsFlagTests(unittest.TestCase):
+    def test_each_flag_is_found_only_when_help_lists_it(self):
+        help_text = b"usage: Minutes.exe --add-custom-word WORD"
+        for flag, expected in (("--add-custom-word", True), ("--edit-selection", False)):
+            with self.subTest(flag=flag):
+                fake = FakePopen(FakeProcess(stdout=help_text))
+                self.assertEqual(
+                    minutes_supports("C:/Minutes/Minutes.exe", flag, popen=fake), expected
+                )
 
 
 class FakeDecoder:
@@ -1346,16 +1357,16 @@ class CliEditTests(unittest.TestCase):
         *,
         selection,
         find_exe,
-        supports=lambda exe: True,
+        supports=lambda exe, flag: True,
         calls=None,
     ):
         from bridge import direct as direct_module
         from bridge import keys as keys_module
 
         if calls is not None:
-            def support_probe(exe):
+            def support_probe(exe, flag):
                 calls.append(exe)
-                return supports(exe)
+                return supports(exe, flag)
         else:
             support_probe = supports
         with mock.patch.object(cli, "create_opus_decoder", lambda: SimpleNamespace(available=True)), \
@@ -1367,7 +1378,7 @@ class CliEditTests(unittest.TestCase):
                 mock.patch.object(direct_module, "MinutesPolisher", lambda exe: FakePolisher()), \
                 mock.patch.object(direct_module, "WindowsClipboardPaster", lambda sink: FakePaster()), \
                 mock.patch.object(direct_module, "WindowsForegroundTracker", lambda: FakeFocus()), \
-                mock.patch.object(direct_module, "minutes_supports_edit", support_probe), \
+                mock.patch.object(direct_module, "minutes_supports", support_probe), \
                 mock.patch.object(keys_module, "WindowsKeySink", lambda: object()):
             return cli._build_direct_runtime(
                 args, SimpleNamespace(send=lambda p: None)
@@ -1421,7 +1432,7 @@ class CliEditTests(unittest.TestCase):
             args,
             selection=selection,
             find_exe="C:/Minutes/Minutes.exe",
-            supports=lambda exe: False,
+            supports=lambda exe, flag: False,
             calls=calls,
         )
         try:

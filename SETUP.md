@@ -1,0 +1,155 @@
+# Set up AI Passport on Windows
+
+This guide takes a FoloToy AI Passport and a Windows computer to your first
+dictation. Plan for about 20 minutes. You don't need to build anything.
+
+If you'd rather have an AI coding agent do the install, give it this
+repository and ask it to follow [AGENTS.md](AGENTS.md). You still type the
+pairing code yourself.
+
+## What you need
+
+- A FoloToy AI Passport (ESP32-C3) and a USB-C data cable. A charge-only
+  cable doesn't work.
+- A Windows 10 or 11 x64 computer with Bluetooth.
+- Chrome or Edge, to flash the Passport from the browser.
+- Optional: a [DeepSeek API key](https://platform.deepseek.com/api_keys), for
+  AI polishing and editing by voice.
+
+## 1. Download the files
+
+From the [latest release](https://github.com/Kahar90/ai-passport/releases/latest),
+download these three files:
+
+| File | What it is |
+|---|---|
+| `Passport.exe` | The Windows tray app |
+| `Minutes_0.9.9_x64-setup.exe` | Minutes, which turns speech into text on your computer |
+| `ai-passport-firmware.bin` | The Passport firmware |
+
+The apps are unsigned. Before opening them, compare the SHA-256 hashes
+with `SHA256SUMS.txt` from the same release. In PowerShell, run
+`Get-FileHash .\Passport.exe, .\Minutes_0.9.9_x64-setup.exe, .\ai-passport-firmware.bin`
+in the download folder. Stop if a hash differs.
+
+## 2. Install Minutes
+
+1. Run `Minutes_0.9.9_x64-setup.exe` and use the default install location.
+2. Open **Minutes** from the Start menu.
+3. Choose **Qwen3-ASR 1.7B** (about 1.5 GB). Use **Show all** or open
+   **Models** if needed. Minutes 0.9.9 downloads the Q5_K_M file for this
+   model. **Qwen3-ASR 0.6B** (Q8_0) is a smaller alternative.
+4. Leave hardware acceleration and the recognition language on **Auto**.
+   Keep translation to English off. To select a GPU explicitly, turn on
+   **Settings → Advanced → Experimental Features**, then choose the first
+   Vulkan GPU by name under **Hardware Acceleration**. Integrated Intel
+   graphics can work. You can leave **Post Processing** off.
+
+Leave Minutes installed. Passport finds it in `%LOCALAPPDATA%\Minutes` by
+itself. Leave Passport on **Advanced → Type directly**. On external power
+with the settings above and a compatible Vulkan0 device, Passport processes
+speech as you talk and keeps the worker available for two idle minutes.
+On battery or with other models or devices, it transcribes after release.
+Both modes are local and need no API key.
+
+**Already paired with compatible firmware?** Quit the old Passport tray
+app and Minutes. Install the new Minutes, then replace
+`%LOCALAPPDATA%\Programs\Passport\Passport.exe` with the new copy and
+start it. Keep your existing pairing and skip steps 3 and 4. If you have
+a custom `DictationEngine` folder next to Passport, it takes priority.
+Move it aside while Passport is closed to use the new Minutes install.
+
+## 3. Flash the Passport
+
+**Flashing erases remembered computers.** Only continue if you are ready to
+pair again.
+
+1. Connect the Passport to the computer with the USB-C cable.
+2. In Chrome or Edge, open the
+   [Espressif web flasher](https://espressif.github.io/esptool-js/).
+3. Set **Baudrate** to `460800` and select **Connect**.
+4. Choose the Passport's port, for example **USB JTAG/serial debug unit**, and
+   select **Connect**.
+5. In the file row, set **Flash Address** to `0x0` and choose
+   `ai-passport-firmware.bin`.
+6. Select **Program** and wait until the log says the flash finished.
+7. Unplug the Passport, plug it back in, or press its reset button.
+
+The Passport restarts and shows **Welcome**. It's now waiting for a computer.
+
+Flashing this file erases the computers that the Passport remembers. After a
+reflash, pair each computer again.
+
+To flash from a terminal instead, install `esptool` and run it with the
+Passport's port from Device Manager, for example `COM5`:
+
+```powershell
+py -m pip install esptool
+py -m esptool --chip esp32c3 --port COM5 write_flash 0x0 ai-passport-firmware.bin
+```
+
+## 4. Pair the Passport with the computer
+
+1. Run `Passport.exe`. The **Set up Passport** window opens.
+2. Type a name for this computer, up to 20 characters. The Passport shows it
+   in its menu.
+3. When the window finds the Passport, the Passport shows a 6-digit code.
+   Type that code in the window.
+4. Try the first dictation in the box that the window shows. Hold ▲, talk,
+   and let go.
+
+After setup, the app copies itself to `%LOCALAPPDATA%\Programs\Passport`,
+adds a Start menu shortcut, and starts when you sign in. You can turn off the
+sign-in start in the app window. Quit the downloaded app from the tray and
+open Passport from Start. Once it reconnects, delete the downloaded copy.
+
+## 5. Optional: turn on the AI features
+
+AI polishing cleans up each dictation. Editing by voice rewrites text you've
+selected. Both send text and saved Custom Words to DeepSeek with the settings
+below. Audio stays local. Leave both features off to keep dictation local.
+
+1. In Minutes, open **Settings → Advanced**, enable **Experimental Features**,
+   then turn on **Post Processing**.
+2. Open **Post Process** in the sidebar. Choose **Custom** and
+   **OpenAI Compatible (Chat Completions)**.
+3. Set the base URL to `https://api.deepseek.com`.
+4. Under **Model**, enter a chat model available to your DeepSeek account.
+5. Under **API Key**, paste your DeepSeek API key.
+6. Right-click the Passport tray icon and open **Advanced**. Check that
+   **Type directly** is selected.
+7. In the same menu, check **Polish dictation with AI**, **Edit selected text
+   by voice**, or both.
+
+Editing by voice works only with the official DeepSeek endpoint. If Minutes
+uses another provider, the edit fails and your text stays as it was.
+
+## Use it
+
+| Button | What it does |
+|---|---|
+| ▲ | Hold, talk, and let go. Your words appear where the cursor is. |
+| ▼ | Select text, hold ▼, say how to change it, and let go. Passport replaces the selected text. |
+| OK | Open the menu. Use it to switch computers or pair another computer. |
+
+To save a spelling, select the correct word or name in an editor, then
+right-click the tray icon and choose **Remember spelling**. Check **Custom
+Words** in Minutes. To undo a voice edit, use the editor's **Undo** command.
+For everything else,
+see the [README](README.md#use-the-passport).
+
+## If something doesn't work
+
+| You see | Do this |
+|---|---|
+| The web flasher lists no port | Use a data cable. Try another USB port. |
+| **Install Minutes first** in the setup window | Install Minutes from step 2, then select **I installed it**. |
+| **Edit failed** and **Original kept** on the Passport | Check the AI settings in step 5. Your text is unchanged. |
+| **Waiting for Passport** | Press any button on the Passport. Keep it within a few metres. |
+| Setup says Windows still remembers an old pairing | Open **Settings > Bluetooth & devices**, remove **Passport Minutes**, and select **Try again**. |
+| **Select text first** with text selected | Click in the text field again, select the text, and retry. In a terminal, voice editing is off on purpose. |
+| Dictation text doesn't appear | Check that Minutes has a speech model. Open Minutes and look under **Models**. |
+| Long sentences still take a while | Plug in, check step 2 and dictate for 20 seconds. Look for `fast_segments` in the log. `fast_fallback` means Passport used the complete recording. The worker requires Vulkan0 and the standard Hugging Face download cache. |
+
+The app writes a log to `%LOCALAPPDATA%\Passport\bridge.log`. The log holds
+event names and numbers, never your words.

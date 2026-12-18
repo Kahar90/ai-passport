@@ -72,10 +72,12 @@ while True:
         if hello_count > 1:
             fail("duplicate hello")
             continue
-        if request["Hello"] != {"list_devices": False}:
+        if request["Hello"] != {"list_devices": True}:
             fail("bad hello")
             continue
-        write_frame({"Hello": {"devices": []}})
+        key = ["vulkan","id","first"] if mode == "stable_id" else ["vulkan","name","Vulkan0"]
+        devices = [{"kind":"vulkan","name":"Vulkan0","device_type":"Igpu","key":json.dumps(key)}]
+        write_frame({"Hello": {"devices": [] if mode == "cpu_only" else devices}})
     elif "Load" in request:
         payload = request["Load"]
         if set(payload.keys()) != {"path", "backend", "device"}:
@@ -235,6 +237,16 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(worker.loaded_path, model)
         self.assertIsNone(launcher.processes[0].poll())
 
+    def test_auto_requires_vulkan_and_explicit_gpu_must_match_even_when_warm(self):
+        model = os.path.abspath("model.gguf")
+        cpu = self.make_worker(FakeLauncher("cpu_only"))
+        with self.assertRaisesRegex(WorkerError, "Vulkan0 unavailable"):
+            cpu.ensure_loaded(model)
+        gpu = self.make_worker(FakeLauncher("stable_id"))
+        gpu.ensure_loaded(model, gpu_device='["vulkan","id","first"]')
+        with self.assertRaisesRegex(WorkerError, "does not match"):
+            gpu.ensure_loaded(model, gpu_device='["vulkan","id","other"]')
+
     def test_load_requires_absolute_path(self):
         launcher = FakeLauncher("normal")
         worker = self.make_worker(launcher)
@@ -380,6 +392,17 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(loaded.vocabulary, ("KPro", "Ali"))
                 self.assertNotIn("SECRET", repr(loaded))
                 self.assertEqual(captured.getvalue(), "")
+
+    def test_fresh_auto_settings_and_explicit_vulkan_id(self):
+        model_id = next(iter(MODEL_ALLOWLIST))
+        self.add_model(model_id)
+        for accelerator, device in [("auto", None), ("gpu", '["vulkan","id","first"]')]:
+            self.write_settings(dict(
+                selected_model=model_id, selected_language="auto", translate_to_english=False,
+                transcribe_accelerator=accelerator, transcribe_gpu_device=device,
+            ))
+            loaded = load_worker_settings(self.settings, home=self.home)
+            self.assertEqual(loaded.gpu_device, device)
 
     def test_accepts_absolute_snapshot_path_selection(self):
         model_id = next(iter(MODEL_ALLOWLIST))

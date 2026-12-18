@@ -1,0 +1,230 @@
+# Install AI Passport for a user
+
+Follow this file when a user asks you to set up their FoloToy AI Passport on
+their Windows computer. At the end, the Passport is flashed and paired, and a
+held ▲ types the user's words wherever the cursor is.
+
+[SETUP.md](SETUP.md) is the same install written for a person. Use it to
+explain a step to the user. For development work in this repository, see the
+[Develop](README.md#develop) section of the README.
+
+## Rules
+
+- Run every command in PowerShell on the user's computer.
+- Never ask the user to paste an API key into the chat. The user types the
+  key into Minutes.
+- Before you flash a Passport that has already been used, tell the user that
+  flashing erases its paired computers. Flash only after they agree.
+- The user types the computer name and the pairing code in the **Set up
+  Passport** window. Don't click through that window for them.
+- Turn on **Polish dictation with AI** or **Edit selected text by voice** only
+  when the user asks. Both send text to DeepSeek.
+- Stop and report when a check fails. Don't skip a check.
+
+## 1. Check the computer
+
+```powershell
+[Environment]::OSVersion.Version
+[Environment]::Is64BitOperatingSystem
+Get-PnpDevice -Class Bluetooth -Status OK | Select-Object -First 3 FriendlyName
+$python = (Get-Command py, python -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if ($python) { & $python --version }
+```
+
+Continue with x64 Windows 10 or later when Windows lists at least one
+Bluetooth device. You need Python only to flash from the terminal. Without
+Python, use the browser flash in step 4.
+
+## 2. Download the release
+
+```powershell
+$dir = Join-Path "$env:USERPROFILE\Downloads" ("ai-passport-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.2.0"
+$files = "Passport.exe", "Minutes_0.9.9_x64-setup.exe", "ai-passport-firmware.bin"
+foreach ($file in ($files + "SHA256SUMS.txt")) {
+	Invoke-WebRequest "$base/$file" -OutFile "$dir\$file"
+}
+$sums = Get-Content "$dir\SHA256SUMS.txt"
+foreach ($file in $files) {
+	$actual = (Get-FileHash "$dir\$file" -Algorithm SHA256 -ErrorAction Stop).Hash
+	if ($sums -notcontains "$actual  $file") { throw "Checksum mismatch for $file" }
+	"$file ok"
+}
+```
+
+Continue when all three files print `ok`.
+
+## 3. Install Minutes
+
+Minutes turns speech into text on the computer. Its installer runs without
+questions when you pass `/S`:
+
+```powershell
+$setup = Start-Process "$dir\Minutes_0.9.9_x64-setup.exe" -ArgumentList "/S" -Wait -PassThru
+if ($setup.ExitCode) { throw "Minutes setup failed" }
+$minutes = "$env:LOCALAPPDATA\Minutes\minutes.exe"
+$helpText = & $minutes --help | Out-String
+foreach ($flag in '--transcribe-file','--edit-selection','--post-process','--add-custom-word') {
+    if (!$helpText.Contains($flag)) { throw "Minutes is missing $flag" }
+}
+```
+
+Ask the user to finish onboarding in **Minutes**. Choose **Qwen3-ASR 1.7B**
+(Q5_K_M in this release) or **Qwen3-ASR 0.6B** (Q8_0), using **Show all**
+or **Models** if necessary. Leave hardware acceleration on **Auto** or
+enable **Settings → Advanced → Experimental Features** and choose the first
+Vulkan GPU by name in **Hardware Acceleration**. Leave language automatic and translation
+off. Wait for the download and user confirmation. Do not print the settings
+store, which can contain secrets. Standard dictation works without Vulkan.
+
+## 4. Flash the Passport
+
+Ask the user to connect the Passport with a USB-C data cable. Find its port.
+The Passport's chip reports USB vendor ID `303A`:
+
+```powershell
+$port = Get-CimInstance Win32_PnPEntity |
+	Where-Object { $_.DeviceID -like "USB\VID_303A*" -and $_.Name -match "\((COM\d+)\)" } |
+	ForEach-Object { $Matches[1] } | Select-Object -First 1
+$port
+```
+
+If `$port` is empty, ask the user to try another cable or USB port.
+
+Without Python, follow step 3 of [SETUP.md](SETUP.md) in Chrome or Edge.
+Confirm the **Welcome** screen and go to step 5. With Python, flash the
+firmware from PowerShell:
+
+```powershell
+& $python -m pip install --quiet esptool pyserial
+& $python -m esptool --chip esp32c3 --port $port write_flash 0x0 "$dir\ai-passport-firmware.bin"
+```
+
+Continue when `esptool` prints `Hash of data verified.`
+
+### Check the Passport
+
+The firmware prints its state over USB when it receives the byte `s`:
+
+```powershell
+$read = @'
+import serial, sys, time
+link = serial.Serial(None, 115200, timeout=0.2)
+link.port = sys.argv[1]
+link.dtr = False
+link.rts = False
+link.open()
+time.sleep(0.5)
+link.reset_input_buffer()
+link.write(b"s")
+end = time.time() + 2
+while time.time() < end:
+    line = link.readline().decode("utf-8", "replace").strip()
+    if line.startswith("state "):
+        print(line)
+        break
+'@
+$read | Set-Content "$dir\passport_state.py"
+& $python "$dir\passport_state.py" $port
+```
+
+A freshly flashed Passport prints `screen=SETUP` and `hosts=0`. Keep the
+cable connected. You use this check again in steps 5 and 6.
+
+## 5. Pair the Passport
+
+```powershell
+Start-Process "$dir\Passport.exe"
+```
+
+The **Set up Passport** window opens. Tell the user to do these steps in it:
+
+1. Type a name for this computer, up to 20 characters.
+2. Wait for the window to find the Passport. The Passport then shows a 6-digit
+   code.
+3. Type the code in the window.
+4. Hold ▲ on the Passport, say a sentence, and let go. The words appear in the
+   window's test box.
+
+During pairing, the state line shows the code as `code=` with 6 digits. Read
+it to the user if the Passport screen is hard to see.
+
+If the window shows **Install Minutes first**, go back to step 3. If no words
+appear at the end of the window, Minutes has no speech model yet. Ask the user
+to finish the model download in Minutes.
+
+## 6. Confirm the install
+
+```powershell
+Get-Item "$env:LOCALAPPDATA\Programs\Passport\Passport.exe"
+Get-Content "$env:LOCALAPPDATA\Passport\bridge.log" -Tail 5
+if (Test-Path "$dir\passport_state.py") { & $python "$dir\passport_state.py" $port }
+```
+
+The install is done when these three things are true:
+
+- The installed `Passport.exe` exists.
+- The log ends with `event connected`, or a later dictation event such as
+  `event pasted`.
+- The state line shows `screen=READY`, `radio=3`, and `hosts=1`. For a
+  browser flash, confirm the ready screen and a successful paste instead.
+
+For fast dictation, plug in the computer, keep **Type directly** selected
+and ask the user to dictate for 20 seconds. Look for a new `fast_segments`
+event in the log. If you see `fast_fallback` or no fast event, recheck the
+model, GPU (Vulkan0), and language settings. Report standard dictation
+separately from fast dictation. Show the user **Remember spelling** in the
+tray menu for adding a selected word to Minutes' **Custom Words**.
+
+The setup copies the app to `%LOCALAPPDATA%\Programs\Passport`. The app adds a
+Start menu shortcut and starts when the user signs in. Quit the downloaded
+app from the tray, launch the installed copy from Start, and confirm it
+reconnects before removing the temporary folder:
+
+```powershell
+if ((Split-Path -Parent $dir) -eq "$env:USERPROFILE\Downloads" -and
+    (Split-Path -Leaf $dir) -match '^ai-passport-[a-f0-9-]{36}$') {
+    Remove-Item -LiteralPath $dir -Recurse
+}
+```
+
+## 7. Optional: turn on the AI features
+
+Do this step only when the user asks for AI polishing or editing by voice.
+Both features need a DeepSeek API key.
+
+Explain that Custom Words may be sent with each AI request. Ask the user
+to enable **Settings → Advanced → Experimental Features**, turn on
+**Post Processing** and open the **Post Process** sidebar tab in Minutes.
+
+| Setting | Value |
+|---|---|
+| **Post Processing** | On |
+| **Provider** | **Custom** |
+| **Format** | **OpenAI Compatible (Chat Completions)** |
+| **Base URL** | `https://api.deepseek.com` |
+| **Model** | A chat model available on the user's DeepSeek account |
+| **API Key** | The user's DeepSeek key, typed by the user |
+
+Then ask the user to right-click the Passport tray icon, open **Advanced**,
+and check the features they want. Polishing sends each transcript to
+DeepSeek. Editing by voice sends the selected text and the spoken
+instruction. Audio never leaves the computer.
+
+To test editing by voice, the user selects a word in Notepad, holds ▼, says
+"change this to hello", and lets go. The Passport shows **Updated**, and the
+word changes. If the Passport shows **Edit failed**, check the table above.
+
+## If a step fails
+
+| Symptom | Cause and fix |
+|---|---|
+| `esptool` can't open the port | Another program holds it. Close serial monitors and the Arduino IDE, then retry. |
+| No `state` line after flashing | Unplug and reconnect the Passport, then run the check again. |
+| The setup window says Windows remembers an old pairing | In **Settings > Bluetooth & devices**, remove **Passport Minutes**. Select **Try again**. |
+| The log shows `connect_error` again and again | Ask the user to press a button on the Passport and keep it within a few metres. |
+| **Select text first** with text selected | Ask the user to click in the field again and reselect. Terminals never support editing by voice. |
+
+The log at `%LOCALAPPDATA%\Passport\bridge.log` holds event names and
+numbers, never the user's words. It's safe to read and quote.

@@ -17,7 +17,7 @@ from . import config, direct, pairing
 from .config import Config, clean_name
 from .pairing import PairOutcome, clean_pin
 
-MINUTES_URL = "https://github.com/Kahar90/minutes"
+MINUTES_URL = "https://github.com/Kahar90/ai-passport/releases/latest"
 
 
 class Step(str, Enum):
