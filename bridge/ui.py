@@ -572,8 +572,13 @@ class HomeWindow:
     def update(self, view: HomeView) -> None:
         pad = (self._ui.px(12), 0)
         self._dot.itemconfigure(self._dot_item, fill=DOT.get(view.state, "#8a8f98"))
-        self.title.configure(text=view.title)
-        self.detail.configure(text=view.detail)
+        live = view.state == "transcribing" and view.breakdown and view.breakdown.live
+        self.title.configure(text="Connected" if live else view.title)
+        if live:
+            self.detail.grid_remove()
+        else:
+            self.detail.configure(text=view.detail)
+            self.detail.grid()
         self._update_breakdown(view.breakdown)
         for column, (button, shown) in enumerate(
             ((self.retry, view.can_retry), (self.recover, view.can_recover))

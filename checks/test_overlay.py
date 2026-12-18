@@ -439,6 +439,8 @@ class UiOverlayTests(unittest.TestCase):
         )
         self._status()
         self.assertEqual(home._breakdown_heading.cget("text"), "Polishing")
+        self.assertEqual(home.title.cget("text"), "Connected")
+        self.assertFalse(home.detail.winfo_manager())
         self.assertEqual(home._breakdown_total.cget("text"), "5s total")
         self.assertEqual(home._breakdown_time["transcription"].cget("text"), "3s")
         self.assertEqual(home._breakdown_time["polishing"].cget("text"), "2s")
@@ -451,6 +453,7 @@ class UiOverlayTests(unittest.TestCase):
             outcome="timeout",
         )
         self._status(state="ready", title="Typed 120 characters")
+        self.assertEqual(home.detail.winfo_manager(), "grid")
         self.assertEqual(home._breakdown_heading.cget("text"), "Last dictation")
         self.assertEqual(home._breakdown_total.cget("text"), "8s total")
         self.assertEqual(home._breakdown_outcome.cget("text"), "Timed out")
