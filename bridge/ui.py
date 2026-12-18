@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 from .overlay import (
     PROGRESS_TICK_MS,
+    RECORDING_PHASES,
     TYPED_MS,
     BreakdownView,
     OverlayWindow,
@@ -45,6 +46,8 @@ FONT = "Segoe UI"
 DOT = {
     "ready": GREEN,
     "transcribing": "#f59e0b",
+    "recording": "#dc2626",
+    "recording_edit": "#dc2626",
     "failed": "#dc2626",
     "edit_failed": "#dc2626",
     "select_text": "#dc2626",
@@ -357,9 +360,9 @@ class Ui:
         if phase in ("typed", "failed"):
             self._last_snapshot = snapshot
 
-        if phase in ("transcribing", "polishing"):
+        if phase in RECORDING_PHASES or phase in ("transcribing", "polishing"):
             self._cancel_typed_hide()
-            if self._skip_clicked_job == pill.job_id:
+            if phase == "polishing" and self._skip_clicked_job == pill.job_id:
                 pill = replace(pill, show_skip=False)
             self._show_overlay(pill)
             self._ensure_progress_timer()
@@ -572,7 +575,14 @@ class HomeWindow:
     def update(self, view: HomeView) -> None:
         pad = (self._ui.px(12), 0)
         self._dot.itemconfigure(self._dot_item, fill=DOT.get(view.state, "#8a8f98"))
-        live = view.state == "transcribing" and view.breakdown and view.breakdown.live
+        live = bool(
+            view.breakdown
+            and view.breakdown.live
+            and (
+                view.state in ("transcribing", "recording", "recording_edit")
+                or view.breakdown.phase in RECORDING_PHASES
+            )
+        )
         self.title.configure(text="Connected" if live else view.title)
         if live:
             self.detail.grid_remove()
@@ -605,6 +615,7 @@ class HomeWindow:
         colors = {
             "check": GREEN,
             "spinner": LINK,
+            "recording": DOT["recording"],
             "pending": MUTED,
             "off": MUTED,
             "warning": "#975000",
@@ -612,6 +623,7 @@ class HomeWindow:
         glyphs = {
             "check": "\u2713",
             "spinner": "\u25d0",
+            "recording": "\u25cf",
             "pending": "\u25cb",
             "off": "\u25cb",
             "warning": "!",

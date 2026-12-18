@@ -145,6 +145,52 @@ class PresenterTests(unittest.TestCase):
         self.assertEqual(view.job_id, 0)
         self.assertTrue(view.show_skip)
 
+    def test_pill_and_home_reflect_recording_and_recording_edit(self):
+        self.assertIn("recording", overlay.PHASES)
+        self.assertIn("recording_edit", overlay.PHASES)
+        for phase, label in (
+            ("recording", "Recording"),
+            ("recording_edit", "Recording edit"),
+        ):
+            with self.subTest(phase=phase):
+                pill = overlay.pill_view(
+                    snap(phase=phase, job_id=17, total_s=4.6)
+                )
+                self.assertTrue(pill.visible)
+                self.assertEqual(pill.stage, phase)
+                self.assertEqual(pill.label, label)
+                self.assertEqual(pill.timer, "4s")
+                self.assertEqual(pill.previous, "")
+                self.assertFalse(pill.show_skip)
+                self.assertFalse(pill.warning)
+                self.assertEqual(pill.job_id, 17)
+
+                home = overlay.breakdown_view(
+                    snap(phase=phase, job_id=17, total_s=4.6)
+                )
+                self.assertIsNotNone(home)
+                self.assertEqual(home.phase, phase)
+                self.assertEqual(home.heading, label)
+                self.assertEqual(home.total, "4s total")
+                self.assertEqual(home.outcome_label, "In progress")
+                self.assertEqual(home.transcription, "4s")
+                self.assertEqual(home.transcription_icon, "recording")
+                self.assertNotEqual(home.polishing, "Pending")
+                self.assertEqual(home.polishing_icon, "off")
+                self.assertTrue(home.live)
+                self.assertFalse(hasattr(home, "text"))
+
+        bad = overlay.pill_view(
+            SimpleNamespace(phase="recording_edit", job_id="bad", total_s=-3)
+        )
+        self.assertEqual(bad.timer, "0s")
+        self.assertEqual(bad.job_id, 0)
+        bad_home = overlay.breakdown_view(
+            SimpleNamespace(phase="recording", job_id="bad", total_s=float("nan"))
+        )
+        self.assertEqual(bad_home.total, "0s total")
+        self.assertEqual(bad_home.transcription, "0s")
+
     def test_home_breakdown_mirrors_live_times_total_and_outcome(self):
         live = overlay.breakdown_view(
             snap(
@@ -385,6 +431,96 @@ class UiOverlayTests(unittest.TestCase):
         self.assertEqual(home._breakdown_total.cget("text"), "8s total")
         self.assertEqual(home._breakdown_outcome.cget("text"), "Skipped")
         self.assertIn("Original used", home._breakdown_detail.cget("text"))
+
+    def test_recording_overlay_persists_ticks_and_mirrors_home(self):
+        self.ui.show_home(
+            HomeView(state="ready", title="Ready", detail="Ready detail"),
+            self.actions,
+        )
+        self.progress.set(
+            phase="recording",
+            job_id=21,
+            transcription_s=0.0,
+            polishing_s=0.0,
+            total_s=1.2,
+            outcome="",
+            can_skip=False,
+        )
+        self._status(state="ready", title="Ready")
+        window = self.ui._overlay
+        self.assertIsNotNone(window)
+        self.assertTrue(window.visible)
+        self.assertEqual(window._view.stage, "recording")
+        self.assertEqual(window._view.label, "Recording")
+        self.assertEqual(window._view.timer, "1s")
+        self.assertFalse(window.button_visible)
+        self.assertFalse(window.activate_skip())
+        self.assertEqual(self.progress.calls, [])
+        self.assertIsNotNone(self.ui._progress_after)
+        self.assertIsNone(self.ui._typed_hide_after)
+        kinds = {key[0] for key in window._images}
+        self.assertIn("recording", kinds)
+        self.assertIn(
+            overlay.RECORDING,
+            {key[2] for key in window._images if key[0] == "recording"},
+        )
+        canvas = window._canvas
+        timer_item = window._timer_item
+        items_before = tuple(canvas.find_all())
+        home = self.ui._home
+        self.assertEqual(home._breakdown_heading.cget("text"), "Recording")
+        self.assertEqual(home._breakdown_total.cget("text"), "1s total")
+        self.assertEqual(home._breakdown_time["transcription"].cget("text"), "1s")
+        self.assertNotEqual(
+            home._breakdown_time["polishing"].cget("text"), "Pending"
+        )
+        self.assertEqual(home._breakdown_icon["transcription"].cget("text"), "\u25cf")
+        self.assertEqual(
+            str(home._breakdown_icon["transcription"].cget("foreground")),
+            ui_module.DOT["recording"],
+        )
+        self.assertEqual(home.title.cget("text"), "Connected")
+        self.assertFalse(home.detail.winfo_manager())
+
+        self.progress.set(total_s=3.4)
+        deadline = time.monotonic() + 1.5
+        while (
+            time.monotonic() < deadline
+            and window._view.timer != "3s"
+        ):
+            self.ui.root.update()
+            time.sleep(0.01)
+        self.assertTrue(window.visible)
+        self.assertEqual(window._view.timer, "3s")
+        self.assertEqual(canvas.itemcget(timer_item, "text"), "3s")
+        self.assertEqual(window._timer_item, timer_item)
+        self.assertEqual(tuple(canvas.find_all()), items_before)
+        self.assertEqual(home._breakdown_total.cget("text"), "3s total")
+        self.assertEqual(
+            home._breakdown_time["transcription"].cget("text"), "3s"
+        )
+
+        self.progress.set(phase="recording_edit", total_s=5.2)
+        self.ui._sync_progress()
+        self.ui.root.update_idletasks()
+        self.assertTrue(window.visible)
+        self.assertEqual(window._view.label, "Recording edit")
+        self.assertEqual(window._view.timer, "5s")
+        self.assertFalse(window.button_visible)
+        self.assertEqual(home._breakdown_heading.cget("text"), "Recording edit")
+        self.assertEqual(home._breakdown_total.cget("text"), "5s total")
+        self.assertIsNotNone(self.ui._progress_after)
+        self.assertIsNone(self.ui._typed_hide_after)
+
+        with patch.object(ui_module, "TYPED_MS", 60):
+            deadline = time.monotonic() + 0.15
+            while time.monotonic() < deadline:
+                self.ui.root.update()
+                time.sleep(0.01)
+        self._status(state="ready", title="Ready")
+        self.assertTrue(window.visible)
+        self.assertEqual(window._view.stage, "recording_edit")
+        self.assertIsNotNone(self.ui._progress_after)
 
     def test_idle_disconnect_and_restart_clear_timers_and_stale_overlay(self):
         self.progress.set(
@@ -796,6 +932,211 @@ class UiOverlayTests(unittest.TestCase):
             window.close()
             self.assertFalse(window._timer_period_active)
             self.assertEqual((len(started), len(ended)), (3, 3))
+
+    def test_transcribing_to_polishing_reveals_eased_centered_without_redraw(self):
+        self.progress.set(
+            phase="transcribing",
+            job_id=50,
+            transcription_s=2.0,
+            total_s=2.0,
+        )
+        self._status()
+        window = self.ui._overlay
+        self.assertTrue(window.visible)
+        self.assertEqual(window._view.stage, "transcribing")
+        old_width, old_height = window._width, window._height
+
+        self.progress.set(
+            phase="polishing",
+            job_id=50,
+            transcription_s=3.0,
+            polishing_s=0.1,
+            total_s=3.1,
+            can_skip=False,
+        )
+        self.ui._sync_progress()
+        self.ui.root.update_idletasks()
+        self.assertEqual(window._view.stage, "polishing")
+        self.assertTrue(window._transition_active)
+        self.assertIsNotNone(window._transition_after)
+        self.assertGreater(window._width, old_width)
+        self.assertEqual(overlay.TRANSITION_MS, 150)
+        self.assertEqual(overlay.REVEAL_MS, 150)
+        self.assertAlmostEqual(
+            overlay.TRANSITION_FRAME_MS, 1000.0 / 60.0, places=6
+        )
+        self.assertEqual(overlay._ease_out_cubic(0.0), 0.0)
+        self.assertEqual(overlay._ease_out_cubic(1.0), 1.0)
+        self.assertGreater(overlay._ease_out_cubic(0.5), 0.5)
+        self.assertGreater(overlay._ease_out_cubic(0.25), 0.25)
+
+        canvas = window._canvas
+        pill_item = window._pill_item
+        items_before = tuple(canvas.find_all())
+        self.assertIsNotNone(pill_item)
+        left, top_y, right, bottom = overlay._work_area(window._top)
+
+        def geometry_now():
+            match = re.match(
+                r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", window._top.geometry()
+            )
+            self.assertIsNotNone(match, window._top.geometry())
+            return tuple(int(match.group(i)) for i in range(1, 5))
+
+        start_w, start_h, start_x, start_y = geometry_now()
+        self.assertEqual((start_w, start_h), (old_width, old_height))
+        self.assertLessEqual(
+            abs((start_x + start_w / 2) - ((left + right) / 2)), 2
+        )
+        self.assertLessEqual(
+            abs(bottom - (start_y + start_h) - self.ui.px(14)), 2
+        )
+
+        window._apply_transition(0.5)
+        self.ui.root.update_idletasks()
+        mid_w, mid_h, mid_x, mid_y = geometry_now()
+        self.assertGreater(mid_w, old_width)
+        self.assertLess(mid_w, window._width)
+        self.assertEqual(mid_h, old_height)
+        self.assertLessEqual(
+            abs((mid_x + mid_w / 2) - ((left + right) / 2)), 2
+        )
+        self.assertLessEqual(
+            abs(bottom - (mid_y + mid_h) - self.ui.px(14)), 2
+        )
+        self.assertEqual(tuple(canvas.find_all()), items_before)
+        self.assertEqual(window._pill_item, pill_item)
+
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and window._transition_active:
+            self.ui.root.update()
+            time.sleep(0.01)
+        self.assertFalse(window._transition_active)
+        self.assertIsNone(window._transition_after)
+        self.assertEqual(tuple(canvas.find_all()), items_before)
+        final_w, final_h, final_x, final_y = geometry_now()
+        self.assertEqual((final_w, final_h), (window._width, window._height))
+        self.assertLessEqual(
+            abs((final_x + final_w / 2) - ((left + right) / 2)), 2
+        )
+        self.assertLessEqual(
+            abs(bottom - (final_y + final_h) - self.ui.px(14)), 2
+        )
+        self.assertEqual(int(float(canvas.place_info()["x"])), 0)
+        self.assertEqual(int(float(canvas.place_info()["y"])), 0)
+        self.assertIsNotNone(window._spin_after)
+        intermediate = [
+            key
+            for key in window._images
+            if key[0] == "pill"
+            and key[1] not in (window._width, old_width)
+        ]
+        self.assertEqual(intermediate, [])
+
+    def test_transition_cancels_safely_on_skip_quick_finish_and_hide(self):
+        self.progress.set(
+            phase="transcribing",
+            job_id=60,
+            transcription_s=1.0,
+            total_s=1.0,
+        )
+        self._status()
+        window = self.ui._overlay
+        self.progress.set(
+            phase="polishing",
+            job_id=60,
+            transcription_s=3.0,
+            polishing_s=5.1,
+            total_s=8.1,
+            can_skip=True,
+        )
+        self.ui._sync_progress()
+        self.assertTrue(window._transition_active)
+        self.assertTrue(window.button_visible)
+        self.assertTrue(window.activate_skip())
+        self.assertEqual(self.progress.calls, [60])
+        self.assertFalse(window._transition_active)
+        self.assertIsNone(window._transition_after)
+        self.assertFalse(window.button_visible)
+        self.assertTrue(window.visible)
+
+        self.progress.set(
+            phase="transcribing",
+            job_id=61,
+            transcription_s=1.0,
+            polishing_s=0.0,
+            total_s=1.0,
+            can_skip=False,
+        )
+        self._status()
+        self.progress.set(
+            phase="polishing",
+            job_id=61,
+            transcription_s=3.0,
+            polishing_s=0.1,
+            total_s=3.1,
+            can_skip=False,
+        )
+        self.ui._sync_progress()
+        self.assertTrue(window._transition_active)
+        self.assertIsNotNone(window._transition_after)
+        self.progress.set(
+            phase="typed",
+            job_id=61,
+            transcription_s=3.0,
+            polishing_s=0.1,
+            total_s=3.1,
+            outcome="polished",
+        )
+        self.ui._sync_progress()
+        self.ui.root.update_idletasks()
+        self.assertFalse(window._transition_active)
+        self.assertIsNone(window._transition_after)
+        self.assertTrue(window.visible)
+        self.assertEqual(window._view.stage, "typed")
+        self.assertEqual(window._view.label, "Typed")
+        canvas = window._canvas
+        self.assertEqual(int(float(canvas.place_info()["x"])), 0)
+        deadline = time.monotonic() + 0.2
+        while time.monotonic() < deadline:
+            self.ui.root.update()
+            time.sleep(0.01)
+        self.assertFalse(window._transition_active)
+        self.assertIsNone(window._transition_after)
+
+        self.progress.set(
+            phase="transcribing",
+            job_id=62,
+            transcription_s=1.0,
+            polishing_s=0.0,
+            total_s=1.0,
+            can_skip=False,
+        )
+        self._status()
+        self.progress.set(
+            phase="polishing",
+            job_id=62,
+            transcription_s=3.0,
+            polishing_s=0.1,
+            total_s=3.1,
+            can_skip=False,
+        )
+        self.ui._sync_progress()
+        self.assertTrue(window._transition_active)
+        self.assertIsNotNone(window._transition_after)
+        self.ui._cancel_progress_timer()
+        window.hide()
+        self.assertFalse(window._transition_active)
+        self.assertIsNone(window._transition_after)
+        self.assertFalse(window.visible)
+        self.assertIsNone(window._pill_item)
+        deadline = time.monotonic() + 0.2
+        while time.monotonic() < deadline:
+            self.ui.root.update()
+            time.sleep(0.01)
+        self.assertFalse(window._transition_active)
+        self.assertIsNone(window._transition_after)
+        self.assertFalse(window.visible)
 
     def test_pill_fade_in_is_async_and_state_changes_do_not_flash(self):
         self.progress.set(
