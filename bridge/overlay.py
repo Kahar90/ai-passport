@@ -14,7 +14,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
     from .progress import DictationProgress
@@ -38,8 +38,16 @@ BUTTON_BORDER = "#4c607f"
 TRANSPARENT = "#010203"
 
 TYPED_MS = 2000
-SPIN_MS = 90
+SPIN_FPS = 60
+SPIN_MS = 1000.0 / SPIN_FPS
+SPIN_PERIOD_S = 1.0
+SPIN_FRAMES = 60
+SPIN_FRAME_STEP_DEG = 360.0 / SPIN_FRAMES
+FADE_MS = 140
+FADE_FRAME_MS = 1000.0 / SPIN_FPS
+FADE_FROM = 0.35
 PROGRESS_TICK_MS = 100
+SUPERSAMPLE = 4
 
 ORIGINAL_OUTCOMES = frozenset(("fallback", "skipped", "timeout"))
 PHASES = frozenset(("idle", "transcribing", "polishing", "typed", "failed"))
@@ -55,9 +63,19 @@ OUTCOME_LABELS = {
 }
 
 _IS_WINDOWS = sys.platform == "win32"
+_winmm: Any = None
 
 if _IS_WINDOWS:
     from ctypes import wintypes
+
+    try:
+        _winmm = ctypes.windll.winmm
+        _winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
+        _winmm.timeBeginPeriod.restype = wintypes.UINT
+        _winmm.timeEndPeriod.argtypes = [wintypes.UINT]
+        _winmm.timeEndPeriod.restype = wintypes.UINT
+    except (AttributeError, OSError):
+        _winmm = None
 
     _user32 = ctypes.windll.user32
     _GWL_EXSTYLE = -20
@@ -137,6 +155,26 @@ def enable_dpi_awareness() -> None:
             ctypes.windll.user32.SetProcessDPIAware()
         except (AttributeError, OSError):
             pass
+
+
+def _begin_timer_period() -> bool:
+    """Request 1ms Windows timer resolution for the active spinner."""
+
+    if _winmm is None:
+        return False
+    try:
+        return int(_winmm.timeBeginPeriod(1)) == 0
+    except Exception:
+        return False
+
+
+def _end_timer_period() -> None:
+    if _winmm is None:
+        return
+    try:
+        _winmm.timeEndPeriod(1)
+    except Exception:
+        pass
 
 
 @dataclass(frozen=True)
@@ -479,47 +517,44 @@ def _work_area(top: tk.Toplevel) -> Tuple[int, int, int, int]:
     return 0, 0, top.winfo_screenwidth(), top.winfo_screenheight()
 
 
-def _rounded_rect(
-    canvas: tk.Canvas,
-    x1: float,
-    y1: float,
-    x2: float,
-    y2: float,
-    radius: float,
-    fill: str,
-) -> List[int]:
-    items: List[int] = []
-    radius = max(0.0, min(radius, (x2 - x1) / 2.0, (y2 - y1) / 2.0))
-    if radius <= 0:
-        items.append(canvas.create_rectangle(x1, y1, x2, y2, fill=fill, outline=fill))
-        return items
-    items.append(
-        canvas.create_rectangle(
-            x1 + radius, y1, x2 - radius, y2, fill=fill, outline=fill
-        )
-    )
-    items.append(
-        canvas.create_rectangle(
-            x1, y1 + radius, x2, y2 - radius, fill=fill, outline=fill
-        )
-    )
-    for cx, cy in (
-        (x1 + radius, y1 + radius),
-        (x2 - radius, y1 + radius),
-        (x1 + radius, y2 - radius),
-        (x2 - radius, y2 - radius),
-    ):
-        items.append(
-            canvas.create_oval(
-                cx - radius,
-                cy - radius,
-                cx + radius,
-                cy + radius,
-                fill=fill,
-                outline=fill,
-            )
-        )
-    return items
+def _rgb(color: str) -> Tuple[int, int, int]:
+    value = color.lstrip("#")
+    if len(value) == 3:
+        value = "".join(ch * 2 for ch in value)
+    return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
+
+
+def _spin_frame_number(elapsed: float) -> int:
+    return int(math.floor(max(0.0, elapsed) * SPIN_FPS + 0.5))
+
+
+def _spin_frame_index(elapsed: float) -> int:
+    return _spin_frame_number(elapsed) % SPIN_FRAMES
+
+
+def _spin_angle(elapsed: float) -> float:
+    """Spinner angle in degrees for a monotonic time offset."""
+
+    return _spin_frame_index(elapsed) * SPIN_FRAME_STEP_DEG
+
+
+def _next_spin_delay_ms(start: float, now: float) -> int:
+    """Milliseconds to the next absolute spin frame deadline, skipping misses."""
+
+    elapsed = max(0.0, now - start)
+    frame = _spin_frame_number(elapsed)
+    deadline = start + (frame + 1) / SPIN_FPS
+    return max(1, int(math.ceil((deadline - now) * 1000.0)))
+
+
+def _next_fade_delay_ms(start: float, now: float) -> int:
+    """Milliseconds to the next fade frame deadline or the fade end."""
+
+    elapsed_ms = max(0.0, (now - start) * 1000.0)
+    frame = int(math.floor(elapsed_ms * SPIN_FPS / 1000.0 + 0.5))
+    end = start + FADE_MS / 1000.0
+    deadline = min(end, start + (frame + 1) * FADE_FRAME_MS / 1000.0)
+    return max(1, int(math.ceil((deadline - now) * 1000.0)))
 
 
 class OverlayWindow:
@@ -533,12 +568,22 @@ class OverlayWindow:
         self._guard = _WindowGuard()
         self._view: Optional[PillView] = None
         self._spin_after: Optional[str] = None
-        self._spin_angle = 0
+        self._spin_angle = 0.0
         self._spin_item: Optional[int] = None
+        self._spin_color: Optional[str] = None
+        self._spin_size = 0
+        self._spin_start: Optional[float] = None
+        self._timer_period_active = False
+        self._fade_after: Optional[str] = None
+        self._fade_started = 0.0
+        self._timer_item: Optional[int] = None
         self._button_box: Optional[Tuple[float, float, float, float]] = None
         self._button_items: List[int] = []
+        self._button_bg_item: Optional[int] = None
+        self._button_geometry: Optional[Tuple[int, int, float]] = None
         self._button_job_id: Optional[int] = None
         self._button_hover = False
+        self._images: Dict[Tuple[Any, ...], Any] = {}
         self._width = 0
         self._height = 0
         self._font_stage: Optional[tkfont.Font] = None
@@ -600,8 +645,17 @@ class OverlayWindow:
         canvas.bind("<Leave>", self._on_leave)
         self._top = top
         self._canvas = canvas
+        families: set = set()
+        try:
+            families = set(tkfont.families(root=top))
+        except tk.TclError:
+            pass
+        if "Segoe UI Semibold" in families:
+            strong_family, strong_weight = "Segoe UI Semibold", "normal"
+        else:
+            strong_family, strong_weight = "Segoe UI", "bold"
         self._font_stage = tkfont.Font(
-            root=top, family="Segoe UI", size=-px(14), weight="bold"
+            root=top, family=strong_family, size=-px(14), weight=strong_weight
         )
         self._font_previous = tkfont.Font(
             root=top, family="Segoe UI", size=-px(12), weight="normal"
@@ -610,10 +664,190 @@ class OverlayWindow:
             root=top, family="Segoe UI", size=-px(14), weight="normal"
         )
         self._font_button = tkfont.Font(
-            root=top, family="Segoe UI", size=-px(12), weight="bold"
+            root=top, family=strong_family, size=-px(12), weight=strong_weight
         )
         top.update_idletasks()
         self._guard.attach(top)
+
+    def _cache_photo(self, key: Tuple[Any, ...], image: Any) -> Any:
+        photo = self._images.get(key)
+        if photo is not None:
+            return photo
+        from PIL import ImageTk
+
+        photo = ImageTk.PhotoImage(image, master=self._ui.root)
+        self._images[key] = photo
+        return photo
+
+    def _pill_photo(self, width: int, height: int, radius: float) -> Any:
+        border = max(1, self._ui.px(1))
+        key = ("pill", width, height, round(radius, 2), border)
+        photo = self._images.get(key)
+        if photo is not None:
+            return photo
+        from PIL import Image, ImageDraw
+
+        ss = SUPERSAMPLE
+        w, h = max(1, width * ss), max(1, height * ss)
+        r = max(0.0, radius * ss)
+        high = Image.new("RGB", (w, h), _rgb(BORDER))
+        draw = ImageDraw.Draw(high)
+        inset = border * ss
+        draw.rounded_rectangle(
+            (inset, inset, w - 1 - inset, h - 1 - inset),
+            radius=max(0.0, r - inset),
+            fill=_rgb(BACKGROUND),
+        )
+        mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(mask).rounded_rectangle(
+            (0, 0, w - 1, h - 1), radius=r, fill=255
+        )
+        small = high.resize((width, height), Image.LANCZOS)
+        mask_small = mask.resize((width, height), Image.LANCZOS).point(
+            lambda value: 255 if value >= 128 else 0
+        )
+        exterior = Image.new("RGB", (width, height), _rgb(TRANSPARENT))
+        image = Image.composite(small, exterior, mask_small)
+        return self._cache_photo(key, image)
+
+    def _check_photo(self, size: int, color: str) -> Any:
+        key = ("check", size, color)
+        photo = self._images.get(key)
+        if photo is not None:
+            return photo
+        from PIL import Image, ImageDraw
+
+        ss = SUPERSAMPLE
+        dim = max(8, size * ss)
+        image = Image.new("RGB", (dim, dim), _rgb(BACKGROUND))
+        draw = ImageDraw.Draw(image)
+        stroke = max(2, self._ui.px(2)) * ss
+        cx = cy = dim / 2.0
+        unit = size * ss
+        points = [
+            (cx - unit * 0.32, cy + unit * 0.02),
+            (cx - unit * 0.06, cy + unit * 0.28),
+            (cx + unit * 0.38, cy - unit * 0.30),
+        ]
+        draw.line(points, fill=_rgb(color), width=stroke, joint="curve")
+        end_radius = stroke / 2.0
+        for ex, ey in (points[0], points[-1]):
+            draw.ellipse(
+                (ex - end_radius, ey - end_radius, ex + end_radius, ey + end_radius),
+                fill=_rgb(color),
+            )
+        small = image.resize((size, size), Image.LANCZOS)
+        return self._cache_photo(key, small)
+
+    def _warn_photo(self, size: int, color: str) -> Any:
+        key = ("warn", size, color)
+        photo = self._images.get(key)
+        if photo is not None:
+            return photo
+        from PIL import Image, ImageDraw
+
+        ss = SUPERSAMPLE
+        dim = max(8, size * ss)
+        image = Image.new("RGB", (dim, dim), _rgb(BACKGROUND))
+        draw = ImageDraw.Draw(image)
+        bar_width = max(2, round(size * 0.14)) * ss
+        cx = dim / 2.0
+        draw.rounded_rectangle(
+            (cx - bar_width / 2.0, dim * 0.16, cx + bar_width / 2.0, dim * 0.62),
+            radius=bar_width / 2.0,
+            fill=_rgb(color),
+        )
+        dot_radius = bar_width * 0.62
+        cy = dim * 0.83
+        draw.ellipse(
+            (cx - dot_radius, cy - dot_radius, cx + dot_radius, cy + dot_radius),
+            fill=_rgb(color),
+        )
+        small = image.resize((size, size), Image.LANCZOS)
+        return self._cache_photo(key, small)
+
+    def _spinner_photo(self, size: int, color: str, angle: float) -> Any:
+        step = SPIN_FRAME_STEP_DEG
+        frame = int(round((angle % 360.0) / step)) % SPIN_FRAMES
+        bucket = frame * step
+        key = ("spinner", size, color, frame)
+        photo = self._images.get(key)
+        if photo is not None:
+            return photo
+        from PIL import Image, ImageDraw
+
+        ss = SUPERSAMPLE
+        dim = max(8, size * ss)
+        image = Image.new("RGB", (dim, dim), _rgb(BACKGROUND))
+        draw = ImageDraw.Draw(image)
+        stroke = max(2, self._ui.px(2)) * ss
+        bbox = (0, 0, dim - 1, dim - 1)
+        draw.ellipse(bbox, outline=_rgb(SPIN_RING), width=stroke)
+        start = (225.0 + bucket) % 360.0
+        end = start + 180.0
+        if end <= 360.0:
+            draw.arc(bbox, start=start, end=end, fill=_rgb(color), width=stroke)
+        else:
+            draw.arc(bbox, start=start, end=360.0, fill=_rgb(color), width=stroke)
+            draw.arc(bbox, start=0.0, end=end - 360.0, fill=_rgb(color), width=stroke)
+        small = image.resize((size, size), Image.LANCZOS)
+        return self._cache_photo(key, small)
+
+    def _button_photo(
+        self, width: int, height: int, radius: float, hover: bool
+    ) -> Any:
+        key = ("button", width, height, round(radius, 2), hover)
+        photo = self._images.get(key)
+        if photo is not None:
+            return photo
+        from PIL import Image, ImageDraw
+
+        ss = SUPERSAMPLE
+        w, h = max(1, width * ss), max(1, height * ss)
+        border = max(1, self._ui.px(1))
+        fill = BUTTON_HOVER if hover else BUTTON_FILL
+        high = Image.new("RGB", (w, h), _rgb(BACKGROUND))
+        draw = ImageDraw.Draw(high)
+        draw.rounded_rectangle(
+            (0, 0, w - 1, h - 1), radius=radius * ss, fill=_rgb(BUTTON_BORDER)
+        )
+        inset = border * ss
+        draw.rounded_rectangle(
+            (inset, inset, w - 1 - inset, h - 1 - inset),
+            radius=max(0.0, (radius - border) * ss),
+            fill=_rgb(fill),
+        )
+        small = high.resize((width, height), Image.LANCZOS)
+        return self._cache_photo(key, small)
+
+    def _timer_slot_width(self, text: str) -> float:
+        assert self._font_timer is not None
+        parts = []
+        in_digits = False
+        for ch in text:
+            if ch.isdigit():
+                if not in_digits:
+                    parts.append("88")
+                    in_digits = True
+            else:
+                parts.append(ch)
+                in_digits = False
+        probe = "".join(parts)
+        return float(
+            max(self._font_timer.measure(text), self._font_timer.measure(probe))
+        )
+
+    @staticmethod
+    def _same_chrome(previous: PillView, view: PillView) -> bool:
+        return (
+            previous.stage == view.stage
+            and previous.previous == view.previous
+            and previous.label == view.label
+            and previous.warning == view.warning
+            and previous.show_skip == view.show_skip
+            and previous.job_id == view.job_id
+            and previous.outcome == view.outcome
+        )
 
     def _layout(self, view: PillView) -> Tuple[int, int, float]:
         px = self._ui.px
@@ -622,12 +856,14 @@ class OverlayWindow:
         assert self._font_timer is not None
         assert self._font_button is not None
         pad_x = px(18)
-        pad_y = px(11)
-        gap = px(9)
+        pad_y = px(12)
+        gap = px(12)
+        stage_gap = px(9)
+        previous_gap = px(7)
         icon = px(15)
         button_text = "Use original"
         button_width = self._font_button.measure(button_text) + px(20)
-        button_height = px(25)
+        button_height = px(24)
 
         line_height = max(
             self._font_stage.metrics("linespace"),
@@ -637,17 +873,19 @@ class OverlayWindow:
         )
         height = line_height + pad_y * 2
         width = pad_x * 2
-        previous_width = 0
-        stage_width = icon + px(8) + self._font_stage.measure(view.label)
-        stage_width += px(8) + self._font_timer.measure(view.timer)
+        stage_width = icon + stage_gap + self._font_stage.measure(view.label)
+        stage_width += stage_gap + self._timer_slot_width(view.timer)
         if view.previous:
             previous_width = (
-                icon + px(7) + self._font_previous.measure(view.previous)
+                icon
+                + previous_gap
+                + self._font_previous.measure(view.previous)
+                + px(12)
             )
-            width += previous_width + gap + px(1) + gap
+            width += previous_width + px(1) + gap
         width += stage_width
         if view.show_skip:
-            width += px(12) + button_width
+            width += gap + button_width
         radius = height / 2.0
         return int(math.ceil(width)), int(math.ceil(height)), radius
 
@@ -661,34 +899,33 @@ class OverlayWindow:
         canvas = self._canvas
         canvas.delete("all")
         self._spin_item = None
+        self._spin_color = None
+        self._spin_size = 0
+        self._timer_item = None
         self._button_box = None
         self._button_items = []
+        self._button_bg_item = None
+        self._button_geometry = None
         self._button_job_id = None
 
         width, height, radius = self._layout(view)
         self._width, self._height = width, height
         canvas.configure(width=width, height=height)
-        border = max(1, px(1))
-        _rounded_rect(canvas, 0, 0, width, height, radius, BORDER)
-        _rounded_rect(
-            canvas,
-            border,
-            border,
-            width - border,
-            height - border,
-            max(0.0, radius - border),
-            BACKGROUND,
+        canvas.create_image(
+            0, 0, anchor="nw", image=self._pill_photo(width, height, radius)
         )
 
         pad_x = px(18)
-        gap = px(9)
+        gap = px(12)
+        stage_gap = px(9)
+        previous_gap = px(7)
         icon = px(15)
         center_y = height / 2.0
         x = float(pad_x)
 
         if view.previous:
             self._draw_check(canvas, x, center_y, icon)
-            x += icon + px(7)
+            x += icon + previous_gap
             canvas.create_text(
                 x,
                 center_y,
@@ -697,8 +934,7 @@ class OverlayWindow:
                 fill=PREVIOUS,
                 font=self._font_previous,
             )
-            x += self._font_previous.measure(view.previous)
-            x += gap
+            x += self._font_previous.measure(view.previous) + px(12)
             canvas.create_line(
                 x,
                 center_y - px(8),
@@ -715,17 +951,10 @@ class OverlayWindow:
             )
             self._draw_spinner(canvas, x, center_y, icon, spin_color)
         elif view.warning:
-            canvas.create_text(
-                x + icon / 2.0,
-                center_y,
-                anchor="center",
-                text="!",
-                fill=WARN,
-                font=self._font_stage,
-            )
+            self._draw_warning(canvas, x, center_y, icon)
         else:
             self._draw_check(canvas, x, center_y, icon)
-        x += icon + px(8)
+        x += icon + stage_gap
 
         canvas.create_text(
             x,
@@ -735,11 +964,11 @@ class OverlayWindow:
             fill=TEXT,
             font=self._font_stage,
         )
-        x += self._font_stage.measure(view.label) + px(8)
+        x += self._font_stage.measure(view.label) + stage_gap
         timer_color = TIMER_TRANSCRIBE
         if view.stage == "polishing":
             timer_color = TIMER_POLISH
-        canvas.create_text(
+        self._timer_item = canvas.create_text(
             x,
             center_y,
             anchor="w",
@@ -747,26 +976,25 @@ class OverlayWindow:
             fill=timer_color,
             font=self._font_timer,
         )
-        x += self._font_timer.measure(view.timer)
+        x += self._timer_slot_width(view.timer)
 
         if view.show_skip:
-            x += px(12)
+            x += gap
             button_width = self._font_button.measure("Use original") + px(20)
-            button_height = px(25)
+            button_height = px(24)
             y1 = center_y - button_height / 2.0
             y2 = center_y + button_height / 2.0
-            fill = BUTTON_HOVER if self._button_hover else BUTTON_FILL
-            _rounded_rect(canvas, x, y1, x + button_width, y2, px(12), BUTTON_BORDER)
-            inner = max(1, px(1))
-            self._button_items = _rounded_rect(
-                canvas,
-                x + inner,
-                y1 + inner,
-                x + button_width - inner,
-                y2 - inner,
-                px(11),
-                fill,
+            radius_button = px(12)
+            self._button_bg_item = canvas.create_image(
+                x,
+                y1,
+                anchor="nw",
+                image=self._button_photo(
+                    button_width, button_height, radius_button, self._button_hover
+                ),
             )
+            self._button_items = [self._button_bg_item]
+            self._button_geometry = (button_width, button_height, radius_button)
             canvas.create_text(
                 x + button_width / 2.0,
                 center_y,
@@ -781,19 +1009,17 @@ class OverlayWindow:
     def _draw_check(
         self, canvas: tk.Canvas, x: float, center_y: float, size: float
     ) -> None:
-        px = self._ui.px
-        cx = x + size / 2.0
-        canvas.create_line(
-            cx - size * 0.32,
-            center_y + size * 0.02,
-            cx - size * 0.06,
-            center_y + size * 0.28,
-            cx + size * 0.38,
-            center_y - size * 0.30,
-            fill=OK,
-            width=max(2, px(2)),
-            capstyle=tk.ROUND,
-            joinstyle=tk.ROUND,
+        photo = self._check_photo(max(1, int(round(size))), OK)
+        canvas.create_image(
+            x + size / 2.0, center_y, image=photo, anchor="center"
+        )
+
+    def _draw_warning(
+        self, canvas: tk.Canvas, x: float, center_y: float, size: float
+    ) -> None:
+        photo = self._warn_photo(max(1, int(round(size))), WARN)
+        canvas.create_image(
+            x + size / 2.0, center_y, image=photo, anchor="center"
         )
 
     def _draw_spinner(
@@ -804,29 +1030,16 @@ class OverlayWindow:
         size: float,
         color: str,
     ) -> None:
-        px = self._ui.px
-        r = size / 2.0
-        cx = x + r
-        box = (cx - r + px(1), center_y - r + px(1), cx + r - px(1), center_y + r - px(1))
-        width = max(2, px(2))
-        canvas.create_oval(
-            box[0],
-            box[1],
-            box[2],
-            box[3],
-            outline=SPIN_RING,
-            width=width,
-        )
-        self._spin_item = canvas.create_arc(
-            box[0],
-            box[1],
-            box[2],
-            box[3],
-            start=self._spin_angle,
-            extent=255,
-            style=tk.ARC,
-            outline=color,
-            width=width,
+        icon = max(1, int(round(size)))
+        self._spin_size = icon
+        self._spin_color = color
+        angle = 0.0
+        if self._spin_start is not None:
+            angle = _spin_angle(time.perf_counter() - self._spin_start)
+            self._spin_angle = angle
+        photo = self._spinner_photo(icon, color, angle)
+        self._spin_item = canvas.create_image(
+            x + size / 2.0, center_y, image=photo, anchor="center"
         )
 
     def _position(self) -> None:
@@ -854,7 +1067,23 @@ class OverlayWindow:
             was_mapped = bool(top.winfo_ismapped())
         except tk.TclError:
             was_mapped = False
-        if was_mapped and self._view == view:
+        if (
+            was_mapped
+            and self._view is not None
+            and self._same_chrome(self._view, view)
+            and self._timer_slot_width(self._view.timer) == self._timer_slot_width(view.timer)
+            and self._canvas is not None
+        ):
+            previous = self._view
+            self._view = view
+            if (
+                view.timer != previous.timer
+                and self._timer_item is not None
+            ):
+                try:
+                    self._canvas.itemconfigure(self._timer_item, text=view.timer)
+                except tk.TclError:
+                    pass
             self._sync_spin()
             return
         if not view.show_skip or (
@@ -870,12 +1099,15 @@ class OverlayWindow:
         self._draw(view)
         self._position()
         if not was_mapped:
+            faded = self._set_alpha(FADE_FROM)
             try:
                 top.deiconify()
             except tk.TclError:
                 pass
             top.update_idletasks()
             self._guard.show_no_activate(top)
+            if faded:
+                self._start_fade()
         self._sync_spin()
 
     def update(self, view: PillView) -> None:
@@ -886,17 +1118,25 @@ class OverlayWindow:
 
     def hide(self) -> None:
         self._cancel_spin()
+        self._cancel_fade()
         self._view = None
         self._button_box = None
         self._button_items = []
+        self._button_bg_item = None
+        self._button_geometry = None
         self._button_job_id = None
+        self._timer_item = None
         self._spin_item = None
+        self._spin_color = None
+        self._spin_size = 0
+        self._spin_start = None
         self._button_hover = False
         if self._top is not None:
             try:
                 self._top.withdraw()
             except tk.TclError:
                 pass
+            self._set_alpha(1.0)
         if self._canvas is not None:
             try:
                 self._canvas.configure(cursor="")
@@ -917,17 +1157,123 @@ class OverlayWindow:
                 top.destroy()
             except tk.TclError:
                 pass
+        self._images.clear()
 
-    def _sync_spin(self) -> None:
-        active = (
-            self._view is not None
+    def _set_alpha(self, value: float) -> bool:
+        top = self._top
+        if top is None:
+            return False
+        try:
+            top.wm_attributes("-alpha", max(0.0, min(1.0, float(value))))
+            return True
+        except tk.TclError:
+            return False
+
+    def _start_fade(self) -> None:
+        self._cancel_fade()
+        self._fade_started = time.perf_counter()
+        self._schedule_fade(self._fade_started)
+
+    def _schedule_fade(self, now: float) -> None:
+        delay_ms = _next_fade_delay_ms(self._fade_started, now)
+        try:
+            self._fade_after = self._ui.root.after(delay_ms, self._fade_tick)
+        except tk.TclError:
+            self._fade_after = None
+            self._set_alpha(1.0)
+
+    def _fade_tick(self) -> None:
+        self._fade_after = None
+        if self._closed or self._view is None or self._top is None:
+            return
+        now = time.perf_counter()
+        elapsed_ms = (now - self._fade_started) * 1000.0
+        progress = min(1.0, max(0.0, elapsed_ms / FADE_MS))
+        eased = 1.0 - (1.0 - progress) ** 3
+        alpha = FADE_FROM + (1.0 - FADE_FROM) * eased
+        if not self._set_alpha(alpha):
+            return
+        if progress < 1.0:
+            self._schedule_fade(now)
+        else:
+            self._set_alpha(1.0)
+
+    def _cancel_fade(self) -> None:
+        if self._fade_after is not None:
+            try:
+                self._ui.root.after_cancel(self._fade_after)
+            except tk.TclError:
+                pass
+            self._fade_after = None
+
+    def _refresh_spinner(self, now: float) -> bool:
+        if (
+            self._spin_item is None
+            or self._spin_color is None
+            or self._canvas is None
+        ):
+            return False
+        if self._spin_start is None:
+            self._spin_start = now
+        frame = _spin_frame_index(now - self._spin_start)
+        angle = frame * SPIN_FRAME_STEP_DEG
+        self._spin_angle = angle
+        try:
+            photo = self._spinner_photo(self._spin_size, self._spin_color, angle)
+            self._canvas.itemconfigure(self._spin_item, image=photo)
+        except tk.TclError:
+            return False
+        return True
+
+    def _spin_active(self) -> bool:
+        return (
+            not self._closed
+            and self._view is not None
             and self._view.stage in ("transcribing", "polishing")
             and self._top is not None
+            and self._spin_item is not None
         )
-        if active and self._spin_after is None:
-            self._spin_after = self._ui.root.after(SPIN_MS, self._spin_tick)
-        elif not active:
+
+    def _ensure_timer_period(self) -> None:
+        if self._timer_period_active:
+            return
+        if _begin_timer_period():
+            self._timer_period_active = True
+
+    def _stop_timer_period(self) -> None:
+        active = self._timer_period_active
+        self._timer_period_active = False
+        if active:
+            _end_timer_period()
+
+    def _schedule_spin(self, now: float) -> None:
+        if self._spin_start is None:
+            return
+        delay_ms = _next_spin_delay_ms(self._spin_start, now)
+        self._spin_after = self._ui.root.after(delay_ms, self._spin_tick)
+
+    def _sync_spin(self) -> None:
+        if self._spin_active():
+            if self._spin_start is None:
+                self._spin_start = time.perf_counter()
+                try:
+                    refreshed = self._refresh_spinner(self._spin_start)
+                except Exception:
+                    refreshed = False
+                if not refreshed:
+                    self._cancel_spin()
+                    self._spin_start = None
+                    return
+            self._ensure_timer_period()
+            if self._spin_after is None:
+                try:
+                    self._schedule_spin(time.perf_counter())
+                except Exception:
+                    self._cancel_spin()
+                    self._spin_start = None
+        else:
             self._cancel_spin()
+            self._spin_start = None
 
     def _cancel_spin(self) -> None:
         if self._spin_after is not None:
@@ -936,23 +1282,21 @@ class OverlayWindow:
             except tk.TclError:
                 pass
             self._spin_after = None
+        self._stop_timer_period()
 
     def _spin_tick(self) -> None:
         self._spin_after = None
-        if (
-            self._closed
-            or self._view is None
-            or self._view.stage not in ("transcribing", "polishing")
-            or self._canvas is None
-        ):
+        if not self._spin_active():
+            self._cancel_spin()
             return
-        self._spin_angle = (self._spin_angle - 45) % 360
-        if self._spin_item is not None:
-            try:
-                self._canvas.itemconfigure(self._spin_item, start=self._spin_angle)
-            except tk.TclError:
+        now = time.perf_counter()
+        try:
+            if not self._refresh_spinner(now):
+                self._cancel_spin()
                 return
-        self._spin_after = self._ui.root.after(SPIN_MS, self._spin_tick)
+            self._schedule_spin(time.perf_counter())
+        except Exception:
+            self._cancel_spin()
 
     def _on_click(self, event: Any) -> None:
         box = self._button_box
@@ -973,6 +1317,23 @@ class OverlayWindow:
         result = bool(self._on_use_original(job_id))
         return result
 
+    def _set_button_hover(self, hover: bool) -> None:
+        self._button_hover = hover
+        if (
+            self._button_bg_item is None
+            or self._button_geometry is None
+            or self._canvas is None
+        ):
+            return
+        width, height, radius = self._button_geometry
+        try:
+            self._canvas.itemconfigure(
+                self._button_bg_item,
+                image=self._button_photo(width, height, radius, hover),
+            )
+        except tk.TclError:
+            pass
+
     def _on_motion(self, event: Any) -> None:
         box = self._button_box
         inside = bool(
@@ -981,16 +1342,7 @@ class OverlayWindow:
             and box[1] <= event.y <= box[3]
         )
         if inside != self._button_hover:
-            self._button_hover = inside
-            if self._button_items and self._canvas is not None:
-                try:
-                    for item in self._button_items:
-                        self._canvas.itemconfigure(
-                            item,
-                            fill=BUTTON_HOVER if inside else BUTTON_FILL,
-                        )
-                except tk.TclError:
-                    pass
+            self._set_button_hover(inside)
         if self._canvas is not None:
             cursor = "hand2" if inside else ""
             try:
@@ -999,13 +1351,8 @@ class OverlayWindow:
                 pass
 
     def _on_leave(self, _event: Any) -> None:
-        if self._button_hover and self._button_items and self._canvas is not None:
-            self._button_hover = False
-            try:
-                for item in self._button_items:
-                    self._canvas.itemconfigure(item, fill=BUTTON_FILL)
-            except tk.TclError:
-                pass
+        if self._button_hover:
+            self._set_button_hover(False)
         if self._canvas is not None:
             try:
                 self._canvas.configure(cursor="")
