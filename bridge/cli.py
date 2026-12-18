@@ -630,7 +630,7 @@ def _build_direct_runtime(
             fast = FastDictation(exe)
         except Exception:
             fast = None
-    sink = DirectSink(pipeline, fast=fast)
+    sink = DirectSink(pipeline, fast=fast, progress=progress)
     control = DirectControl(
         sink,
         focus,

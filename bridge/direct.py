@@ -1910,6 +1910,9 @@ class DirectSink:
         max_frames: int = MAX_OPUS_FRAMES,
         max_bytes: int = MAX_OPUS_BYTES,
         fast: Optional[Any] = None,
+        progress: Optional[Any] = None,
+        on_event: Optional[Callable[[str, int], None]] = None,
+        on_dictation_event: Optional[Callable[[str, int], None]] = None,
     ) -> None:
         if max_frames < 1 or max_bytes < 1:
             raise ValueError("buffer bounds must be positive")
@@ -1917,6 +1920,12 @@ class DirectSink:
         self._fast = fast
         self._max_frames = max_frames
         self._max_bytes = max_bytes
+        self._progress = (
+            progress if progress is not None else getattr(pipeline, "_progress", None)
+        )
+        self._on_event = (
+            on_event if on_event is not None else on_dictation_event
+        )
         self._capturing = False
         self._frames: List[bytes] = []
         self._bytes = 0
@@ -1927,6 +1936,8 @@ class DirectSink:
         self._kind = "dictation"
         self._snapshot: Any = None
         self._session: Any = None
+        self._recording_active = False
+        self._recording_job: Optional[int] = None
 
     @property
     def buffered_frames(self) -> int:
@@ -1940,6 +1951,85 @@ class DirectSink:
         if callable(cancel):
             try:
                 cancel()
+            except Exception:
+                pass
+
+    def _emit_event(self, name: str, number: int = 0) -> None:
+        callback = self._on_event
+        if callback is None:
+            callback = getattr(self._pipeline, "_on_status", None)
+        if not callable(callback):
+            return
+        try:
+            callback(name, int(number))
+        except Exception:
+            pass
+
+    def _start_recording(self, edit: bool) -> None:
+        progress = self._progress
+        method = getattr(progress, "_begin_recording", None) if progress is not None else None
+        job: Any = None
+        if callable(method):
+            try:
+                job = method(edit=bool(edit))
+            except TypeError:
+                try:
+                    job = method(bool(edit))
+                except TypeError:
+                    try:
+                        job = method()
+                    except Exception:
+                        job = None
+                except Exception:
+                    job = None
+            except Exception:
+                job = None
+        self._recording_active = True
+        self._recording_job = (
+            job if isinstance(job, int) and not isinstance(job, bool) else None
+        )
+        self._emit_event("recording_edit" if edit else "recording", 0)
+
+    def _stop_recording(self, *, handoff: bool = False) -> Optional[int]:
+        if not self._recording_active:
+            return None
+        job = self._recording_job
+        self._recording_active = False
+        self._recording_job = None
+        progress = self._progress
+        if progress is not None and job is not None:
+            method = getattr(progress, "_end_recording", None)
+            ended = False
+            if callable(method):
+                try:
+                    method(job, handoff=bool(handoff))
+                    ended = True
+                except TypeError:
+                    try:
+                        method(job)
+                        ended = True
+                    except Exception:
+                        ended = False
+                except Exception:
+                    ended = False
+            if not ended:
+                cancel = getattr(progress, "_cancel", None)
+                if callable(cancel):
+                    try:
+                        cancel(job)
+                    except Exception:
+                        pass
+        self._emit_event("recording_stopped", 0)
+        return job
+
+    def _cancel_progress(self, job: Optional[int]) -> None:
+        progress = self._progress
+        if progress is None or job is None:
+            return
+        cancel = getattr(progress, "_cancel", None)
+        if callable(cancel):
+            try:
+                cancel(job)
             except Exception:
                 pass
 
@@ -1958,6 +2048,7 @@ class DirectSink:
         validator: Optional[Callable[[int], bool]] = None,
     ) -> None:
         stale = self._session
+        self._stop_recording()
         self._capturing = True
         self._frames = []
         self._bytes = 0
@@ -1970,6 +2061,7 @@ class DirectSink:
         self._session = None
         self._cancel_session(stale)
         self._session = self._new_session()
+        self._start_recording(False)
 
     def begin_edit(
         self,
@@ -1978,6 +2070,7 @@ class DirectSink:
         validator: Optional[Callable[[int], bool]] = None,
     ) -> None:
         stale = self._session
+        self._stop_recording()
         self._capturing = True
         self._frames = []
         self._bytes = 0
@@ -1989,6 +2082,7 @@ class DirectSink:
         self._snapshot = snapshot
         self._session = None
         self._cancel_session(stale)
+        self._start_recording(True)
 
     def write(self, payload: bytes) -> None:
         if not self._capturing or self._overflow:
@@ -2004,6 +2098,7 @@ class DirectSink:
             session = self._session
             self._session = None
             self._cancel_session(session)
+            self._stop_recording()
             return
         self._frames.append(data)
         self._bytes += len(data)
@@ -2038,9 +2133,11 @@ class DirectSink:
         self._session = None
         if overflow or not frames:
             self._cancel_session(session)
+            self._stop_recording()
             return
         if kind == "edit":
             self._cancel_session(session)
+            self._stop_recording()
             submit_edit = getattr(self._pipeline, "submit_edit", None)
             if submit_edit is not None:
                 submit_edit(frames, token, snapshot, validator)
@@ -2051,18 +2148,23 @@ class DirectSink:
             except Exception:
                 self._cancel_session(session)
                 session = None
-        if session is None:
-            self._pipeline.submit(frames, token, hwnd, validator)
-            return
+        handoff_job = self._stop_recording(handoff=True)
         try:
-            accepted = self._pipeline.submit(
-                frames, token, hwnd, validator, session=session
-            )
+            if session is None:
+                accepted = self._pipeline.submit(frames, token, hwnd, validator)
+            else:
+                accepted = self._pipeline.submit(
+                    frames, token, hwnd, validator, session=session
+                )
         except Exception:
-            self._cancel_session(session)
+            if session is not None:
+                self._cancel_session(session)
+            self._cancel_progress(handoff_job)
             raise
         if accepted is False:
-            self._cancel_session(session)
+            if session is not None:
+                self._cancel_session(session)
+            self._cancel_progress(handoff_job)
 
     def abort(self) -> None:
         session = self._session
@@ -2077,6 +2179,7 @@ class DirectSink:
         self._kind = "dictation"
         self._snapshot = None
         self._cancel_session(session)
+        self._stop_recording()
 
 
 class DirectControl:
