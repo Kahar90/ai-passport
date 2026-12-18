@@ -10,6 +10,7 @@ clipboard without replaying the microphone.
 from __future__ import annotations
 
 import ctypes
+import inspect
 import json
 import os
 import subprocess
@@ -576,7 +577,21 @@ class MinutesTranscriber:
 POLISH_MIN_TIMEOUT = 8.0
 POLISH_MAX_TIMEOUT = 30.0
 POLISH_CHARS_PER_SECOND = 200.0
+POLISH_POLL_SECONDS = 0.02
 MAX_POLISH_STDOUT_BYTES = 1_000_000
+
+
+def _accepts_keyword(func: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
 
 
 def _is_supported_text(text: str) -> bool:
@@ -618,12 +633,30 @@ class MinutesPolisher:
         return max(POLISH_MIN_TIMEOUT, min(POLISH_MAX_TIMEOUT, budget))
 
     def polish(self, text: str) -> str:
+        result, _outcome = self.polish_outcome(text)
+        return result
+
+    def polish_outcome(
+        self,
+        text: str,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> tuple[str, str]:
+        """Return ``(text, outcome)`` where outcome is polished/timeout/fallback/skipped.
+
+        ``polish()`` keeps returning only the text for compatibility.  The
+        original text is always returned on any failure, timeout or skip so a
+        dictation is never lost.
+        """
+
         if not isinstance(text, str) or not text:
-            return text
+            return text, "fallback"
         if len(text) > MAX_TEXT_CHARS:
-            return text
+            return text, "fallback"
         if not _is_supported_text(text):
-            return text
+            return text, "fallback"
+        if cancel_event is not None and cancel_event.is_set():
+            return text, "skipped"
         argv = [self._exe, "--post-process", "--json"]
         kwargs: Dict[str, Any] = {
             "stdin": subprocess.PIPE,
@@ -636,12 +669,12 @@ class MinutesPolisher:
         try:
             process = self._popen(argv, **kwargs)
         except Exception:
-            return text
+            return text, "fallback"
         stdin = getattr(process, "stdin", None)
         stdout = getattr(process, "stdout", None)
         if stdin is None or stdout is None:
             self._cleanup(process, [])
-            return text
+            return text, "fallback"
         stdout_buffer = bytearray()
         overflow = [False]
         reader = threading.Thread(
@@ -654,7 +687,7 @@ class MinutesPolisher:
             reader.start()
         except Exception:
             self._cleanup(process, [])
-            return text
+            return text, "fallback"
         write_failed = [False]
 
         def write_stdin() -> None:
@@ -671,46 +704,81 @@ class MinutesPolisher:
             writer.start()
         except Exception:
             self._cleanup(process, [reader])
-            return text
+            return text, "fallback"
         timed_out = False
+        cancelled = False
+        wait_failed = False
         returncode: Any = None
-        try:
-            returncode = process.wait(timeout=self._timeout_for(text))
-        except subprocess.TimeoutExpired:
-            timed_out = True
-        except Exception:
-            timed_out = True
+        timeout_budget = self._timeout_for(text)
+        deadline = time.monotonic() + timeout_budget
+        poll = getattr(process, "poll", None)
+        if callable(poll):
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                try:
+                    returncode = poll()
+                except Exception:
+                    wait_failed = True
+                    break
+                if returncode is not None:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    timed_out = True
+                    break
+                step = min(POLISH_POLL_SECONDS, remaining)
+                if cancel_event is not None:
+                    cancel_event.wait(step)
+                else:
+                    time.sleep(step)
+        else:
+            try:
+                returncode = process.wait(timeout=timeout_budget)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            except Exception:
+                wait_failed = True
+        if cancelled:
+            self._cleanup(process, [reader, writer])
+            return text, "skipped"
         if timed_out:
             self._cleanup(process, [reader, writer])
-            return text
+            return text, "timeout"
+        if wait_failed:
+            self._cleanup(process, [reader, writer])
+            return text, "fallback"
         reader.join(IO_JOIN_SECONDS)
         writer.join(IO_JOIN_SECONDS)
+        if cancel_event is not None and cancel_event.is_set():
+            return text, "skipped"
         if write_failed[0] or overflow[0]:
-            return text
+            return text, "fallback"
         if returncode != 0:
-            return text
+            return text, "fallback"
         try:
             raw = bytes(stdout_buffer).decode("utf-8", errors="strict")
         except UnicodeDecodeError:
-            return text
+            return text, "fallback"
         if not raw:
-            return text
+            return text, "fallback"
         try:
             payload = json.loads(raw)
         except (ValueError, TypeError):
-            return text
+            return text, "fallback"
         if not isinstance(payload, dict):
-            return text
+            return text, "fallback"
         polished = payload.get("text")
         if not isinstance(polished, str):
-            return text
+            return text, "fallback"
         if not polished.strip():
-            return text
+            return text, "fallback"
         if len(polished) > MAX_TEXT_CHARS:
-            return text
+            return text, "fallback"
         if not _is_supported_text(polished):
-            return text
-        return polished
+            return text, "fallback"
+        return polished, "polished"
 
     @staticmethod
     def _cleanup(process: Any, threads: List[threading.Thread]) -> None:
@@ -1040,6 +1108,7 @@ class DirectPipeline:
         editor: Optional[Any] = None,
         selection: Optional[Any] = None,
         on_edit_recovery: Optional[Callable[[str, Optional[str]], None]] = None,
+        progress: Optional[Any] = None,
     ) -> None:
         if max_frames < 1:
             raise ValueError("max_frames must be >= 1")
@@ -1058,6 +1127,7 @@ class DirectPipeline:
         self._focus = focus
         self._on_status = on_status
         self._on_dictation_status = on_dictation_status
+        self._progress = progress
         self._temp_dir = temp_dir
         self._failed_dir = Path(failed_dir) if failed_dir is not None else None
         self._max_frames = max_frames
@@ -1111,6 +1181,164 @@ class DirectPipeline:
             return bool(self._polish_enabled())
         except Exception:
             return False
+
+    def _progress_begin(self) -> Optional[int]:
+        progress = self._progress
+        start = getattr(progress, "_begin_transcription", None)
+        if not callable(start):
+            return None
+        try:
+            job_id = start()
+        except Exception:
+            return None
+        if isinstance(job_id, bool) or not isinstance(job_id, int):
+            return None
+        return job_id
+
+    def _progress_enter_polishing(self, job_id: Optional[int]) -> None:
+        if job_id is None:
+            return
+        method = getattr(self._progress, "_enter_polishing", None)
+        if callable(method):
+            try:
+                method(job_id)
+            except Exception:
+                pass
+
+    def _progress_skip_event(self, job_id: Optional[int]) -> Optional[threading.Event]:
+        if job_id is None:
+            return None
+        method = getattr(self._progress, "_skip_event_for", None)
+        if not callable(method):
+            return None
+        try:
+            event = method(job_id)
+        except Exception:
+            return None
+        return event if isinstance(event, threading.Event) else None
+
+    def _progress_close_skip(self, job_id: Optional[int]) -> bool:
+        if job_id is None:
+            return False
+        method = getattr(self._progress, "_close_skip", None)
+        if not callable(method):
+            return False
+        try:
+            return bool(method(job_id))
+        except Exception:
+            return False
+
+    def _progress_finish(
+        self, job_id: Optional[int], phase: str, outcome: str
+    ) -> None:
+        if job_id is None:
+            return
+        method = getattr(self._progress, "_finish", None)
+        if callable(method):
+            try:
+                method(job_id, phase, outcome)
+            except Exception:
+                pass
+
+    def _progress_cancel(self, job_id: Optional[int] = None) -> None:
+        method = getattr(self._progress, "_cancel", None)
+        if callable(method):
+            try:
+                method(job_id)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _valid_polished(text: Any) -> bool:
+        return (
+            isinstance(text, str)
+            and bool(text)
+            and len(text) <= MAX_TEXT_CHARS
+            and _is_supported_text(text)
+        )
+
+    def _polish_text(
+        self,
+        text: str,
+        skip_event: Optional[threading.Event],
+        track_progress: bool,
+    ) -> tuple[str, str]:
+        """Return ``(text_to_paste, outcome)`` without ever losing ``text``."""
+
+        polisher = self._polisher
+        if polisher is None:
+            return text, "off"
+        if not track_progress:
+            try:
+                polished = polisher.polish(text)
+            except Exception:
+                polished = text
+            if self._valid_polished(polished):
+                return polished, "polished"
+            return text, "fallback"
+        outcome_method = getattr(polisher, "polish_outcome", None)
+        if callable(outcome_method):
+            try:
+                if _accepts_keyword(outcome_method, "cancel_event"):
+                    result = outcome_method(text, cancel_event=skip_event)
+                else:
+                    result = outcome_method(text)
+            except (subprocess.TimeoutExpired, TimeoutError):
+                return text, "timeout"
+            except Exception:
+                return text, "fallback"
+            if isinstance(result, tuple) and len(result) == 2:
+                polished, outcome = result
+                if outcome == "skipped":
+                    return text, "skipped"
+                if outcome == "timeout":
+                    return text, "timeout"
+                if outcome == "polished" and self._valid_polished(polished):
+                    return polished, "polished"
+            return text, "fallback"
+
+        done = threading.Event()
+        holder: Dict[str, Any] = {"text": text, "outcome": "fallback"}
+        polish = getattr(polisher, "polish", None)
+        if not callable(polish):
+            return text, "fallback"
+        accepts_cancel = _accepts_keyword(polish, "cancel_event")
+
+        def run_polish() -> None:
+            try:
+                if accepts_cancel:
+                    raw = polish(text, cancel_event=skip_event)
+                else:
+                    raw = polish(text)
+            except (subprocess.TimeoutExpired, TimeoutError):
+                holder["text"] = text
+                holder["outcome"] = "timeout"
+            except Exception:
+                holder["text"] = text
+                holder["outcome"] = "fallback"
+            else:
+                if self._valid_polished(raw):
+                    holder["text"] = raw
+                    holder["outcome"] = "polished"
+                else:
+                    holder["text"] = text
+                    holder["outcome"] = "fallback"
+            finally:
+                done.set()
+
+        worker = threading.Thread(
+            target=run_polish, daemon=True, name="bridge-polish-run"
+        )
+        try:
+            worker.start()
+        except Exception:
+            return text, "fallback"
+        while not done.wait(POLISH_POLL_SECONDS):
+            if skip_event is not None and skip_event.is_set():
+                return text, "skipped"
+        if skip_event is not None and skip_event.is_set():
+            return text, "skipped"
+        return holder["text"], holder["outcome"]
 
     def _keep_failed_wav(self, wav_path: Optional[str]) -> None:
         if self._failed_dir is None or wav_path is None:
@@ -1407,7 +1635,11 @@ class DirectPipeline:
                     return False
             return False
 
+        last_event: Optional[str] = None
+
         def emit(event: str, number: int = 0) -> None:
+            nonlocal last_event
+            last_event = event
             try:
                 mapped = status_from_direct_event(event, number)
             except Exception:
@@ -1447,6 +1679,7 @@ class DirectPipeline:
                 return False
 
         accepted = False
+        progress_job: Optional[int] = None
         with self._lock:
             self._active_fast_session = session
         try:
@@ -1483,6 +1716,7 @@ class DirectPipeline:
             if expected_hwnd == 0 or self._focus.current() != expected_hwnd:
                 emit("focus_changed", 0)
                 return
+            progress_job = self._progress_begin()
             emit("transcribing", 0)
             text: Any = None
             if session is not None:
@@ -1534,7 +1768,10 @@ class DirectPipeline:
             if expected_hwnd == 0 or self._focus.current() != expected_hwnd:
                 emit("focus_changed", 0)
                 return
+            original_text = text
+            outcome = "off"
             if self._should_polish():
+                self._progress_enter_polishing(progress_job)
                 emit("polishing", 0)
                 if validator is not None and not validator(token):
                     emit("cancelled", 0)
@@ -1542,17 +1779,21 @@ class DirectPipeline:
                 if expected_hwnd == 0 or self._focus.current() != expected_hwnd:
                     emit("focus_changed", 0)
                     return
-                try:
-                    polished = self._polisher.polish(text)
-                except Exception:
-                    polished = text
-                if (
-                    isinstance(polished, str)
-                    and polished
-                    and len(polished) <= MAX_TEXT_CHARS
-                    and _is_supported_text(polished)
-                ):
+                skip_event = self._progress_skip_event(progress_job)
+                polished, outcome = self._polish_text(
+                    original_text, skip_event, progress_job is not None
+                )
+                skip_requested = self._progress_close_skip(progress_job)
+                if outcome == "skipped" or skip_requested:
+                    text = original_text
+                    outcome = "skipped"
+                elif outcome == "polished" and self._valid_polished(polished):
                     text = polished
+                elif outcome == "timeout":
+                    text = original_text
+                else:
+                    text = original_text
+                    outcome = "fallback"
                 if validator is not None and not validator(token):
                     emit("cancelled", 0)
                     return
@@ -1565,12 +1806,21 @@ class DirectPipeline:
                 emit("paste_error", 0)
                 return
             accepted = True
+            self._progress_finish(progress_job, "typed", outcome)
             emit("pasted", len(text))
         except Exception:
             emit("internal_error", 0)
         finally:
             if not accepted:
                 cancel_session()
+                if progress_job is not None:
+                    if last_event == "cancelled":
+                        self._progress_cancel(progress_job)
+                    else:
+                        failed_outcome = "empty" if last_event == "empty_text" else ""
+                        self._progress_finish(progress_job, "failed", failed_outcome)
+                elif self._progress is not None:
+                    self._progress_cancel()
             if temp_path is not None:
                 try:
                     os.unlink(temp_path)

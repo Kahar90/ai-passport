@@ -549,6 +549,7 @@ def _build_direct_runtime(
     on_dictation_status: Any = None,
     on_dictation_event: Any = None,
     on_edit_recovery: Any = None,
+    progress: Any = None,
 ):
     from .direct import (
         DirectControl,
@@ -619,6 +620,7 @@ def _build_direct_runtime(
         editor=editor,
         selection=selection,
         on_edit_recovery=on_edit_recovery,
+        progress=progress,
     )
     fast = None
     if bool(getattr(args, "fast_ac", False)):
@@ -679,6 +681,7 @@ async def _run_bridge(
     on_dictation_status: Any = None,
     on_dictation_event: Any = None,
     on_edit_recovery: Any = None,
+    progress: Any = None,
     discover: Any = None,
     select: Any = None,
     local_address: Any = None,
@@ -686,9 +689,12 @@ async def _run_bridge(
     stop_event: Any = None,
 ) -> int:
     from .ble import BleSender
+    from .progress import DictationProgress
     from .runner import BridgeRunner
     from .session import Receiver
 
+    if progress is None:
+        progress = DictationProgress()
     if sender is None:
         sender = BleSender()
     if transport is None:
@@ -731,11 +737,19 @@ async def _run_bridge(
                 and _accepts_param(builder, "on_edit_recovery")
             ):
                 kwargs["on_edit_recovery"] = on_edit_recovery
+            if (
+                builder is _build_direct_runtime
+                and _accepts_param(builder, "progress")
+            ):
+                kwargs["progress"] = progress
             if not kwargs:
                 return builder(a, s)
             return builder(a, s, **kwargs)
 
-    sink, control, close = runtime_factory(args, sender)
+    factory_kwargs: dict = {}
+    if _accepts_param(runtime_factory, "progress"):
+        factory_kwargs["progress"] = progress
+    sink, control, close = runtime_factory(args, sender, **factory_kwargs)
     receiver = Receiver(sink, control)
 
     def edit_enabled() -> bool:
@@ -857,6 +871,10 @@ def main(argv: Optional[List[str]] = None, *, deps: Optional[dict] = None) -> in
             "transport",
             "sender",
             "on_event",
+            "on_dictation_status",
+            "on_dictation_event",
+            "on_edit_recovery",
+            "progress",
             "discover",
             "select",
             "local_address",
