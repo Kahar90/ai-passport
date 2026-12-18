@@ -1505,6 +1505,10 @@ class DirectPipeline:
                     or not _is_supported_text(text)
                 ):
                     text = None
+                if text is None:
+                    emit("fast_fallback")
+                else:
+                    emit("fast_segments", session.segment_count)
             if text is None:
                 try:
                     text = self._transcriber.transcribe(temp_path)

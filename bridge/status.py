@@ -23,14 +23,14 @@ SENT = DictationStatus.SENT
 def status_from_direct_event(event: str, number: int = 0) -> Optional[DictationStatus]:
     """Return the STATUS to send for one DirectPipeline status event.
 
-    ``None`` means the event sends nothing to the device (cancellation).
+    ``None`` means the event sends nothing to the device.
     """
 
     name = str(event)
     value = int(number)
     if name in ("transcribing", "polishing"):
         return DictationStatus.TRANSCRIBING
-    if name in ("cancelled", "edit_cancelled"):
+    if name in ("cancelled", "edit_cancelled", "fast_segments", "fast_fallback"):
         return None
     if name == "pasted":
         return DictationStatus.TYPED(value)

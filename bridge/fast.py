@@ -4,16 +4,16 @@ A single reusable Minutes worker is owned by :class:`FastDictation` and driven
 from one dedicated serial background thread, so BLE callbacks only append
 Opus frames and never wait on decoding or process IO.  Each press gets its own
 decoder and accumulates non-overlapping audio segments, which are transcribed
-at real pauses.  Any failure returns no text, letting the pipeline fall back to
-the original full WAV transcription path.
+at pauses or local minima in speech energy. A failure returns no text, so
+the pipeline can retry the original full recording.
 """
 
 from __future__ import annotations
 
 import ctypes
 import math
-import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -24,8 +24,6 @@ from .audio import MAX_PCM_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, create_opus_decoder
 from .direct import MAX_TEXT_CHARS, _is_supported_text
 from .worker import (
     TranscriptWorker,
-    WorkerCancelled,
-    WorkerError,
     WorkerSettings,
     load_worker_settings,
     s16le_to_f32le,
@@ -35,7 +33,7 @@ IDLE_EXPIRE_SECONDS = 120.0
 POWER_CHECK_INTERVAL = 5.0
 MIN_SEGMENT_SECONDS = 4.0
 PAUSE_SECONDS = 0.24
-MAX_SEGMENT_SECONDS = 15.0
+MAX_SEGMENT_SECONDS = 8.0
 ENERGY_BLOCK_MS = 20
 ENERGY_BLOCK_SAMPLES = SAMPLE_RATE * ENERGY_BLOCK_MS // 1000
 ENERGY_BLOCK_BYTES = ENERGY_BLOCK_SAMPLES * SAMPLE_WIDTH
@@ -83,24 +81,52 @@ def read_ac_power() -> Optional[bool]:
         return None
 
 
-def _pcm_stats(pcm: bytes, quiet_rms: float) -> Tuple[bool, bool]:
-    """Return (is_quiet_pause, has_any_nonzero_audio) for s16le PCM."""
-
+def _rms(pcm: bytes) -> float:
     samples = array("h")
     samples.frombytes(pcm)
     if sys.byteorder != "little":
         samples.byteswap()
-    count = len(samples)
-    if count == 0:
-        return True, False
-    total = 0
-    has_audio = False
-    for sample in samples:
-        if sample:
-            has_audio = True
-        total += sample * sample
-    rms = math.sqrt(total / count)
-    return rms <= quiet_rms, has_audio
+    return math.sqrt(sum(x * x for x in samples) / len(samples))
+
+
+def _quietest_boundary(levels: List[float], minimum: int) -> int:
+    """Prefer a low-energy 120 ms gap over a single dip inside a syllable."""
+    # Leave up to 800 ms for the next phrase, including a possible final word.
+    last = max(minimum, len(levels) - 800 // ENERGY_BLOCK_MS)
+    first = max(minimum, len(levels) - 3000 // ENERGY_BLOCK_MS)
+    radius = 60 // ENERGY_BLOCK_MS
+    if first >= last or first < radius:
+        return min(last, len(levels))
+    return min(
+        range(last, first - 1, -1),
+        key=lambda i: sum(levels[i - radius : i + radius]),
+    )
+
+
+def _resolve_boundary(left: str, right: str, probe: str) -> Optional[str]:
+    """Only remove a duplicate if the surrounding words agree on both sides."""
+    before = list(re.finditer(r"\w+", left))
+    after = list(re.finditer(r"\w+", right))
+    if len(before) < 3 or len(after) < 3:
+        return None
+    prefix = [m.group().casefold() for m in before[-3:]]
+    suffix = [m.group().casefold() for m in after[1:3]]
+    heard = re.findall(r"\w+", probe.casefold())
+    hits = []
+    for repeat in (False, True):
+        phrase = prefix + ([prefix[-1]] if repeat else []) + suffix
+        for i in range(len(heard) - len(phrase) + 1):
+            if heard[i : i + len(phrase)] == phrase:
+                hits.append(repeat)
+    if len(hits) != 1:
+        return None
+    if hits[0]:
+        return left.rstrip() + " " + right.lstrip()
+    end = before[-1].end()
+    discarded = left[end:] + right[:after[0].start()]
+    if discarded.strip(" .,!?:;\t\n\r"):
+        return None
+    return left[:end] + right[after[0].end():]
 
 
 class FastSession:
@@ -121,15 +147,15 @@ class FastSession:
         self._finalized = False
         self._text: Optional[str] = None
         self._texts: List[str] = []
+        self.segment_count = 0
         self._vocabulary: Tuple[str, ...] = ()
         self._model_path: Optional[str] = None
         self._ready = False
         self._analysis_pending = bytearray()
         self._segment_pcm = bytearray()
-        self._segment_samples = 0
+        self._levels: List[float] = []
+        self._boundary: Optional[Tuple[str, bytes]] = None
         self._quiet_samples = 0
-        self._segment_has_audio = False
-        self._segment_has_nonquiet = False
         self._decoded_bytes = 0
 
     @property
@@ -188,11 +214,14 @@ class FastSession:
             self._pending = []
             return frames
 
-    def add_text(self, text: str) -> bool:
+    def add_text(self, text: str, *, replace_last: bool) -> bool:
         with self._lock:
             if self._state != "active":
                 return False
-            self._texts.append(text)
+            if replace_last:
+                self._texts[-1] = text
+            else:
+                self._texts.append(text)
             return True
 
     def discard_audio(self) -> None:
@@ -200,10 +229,9 @@ class FastSession:
             self._pending = []
             self._segment_pcm = bytearray()
             self._analysis_pending = bytearray()
-            self._segment_samples = 0
+            self._levels.clear()
+            self._boundary = None
             self._quiet_samples = 0
-            self._segment_has_audio = False
-            self._segment_has_nonquiet = False
             self._decoder = None
 
     def fail(self) -> None:
@@ -250,6 +278,7 @@ class FastSession:
             if self._state != "active":
                 return False
             self._state = "succeeded"
+            self.segment_count = len(self._texts)
             self._text = text
             self._texts = []
             self._pending = []
@@ -653,61 +682,89 @@ class FastDictation:
         return True
 
     def _consume_block(self, session: FastSession, block: bytes) -> bool:
-        quiet, has_audio = _pcm_stats(block, self._quiet_rms)
+        level = _rms(block)
         session._segment_pcm.extend(block)
-        session._segment_samples += ENERGY_BLOCK_SAMPLES
-        if has_audio:
-            session._segment_has_audio = True
-        if quiet:
-            session._quiet_samples += ENERGY_BLOCK_SAMPLES
-        else:
-            session._quiet_samples = 0
-            session._segment_has_nonquiet = True
-        if (
-            session._segment_samples >= self._min_samples
-            and session._quiet_samples >= self._pause_samples
-        ):
-            pcm = bytes(session._segment_pcm)
-            has_audio = session._segment_has_audio
-            has_nonquiet = session._segment_has_nonquiet
-            session._segment_pcm = bytearray()
-            session._segment_samples = 0
-            session._quiet_samples = 0
-            session._segment_has_audio = False
-            session._segment_has_nonquiet = False
-            if has_audio:
-                return self._run_segment(session, pcm, has_nonquiet)
-            return True
-        if session._segment_samples >= self._max_samples:
-            self._fail_session(session)
-            return False
+        session._levels.append(level)
+        session._quiet_samples = (
+            session._quiet_samples + ENERGY_BLOCK_SAMPLES if level <= self._quiet_rms else 0
+        )
+        samples = len(session._levels) * ENERGY_BLOCK_SAMPLES
+        if samples >= self._min_samples and session._quiet_samples >= self._pause_samples:
+            return self._send_prefix(session, len(session._levels))
+        if samples >= self._max_samples:
+            minimum = math.ceil(self._min_samples / ENERGY_BLOCK_SAMPLES)
+            split = _quietest_boundary(session._levels, minimum)
+            return self._send_prefix(session, split)
         return True
 
-    def _run_segment(
-        self, session: FastSession, pcm_s16: bytes, has_nonquiet: bool
-    ) -> bool:
-        if session.is_terminal():
+    def _send_prefix(self, session: FastSession, blocks: int) -> bool:
+        # Only the prefix leaves the queue. The next run starts at the exact
+        # sample after the split, even if release arrives during inference.
+        size = blocks * ENERGY_BLOCK_BYTES
+        pcm = bytes(session._segment_pcm[:size])
+        peak = max(session._levels[:blocks])
+        del session._segment_pcm[:size]
+        del session._levels[:blocks]
+        session._quiet_samples = min(
+            session._quiet_samples, len(session._levels) * ENERGY_BLOCK_SAMPLES
+        )
+        previous = session._boundary
+        session._boundary = None
+        if peak == 0:
+            return True
+        text = self._recognize(session, pcm)
+        if text is None:
             return False
+        if not text.strip():
+            if peak <= self._quiet_rms:
+                return True
+            self._fail_session(session)
+            return False
+
+        # Only a forced boundary needs a recheck. Keep at most one prior
+        # segment, never a growing history of joined audio.
+        words = re.findall(r"\w+", text.casefold())
+        if previous and words:
+            left, audio = previous
+            if re.findall(r"\w+", left.casefold())[-1] == words[0]:
+                side = int(1.6 * SAMPLE_RATE) * SAMPLE_WIDTH
+                probe = self._recognize(session, audio[-side:] + pcm[:side])
+                if probe is None:
+                    return False
+                joined = _resolve_boundary(left, text, probe)
+                if joined is None:
+                    joined = self._recognize(session, audio + pcm)
+                if not joined or not joined.strip():
+                    self._fail_session(session)
+                    return False
+                return session.add_text(joined, replace_last=True)
+        if session._levels and words:
+            session._boundary = (text, pcm)
+        return session.add_text(text, replace_last=False)
+
+    def _recognize(self, session: FastSession, pcm_s16: bytes) -> Optional[str]:
+        if session.is_terminal():
+            return None
         if self._power_status() is not True:
             self._lose_power()
             if not session.is_terminal():
                 session.fail()
-            return False
+            return None
         if not session.is_ready():
             self._fail_session(session)
-            return False
+            return None
         with self._lock:
             worker = self._worker
             loaded = self._worker_loaded
             model = self._worker_model
         if worker is None or not loaded or model != session._model_path:
             self._fail_session(session)
-            return False
+            return None
         try:
             f32 = s16le_to_f32le(pcm_s16)
         except Exception:
             self._fail_session(session)
-            return False
+            return None
         audio_seconds = len(pcm_s16) / (SAMPLE_WIDTH * float(SAMPLE_RATE))
         try:
             text = worker.transcribe(
@@ -717,35 +774,24 @@ class FastDictation:
                 cancel_event=session.cancel_event,
                 poll=lambda: self._poll_worker_io(session),
             )
-        except WorkerCancelled:
-            self._close_worker()
-            if not session.is_terminal():
-                session.fail()
-            return False
         except Exception:
             self._close_worker()
             if not session.is_terminal():
                 session.fail()
-            return False
+            return None
         if session.is_terminal():
-            return False
+            return None
         if (
             not isinstance(text, str)
             or len(text) > MAX_FAST_RESULT_CHARS
             or not _is_supported_text(text)
         ):
             self._fail_session(session)
-            return False
-        if text.strip():
-            if not session.add_text(text):
-                return False
-        elif has_nonquiet:
-            self._fail_session(session)
-            return False
+            return None
         now = self._clock()
         with self._lock:
             self._last_used = now
-        return True
+        return text
 
     def _finalize_session(self, session: FastSession) -> None:
         if session.is_terminal():
@@ -765,30 +811,11 @@ class FastDictation:
                 self._fail_session(session)
                 session.discard_audio()
                 return
-            quiet, has_audio = _pcm_stats(leftover, self._quiet_rms)
             session._segment_pcm.extend(leftover)
-            session._segment_samples += len(leftover) // SAMPLE_WIDTH
-            if has_audio:
-                session._segment_has_audio = True
-            if not quiet:
-                session._segment_has_nonquiet = True
-        if session._segment_pcm:
-            if session._segment_has_audio:
-                pcm = bytes(session._segment_pcm)
-                has_nonquiet = session._segment_has_nonquiet
-                session._segment_pcm = bytearray()
-                session._segment_samples = 0
-                session._quiet_samples = 0
-                session._segment_has_audio = False
-                session._segment_has_nonquiet = False
-                if not self._run_segment(session, pcm, has_nonquiet):
-                    session.discard_audio()
-                    return
-            else:
-                session._segment_pcm = bytearray()
-                session._segment_samples = 0
-                session._quiet_samples = 0
-                session._segment_has_nonquiet = False
+            session._levels.append(_rms(leftover))
+        if session._levels and not self._send_prefix(session, len(session._levels)):
+            session.discard_audio()
+            return
         if session.is_terminal():
             session.discard_audio()
             return

@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from bridge.audio import AudioError
 from bridge.direct import DirectControl, DirectPipeline, DirectSink
 from bridge.fast import FastDictation
+from bridge.status import status_from_direct_event
 from bridge.worker import WorkerCancelled, WorkerError, WorkerSettings
 
 MODEL_PATH = os.path.abspath("model.gguf")
@@ -401,24 +402,83 @@ class FastDictationTests(unittest.TestCase):
         self.assertTrue(worker.closed_event.wait(2.0))
         self.assertFalse(engine.warm)
 
-    def test_overlong_unbroken_speech_fails_back_without_partial_text(self):
-        factory = WorkerFactory()
-        engine = self.build_engine(
-            factory=factory,
-            min_segment_seconds=0.2,
-            pause_seconds=0.06,
-            max_segment_seconds=0.5,
-        )
+    def test_continuous_speech_runs_early_keeps_every_sample_and_reuses_worker(self):
+        engine = self.build_engine()
         session = engine.begin_session()
-        for frame in speech(4) + [Z] + speech(10):
+        frames = (speech(91) + quiet(2) + speech(52)) * 4
+        for frame in frames:
             session.append(frame)
+        self.assertTrue(wait_until(lambda: self.factory.instances and
+                                   len(self.factory.instances[0].runs) >= 3))
         session.finalize()
-        result = session.wait_result(3.0)
-        self.assertIsNone(result)
-        worker = factory.instances[0]
-        self.assertEqual(len(worker.runs), 1)
-        self.assertTrue(worker.closed_event.is_set())
-        self.assertFalse(session.is_cancelled())
+        text = session.wait_result(5)
+        worker, = self.factory.instances
+        self.assertEqual(text, " ".join(f"s{i+1}" for i in range(len(worker.runs))))
+        # A 120 ms gap is shorter than the normal pause threshold.
+        self.assertAlmostEqual(worker.runs[0]["audio_seconds"], 5.52, delta=0.04)
+        decoded = b"".join(struct.pack("<f", (2000 if f == S else 30) / 32768)
+                           * SAMPLE_FRAMES for f in frames)
+        self.assertEqual(b"".join(run["pcm"] for run in worker.runs), decoded)
+        self.assertFalse(worker.closed)
+        self.run_session(engine, speech(4))
+        self.assertEqual(len(self.factory.instances), 1)
+        self.assertEqual(len(worker.ensure_calls), 1)
+
+    def test_ambiguous_boundary_uses_joint_audio_instead_of_deleting_a_word(self):
+        for combined in ("We did it before lunch.", "We did it before, before lunch."):
+            with self.subTest(combined=combined):
+                factory = WorkerFactory(responses=["We did it before.", "Before lunch.", "unclear", combined])
+                engine = self.build_engine(factory=factory)
+                _, text = self.run_session(engine, speech(150))
+                self.assertEqual(text, combined)
+                first, second, check, retry = factory.instances[0].runs
+                self.assertEqual(retry["pcm"], first["pcm"] + second["pcm"])
+                self.assertFalse(factory.instances[0].closed)
+
+    def test_short_recheck_requires_context_on_both_sides(self):
+        for probe, expected in (
+            ("review them before we send", "review them before we send"),
+            ("review them before before we send", "review them before. Before we send"),
+        ):
+            with self.subTest(probe=probe):
+                factory = WorkerFactory(responses=["review them before.", "Before we send", probe])
+                engine = self.build_engine(factory=factory)
+                _, text = self.run_session(engine, speech(160))
+                self.assertEqual(text, expected)
+                first, second, check = factory.instances[0].runs
+                self.assertLessEqual(check["audio_seconds"], 3.2)
+                self.assertEqual(check["pcm"], first["pcm"][-102400:] + second["pcm"][:102400])
+
+    def test_ambiguous_symbols_use_full_pair_audio(self):
+        for left, right, full in (
+            ("Please use C++.", "C for this project", "Please use C++ for this project"),
+            ("Increase by 20%.", "20 next year", "Increase by 20% next year"),
+            ("Please choose 3.", "$3 per item", "Please choose $3 per item"),
+        ):
+            with self.subTest(left=left):
+                factory = WorkerFactory(responses=[left, right, full, full])
+                engine = self.build_engine(factory=factory)
+                _, text = self.run_session(engine, speech(160))
+                self.assertEqual(text, full)
+                self.assertEqual(len(factory.instances[0].runs), 4)
+
+    def test_pause_separated_repetition_does_not_trigger_a_retry(self):
+        factory = WorkerFactory(responses=["Thank you.", "You are welcome."])
+        engine = self.build_engine(factory=factory)
+        _, text = self.run_session(engine, speech(68) + silence(4) + speech(20))
+        self.assertEqual(text, "Thank you. You are welcome.")
+        self.assertEqual(len(factory.instances[0].runs), 2)
+
+    def test_constant_level_audio_still_runs_in_bounded_segments(self):
+        engine = self.build_engine()
+        _, text = self.run_session(engine, speech(1000))
+        worker, = self.factory.instances
+        self.assertTrue(text)
+        lengths = [r["audio_seconds"] for r in worker.runs]
+        self.assertGreater(len(lengths), 7)
+        self.assertLessEqual(max(lengths), 8.0)
+        self.assertAlmostEqual(sum(lengths), 60.0)
+        self.assertFalse(worker.closed)
 
     def test_silence_is_handled_and_quiet_speech_is_not_dropped(self):
         engine = self.build_engine()
@@ -667,6 +727,8 @@ class PipelineFastIntegrationTests(unittest.TestCase):
         self.assertTrue(pipeline.wait_idle(5.0))
         self.assertEqual(paster.texts, ["s1 s2"])
         self.assertEqual(transcriber.paths, [])
+        self.assertIn(("fast_segments", 2), statuses)
+        self.assertIsNone(status_from_direct_event("fast_segments", 2))
         self.assertIn(("pasted", len("s1 s2")), statuses)
         self.assertEqual(os.listdir(tmp.name), [])
 
@@ -716,12 +778,14 @@ class PipelineFastIntegrationTests(unittest.TestCase):
         self.assertEqual(paster.texts, ["fallback"])
         self.assertEqual(len(transcriber.paths), 1)
         self.assertEqual(transcriber.existed, [True])
+        self.assertIn(("fast_fallback", 0), statuses)
+        self.assertIsNone(status_from_direct_event("fast_fallback", 0))
         self.assertIn(("pasted", len("fallback")), statuses)
 
-    def test_overlong_fast_failure_closes_worker_before_fallback(self):
+    def test_continuous_segment_failure_closes_worker_before_fallback(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        factory = WorkerFactory()
+        factory = WorkerFactory(error_on_run=2, error=WorkerError("run"))
         engine = FastDictationTests.build_engine(
             self,
             factory=factory,
