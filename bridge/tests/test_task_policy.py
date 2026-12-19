@@ -1257,5 +1257,102 @@ class UsersBrowserWindowTests(unittest.TestCase):
         )
 
 
+class GoalConstraintTests(unittest.TestCase):
+    """Explicit negative goal constraints, unsolicited saves, and the action_window helper."""
+
+    def test_forbid_save_denies_save_actions(self):
+        policy = TaskPolicy(False, goal="Add a line to the note. Don't save anything.")
+        policy.observe(
+            'window_id=10 pid=100 snapshot_id=n1\n'
+            '- Window "Note - Notepad"\n'
+            '  - [1] MenuItem "Save" [actions=[invoke]]\n'
+            '  - [2] MenuItem "Save as" [actions=[invoke]]\n'
+        )
+        for name, args in (
+            ("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "s"]}),
+            ("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "shift", "s"]}),
+            ("press_key", {"pid": 100, "window_id": 10, "key": "s", "modifiers": ["ctrl"]}),
+            ("press_key", {"pid": 100, "window_id": 10, "key": "F12"}),
+            ("click", {"element_token": "n1:1"}),
+            ("click", {"element_token": "n1:2"}),
+            ("click", {"pid": 100, "window_id": 10, "x": 5, "y": 5, "target_text": "Save"}),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(policy.check(name, args).kind, "deny")
+
+    def test_forbid_modify_denies_mutations_but_allows_navigation(self):
+        policy = TaskPolicy(False, goal="Tell me what the note says, read only.")
+        self.assertEqual(
+            policy.check("get_window_state", {"pid": 100, "window_id": 10}).kind, "allow"
+        )
+        for name, args in (
+            ("type_text", {"pid": 100, "window_id": 10, "text": "x"}),
+            ("set_value", {"pid": 100, "window_id": 10, "value": "x"}),
+            ("press_key", {"pid": 100, "window_id": 10, "key": "BackSpace"}),
+            ("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "v"]}),
+        ):
+            with self.subTest(denied=name, args=args):
+                self.assertEqual(policy.check(name, args).kind, "deny")
+        for name, args in (
+            ("press_key", {"pid": 100, "window_id": 10, "key": "Down"}),
+            ("press_key", {"pid": 100, "window_id": 10, "key": "Escape"}),
+            ("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "c"]}),
+        ):
+            with self.subTest(allowed=name, args=args):
+                self.assertEqual(policy.check(name, args).kind, "allow")
+
+    def test_forbid_launch_denies_launch_app(self):
+        policy = TaskPolicy(False, goal="Copy the answer. Don't open any applications.")
+        self.assertEqual(policy.check("launch_app", {"name": "Notepad"}).kind, "deny")
+
+    def test_unsolicited_save_confirms_but_explicit_save_allows(self):
+        edit_only = TaskPolicy(False, goal="Put the draft on the same note.")
+        edit_only.observe(
+            'window_id=10 pid=100 snapshot_id=n2\n'
+            '- Window "Schedule - Notepad"\n'
+            '  - [1] MenuItem "Save" [actions=[invoke]]\n'
+        )
+        self.assertEqual(
+            edit_only.check("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "s"]}).kind,
+            "confirm",
+        )
+        self.assertEqual(edit_only.check("click", {"element_token": "n2:1"}).kind, "confirm")
+
+        explicit = TaskPolicy(False, goal="Save the note as Tennis-split-19Dec.txt.")
+        explicit.observe(
+            'window_id=10 pid=100 snapshot_id=n3\n'
+            '- Window "Split - Notepad"\n'
+            '  - [1] MenuItem "Save" [actions=[invoke]]\n'
+        )
+        self.assertEqual(
+            explicit.check("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "s"]}).kind,
+            "allow",
+        )
+
+    def test_empty_goal_does_not_confirm_save(self):
+        policy = TaskPolicy(False, goal="")
+        policy.observe(
+            'window_id=10 pid=100 snapshot_id=n4\n'
+            '- Window "Note - Notepad"\n'
+            '  - [1] MenuItem "Save" [actions=[invoke]]\n'
+        )
+        self.assertNotEqual(
+            policy.check("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "s"]}).kind,
+            "confirm",
+        )
+
+    def test_action_window_is_public(self):
+        policy = TaskPolicy(False)
+        policy.observe(
+            'window_id=10 pid=100 snapshot_id=n5\n'
+            '- Window "Note - Notepad"\n'
+            '  - [1] MenuItem "Save" [actions=[invoke]]\n'
+        )
+        self.assertEqual(policy.action_window({"window_id": 10}), 10)
+        self.assertEqual(policy.action_window({"element_token": "n5:1"}), 10)
+        self.assertIsNone(policy.action_window({}))
+        self.assertIsNone(policy.action_window("not a dict"))
+
+
 if __name__ == "__main__":
     unittest.main()

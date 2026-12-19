@@ -237,6 +237,75 @@ class Decision:
     label: str
 
 
+_FORBID_SAVE_RE = re.compile(
+    r"(?:\bdon['’]?t\s+save\b|\bdo\s+not\s+save\b|\bwithout\s+saving\b"
+    r"|\bleave\b[^.]*\bunsaved\b|\bnever\s+save\b|\bjangan\s+simpan\b)",
+    re.IGNORECASE,
+)
+_FORBID_MODIFY_RE = re.compile(
+    r"(?:\bwithout\s+modifying\b|\bdon['’]?t\s+modify\b|\bdo\s+not\s+modify\b"
+    r"|\bdon['’]?t\s+edit\b|\bdo\s+not\s+edit\b|\bwithout\s+changing\b|\bread[\s-]?only\b)",
+    re.IGNORECASE,
+)
+_FORBID_LAUNCH_RE = re.compile(
+    r"(?:\bdon['’]?t\s+open\b|\bdo\s+not\s+open\b|\bwithout\s+opening\b)", re.IGNORECASE
+)
+_BROWSER_NAMES_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(name) for key in BROWSERS for name in (key, *BROWSERS[key])) + r")\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_SAVE_RE = re.compile(
+    r"(?:\bsave\b|\bexport\b|\bsimpan\b)", re.IGNORECASE
+)
+_SINGLE_BROWSER_TAB_RE = re.compile(
+    r"(?:\bone\s+(?:working\s+)?browser\s+tab\b|\bsingle\s+browser\s+tab\b"
+    r"|\bsame\s+tab\b|\breuse\s+one\s+tab\b)",
+    re.IGNORECASE,
+)
+_WRITE_NOTE_RE = re.compile(
+    r"\b(?:write|put|add|update|draft|change)\b[^.]*\b(?:note|document)\b",
+    re.IGNORECASE,
+)
+_SAVE_LABEL_RE = re.compile(r"\bsave(?:\s+as)?\b", re.IGNORECASE)
+_MUTATION_NAV_KEYS = frozenset(
+    {"up", "down", "left", "right", "pageup", "pagedown", "home", "end", "escape", "esc"}
+)
+_MUTATION_READ_SHORTCUTS = frozenset({frozenset({"ctrl", "c"})})
+
+
+@dataclass(frozen=True)
+class GoalConstraints:
+    forbid_save: bool = False
+    forbid_modify: bool = False
+    forbid_launch: bool = False
+    explicit_save: bool = False
+    single_browser_tab: bool = False
+
+
+def _forbid_launch(text: str) -> bool:
+    """A negated open that rules out launching anything, not just a named browser."""
+    for match in _FORBID_LAUNCH_RE.finditer(text):
+        tail = text[match.end(): match.end() + 40]
+        if _BROWSER_NAMES_RE.search(tail):
+            continue
+        return True
+    return False
+
+
+def _parse_goal_constraints(goal: str) -> GoalConstraints:
+    text = goal if isinstance(goal, str) else ""
+    if not text.strip():
+        return GoalConstraints()
+    explicit_save = bool(_EXPLICIT_SAVE_RE.search(text) or _DOCUMENT_RE.search(text))
+    return GoalConstraints(
+        forbid_save=bool(_FORBID_SAVE_RE.search(text)),
+        forbid_modify=bool(_FORBID_MODIFY_RE.search(text)),
+        forbid_launch=_forbid_launch(text),
+        explicit_save=explicit_save,
+        single_browser_tab=bool(_SINGLE_BROWSER_TAB_RE.search(text)),
+    )
+
+
 def _clip(text: str, limit: int) -> str:
     text = text.strip()
     if limit <= 0:
@@ -553,6 +622,7 @@ class TaskPolicy:
         self.background = bool(background)
         self._users_browsers = set(users_browsers)
         self._goal = goal.lower()
+        self._constraints = _parse_goal_constraints(goal if isinstance(goal, str) else "")
         self._browser = browser
         self._named = {each.key: each for each in named}
         self._asked = self._named.get(_asked_browser(self._goal) or "")
@@ -638,6 +708,60 @@ class TaskPolicy:
             return None
         match = _WINDOW_ID_RE.search(self._trees.get(token.rsplit(":", 1)[0].strip(), ""))
         return int(match.group(1)) if match else None
+
+    def action_window(self, args: Dict[str, Any]) -> Optional[int]:
+        if not isinstance(args, dict):
+            return None
+        return self._action_window(args)
+
+    def _is_save_action(self, name: str, args: Dict[str, Any]) -> bool:
+        if name == "hotkey":
+            tokens = _key_tokens(args.get("keys"))
+            if tokens is None:
+                return False
+            normalized = frozenset(_normalize_key(token) for token in tokens)
+            return normalized in (frozenset({"ctrl", "s"}), frozenset({"ctrl", "shift", "s"}))
+        if name == "press_key":
+            key = args.get("key")
+            if not isinstance(key, str):
+                return False
+            normalized = _normalize_key(key)
+            if normalized == "f12":
+                return True
+            if normalized == "s":
+                modifiers = args.get("modifiers")
+                if isinstance(modifiers, str):
+                    raw = [part for part in re.split(r"[+,\s]+", modifiers) if part]
+                elif isinstance(modifiers, (list, tuple)):
+                    raw = [part for part in modifiers if isinstance(part, str)]
+                else:
+                    raw = []
+                return any(_normalize_key(part) == "ctrl" for part in raw if part.strip())
+            return False
+        if name in ("click", "double_click"):
+            label = self._element_label(args.get("element_token"))
+            if label is None:
+                label = self._target_text(args)
+            if not label:
+                return False
+            return _SAVE_LABEL_RE.search(label) is not None
+        return False
+
+    def _is_mutation(self, name: str, args: Dict[str, Any]) -> bool:
+        if name in ("type_text", "set_value"):
+            return True
+        if name == "press_key":
+            key = args.get("key")
+            if not isinstance(key, str):
+                return False
+            return _normalize_key(key) not in _MUTATION_NAV_KEYS
+        if name == "hotkey":
+            tokens = _key_tokens(args.get("keys"))
+            if tokens is None:
+                return True
+            normalized = frozenset(_normalize_key(token) for token in tokens)
+            return normalized not in _MUTATION_READ_SHORTCUTS
+        return False
 
     def _browser_shortcut(self, name: str, args: Dict[str, Any]) -> bool:
         if name == "hotkey":
@@ -780,6 +904,40 @@ class TaskPolicy:
             )
         target_text = self._target_text(args)
         label = self.label(name, args)
+        if self._constraints.forbid_launch and name == "launch_app":
+            return Decision(
+                kind="deny",
+                arguments=args,
+                reason="Not run: the goal says not to open anything.",
+                label=label,
+            )
+        if self._constraints.forbid_modify and self._is_mutation(name, args):
+            return Decision(
+                kind="deny",
+                arguments=args,
+                reason="Not run: the goal says to read only, without changing anything.",
+                label=label,
+            )
+        if self._constraints.forbid_save and self._is_save_action(name, args):
+            return Decision(
+                kind="deny",
+                arguments=args,
+                reason="Not run: the goal says not to save.",
+                label=label,
+            )
+        if (
+            self._constraints.forbid_save is False
+            and self._constraints.explicit_save is False
+            and self._goal.strip()
+            and _WRITE_NOTE_RE.search(self._goal)
+            and self._is_save_action(name, args)
+        ):
+            return Decision(
+                kind="confirm",
+                arguments=args,
+                reason="This action may save the note. Confirm first.",
+                label=label,
+            )
         if self.background:
             mode = args.get("delivery_mode")
             if isinstance(mode, str) and mode.lower() == "foreground":
