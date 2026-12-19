@@ -2151,7 +2151,6 @@ def run_tray(
 
     def build_task_controller() -> Any:
         from bridge import direct
-        from bridge.claude_engine import find_claude_exe
         from bridge.task_controller import TaskController
 
         try:
@@ -2170,7 +2169,7 @@ def run_tray(
             origin=getattr(ask_holder["controller"], "wave_origin", None),
             workbench_factory=build_task_workbench,
             doc_engine=load_doc_engine,
-            claude_exe=find_claude_exe,
+            claude_exe=claude_finder,
         )
 
     if ask_controller is None:
