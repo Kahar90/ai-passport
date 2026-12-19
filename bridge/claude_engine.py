@@ -8,6 +8,8 @@ working folder and the named target document.
 
 import json
 import os
+import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -105,6 +107,21 @@ def _mentions_doc_work(goal: str) -> bool:
     return any(keyword in text for keyword in _DOC_KEYWORDS)
 
 
+_UNRELATED_APP_PATTERN = re.compile(
+    r"\b(?:" + "|".join(re.escape(app) for app in _UNRELATED_APPS) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def _mentions_unrelated_app(goal: str) -> bool:
+    """True when the goal names an unrelated app as a whole word.
+
+    Word boundaries keep "edge" from matching "ledger"/"knowledge" and "slack"
+    from matching "slacker".
+    """
+    return _UNRELATED_APP_PATTERN.search(goal) is not None
+
+
 def _active_doc_kind(active_doc: Any) -> Optional[str]:
     if active_doc is None:
         return None
@@ -134,8 +151,7 @@ def is_document_task(
     if _mentions_doc_work(goal):
         return True
     if _active_doc_kind(active_doc) is not None:
-        text = goal.lower()
-        if not any(app in text for app in _UNRELATED_APPS):
+        if not _mentions_unrelated_app(goal):
             return True
     return False
 
@@ -271,7 +287,6 @@ class ClaudeDocumentRunner:
         self._thread: Optional[threading.Thread] = None
         self._process: Any = None
         self._completed: list = []
-        self._pending_label: Optional[str] = None
         self._confirm_event: Optional[threading.Event] = None
         self._confirm_decision: Optional[bool] = None
 
@@ -285,12 +300,7 @@ class ClaudeDocumentRunner:
         return tuple((label, True) for label in self._completed)
 
     def _active_steps_locked(self) -> Tuple[Tuple[str, bool], ...]:
-        steps = [(label, True) for label in self._completed]
-        if self._pending_label is not None:
-            if steps and steps[-1][0] == self._pending_label:
-                steps.pop()
-            steps.append((self._pending_label, False))
-        return tuple(steps)
+        return tuple((label, True) for label in self._completed)
 
     def _stop_requested(self) -> bool:
         with self._lock:
@@ -456,13 +466,54 @@ class ClaudeDocumentRunner:
             **_win_flags(),
         )
 
+    def _start_reader(
+        self, stdout: Any, line_queue: "queue.Queue"
+    ) -> Optional[threading.Thread]:
+        """Read stdout lines into a queue so the deadline can be enforced even
+        when the child is silent. A final None sentinel marks end of stream."""
+        if stdout is None:
+            return None
+
+        def pump():
+            try:
+                for line in stdout:
+                    line_queue.put(line)
+            except Exception:
+                pass
+            finally:
+                line_queue.put(None)
+
+        thread = threading.Thread(
+            target=pump, name="claude-stdout-reader", daemon=True
+        )
+        thread.start()
+        return thread
+
+    @staticmethod
+    def _start_drain(stderr: Any) -> Optional[threading.Thread]:
+        """Drain stderr so a chatty child cannot fill the pipe and deadlock."""
+        if stderr is None:
+            return None
+
+        def drain():
+            try:
+                for _ in stderr:
+                    pass
+            except Exception:
+                pass
+
+        thread = threading.Thread(
+            target=drain, name="claude-stderr-drain", daemon=True
+        )
+        thread.start()
+        return thread
+
     def _emit_step(self, label: str) -> None:
         with self._lock:
             if self._stopped or self._final_emitted:
                 return
             if not self._completed or self._completed[-1] != label:
                 self._completed.append(label)
-            self._pending_label = None
             steps = self._done_steps_locked()
         self._invoke_callback(TaskUpdate("working", label, steps))
 
@@ -537,6 +588,9 @@ class ClaudeDocumentRunner:
 
     def _emit_starting(self) -> None:
         """Show the task as starting before the Claude Code process is spawned."""
+        with self._lock:
+            if self._stopped or self._final_emitted:
+                return
         self._invoke_callback(
             TaskUpdate(
                 "working",
@@ -583,13 +637,26 @@ class ClaudeDocumentRunner:
             deadline = self._clock() + self._timeout
             timed_out = False
             stdout = getattr(process, "stdout", None)
-            if stdout is not None:
-                for line in stdout:
+            stderr = getattr(process, "stderr", None)
+            line_queue: "queue.Queue" = queue.Queue()
+            reader = self._start_reader(stdout, line_queue)
+            drainer = self._start_drain(stderr)
+            try:
+                while True:
                     if self._stop_requested():
                         self._kill_process(process)
                         return
-                    if self._clock() > deadline:
+                    remaining = deadline - self._clock()
+                    if remaining <= 0:
                         timed_out = True
+                        break
+                    try:
+                        line = line_queue.get(timeout=min(remaining, 0.2))
+                    except queue.Empty:
+                        if reader is not None and not reader.is_alive() and line_queue.empty():
+                            break
+                        continue
+                    if line is None:
                         break
                     event = parse_stream_event(line)
                     if event is None:
@@ -601,6 +668,11 @@ class ClaudeDocumentRunner:
                         result_text = value
                     elif kind == "error":
                         error_text = value
+            finally:
+                if reader is not None:
+                    reader.join(timeout=1.0)
+                if drainer is not None:
+                    drainer.join(timeout=1.0)
             if self._stop_requested():
                 self._kill_process(process)
                 return
