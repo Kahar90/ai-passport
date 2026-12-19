@@ -392,7 +392,7 @@ class SilkVoice:
         self._phase = 0.0
         self._voice = Spring(0.0)
         self._work = Spring(0.0)
-        self._frames: Dict[Tuple[int, int], Tuple[float, Image.Image]] = {}
+        self._frames: Dict[Tuple[Any, ...], Tuple[float, Image.Image]] = {}
 
     def hear(self, level: float) -> None:
         level = _clamp_level(level)

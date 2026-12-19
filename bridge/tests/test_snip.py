@@ -157,23 +157,18 @@ class DimLutTests(unittest.TestCase):
 
 
 class _FakeCanvas:
-    def __init__(self):
+    def __init__(self, log=None, name="canvas"):
         self.coords_calls = []
         self.configure_calls = []
+        self.place_calls = []
+        self._log = log
+        self._name = name
 
     def coords(self, item, *args):
         self.coords_calls.append((item, args))
 
     def itemconfigure(self, item, **kwargs):
         self.configure_calls.append((item, kwargs))
-
-    def tag_raise(self, *args):
-        pass
-
-
-class _FakeFrame:
-    def __init__(self):
-        self.place_calls = []
 
     def place(self, **kwargs):
         self.place_calls.append(kwargs)
@@ -182,26 +177,60 @@ class _FakeFrame:
         self.place_calls.append({"forget": True})
 
     def lift(self):
+        if self._log is not None:
+            self._log.append(self._name)
+
+    def tag_raise(self, *args):
         pass
+
+
+class _FakeFrame:
+    def __init__(self, log=None, name="frame"):
+        self.place_calls = []
+        self._log = log
+        self._name = name
+
+    def place(self, **kwargs):
+        self.place_calls.append(kwargs)
+
+    def place_forget(self):
+        self.place_calls.append({"forget": True})
+
+    def lift(self):
+        if self._log is not None:
+            self._log.append(self._name)
+
+
+class _FakeFont:
+    def measure(self, text):
+        return len(text) * 7
+
+    def metrics(self, _name):
+        return 14
 
 
 class UpdateSelectionTests(unittest.TestCase):
     def _overlay(self):
+        lifts = []
         overlay = SnipOverlay.__new__(SnipOverlay)
+        overlay._scale = 1.0
         overlay._selection = (0, 0, 0, 0)
-        overlay._canvas = _FakeCanvas()
+        overlay._canvas = _FakeCanvas(lifts, "main")
         overlay._screenshot = Image.new("RGB", (200, 200), (10, 20, 30))
         overlay._window = object()
         overlay._screen_width = 200
         overlay._screen_height = 200
-        overlay._highlight_frame = _FakeFrame()
-        overlay._highlight_canvas = _FakeCanvas()
+        overlay._highlight_frame = _FakeFrame(lifts, "highlight")
+        overlay._highlight_canvas = _FakeCanvas(lifts, "highlight_canvas")
+        overlay._size_canvas = _FakeCanvas(lifts, "size")
+        overlay._hint_canvas = _FakeCanvas(lifts, "hint")
         overlay._selection_image_item = 1
         overlay._selection_rect_item = 2
-        overlay._size_rect_item = None
-        overlay._size_text_item = None
-        overlay._label_font = None
+        overlay._size_rect_item = 3
+        overlay._size_text_item = 4
+        overlay._label_font = _FakeFont()
         overlay._selection_photo = None
+        overlay._lifts = lifts
         return overlay
 
     def test_drag_does_no_crop_or_photo_allocations(self):
@@ -216,25 +245,31 @@ class UpdateSelectionTests(unittest.TestCase):
 
     def test_drag_updates_geometry_only(self):
         overlay = self._overlay()
-        overlay._update_selection((10, 20, 30, 40))
+        overlay._update_selection((10, 50, 30, 40))
         self.assertEqual(
             overlay._highlight_frame.place_calls[-1],
-            {"x": 10, "y": 20, "width": 30, "height": 40},
+            {"x": 10, "y": 50, "width": 30, "height": 40},
         )
         self.assertIn(
-            (1, (-10, -20)),
+            (1, (-10, -50)),
             overlay._highlight_canvas.coords_calls,
         )
         self.assertIn(
-            (2, (0, 0, 30, 40)),
+            (2, (0, 0, 29, 39)),
             overlay._highlight_canvas.coords_calls,
         )
+        # Size label sits above selection in overlay-absolute coords, never clipped inside highlight_frame.
+        size_place = overlay._size_canvas.place_calls[-1]
+        self.assertEqual(size_place["x"], 10)
+        self.assertLess(size_place["y"], 50)
+        self.assertEqual(overlay._lifts, ["highlight", "size", "hint"])
 
     def test_empty_selection_hides_frame(self):
         overlay = self._overlay()
         overlay._update_selection((10, 20, 30, 40))
         overlay._update_selection((10, 20, 0, 0))
         self.assertIn({"forget": True}, overlay._highlight_frame.place_calls)
+        self.assertIn({"forget": True}, overlay._size_canvas.place_calls)
 
 
 if __name__ == "__main__":

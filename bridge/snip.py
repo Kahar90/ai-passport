@@ -258,8 +258,11 @@ class SnipOverlay:
         self._bright_photo: Any = None
         self._selection_photo: Any = None
         self._hint_photo: Any = None
+        self._hint_bg_photo: Any = None
         self._highlight_frame: Optional[tk.Frame] = None
         self._highlight_canvas: Optional[tk.Canvas] = None
+        self._hint_canvas: Optional[tk.Canvas] = None
+        self._size_canvas: Optional[tk.Canvas] = None
         self._selection_image_item: Optional[int] = None
         self._selection_rect_item: Optional[int] = None
         self._size_rect_item: Optional[int] = None
@@ -398,7 +401,16 @@ class SnipOverlay:
         )
         self._highlight_frame = highlight
         self._highlight_canvas = highlight_canvas
-        self._size_rect_item = highlight_canvas.create_rectangle(
+        size_canvas = tk.Canvas(
+            top,
+            borderwidth=0,
+            highlightthickness=0,
+            bd=0,
+            relief="flat",
+            bg=CARD_BG,
+        )
+        self._size_canvas = size_canvas
+        self._size_rect_item = size_canvas.create_rectangle(
             0,
             0,
             1,
@@ -406,20 +418,16 @@ class SnipOverlay:
             fill=CARD_BG,
             outline=CARD_BORDER,
             width=1,
-            state="hidden",
-            tags=("size",),
         )
-        self._size_text_item = highlight_canvas.create_text(
+        self._size_text_item = size_canvas.create_text(
             0,
             0,
             anchor="nw",
             text="",
             font=self._label_font,
             fill=TITLE_TEXT,
-            state="hidden",
-            tags=("size",),
         )
-        self._create_hint(highlight_canvas, top)
+        self._create_hint(top, dimmed)
         canvas.bind("<ButtonPress-1>", self._on_press)
         canvas.bind("<B1-Motion>", self._on_drag)
         canvas.bind("<ButtonRelease-1>", self._on_release)
@@ -437,7 +445,9 @@ class SnipOverlay:
         except tk.TclError:
             pass
 
-    def _create_hint(self, canvas: tk.Canvas, top: tk.Toplevel) -> None:
+    def _create_hint(
+        self, top: tk.Toplevel, dimmed: Optional[Image.Image] = None
+    ) -> None:
         font = self._hint_font
         if font is None:
             return
@@ -471,21 +481,39 @@ class SnipOverlay:
             top,
         )
         self._hint_photo = photo
-        canvas.create_image(
-            local_x,
-            local_y,
-            anchor="nw",
-            image=photo,
-            tags=("hint",),
+        hint_canvas = tk.Canvas(
+            top,
+            width=width,
+            height=height,
+            borderwidth=0,
+            highlightthickness=0,
+            bd=0,
+            relief="flat",
+            bg=CARD_BG,
         )
-        canvas.create_text(
-            local_x + width / 2.0,
-            local_y + height / 2.0,
+        if dimmed is not None:
+            try:
+                bg_crop = dimmed.crop(
+                    (local_x, local_y, local_x + width, local_y + height)
+                )
+                self._hint_bg_photo = ImageTk.PhotoImage(bg_crop, master=top)
+                hint_canvas.create_image(0, 0, anchor="nw", image=self._hint_bg_photo)
+            except Exception:
+                pass
+        hint_canvas.create_image(0, 0, anchor="nw", image=photo)
+        hint_canvas.create_text(
+            width / 2.0,
+            height / 2.0,
             text=HINT_TEXT,
             font=font,
             fill=MUTED_TEXT,
-            tags=("hint",),
         )
+        hint_canvas.place(x=local_x, y=local_y, width=width, height=height)
+        try:
+            hint_canvas.lift()
+        except tk.TclError:
+            pass
+        self._hint_canvas = hint_canvas
 
     def _show_window(self, top: tk.Toplevel) -> None:
         if _IS_WINDOWS and _user32 is not None:
@@ -537,8 +565,11 @@ class SnipOverlay:
         self._bright_photo = None
         self._selection_photo = None
         self._hint_photo = None
+        self._hint_bg_photo = None
         self._highlight_frame = None
         self._highlight_canvas = None
+        self._hint_canvas = None
+        self._size_canvas = None
         self._selection_image_item = None
         self._selection_rect_item = None
         self._size_rect_item = None
@@ -655,22 +686,10 @@ class SnipOverlay:
         return "break"
 
     def _hide_selection(self) -> None:
-        canvas = self._highlight_canvas
-        frame = self._highlight_frame
-        if frame is not None:
-            try:
-                frame.place_forget()
-            except tk.TclError:
-                pass
-        if canvas is None:
-            return
-        for item in (
-            self._size_rect_item,
-            self._size_text_item,
-        ):
-            if item is not None:
+        for widget in (self._highlight_frame, self._size_canvas):
+            if widget is not None:
                 try:
-                    canvas.itemconfigure(item, state="hidden")
+                    widget.place_forget()
                 except tk.TclError:
                     pass
         self._selection_photo = None
@@ -704,22 +723,23 @@ class SnipOverlay:
                 self._selection_rect_item,
                 0,
                 0,
-                width,
-                height,
+                max(0, width - 1),
+                max(0, height - 1),
             )
         self._update_size_label(rect)
-        for tag in ("size", "hint"):
-            try:
-                highlight_canvas.tag_raise(tag)
-            except tk.TclError:
-                pass
+        for widget in (self._size_canvas, self._hint_canvas):
+            if widget is not None:
+                try:
+                    widget.lift()
+                except tk.TclError:
+                    pass
 
     def _update_size_label(
         self, rect: Tuple[int, int, int, int]
     ) -> None:
-        canvas = self._highlight_canvas
+        size_canvas = self._size_canvas
         font = self._label_font
-        if canvas is None or font is None:
+        if size_canvas is None or font is None:
             return
         x, y, width, height = rect
         text = f"{width} \u00d7 {height}"
@@ -738,22 +758,27 @@ class SnipOverlay:
         max_y = max(margin, self._screen_height - label_height - margin)
         label_x = min(max(margin, label_x), max_x)
         label_y = min(max(margin, label_y), max_y)
+        size_canvas.place(
+            x=label_x,
+            y=label_y,
+            width=label_width,
+            height=label_height,
+        )
         if self._size_rect_item is not None:
-            canvas.coords(
+            size_canvas.coords(
                 self._size_rect_item,
-                label_x,
-                label_y,
-                label_x + label_width,
-                label_y + label_height,
+                0,
+                0,
+                max(0, label_width - 1),
+                max(0, label_height - 1),
             )
-            canvas.itemconfigure(self._size_rect_item, state="normal")
         if self._size_text_item is not None:
-            canvas.coords(
+            size_canvas.coords(
                 self._size_text_item,
-                label_x + pad_x,
-                label_y + pad_y,
+                pad_x,
+                pad_y,
             )
-            canvas.itemconfigure(self._size_text_item, text=text, state="normal")
+            size_canvas.itemconfigure(self._size_text_item, text=text)
 
     def _finish(self, rect: Tuple[int, int, int, int]) -> None:
         if self._finished:

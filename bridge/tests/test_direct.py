@@ -576,10 +576,17 @@ class MinutesSupportsCacheTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_failure_is_not_cached(self):
-        launcher, calls = self._popen(b"--edit-selection")
+        calls = []
+        responses = [FakeProcess(stdout=b"", returncode=1), FakeProcess(stdout=b"--edit-selection")]
+
+        def launcher(argv, **kwargs):
+            calls.append(list(argv))
+            return responses[len(calls) - 1]
+
         with mock.patch.object(direct_mod.subprocess, "Popen", launcher):
+            self.assertFalse(direct_mod.minutes_supports(self.exe, "--edit-selection"))
             self.assertTrue(direct_mod.minutes_supports(self.exe, "--edit-selection"))
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
 
     def test_custom_runner_is_never_cached(self):
         launcher, calls = self._popen(b"--edit-selection --ask-selection")

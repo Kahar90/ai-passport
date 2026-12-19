@@ -18,10 +18,8 @@ import os
 import queue
 import struct
 import subprocess
-import sys
 import threading
 import time
-from array import array
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Optional, Tuple
