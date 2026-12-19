@@ -25,6 +25,21 @@ def _has_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _accepts_kwarg(target: Any, name: str) -> bool:
+    try:
+        import inspect
+
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in params.values()
+    )
+
+
 def open_output(output: TaskOutput) -> bool:
     """Open a file the task saved, or bring forward the window it wrote in."""
     try:

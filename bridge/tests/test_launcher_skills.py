@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
 
 import passport
 from bridge import cli, config, skills
+from checks.test_launcher import FakeBridge
 
 
 # -- isolated config --------------------------------------------------------
@@ -32,7 +33,7 @@ class _ConfigSandbox:
         self.path = Path(self.tmp.name) / "config.json"
 
     def __enter__(self):
-        self._patch = patch.object(config, "config_path", lambda: str(self.path))
+        self._patch = patch.object(config, "config_path", lambda: self.path)
         self._patch.start()
         return self
 
@@ -128,6 +129,10 @@ class FakeImage:
     def __init__(self, *args, **kwargs):
         pass
 
+    @classmethod
+    def new(cls, *args, **kwargs):
+        return cls(*args, **kwargs)
+
     def __getattr__(self, name):
         return lambda *a, **k: None
 
@@ -135,6 +140,10 @@ class FakeImage:
 class FakeImageDraw:
     def __init__(self, *args, **kwargs):
         pass
+
+    @staticmethod
+    def Draw(image):
+        return FakeImageDraw()
 
     def __getattr__(self, name):
         return lambda *a, **k: None
@@ -199,32 +208,6 @@ class FakeLastWindow:
 
     def bring_back(self, timeout=1.0):
         return True
-
-
-class FakeBridge:
-    def __init__(self):
-        self.started = False
-
-    def main(self, argv):
-        return 0
-
-    def status(self):
-        return "Ready"
-
-    def start(self, args):
-        self.started = True
-
-    def stop(self):
-        pass
-
-    def retry(self):
-        pass
-
-    def switch_mode(self, mode):
-        pass
-
-    def retry_last_dictation(self):
-        pass
 
 
 def wait_until(predicate, timeout=3.0):
@@ -407,6 +390,14 @@ class TraySkillsMenuTests(unittest.TestCase):
                     skills_menu = icon.menu.find("Skills").action
                     add_item = skills_menu.find("Add skill\u2026")
                     add_item.action(icon, add_item)
+                    self.assertTrue(
+                        wait_until(
+                            lambda: any(
+                                "Added skill my-deck" in msg
+                                for msg, _ in icon.notifications
+                            )
+                        )
+                    )
                     observed["notifications"] = list(icon.notifications)
                     powerpoint = icon.menu.find("Skills").action.find(
                         "PowerPoint default"
@@ -440,6 +431,14 @@ class TraySkillsMenuTests(unittest.TestCase):
                     self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
                     add_item = icon.menu.find("Skills").action.find("Add skill\u2026")
                     add_item.action(icon, add_item)
+                    self.assertTrue(
+                        wait_until(
+                            lambda: any(
+                                "Could not add skill" in msg
+                                for msg, _ in icon.notifications
+                            )
+                        )
+                    )
                     observed["notifications"] = list(icon.notifications)
 
                 run_fake_tray(
