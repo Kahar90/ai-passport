@@ -432,6 +432,21 @@ class ClaudeDocumentRunner:
             env.update(fence)
         return env
 
+    def _spawn(self, cmd: list, env: dict) -> Any:
+        """Start the Claude Code process in the task folder with the fenced env."""
+        return self._popen(
+            cmd,
+            cwd=str(self._workbench.work_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_win_flags(),
+        )
+
     def _emit_step(self, label: str) -> None:
         with self._lock:
             if self._stopped or self._final_emitted:
@@ -516,18 +531,7 @@ class ClaudeDocumentRunner:
             cmd = self._build_command()
             env = self._build_env()
             try:
-                process = self._popen(
-                    cmd,
-                    cwd=str(self._workbench.work_dir),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=env,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    **_win_flags(),
-                )
+                process = self._spawn(cmd, env)
             except Exception as exc:
                 self._finish_failed(str(exc)[:200])
                 return
