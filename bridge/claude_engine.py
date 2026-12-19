@@ -468,6 +468,16 @@ class ClaudeDocumentRunner:
             TaskUpdate("failed", TITLE_CLAUDE_FAILED, steps, detail)
         )
 
+    def _emit_starting(self) -> None:
+        """Show the task as starting before the Claude Code process is spawned."""
+        self._invoke_callback(
+            TaskUpdate(
+                "working",
+                "Starting Claude Code",
+                (("Starting Claude Code", False),),
+            )
+        )
+
     def _run(self) -> None:
         process = None
         try:
@@ -490,13 +500,7 @@ class ClaudeDocumentRunner:
                 pass
             if self._stop_requested():
                 return
-            self._invoke_callback(
-                TaskUpdate(
-                    "working",
-                    "Starting Claude Code",
-                    (("Starting Claude Code", False),),
-                )
-            )
+            self._emit_starting()
             cmd = self._build_command()
             env = self._build_env()
             try:
