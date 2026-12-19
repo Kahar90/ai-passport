@@ -30,6 +30,7 @@ from bridge.direct import (
     DirectPipeline,
     DirectSink,
     MinutesAsker,
+    resolve_direct_copy,
 )
 from bridge.protocol import (
     STATUS_ANSWERED,
@@ -2020,6 +2021,186 @@ class AnsweredProtocolTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             DictationStatus.ANSWERED(-1)
+
+
+class FakeClipboard:
+    def __init__(self):
+        self.values = []
+
+    def set_text(self, text):
+        self.values.append(text)
+
+
+class FakeClipboardBroken:
+    def set_text(self, text):
+        raise RuntimeError("clipboard unavailable")
+
+
+def _conversation_with(answer, question="What is 15 percent of 800,000?"):
+    conversation = AskConversation.companion(0, web=False)
+    return conversation.after(question, AskResult("answer", answer))
+
+
+class ResolveDirectCopyTests(unittest.TestCase):
+    def test_no_turns_returns_none(self):
+        conversation = AskConversation.companion(0, web=False)
+        self.assertIsNone(resolve_direct_copy("copy that", conversation))
+
+    def test_pure_copy_returns_plain_answer(self):
+        conversation = _conversation_with("Fifteen percent of 800,000 is 120,000.")
+        self.assertEqual(
+            resolve_direct_copy("copy that", conversation),
+            "Fifteen percent of 800,000 is 120,000.",
+        )
+
+    def test_number_request_extracts_primary_number(self):
+        conversation = _conversation_with(
+            "120,000. Fifteen percent of 800,000 is 0.15 x 800,000 = 120,000."
+        )
+        self.assertEqual(
+            resolve_direct_copy(
+                "Copy only the numerical answer to my clipboard. Don't open or edit any applications.",
+                conversation,
+            ),
+            "120,000",
+        )
+
+    def test_number_request_on_sentence_answer(self):
+        conversation = _conversation_with(
+            "Fifteen percent of 800,000 is 120,000."
+        )
+        self.assertEqual(
+            resolve_direct_copy("copy just the number", conversation),
+            "120,000",
+        )
+
+    def test_transform_request_returns_none(self):
+        conversation = _conversation_with("Fifteen percent of 800,000 is 120,000.")
+        self.assertIsNone(
+            resolve_direct_copy(
+                "Translate the previous answer into Indonesian words and copy.",
+                conversation,
+            )
+        )
+        self.assertIsNone(resolve_direct_copy("summarize it", conversation))
+
+    def test_non_copy_request_returns_none(self):
+        conversation = _conversation_with("Fifteen percent of 800,000 is 120,000.")
+        self.assertIsNone(resolve_direct_copy("what about 20 percent?", conversation))
+
+
+class DirectCopyPipelineTests(unittest.TestCase):
+    def make(self, asker, clipboard):
+        self.transcriber = FakeTranscriber()
+        self.events = []
+        self.statuses = []
+        self.tasks = []
+        tasks = self.tasks
+
+        class _Hook:
+            def __call__(self, _convo, _result=None):
+                pass
+
+            def on_task(self, goal, background):
+                tasks.append((goal, background))
+
+            def on_ask_state(self, _state, _question=None):
+                pass
+
+            def on_companion_event(self, _name, _data=None):
+                pass
+
+        return DirectPipeline(
+            FakeDecoder(),
+            self.transcriber,
+            FakePaster(),
+            FakeFocus(),
+            on_status=lambda name, number: self.events.append((name, number)),
+            on_dictation_status=self.statuses.append,
+            editor=None,
+            asker=asker,
+            on_conversation=_Hook(),
+            task_enabled=lambda: True,
+            companion=True,
+            screen_enabled=lambda: False,
+            clipboard=clipboard,
+        )
+
+    def run_edit(self, pipeline, snapshot, typed_text):
+        self.assertTrue(
+            pipeline.submit_edit(
+                [b"\x01"], 1, snapshot, lambda token: True, typed_text=typed_text
+            )
+        )
+        self.assertTrue(pipeline.wait_idle(5.0))
+
+    def test_direct_copy_writes_clipboard_without_asker_or_task(self):
+        clipboard = FakeClipboard()
+        asker = FakeAsker([AskResult("answer", "Fifteen percent of 800,000 is 120,000.")])
+        pipeline = self.make(asker, clipboard)
+        empty = SimpleNamespace(text="", editable=False)
+        try:
+            self.run_edit(pipeline, empty, "What is 15 percent of 800,000?")
+            self.run_edit(pipeline, empty, "Copy only the numerical answer to my clipboard.")
+            self.assertEqual(self.tasks, [])
+            self.assertEqual(clipboard.values, ["120,000"])
+            self.assertEqual(len(asker.payloads), 1)
+            self.assertIsNotNone(pipeline.conversation)
+            self.assertEqual(len(pipeline.conversation.turns), 2)
+        finally:
+            pipeline.close()
+
+    def test_direct_copy_failure_does_not_start_task(self):
+        clipboard = FakeClipboardBroken()
+        asker = FakeAsker([AskResult("answer", "Fifteen percent of 800,000 is 120,000.")])
+        pipeline = self.make(asker, clipboard)
+        empty = SimpleNamespace(text="", editable=False)
+        try:
+            self.run_edit(pipeline, empty, "What is 15 percent of 800,000?")
+            self.run_edit(pipeline, empty, "copy that")
+            self.assertEqual(self.tasks, [])
+            self.assertIn(("edit_failed", 0), self.events)
+        finally:
+            pipeline.close()
+
+    def test_transform_and_copy_copies_answer_after_ask(self):
+        clipboard = FakeClipboard()
+        asker = FakeAsker(
+            [
+                AskResult("answer", "Fifteen percent of 800,000 is 120,000."),
+                AskResult("answer", "seratus dua puluh ribu"),
+            ]
+        )
+        pipeline = self.make(asker, clipboard)
+        empty = SimpleNamespace(text="", editable=False)
+        try:
+            self.run_edit(pipeline, empty, "What is 15 percent of 800,000?")
+            self.run_edit(
+                pipeline, empty, "Translate the previous answer into Indonesian words and copy."
+            )
+            self.assertEqual(self.tasks, [])
+            self.assertEqual(clipboard.values, ["seratus dua puluh ribu"])
+        finally:
+            pipeline.close()
+
+    def test_task_handoff_appends_previous_answer_context(self):
+        clipboard = FakeClipboard()
+        asker = FakeAsker(
+            [
+                AskResult("answer", "420,000 rupees divided by 3 is 140,000 rupees each."),
+                AskResult("task", "Put that breakdown in a new Notepad tab.", background=False),
+            ]
+        )
+        pipeline = self.make(asker, clipboard)
+        empty = SimpleNamespace(text="", editable=False)
+        try:
+            self.run_edit(pipeline, empty, "Split 420,000 among 3 players.")
+            self.run_edit(pipeline, empty, "Put that in Notepad.")
+            self.assertEqual(len(self.tasks), 1)
+            goal, _background = self.tasks[0]
+            self.assertIn("140,000", goal)
+        finally:
+            pipeline.close()
 
 
 if __name__ == "__main__":

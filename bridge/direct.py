@@ -15,6 +15,7 @@ import ctypes
 import inspect
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,7 @@ FAILED_DIR_NAME = "failed"
 FAILED_WAV_KEEP = 5
 MAX_FAILED_WAV_BYTES = MAX_PCM_BYTES + 4096
 FAILED_COPY_CHUNK_BYTES = 65_536
+MAX_TASK_CONTEXT_CHARS = 400
 
 
 class DirectError(RuntimeError):
@@ -1403,6 +1405,91 @@ class MinutesAsker(_MinutesJsonProcess):
         return AskResult(mode, result, sources, used_screen)
 
 
+_COPY_TRANSFORM_WORDS = (
+    "translate",
+    "rewrite",
+    "summarize",
+    "summarise",
+    "explain",
+    "calculate",
+    "compute",
+    "convert",
+    "open",
+    "paste into",
+    "put in",
+    "write to",
+)
+
+_COPY_REQUEST_WORDS = (
+    "copy",
+    "copies",
+    "copied",
+)
+
+_COPY_NUMBER_WORDS = (
+    "number",
+    "numerical",
+    "numeric",
+    "amount",
+    "digits",
+    "digit",
+)
+
+_NUMBER_TOKEN = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+
+_NEGATION_CLAUSE = re.compile(
+    r"(?:don't|do not|dont|without|no need to|never)\b[^.!?]*", re.I
+)
+
+
+def _strip_negations(text: str) -> str:
+    """Drop 'don't open or edit' style clauses so they don't read as requests."""
+    return _NEGATION_CLAUSE.sub(" ", text)
+
+
+def _primary_number(text: str) -> Optional[str]:
+    """The last standalone number in an answer, commas kept as written."""
+    if not isinstance(text, str):
+        return None
+    matches = [m.group(0) for m in _NUMBER_TOKEN.finditer(text)]
+    if not matches:
+        return None
+    return matches[-1]
+
+
+def resolve_direct_copy(
+    instruction: str, conversation: AskConversation
+) -> Optional[str]:
+    """Text to copy straight to the clipboard, or None to answer/start a task.
+
+    A follow-up that only asks to copy the previous answer never needs the
+    asker or a desktop task. Anything that transforms text or starts new work
+    returns None so it flows through the normal ask/task path.
+    """
+    if not isinstance(instruction, str) or not instruction.strip():
+        return None
+    if not isinstance(conversation, AskConversation):
+        return None
+    turns = conversation.turns
+    if not turns:
+        return None
+    lowered = instruction.lower()
+    effective = _strip_negations(lowered)
+    if any(word in effective for word in _COPY_TRANSFORM_WORDS):
+        return None
+    if not any(word in lowered for word in _COPY_REQUEST_WORDS):
+        return None
+    latest = turns[-1]
+    answer = plain_answer(latest.answer)
+    if not answer.strip():
+        return None
+    if any(word in lowered for word in _COPY_NUMBER_WORDS):
+        number = _primary_number(answer)
+        if number is not None:
+            return number
+    return answer
+
+
 class DirectPipeline:
     """Single-worker decode/transcribe/paste pipeline with overlap protection."""
 
@@ -1431,6 +1518,7 @@ class DirectPipeline:
         task_enabled: Optional[Callable[[], bool]] = None,
         companion: bool = False,
         screen_enabled: Optional[Callable[[], bool]] = None,
+        clipboard: Optional[Any] = None,
     ) -> None:
         if max_frames < 1:
             raise ValueError("max_frames must be >= 1")
@@ -1449,6 +1537,7 @@ class DirectPipeline:
         self._task_enabled = task_enabled
         self._companion = bool(companion)
         self._screen_enabled = screen_enabled
+        self._clipboard = clipboard
         self._selection = selection
         self._on_edit_recovery = on_edit_recovery
         self._on_conversation = on_conversation
@@ -1818,6 +1907,7 @@ class DirectPipeline:
         session: Any = None,
         window: int = 0,
         task_note: bool = False,
+        typed_text: Optional[str] = None,
     ) -> bool:
         """Submit an edit instruction with the selection captured at EDIT_START.
 
@@ -1858,6 +1948,7 @@ class DirectPipeline:
                     session=session,
                     window=window,
                     task_note=task_note,
+                    typed_text=typed_text,
                 )
             except Exception:
                 self._active_fast_session = None
@@ -2046,6 +2137,56 @@ class DirectPipeline:
                 callback(original, result)
             except Exception:
                 pass
+
+    def _write_clipboard(self, value: str) -> bool:
+        """Copy text to the clipboard, lazily building the Windows clipboard."""
+        if not isinstance(value, str) or not value:
+            return False
+        writer = self._clipboard
+        if writer is None:
+            try:
+                writer = WindowsClipboard()
+            except Exception:
+                return False
+            self._clipboard = writer
+        try:
+            writer.set_text(value)
+        except Exception:
+            return False
+        return True
+
+    @staticmethod
+    def _asks_to_copy(instruction: str) -> bool:
+        if not isinstance(instruction, str):
+            return False
+        lowered = instruction.lower()
+        return any(word in lowered for word in _COPY_REQUEST_WORDS)
+
+    def _task_goal_with_context(
+        self, goal: str, conversation: AskConversation
+    ) -> str:
+        """Append the recent Ask Q&A when the task goal has dropped it."""
+        if not isinstance(goal, str) or not goal.strip():
+            return goal
+        turns = getattr(conversation, "turns", ())
+        if not turns:
+            return goal
+        recent = turns[-2:]
+        if not recent:
+            return goal
+        latest_answer = plain_answer(recent[-1].answer)
+        if latest_answer and latest_answer in goal:
+            return goal
+        lines = ["Previous answer, for context:"]
+        for turn in recent:
+            question = (turn.question or "").strip()
+            answer = plain_answer(turn.answer).strip()
+            if question:
+                lines.append(f"Q: {question[:MAX_TASK_CONTEXT_CHARS]}")
+            if answer:
+                lines.append(f"A: {answer[:MAX_TASK_CONTEXT_CHARS]}")
+        block = "\n".join(lines)
+        return f"{goal}\n\n{block}"
 
     def _remember_conversation(
         self,
@@ -2320,6 +2461,24 @@ class DirectPipeline:
                 if not ask_live():
                     emit("cancelled", 0)
                     return
+                copy_value = resolve_direct_copy(instruction, conversation)
+                if copy_value:
+                    if not self._write_clipboard(copy_value):
+                        fail()
+                        return
+                    copy_result = AskResult(
+                        "answer", f"Copied {copy_value} to your clipboard."
+                    )
+                    next_conversation = conversation.after(instruction, copy_result)
+                    self._remember_conversation(
+                        next_conversation, copy_result, job_epoch
+                    )
+                    self._companion_event(
+                        "answered", {"mode": "answer", "used_screen": False}
+                    )
+                    emit("answered", len(copy_value))
+                    self._ask_state("done", None)
+                    return
                 self._companion_event(
                     "transcript", {"text": instruction, "live": False}
                 )
@@ -2388,8 +2547,9 @@ class DirectPipeline:
                     emit("task", 0)
                     callback = getattr(self._on_conversation, "on_task", None)
                     if callable(callback):
+                        goal = self._task_goal_with_context(text, conversation)
                         try:
-                            callback(text, background)
+                            callback(goal, background)
                         except Exception:
                             pass
                     return
@@ -2413,6 +2573,8 @@ class DirectPipeline:
                     self._remember_conversation(
                         next_conversation, ask_result, job_epoch
                     )
+                    if self._asks_to_copy(instruction):
+                        self._write_clipboard(plain_answer(text))
                     self._companion_event(
                         "answered",
                         {
