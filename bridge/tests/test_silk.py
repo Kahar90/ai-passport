@@ -1,5 +1,7 @@
 import os
+import time
 import unittest
+from unittest.mock import patch
 
 from bridge.silk import (
     FIXED_FRAME,
@@ -108,6 +110,24 @@ class SilkVoiceTests(unittest.TestCase):
         self.assertIs(self.voice.picture(60, 28), first)
         self.clock.now += 0.04
         self.assertIsNot(self.voice.picture(60, 28), first)
+
+
+class SilkPerformanceTests(unittest.TestCase):
+    def test_warm_render_is_fast(self):
+        silk_image(360, 164, 0.5, 0.5)
+        start = time.perf_counter()
+        silk_image(360, 164, 0.5, 0.5)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 0.005)
+
+    def test_reduced_motion_caches_static_frame(self):
+        clock = FakeClock()
+        voice = SilkVoice(clock)
+        with patch("bridge.silk.reduced_motion", return_value=True):
+            first = voice.picture(60, 28)
+            clock.now += 0.5
+            second = voice.picture(60, 28)
+        self.assertIs(first, second)
 
 
 class TextFontTests(unittest.TestCase):

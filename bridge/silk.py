@@ -17,6 +17,8 @@ from typing import Callable, Dict, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
+import numpy as np
+
 from .motion import IDLE_FPS, Spring
 
 PANEL_TOP = "#292a30"
@@ -123,48 +125,131 @@ def _glow_layer(width: int, height: int, supersample: int) -> Image.Image:
     fx, fy = _scale_factors(width, height, supersample)
     internal_w = width * supersample
     internal_h = height * supersample
-    layer = Image.new("RGBA", (internal_w, internal_h), (0, 0, 0, 0))
+    layer = np.zeros((internal_h, internal_w, 4), dtype=np.float64)
     glows = (
         (73.0, 41.0, 39.0, (0x5D, 0xCF, 0xFF), 0x2B),
         (108.0, 41.0, 40.0, (0x87, 0x55, 0xFF), 0x40),
     )
+    ys = np.arange(internal_h, dtype=np.float64) + 0.5
+    xs = np.arange(internal_w, dtype=np.float64) + 0.5
     for gx, gy, gr, rgb, peak in glows:
         cx = gx * fx
         cy = gy * fy
         rx = gr * fx
         ry = gr * fy
-        left = max(0, int(math.floor(cx - rx)))
-        top = max(0, int(math.floor(cy - ry)))
-        right = min(internal_w, int(math.ceil(cx + rx)) + 1)
-        bottom = min(internal_h, int(math.ceil(cy + ry)) + 1)
-        if right <= left or bottom <= top:
+        if rx <= 0.0 or ry <= 0.0:
             continue
-        single = Image.new("RGBA", (internal_w, internal_h), (0, 0, 0, 0))
-        pixels = single.load()
-        for py in range(top, bottom):
-            dy = (py + 0.5 - cy) / ry
-            for px in range(left, right):
-                dx = (px + 0.5 - cx) / rx
-                dist = math.sqrt(dx * dx + dy * dy)
-                if dist >= 1.0:
-                    continue
-                alpha = int(round(peak * (1.0 - dist)))
-                if alpha <= 0:
-                    continue
-                pixels[px, py] = (rgb[0], rgb[1], rgb[2], alpha)
-        layer = Image.alpha_composite(layer, single)
-    return layer
+        dx = (xs - cx) / rx
+        dy = (ys - cy) / ry
+        dist = np.sqrt(dx[None, :] ** 2 + dy[:, None] ** 2)
+        inside = dist < 1.0
+        alpha = np.where(inside, np.round(peak * (1.0 - dist)), 0.0)
+        alpha = np.clip(alpha, 0.0, 255.0)
+        src_a = alpha / 255.0
+        for channel in range(3):
+            layer[:, :, channel] = (
+                rgb[channel] * src_a
+                + layer[:, :, channel] * (1.0 - src_a)
+            )
+        layer[:, :, 3] = alpha + layer[:, :, 3] * (1.0 - src_a)
+    return Image.fromarray(np.clip(layer, 0, 255).astype(np.uint8), "RGBA")
 
 
-def _stroke(base: Image.Image, points: list, color: Tuple[int, int, int, int], width: int) -> None:
-    pad = width + 2
-    top = max(0, int(min(y for _, y in points)) - pad)
-    bottom = min(base.height, int(max(y for _, y in points)) + pad + 1)
-    layer = Image.new("RGBA", (base.width, bottom - top), (0, 0, 0, 0))
-    ImageDraw.Draw(layer).line(
-        [(x, y - top) for x, y in points], fill=color, width=max(1, width), joint="curve"
+@lru_cache(maxsize=8)
+def _glow_array(width: int, height: int) -> np.ndarray:
+    return np.array(_glow_layer(width, height, 1), dtype=np.float32)
+
+
+@lru_cache(maxsize=8)
+def _strand_static(width: int, height: int, supersample: int):
+    fx, fy = _scale_factors(width, height, supersample)
+    internal_w = width * supersample
+    internal_h = height * supersample
+    x_logical = np.arange(15.0, 165.0001, 0.5, dtype=np.float64)
+    u = (x_logical - 15.0) / 150.0
+    envelope = np.sin(np.pi * u) ** 1.7
+    z = np.arange(SILK_STRANDS, dtype=np.float64) / 16.0
+    colors = np.empty((SILK_STRANDS, 4), dtype=np.float64)
+    colors[:, 0] = np.round(110 + 65 * z)
+    colors[:, 1] = np.round(220 - 85 * z)
+    colors[:, 2] = 255.0
+    colors[:, 3] = np.where(np.arange(SILK_STRANDS) % 8 == 0, 235.0, 61.0)
+    logical_width = np.where(np.arange(SILK_STRANDS) % 8 == 0, 1.65, 0.9)
+    col_start = max(0, int(15.0 * fx))
+    col_end = min(internal_w, int(math.ceil(165.0 * fx)) + 1)
+    if col_end <= col_start:
+        col_end = col_start
+    x_cols = np.arange(col_start, col_end, dtype=np.float32)
+    u_cols = np.clip((x_cols / fx - 15.0) / 150.0, 0.0, 1.0).astype(np.float32)
+    env_cols = (np.sin(np.pi * u_cols) ** 1.7).astype(np.float32)
+    return (
+        fx,
+        fy,
+        internal_w,
+        internal_h,
+        x_logical,
+        u,
+        envelope,
+        z,
+        colors,
+        logical_width,
+        x_cols,
+        u_cols,
+        env_cols,
     )
-    base.alpha_composite(layer, (0, top))
+
+
+def _splat_strokes(
+    buffer: np.ndarray,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    colors: np.ndarray,
+    widths: np.ndarray,
+) -> None:
+    internal_h, internal_w = buffer.shape[0], buffer.shape[1]
+    if xs.shape[0] == 0 or xs.shape[1] == 0:
+        return
+    half = np.maximum(0.5, widths * 0.5)
+    radius = np.ceil(half).astype(np.int64) + 1
+    max_r = int(radius.max())
+    offsets = np.arange(-max_r, max_r + 1, dtype=np.intp)
+    flat_buffer = buffer.reshape(-1, 4)
+    for k in range(xs.shape[0]):
+        r = int(radius[k])
+        h = float(half[k])
+        off = offsets[max_r - r: max_r + r + 1]
+        cols = xs[k]
+        rows = ys[k]
+        base_row = np.floor(rows).astype(np.intp)
+        py = base_row[:, None] + off[None, :]
+        dy = (py + 0.5) - rows[:, None]
+        coverage = np.clip(h + 0.5 - np.abs(dy), 0.0, 1.0)
+        col_idx = cols.astype(np.intp)[:, None]
+        inside = (
+            (py >= 0)
+            & (py < internal_h)
+            & (col_idx >= 0)
+            & (col_idx < internal_w)
+        )
+        coverage = np.where(inside, coverage, 0.0)
+        if not np.any(coverage > 0.0):
+            continue
+        src_a = coverage * (colors[k, 3] / 255.0)
+        idx = (py * internal_w + col_idx).reshape(-1)
+        a = src_a.reshape(-1)
+        keep = a > 0.0
+        if not np.any(keep):
+            continue
+        idx = idx[keep]
+        a = a[keep]
+        region = flat_buffer[idx]
+        inv = 1.0 - a
+        for channel in range(3):
+            region[:, channel] = (
+                colors[k, channel] * a + region[:, channel] * inv
+            )
+        region[:, 3] = a * 255.0 + region[:, 3] * inv
+        flat_buffer[idx] = region
 
 
 def silk_image(
@@ -189,62 +274,65 @@ def silk_image(
         stroke_scale = 1.0
     stroke_scale = min(stroke_scale, 8.0)
 
-    supersample = SILK_SUPERSAMPLE
-    while width * supersample * height * supersample > 4_000_000 and supersample > 1:
-        supersample -= 1
-    internal_w = width * supersample
-    internal_h = height * supersample
+    supersample = 1
     fx, fy = _scale_factors(width, height, supersample)
     px_per_width = fx * stroke_scale
 
-    base = _glow_layer(width, height, supersample).copy()
+    (
+        _fx,
+        _fy,
+        internal_w,
+        internal_h,
+        x_logical,
+        u,
+        envelope,
+        z,
+        colors,
+        logical_width,
+        x_cols,
+        u_cols,
+        env_cols,
+    ) = _strand_static(width, height, supersample)
 
-    for j in range(SILK_STRANDS):
-        z = j / 16.0
-        points = []
-        x = 15.0
-        while x <= 165.0001:
-            u = (x - 15.0) / 150.0
-            envelope = math.sin(math.pi * u) ** 1.7
-            wave = (0.5 + 26.0 * level) * (
-                0.85
-                * math.sin(10.0 * u + 2.5 * phase + 2.5 * z)
-                + 0.24 * math.sin(19.0 * u - 3.0 * phase + z)
-            )
-            points.append((x * fx, SILK_CENTRE_Y * fy + wave * envelope * fy))
-            x += 0.5
-        color = (
-            int(round(110 + 65 * z)),
-            int(round(220 - 85 * z)),
-            255,
-            235 if j % 8 == 0 else 61,
-        )
-        logical_width = 1.65 if j % 8 == 0 else 0.9
-        _stroke(
-            base,
-            points,
-            color,
-            max(1, int(round(logical_width * px_per_width))),
-        )
+    base = _glow_array(width, height).copy()
 
-    centre_points = []
-    x = 15.0
-    while x <= 165.0001:
-        u = (x - 15.0) / 150.0
-        envelope = math.sin(math.pi * u) ** 1.7
-        wave = (0.4 + 14.0 * level) * math.sin(12.0 * u - 2.5 * phase)
-        centre_points.append((x * fx, SILK_CENTRE_Y * fy + wave * envelope * fy))
-        x += 0.5
-    _stroke(
+    u2 = u_cols[None, :]
+    z2 = z[:, None]
+    wave = (0.5 + 26.0 * level) * (
+        0.85 * np.sin(10.0 * u2 + 2.5 * phase + 2.5 * z2)
+        + 0.24 * np.sin(19.0 * u2 - 3.0 * phase + z2)
+    )
+    ys_all = (SILK_CENTRE_Y * fy + wave * env_cols[None, :] * fy).astype(
+        np.float32
+    )
+    xs_all = np.broadcast_to(x_cols[None, :], ys_all.shape)
+    widths = np.maximum(1.0, np.round(logical_width * px_per_width))
+
+    _splat_strokes(
         base,
-        centre_points,
-        (0xE5, 0xE1, 0xFF, 255),
-        max(1, int(round(1.35 * px_per_width))),
+        xs_all,
+        ys_all,
+        colors,
+        widths,
     )
 
-    if supersample != 1:
-        return base.resize((width, height), _LANCZOS)
-    return base
+    centre_wave = (0.4 + 14.0 * level) * np.sin(12.0 * u_cols - 2.5 * phase)
+    centre_y = (SILK_CENTRE_Y * fy + centre_wave * env_cols * fy).astype(
+        np.float32
+    )
+    centre_color = np.array([[0xE5, 0xE1, 0xFF, 255.0]], dtype=np.float64)
+    centre_width = np.array(
+        [max(1.0, round(1.35 * px_per_width))], dtype=np.float64
+    )
+    _splat_strokes(
+        base,
+        x_cols[None, :],
+        centre_y[None, :],
+        centre_color,
+        centre_width,
+    )
+
+    return Image.fromarray(np.clip(base, 0, 255).astype(np.uint8), "RGBA")
 
 
 def working_wave(t: float) -> Tuple[float, float]:
@@ -322,7 +410,12 @@ class SilkVoice:
     def picture(self, width: int, height: int) -> Image.Image:
         """The wave now. Frames are shared for 1/30 s, which the eye cannot tell."""
         if reduced_motion():
-            return silk_image(width, height, *FIXED_FRAME)
+            cached = self._frames.get((width, height))
+            if cached is not None:
+                return cached[1]
+            image = silk_image(width, height, *FIXED_FRAME)
+            self._frames[(width, height)] = (self._clock(), image)
+            return image
         now = self._clock()
         made, image = self._frames.get((width, height), (-1.0, None))
         if image is not None and now - made < 0.9 / IDLE_FPS:
