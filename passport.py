@@ -58,6 +58,8 @@ HOTKEY_MOD_NOREPEAT = 0x4000
 HOTKEY_VK = 0xBF
 HOTKEY_LABEL = "Ctrl+Alt+/"
 HOTKEY_ID = 1
+ESCAPE_HOTKEY_ID = 2
+ESCAPE_VK = 0x1B
 STARTING_TEXT = "Passport is still starting."
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
@@ -1002,7 +1004,7 @@ def needs_setup() -> bool:
         return True
 
 
-ASK_CONFIG_KEYS = ("ask", "ask_web")
+ASK_CONFIG_KEYS = ("ask", "ask_web", "computer_use")
 
 
 def _saved_ask_keys() -> Dict[str, Any]:
@@ -1051,6 +1053,17 @@ def load_ask_web() -> bool:
     return _load_ask_flag("ask_web")
 
 
+def load_computer_use() -> Optional[bool]:
+    try:
+        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    value = data.get("computer_use")
+    return value if isinstance(value, bool) else None
+
+
 def _save_ask_flag(key: str, enabled: bool) -> None:
     path = Path(config.config_path())
     data: Optional[dict] = None
@@ -1080,6 +1093,10 @@ def save_ask(enabled: bool) -> None:
 
 def save_ask_web(enabled: bool) -> None:
     _save_ask_flag("ask_web", enabled)
+
+
+def save_computer_use(enabled: bool) -> None:
+    _save_ask_flag("computer_use", enabled)
 
 
 def save_mode(mode: str) -> None:
@@ -1184,10 +1201,16 @@ class AskHotkey:
     """Registers Ctrl+Alt+/ with RegisterHotKey on its own message-loop thread."""
 
     def __init__(
-        self, on_trigger: Callable[[], Any], hotkey_id: int = HOTKEY_ID
+        self,
+        on_trigger: Callable[[], Any],
+        hotkey_id: int = HOTKEY_ID,
+        modifiers: int = HOTKEY_MOD_ALT | HOTKEY_MOD_CONTROL | HOTKEY_MOD_NOREPEAT,
+        vk: int = HOTKEY_VK,
     ) -> None:
         self._on_trigger = on_trigger
         self._hotkey_id = hotkey_id
+        self._modifiers = modifiers
+        self._vk = vk
         self._thread: Optional[threading.Thread] = None
         self._thread_id: Optional[int] = None
         self._ready = threading.Event()
@@ -1225,8 +1248,8 @@ class AskHotkey:
                 user32.RegisterHotKey(
                     None,
                     self._hotkey_id,
-                    HOTKEY_MOD_ALT | HOTKEY_MOD_CONTROL | HOTKEY_MOD_NOREPEAT,
-                    HOTKEY_VK,
+                    self._modifiers,
+                    self._vk,
                 )
             )
         except Exception:
@@ -1275,6 +1298,22 @@ class AskHotkey:
         self._thread_id = None
 
 
+def _find_cua_driver() -> Optional[str]:
+    try:
+        from bridge.task_cua import find_cua_driver
+
+        found = find_cua_driver()
+    except Exception:
+        return None
+    if isinstance(found, str) and found.strip():
+        return found
+    return None
+
+
+def _task_event(name: str, number: int) -> None:
+    print(f"event {name} {int(number)}", flush=True)
+
+
 class AskPanelController:
     """Feeds the Tk Ask panel from pipeline callbacks and panel actions."""
 
@@ -1289,8 +1328,14 @@ class AskPanelController:
         post: Optional[Callable[[Callable[[], None]], None]] = None,
         snip_factory: Optional[Callable[[Any, Optional[float]], Any]] = None,
         web_enabled: Optional[Callable[[], bool]] = None,
+        visuals_factory: Optional[Callable[[Any, Optional[float]], Any]] = None,
+        task_controller_factory: Optional[Callable[[], Any]] = None,
+        escape_factory: Optional[Callable[[Callable[[], None]], Any]] = None,
     ) -> None:
         self._root = root
+        # An answer opens without the keyboard focus, so Escape is caught while it shows.
+        self._escape_factory = escape_factory
+        self._escape: Any = None
         self._scale = scale
         self._panel_factory = panel_factory
         self._load_selection = load_selection
@@ -1299,6 +1344,11 @@ class AskPanelController:
         self._snip_factory = snip_factory
         self._snip: Any = None
         self._web_enabled = web_enabled
+        self._visuals_factory = visuals_factory
+        self._visuals: Any = None
+        self._task_controller_factory = task_controller_factory
+        self._task_controller: Any = None
+        self._device_status: Optional[Callable[[Any], None]] = None
         self._lock = threading.Lock()
         self._panel: Any = None
         self._view: Any = None
@@ -1316,6 +1366,124 @@ class AskPanelController:
         except Exception:
             return False
 
+    def attach_device_status(self, send: Optional[Callable[[Any], None]]) -> None:
+        """Remember how to show task progress on the Passport screen."""
+        self._device_status = send
+
+    def task_event(self, name: str, number: int) -> None:
+        _task_event(name, number)
+        from bridge.status import status_from_task_event
+
+        status = status_from_task_event(name)
+        send = self._device_status
+        if status is None or send is None:
+            return
+        try:
+            send(status)
+        except Exception:
+            pass
+
+    def _build_task_controller(self) -> Any:
+        from bridge import direct
+        from bridge.task_controller import TaskController
+
+        try:
+            exe = direct.find_minutes_exe(None)
+        except Exception:
+            exe = None
+        return TaskController(
+            self._root,
+            self._scale,
+            exe=exe,
+            post=self._schedule,
+            load_consent=load_computer_use,
+            save_consent=save_computer_use,
+            on_event=self.task_event,
+            cua_path=_find_cua_driver() or "",
+            origin=self.wave_origin,
+        )
+
+    def _ensure_task_controller(self) -> Any:
+        if self._task_controller is not None:
+            return self._task_controller
+        try:
+            factory = self._task_controller_factory
+            if callable(factory):
+                controller = factory()
+            else:
+                controller = self._build_task_controller()
+        except Exception:
+            controller = None
+        if controller is not None:
+            self._task_controller = controller
+        return controller
+
+    def task_enabled(self) -> bool:
+        controller = self._ensure_task_controller()
+        if controller is None:
+            return False
+        try:
+            return bool(controller.enabled())
+        except Exception:
+            return False
+
+    def task_active(self) -> bool:
+        controller = self._task_controller
+        if controller is None:
+            return False
+        try:
+            active = controller.active
+            if callable(active):
+                active = active()
+            return bool(active)
+        except Exception:
+            return False
+
+    def task_takes_notes(self) -> bool:
+        controller = self._task_controller
+        if controller is None:
+            return False
+        try:
+            return bool(controller.takes_notes())
+        except Exception:
+            return False
+
+    def put_away_task_result(self) -> None:
+        controller = self._task_controller
+        if controller is None:
+            return
+        try:
+            controller.put_away_result()
+        except Exception:
+            pass
+
+    def stop_task(self) -> None:
+        controller = self._task_controller
+        if controller is None:
+            return
+        try:
+            controller.stop()
+        except Exception:
+            pass
+
+    def on_task_note(self, text: Any) -> None:
+        controller = self._ensure_task_controller()
+        if controller is None:
+            return
+        try:
+            controller.add_note(text)
+        except Exception:
+            pass
+
+    def on_task(self, goal: Any, background: bool = False) -> None:
+        controller = self._ensure_task_controller()
+        if controller is None:
+            return
+        try:
+            controller.start(goal, bool(background))
+        except Exception:
+            pass
+
     def _view_state(self) -> Any:
         if self._view is None:
             from bridge.ask_panel import PanelView
@@ -1326,6 +1494,35 @@ class AskPanelController:
     def attach_pipeline(self, pipeline: Any) -> None:
         with self._lock:
             self._pipeline = pipeline
+        if self._root is not None:
+            self._schedule(self._ensure_visuals)
+            self._schedule(self.prepare_task)
+
+    def prepare_task(self) -> None:
+        try:
+            controller = self._ensure_task_controller()
+            if controller is None:
+                return
+            available = getattr(controller, "available", None)
+            if callable(available) and not available():
+                return
+            prepare = getattr(controller, "prepare", None)
+            if callable(prepare):
+                prepare()
+        except Exception:
+            pass
+
+    def wave_origin(self) -> Any:
+        visuals = self._visuals
+        if visuals is None:
+            return None
+        method = getattr(visuals, "wave_origin", None)
+        if not callable(method):
+            return None
+        try:
+            return method()
+        except Exception:
+            return None
 
     def _current_pipeline(self) -> Any:
         with self._lock:
@@ -1342,6 +1539,51 @@ class AskPanelController:
 
             self._panel = AskPanel(self._root, self._on_action, scale=self._scale)
         return self._panel
+
+    def _ensure_visuals(self) -> Any:
+        if self._visuals is not None:
+            return self._visuals
+        if self._root is None:
+            return None
+        if self._visuals_factory is not None:
+            self._visuals = self._visuals_factory(self._root, self._scale)
+        else:
+            from bridge.companion import CompanionVisuals
+
+            scale = self._scale if self._scale is not None else 1.0
+            self._visuals = CompanionVisuals(
+                self._root, scale, allowed=self._allowed_windows
+            )
+        try:
+            self._visuals.prepare()
+        except Exception:
+            pass
+        return self._visuals
+
+    def _allowed_windows(self) -> Any:
+        panel = self._panel
+        wrapper = getattr(panel, "wrapper", None)
+        return (wrapper,) if wrapper else ()
+
+    def on_companion_event(self, name: str, data: Any = None) -> None:
+        def work() -> None:
+            visuals = self._visuals if name == "level" else self._ensure_visuals()
+            if visuals is None:
+                return
+            try:
+                visuals.handle(name, data)
+            except Exception:
+                pass
+            if name in ("press", "screen", "transcript"):
+                panel = self._panel
+                reassert = getattr(panel, "reassert_topmost", None)
+                if callable(reassert):
+                    try:
+                        reassert()
+                    except Exception:
+                        pass
+
+        self._schedule(work)
 
     def _schedule(self, work: Callable[[], None]) -> None:
         post = self._post
@@ -1362,12 +1604,36 @@ class AskPanelController:
 
     def _show(self, view: Any, activate: bool = False) -> None:
         self._view = view
+        if view.mode == "closed":
+            visuals = self._visuals
+            if visuals is not None:
+                try:
+                    visuals.panel_closed()
+                except Exception:
+                    pass
         if view.mode == "closed" and self._panel is None:
             return
         panel = self._ensure_panel()
         if panel is None:
             return
         panel.show(view, activate=activate)
+        self._catch_escape(view.mode != "closed")
+
+    def _catch_escape(self, shown: bool) -> None:
+        if shown and self._escape is None and self._escape_factory is not None:
+            try:
+                self._escape = self._escape_factory(
+                    lambda: self._schedule(lambda: self._on_action("close", None))
+                )
+                self._escape.start()
+            except Exception:
+                self._escape = None
+        elif not shown and self._escape is not None:
+            escape, self._escape = self._escape, None
+            try:
+                escape.stop()
+            except Exception:
+                pass
 
     def _apply(self, event: Any, activate: bool = False) -> None:
         from bridge.ask_panel import reduce
@@ -1403,6 +1669,9 @@ class AskPanelController:
         self.on_conversation(conversation, result)
 
     def on_ask_state(self, state: str, question: Optional[str] = None) -> None:
+        if state == "task":
+            self._schedule(self._close_conversation)
+            return
         if state == "listening":
             event: Any = ("voice_started", None)
         elif state == "thinking":
@@ -1611,12 +1880,21 @@ class AskPanelController:
             self._close_conversation()
 
     def close(self) -> None:
+        self.stop_task()
+        self._catch_escape(False)
         panel = self._panel
+        visuals = self._visuals
         self._view = None
         self._panel = None
+        self._visuals = None
         if panel is not None:
             try:
                 panel.close()
+            except Exception:
+                pass
+        if visuals is not None:
+            try:
+                visuals.close()
             except Exception:
                 pass
 
@@ -1650,6 +1928,8 @@ def run_tray(
     load_ask: Callable[[], bool] = load_ask,
     save_ask_web: Callable[[bool], None] = save_ask_web,
     load_ask_web: Callable[[], bool] = load_ask_web,
+    save_computer_use: Callable[[bool], None] = save_computer_use,
+    load_computer_use: Callable[[], Optional[bool]] = load_computer_use,
     hotkey: Any = None,
     ask_controller: Any = None,
     panel_factory: Any = None,
@@ -1670,6 +1950,40 @@ def run_tray(
     if launcher is None:
         launcher = TrayLauncher(bridge_cli)
     ui_root = getattr(ui, "root", None)
+    saved_consent: Optional[bool] = None
+    try:
+        loaded = load_computer_use()
+        if isinstance(loaded, bool):
+            saved_consent = loaded
+    except Exception:
+        saved_consent = None
+    consent = {"value": saved_consent}
+    ask_holder: dict = {}
+
+    def save_live_consent(value: bool) -> None:
+        save_computer_use(value)
+        consent["value"] = value
+
+    def build_task_controller() -> Any:
+        from bridge import direct
+        from bridge.task_controller import TaskController
+
+        try:
+            exe = direct.find_minutes_exe(getattr(args, "minutes_exe", None))
+        except Exception:
+            exe = None
+        return TaskController(
+            ui_root,
+            getattr(ui, "scale", None),
+            exe=exe,
+            post=ask_holder["controller"]._schedule,
+            load_consent=lambda: consent["value"],
+            save_consent=save_live_consent,
+            on_event=getattr(ask_holder["controller"], "task_event", _task_event),
+            cua_path=_find_cua_driver() or "",
+            origin=getattr(ask_holder["controller"], "wave_origin", None),
+        )
+
     if ask_controller is None:
         ask_controller = AskPanelController(
             ui_root,
@@ -1679,7 +1993,12 @@ def run_tray(
             clipboard_factory=clipboard_factory,
             post=getattr(ui, "post", None),
             web_enabled=lambda: bool(getattr(launcher, "ask_web", True)),
+            task_controller_factory=build_task_controller,
+            escape_factory=lambda trigger: AskHotkey(
+                trigger, ESCAPE_HOTKEY_ID, HOTKEY_MOD_NOREPEAT, ESCAPE_VK
+            ),
         )
+    ask_holder["controller"] = ask_controller
     launcher.set_ask_controller(ask_controller)
     ask_enabled = True
     try:
@@ -1924,6 +2243,33 @@ def run_tray(
             return
         launcher.set_ask_web(enabled)
 
+    def toggle_computer_use() -> None:
+        enabled = consent["value"] is not True
+        if not enabled:
+            stop = getattr(ask_controller, "stop_task", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:
+                    pass
+        try:
+            save_computer_use(enabled)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            if enabled:
+                notify(
+                    "Could not save the computer use setting. "
+                    "Computer use stays off."
+                )
+                return
+            consent["value"] = False
+            notify(
+                "Computer use is off for this session. "
+                "Restart restores the saved setting."
+            )
+            return
+        consent["value"] = enabled
+
     tracker = last_window if last_window is not None else vocabulary.LastAppWindow()
     tracker.start()
 
@@ -1977,6 +2323,9 @@ def run_tray(
                 item("Ask can search the web", lambda *_: toggle_ask_web(),
                      checked=lambda _: launcher.ask_web,
                      visible=lambda _: launcher.mode == "direct"),
+                item("Let Passport use my computer", lambda *_: toggle_computer_use(),
+                     checked=lambda _: consent["value"] is True,
+                     visible=lambda _: launcher.mode == "direct" and bool(_find_cua_driver())),
             ),
         ),
         item("Quit", on_quit),

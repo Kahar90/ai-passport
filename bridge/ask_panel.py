@@ -41,6 +41,7 @@ from .overlay import (
 )
 
 PANEL_MARGIN = 12
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
 ERROR_TEXT = "Couldn't get an answer. Try again."
 REPLACE_ERROR_TEXT = "Couldn't replace the selection. Answer copied."
 REPLACE_NOT_COPIED_TEXT = "Couldn't replace the selection."
@@ -75,6 +76,7 @@ SELECT_BG = "#31538a"
 WAVE = "#88ebca"
 HINT_DOT = "#6be3b6"
 ERROR = "#ffc688"
+SCREEN_CHIP_BORDER = "#94d9ff"
 
 COMPACT_WIDTH = 440
 EXPANDED_WIDTH = 420
@@ -625,6 +627,11 @@ class _PanelGuard:
             return
         self._handles = [hwnd for hwnd in (parent, client) if hwnd]
         self._wrapper = parent or client or None
+        if self._wrapper:
+            try:
+                _user32.SetWindowDisplayAffinity(self._wrapper, WDA_EXCLUDEFROMCAPTURE)
+            except Exception:
+                pass
         for hwnd in self._handles:
             try:
                 exstyle = int(_user32.GetWindowLongPtrW(hwnd, _GWL_EXSTYLE) or 0)
@@ -692,6 +699,17 @@ class _PanelGuard:
             self.set_activate(True)
             _user32.ShowWindow(hwnd, 5)
             _user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
+    def reassert_topmost(self) -> None:
+        if not _IS_WINDOWS:
+            return
+        hwnd = self._wrapper
+        if not hwnd:
+            return
+        try:
+            _user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010)
         except Exception:
             pass
 
@@ -1043,6 +1061,13 @@ class AskPanel:
             return
         self._guard.activate(self._top)
         self._focus_entry()
+
+    def reassert_topmost(self) -> None:
+        self._guard.reassert_topmost()
+
+    @property
+    def wrapper(self) -> Optional[int]:
+        return self._guard.wrapper
 
     def _focus_entry(self) -> None:
         if self._top is None:
@@ -1815,7 +1840,26 @@ class AskPanel:
             sites = source_sites(getattr(turn, "sources", ()))
             if sites:
                 self._add_sources(row, sites)
+            if getattr(turn, "used_screen", False):
+                self._add_screen_chip(row)
         return answer
+
+    def _add_screen_chip(self, parent: tk.Misc) -> None:
+        row = tk.Frame(parent, bg=CARD_BG)
+        row.pack(fill="x", pady=(self.px(4), 0))
+        tk.Label(
+            row,
+            text="Looked at your screen",
+            font=self._fonts["muted"],
+            bg=SECONDARY_BG,
+            fg=SECONDARY_TEXT,
+            padx=self.px(8),
+            pady=self.px(3),
+            bd=0,
+            highlightthickness=self.px(2),
+            highlightbackground=SCREEN_CHIP_BORDER,
+            highlightcolor=SCREEN_CHIP_BORDER,
+        ).pack(side="left")
 
     def _add_pending(self, parent: tk.Misc, view: PanelView, width: int) -> None:
         frame = tk.Frame(parent, bg=CARD_BG)

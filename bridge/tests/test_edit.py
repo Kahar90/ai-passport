@@ -708,7 +708,7 @@ class SinkControlTests(unittest.TestCase):
                 self.submitted.append(args)
                 return True
 
-            def submit_edit(self, *args):
+            def submit_edit(self, *args, window=0):
                 self.edited.append(args)
                 return True
 
@@ -741,7 +741,7 @@ class SinkControlTests(unittest.TestCase):
             def begin(self, token, hwnd, validator):
                 self.dictation.append((token, hwnd))
 
-            def begin_edit(self, token, snapshot, validator):
+            def begin_edit(self, token, snapshot, validator, window=0):
                 self.edits.append((token, snapshot, validator))
 
             def abort(self):
@@ -802,7 +802,7 @@ class SinkControlTests(unittest.TestCase):
             def begin(self, token, hwnd, validator):
                 self.dictation.append((token, hwnd, validator))
 
-            def begin_edit(self, token, snapshot, validator):
+            def begin_edit(self, token, snapshot, validator, window=0):
                 self.edits.append((token, snapshot, validator))
 
             def abort(self):
@@ -1395,13 +1395,13 @@ class CliEditTests(unittest.TestCase):
             calls=calls,
         )
         try:
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
+            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
             self.assertTrue(control.edit_available())
             args.edit = False
             self.assertFalse(control.edit_available())
             args.edit = True
             self.assertTrue(control.edit_available())
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
+            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
         finally:
             close()
 
@@ -1416,11 +1416,11 @@ class CliEditTests(unittest.TestCase):
             calls=calls,
         )
         try:
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
+            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
             self.assertFalse(control.edit_available())
             args.edit = True
             self.assertTrue(control.edit_available())
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
+            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
         finally:
             close()
 
@@ -1469,7 +1469,7 @@ class CliEditTests(unittest.TestCase):
         try:
             self.assertIsNotNone(control._pipeline._asker)
             self.assertEqual(
-                calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"]
+                calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"]
             )
         finally:
             close()

@@ -60,6 +60,7 @@ class AskTurn:
     mode: str = "answer"
     typed: bool = False
     sources: Tuple[AskSource, ...] = ()
+    used_screen: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in ("replace", "answer"):
@@ -70,6 +71,8 @@ class AskTurn:
             isinstance(source, AskSource) for source in self.sources
         ):
             raise ValueError("ask turn sources must be AskSource values")
+        if not isinstance(self.used_screen, bool):
+            raise ValueError("ask turn used_screen must be a bool")
 
 
 @dataclass(frozen=True)
@@ -77,16 +80,26 @@ class AskResult:
     mode: str
     text: str
     sources: Tuple[AskSource, ...] = ()
+    used_screen: bool = False
+    background: bool = False
 
     def __post_init__(self) -> None:
-        if self.mode not in ("replace", "answer"):
-            raise ValueError("ask mode must be replace or answer")
+        if self.mode not in ("replace", "answer", "task"):
+            raise ValueError("ask mode must be replace, answer or task")
         if not isinstance(self.text, str):
             raise ValueError("ask text must be a string")
+        if self.mode == "task" and not self.text.strip():
+            raise ValueError("ask task text must be non-empty")
         if not isinstance(self.sources, tuple) or not all(
             isinstance(source, AskSource) for source in self.sources
         ):
             raise ValueError("ask sources must be AskSource values")
+        if self.mode == "task" and self.sources:
+            raise ValueError("ask task results cannot have sources")
+        if not isinstance(self.used_screen, bool):
+            raise ValueError("ask used_screen must be a bool")
+        if not isinstance(self.background, bool):
+            raise ValueError("ask background must be a bool")
 
 
 @dataclass(frozen=True)
@@ -98,6 +111,7 @@ class AskConversation:
     turns: Tuple[AskTurn, ...]
     image: Optional[AskImage] = None
     web: bool = True
+    window: int = 0
 
     @classmethod
     def start(cls, snapshot: Any) -> "AskConversation":
@@ -130,7 +144,12 @@ class AskConversation:
             web=web,
         )
 
-    def request(self, instruction: str) -> Dict[str, Any]:
+    def request(
+        self,
+        instruction: str,
+        screen: Optional[AskImage] = None,
+        task: bool = False,
+    ) -> Dict[str, Any]:
         history: List[Dict[str, str]] = [
             {"question": turn.question, "answer": turn.answer}
             for turn in self.turns[-MAX_ASK_HISTORY:]
@@ -147,7 +166,34 @@ class AskConversation:
                 "mime": self.image.mime,
                 "data": base64.b64encode(self.image.data).decode("ascii"),
             }
+        elif self.is_companion and isinstance(screen, AskImage):
+            payload["screen"] = {
+                "mime": screen.mime,
+                "data": base64.b64encode(screen.data).decode("ascii"),
+            }
+        if task and self.is_companion:
+            payload["task"] = True
         return payload
+
+    @classmethod
+    def companion(cls, window: int, web: bool = True) -> "AskConversation":
+        if not isinstance(window, int) or isinstance(window, bool) or window < 0:
+            raise ValueError("companion window must be a non-negative int")
+        if not isinstance(web, bool):
+            raise ValueError("ask web must be a bool")
+        return cls(
+            snapshot=None,
+            original_text="",
+            text="",
+            editable=False,
+            turns=(),
+            web=web,
+            window=window,
+        )
+
+    @property
+    def is_companion(self) -> bool:
+        return self.text == "" and self.image is None and self.snapshot is None
 
     def after(
         self, instruction: str, result: AskResult, typed: bool = False
@@ -166,6 +212,7 @@ class AskConversation:
             mode=result.mode,
             typed=bool(typed),
             sources=result.sources,
+            used_screen=result.used_screen,
         )
         return AskConversation(
             snapshot=self.snapshot,
@@ -175,10 +222,13 @@ class AskConversation:
             turns=self.turns + (turn,),
             image=self.image,
             web=self.web,
+            window=self.window,
         )
 
     def is_follow_up(self, snapshot: Any) -> bool:
         selected = getattr(snapshot, "text", None)
+        if self.is_companion:
+            return not isinstance(selected, str) or not selected
         if self.image is not None:
             return not isinstance(selected, str) or not selected
         if not isinstance(selected, str) or not selected:

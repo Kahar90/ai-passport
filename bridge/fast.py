@@ -148,9 +148,15 @@ def _resolve_boundary(left: str, right: str, probe: str) -> Optional[str]:
 class FastSession:
     """Decoder, buffers and segment transcripts for one press."""
 
-    def __init__(self, engine: "FastDictation", decoder: Any) -> None:
+    def __init__(
+        self,
+        engine: "FastDictation",
+        decoder: Any,
+        on_text: Optional[Callable[[str], None]] = None,
+    ) -> None:
         self._engine = engine
         self._decoder = decoder
+        self._on_text = on_text
         self._lock = threading.Lock()
         self._state = "active" if decoder is not None else "failed"
         self._done = threading.Event()
@@ -241,7 +247,14 @@ class FastSession:
                 self._texts[-1] = text
             else:
                 self._texts.append(text)
-            return True
+            joined = " ".join(part for part in self._texts if part)
+            on_text = self._on_text
+        if on_text is not None:
+            try:
+                on_text(joined)
+            except Exception:
+                pass
+        return True
 
     def discard_audio(self) -> None:
         with self._lock:
@@ -441,12 +454,14 @@ class FastDictation:
         self._thread = thread
         thread.start()
 
-    def begin_session(self) -> FastSession:
+    def begin_session(
+        self, on_text: Optional[Callable[[str], None]] = None
+    ) -> FastSession:
         try:
             decoder = self._decoder_factory()
         except Exception:
             decoder = None
-        session = FastSession(self, decoder)
+        session = FastSession(self, decoder, on_text=on_text)
         if decoder is None:
             return session
         with self._lock:

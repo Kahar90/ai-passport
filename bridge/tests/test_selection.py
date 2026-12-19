@@ -292,6 +292,119 @@ class SelectionOffsetTests(unittest.TestCase):
                     self._offset(moved, move_out_of_range=True)
 
 
+class SelectionBoundsSnapshotTests(unittest.TestCase):
+    def _editable_uia(self):
+        uia = _FakeReadOnlyUia()
+        focused = uia.add_element(
+            hwnd=0x8001, control_type=selection._UIA_EDIT_CONTROL_TYPE
+        )
+        uia.focused = focused
+        uia.add_value_pattern(focused, read_only=False)
+        uia.add_pattern(focused, [uia.add_range("bounds target")])
+        return uia
+
+    def test_bounds_pass_through_to_snapshot(self):
+        live = make_live(bounds=((10, 20, 110, 38),))
+        with mock.patch.object(selection, "_uia_session", return_value=FakeSession([live])):
+            snapshot = selection.WindowsSelection().capture()
+        self.assertEqual(snapshot.text, "target")
+        self.assertEqual(snapshot.bounds, ((10, 20, 110, 38),))
+        self.assertNotIn("110", repr(snapshot))
+
+    def test_read_focused_reads_bounds_once_from_selection_range(self):
+        uia = self._editable_uia()
+        boxes = ((10, 20, 110, 38),)
+        calls = []
+
+        def fake_bounds(text_range):
+            calls.append(text_range)
+            return boxes
+
+        with mock.patch.object(
+            selection._UiaSession, "_range_context", return_value=" "
+        ), mock.patch.object(
+            selection._UiaSession, "_range_start_offset", return_value=4
+        ), mock.patch.object(
+            selection._UiaSession, "_range_bounds", side_effect=fake_bounds
+        ):
+            snapshot = uia.capture()
+        self.assertEqual(snapshot.text, "bounds target")
+        self.assertIs(snapshot.editable, True)
+        self.assertEqual(snapshot.bounds, boxes)
+        self.assertEqual(len(calls), 1)
+
+    def test_bounds_error_still_returns_text(self):
+        uia = self._editable_uia()
+        with mock.patch.object(
+            selection._UiaSession, "_range_context", return_value=" "
+        ), mock.patch.object(
+            selection._UiaSession, "_range_start_offset", return_value=4
+        ), mock.patch.object(
+            selection._UiaSession, "_range_bounds", side_effect=RuntimeError("bounds failed")
+        ):
+            snapshot = uia.capture()
+        self.assertEqual(snapshot.text, "bounds target")
+        self.assertIs(snapshot.editable, True)
+        self.assertEqual(snapshot.bounds, ())
+
+    def test_fallback_and_password_snapshots_have_empty_bounds(self):
+        self.assertEqual(selection.SelectionSnapshot().bounds, ())
+        for live in (make_live(is_password=True), make_live(text=""), None):
+            with mock.patch.object(selection, "_uia_session", return_value=FakeSession([live])):
+                snapshot = selection.WindowsSelection().capture()
+            self.assertEqual(snapshot.bounds, ())
+        with mock.patch.object(
+            selection, "_uia_session", return_value=FakeSession([RuntimeError("uia failed")])
+        ):
+            snapshot = selection.WindowsSelection().capture()
+        self.assertEqual(snapshot.bounds, ())
+
+
+class SelectionBoundsConversionTests(unittest.TestCase):
+    def test_normal_groups_convert_to_left_top_right_bottom(self):
+        boxes = selection._boxes_from_doubles(
+            [10.2, 20.8, 100.5, 18.1, 5.0, 6.0, 7.0, 8.0]
+        )
+        self.assertEqual(boxes, ((10, 20, 110, 38), (5, 6, 12, 14)))
+
+    def test_trailing_partial_group_is_ignored(self):
+        boxes = selection._boxes_from_doubles([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+        self.assertEqual(boxes, ((1, 2, 4, 6),))
+        self.assertEqual(selection._boxes_from_doubles([1.0, 2.0, 3.0]), ())
+
+    def test_zero_or_negative_size_boxes_are_dropped(self):
+        boxes = selection._boxes_from_doubles(
+            [
+                0.0, 0.0, 0.0, 10.0,
+                0.0, 0.0, 10.0, 0.0,
+                0.0, 0.0, -5.0, 10.0,
+                0.0, 0.0, 10.0, -5.0,
+                0.4, 0.4, 0.2, 10.0,
+                3.0, 4.0, 5.0, 6.0,
+            ]
+        )
+        self.assertEqual(boxes, ((3, 4, 8, 10),))
+
+    def test_more_than_32_boxes_are_capped(self):
+        values = []
+        for index in range(40):
+            values.extend([float(index), 0.0, 10.0, 10.0])
+        boxes = selection._boxes_from_doubles(values)
+        self.assertEqual(len(boxes), 32)
+        self.assertEqual(boxes[0], (0, 0, 10, 10))
+        self.assertEqual(boxes[-1], (31, 0, 41, 10))
+
+    def test_negative_coordinates_on_left_monitor_are_kept(self):
+        boxes = selection._boxes_from_doubles([-1920.0, -120.5, 800.25, 22.75])
+        self.assertEqual(boxes, ((-1920, -120, -1119, -97),))
+
+    def test_non_finite_values_are_dropped(self):
+        boxes = selection._boxes_from_doubles(
+            [float("nan"), 0.0, 10.0, 10.0, 1.0, 2.0, float("inf"), 4.0, 5.0, 6.0, 7.0, 8.0]
+        )
+        self.assertEqual(boxes, ((5, 6, 12, 14),))
+
+
 class _FakeOleAut32:
     def __init__(self):
         self.freed = []

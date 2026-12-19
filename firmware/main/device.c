@@ -441,6 +441,22 @@ static void build_screen_answered(lv_obj_t *scr)
                   26, 116, 188, true, true);
 }
 
+static void build_screen_task_working(lv_obj_t *scr)
+{
+    lv_obj_t *r = ui_screen_begin(scr, HS_SCREEN_TASK_WORKING);
+    ui_label_init(&s_word[HS_SCREEN_TASK_WORKING], r, &lv_font_montserrat_16, UI_AMBER,
+                  26, 84, 188, false, true);
+    ui_label_init(&s_main[HS_SCREEN_TASK_WORKING], r, &lv_font_montserrat_48, lv_color_white(),
+                  26, 110, 188, false, true);
+}
+
+static void build_screen_task_ended(lv_obj_t *scr, hs_screen_t screen, lv_color_t color)
+{
+    lv_obj_t *r = ui_screen_begin(scr, screen);
+    ui_label_init(&s_main[screen], r, &lv_font_montserrat_28, color, 26, 106, 188, true, true);
+    ui_label_init(&s_sub[screen], r, &lv_font_montserrat_16, UI_GREY, 26, 164, 188, true, true);
+}
+
 static void build_shared_ui(lv_obj_t *scr)
 {
     ui_label_init(&s_top_ctx, scr, &lv_font_montserrat_14, UI_GREY, 26, 18, 112, false, false);
@@ -536,6 +552,11 @@ static void build_ui(void)
         build_screen_edit_failed(scr);
         build_screen_edit_ready_copy(scr);
         build_screen_answered(scr);
+        build_screen_task_working(scr);
+        build_screen_task_ended(scr, HS_SCREEN_TASK_WAITING, UI_AMBER);
+        build_screen_task_ended(scr, HS_SCREEN_TASK_DONE, UI_GREEN);
+        build_screen_task_ended(scr, HS_SCREEN_TASK_STOPPED, lv_color_white());
+        build_screen_task_ended(scr, HS_SCREEN_TASK_FAILED, UI_RED);
         build_shared_ui(scr);
         lv_screen_load(scr);
     }
@@ -773,8 +794,8 @@ static void update_ui(int64_t now_ms)
         if (s_ctx.edit_enabled) {
             snprintf(hint, sizeof(hint), "%s",
                      s_ctx.talk == HS_TALK_TAP
-                         ? "Press " LV_SYMBOL_UP " talk  " LV_SYMBOL_DOWN " edit  OK menu"
-                         : "Hold " LV_SYMBOL_UP " talk  " LV_SYMBOL_DOWN " edit  OK menu");
+                         ? "Press " LV_SYMBOL_UP " talk  " LV_SYMBOL_DOWN " ask  OK menu"
+                         : "Hold " LV_SYMBOL_UP " talk  " LV_SYMBOL_DOWN " ask  OK menu");
         } else {
             snprintf(hint, sizeof(hint), "%s",
                      s_ctx.talk == HS_TALK_TAP ? "Press " LV_SYMBOL_UP " to talk     OK  menu"
@@ -834,10 +855,10 @@ static void update_ui(int64_t now_ms)
         snprintf(sub, sizeof(sub), "%s", "Press OK and choose Pair a computer");
         break;
     case HS_SCREEN_EDITING: {
-        snprintf(word, sizeof(word), "%s", LV_SYMBOL_BULLET " Editing");
+        snprintf(word, sizeof(word), "%s", LV_SYMBOL_BULLET " Thinking");
         uint32_t elapsed_ms = (uint32_t)(now32 - s_last_done_ms);
         format_elapsed(elapsed_ms, main_text, sizeof(main_text));
-        snprintf(hint, sizeof(hint), "%s", "Changing your selected text");
+        snprintf(hint, sizeof(hint), "%s", "Working out your request");
         break;
     }
     case HS_SCREEN_UPDATED:
@@ -864,6 +885,31 @@ static void update_ui(int64_t now_ms)
         break;
     case HS_SCREEN_ANSWERED:
         snprintf(main_text, sizeof(main_text), "%s", "Answer on screen");
+        break;
+    case HS_SCREEN_TASK_WORKING: {
+        snprintf(word, sizeof(word), "%s", LV_SYMBOL_BULLET " Doing your task");
+        uint32_t elapsed_ms = (uint32_t)(now32 - s_result_changed_ms);
+        format_elapsed(elapsed_ms, main_text, sizeof(main_text));
+        snprintf(hint, sizeof(hint), "%s", LV_SYMBOL_UP " stop     " LV_SYMBOL_DOWN " add a note");
+        break;
+    }
+    case HS_SCREEN_TASK_WAITING:
+        snprintf(main_text, sizeof(main_text), "%s", "Needs you");
+        snprintf(sub, sizeof(sub), "%s", "Check your computer screen");
+        snprintf(hint, sizeof(hint), "%s", LV_SYMBOL_UP " stop the task");
+        break;
+    case HS_SCREEN_TASK_DONE:
+        snprintf(main_text, sizeof(main_text), "%s",
+                 s_result.value == RADIO_TASK_PARTIAL ? "Partly done" : LV_SYMBOL_OK " Task done");
+        snprintf(sub, sizeof(sub), "%s", "Result on your screen");
+        break;
+    case HS_SCREEN_TASK_STOPPED:
+        snprintf(main_text, sizeof(main_text), "%s", "Stopped");
+        snprintf(sub, sizeof(sub), "%s", "Nothing else will run");
+        break;
+    case HS_SCREEN_TASK_FAILED:
+        snprintf(main_text, sizeof(main_text), "%s", "Task failed");
+        snprintf(sub, sizeof(sub), "%s", "Details on your screen");
         break;
     case HS_SCREEN_MENU:
         snprintf(ctx, sizeof(ctx), "%s", "Menu");
@@ -1613,6 +1659,7 @@ static const char *const k_screen_names[] = {
     "SETUP", "PAIR_WAIT", "PAIR_CODE", "CONNECTING", "READY", "RECORDING", "SENDING",
     "TRANSCRIBING", "TYPED", "SENT", "FAILED", "REFUSED", "MENU", "ERROR",
     "EDITING", "UPDATED", "SELECT_TEXT", "EDIT_FAILED", "EDIT_READY_COPY", "ANSWERED",
+    "TASK_WORKING", "TASK_WAITING", "TASK_DONE", "TASK_STOPPED", "TASK_FAILED",
 };
 static volatile bool s_console_report;
 

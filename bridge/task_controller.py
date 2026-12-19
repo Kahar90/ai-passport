@@ -1,0 +1,504 @@
+from __future__ import annotations
+
+import os
+import threading
+import time
+from typing import Any, Callable, Optional
+
+from .orb import _primary_work_area
+from .task_cua import CuaClient, find_cua_driver, show_window
+from .task_panel import TaskPanel, TaskPanelView
+from .task_session import MinutesTaskStepper, TaskOutput, TaskRunner, TaskUpdate
+
+CONTEXT_SECONDS = 60.0
+MAX_RESULT_CONTEXT = 800
+TITLE_STARTING = "Getting started"
+TITLE_START_FAILED = "Couldn't start the computer controller"
+
+
+FINAL_STATES = ("done", "partial", "failed", "stopped")
+CONSENT_TITLE = "Let Passport use your computer?"
+
+
+def _has_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def open_output(output: TaskOutput) -> bool:
+    """Open a file the task saved, or bring forward the window it wrote in."""
+    try:
+        if output.kind == "file":
+            os.startfile(output.target)
+            return True
+        if output.kind == "window":
+            return show_window(output.target)
+    except OSError:
+        pass
+    return False
+
+
+def _completed_steps(steps: Any) -> int:
+    try:
+        return sum(1 for step in steps if step[1])
+    except Exception:
+        return 0
+
+
+class TaskController:
+    def __init__(
+        self,
+        root: Any,
+        scale: Any,
+        *,
+        exe: Any,
+        post: Callable[[Callable[[], None]], None],
+        load_consent: Callable[[], Any],
+        save_consent: Callable[[bool], Any],
+        on_event: Optional[Callable[[str, int], None]] = None,
+        panel_factory: Optional[Callable[[Any, Any], Any]] = None,
+        runner_factory: Optional[Callable[..., Any]] = None,
+        cua_path: Optional[str] = None,
+        origin: Optional[Callable[[], Any]] = None,
+        opener: Callable[[TaskOutput], bool] = open_output,
+    ) -> None:
+        self._root = root
+        self._scale = scale
+        self._exe = exe
+        self._post = post
+        self._load_consent = load_consent
+        self._save_consent = save_consent
+        self._on_event = on_event
+        self._panel_factory = panel_factory
+        self._runner_factory = runner_factory
+        self._cua_path = (
+            find_cua_driver() if cua_path is None else cua_path
+        )
+        self._origin = origin
+        self._opener = opener
+        self._output: Optional[TaskOutput] = None
+        self._lock = threading.RLock()
+        self._panel: Any = None
+        self._panel_shown = False
+        self._panel_state: Optional[str] = None
+        self._runner: Any = None
+        self._pending_goal: Optional[str] = None
+        self._pending_background = False
+        self._last_goal: Optional[str] = None
+        self._last_started: Optional[float] = None
+        self._last_background = False
+        self._last_result: Optional[str] = None
+        self._last_ended: Optional[float] = None
+        self._last_state: Optional[str] = None
+
+    def available(self) -> bool:
+        return _has_text(self._exe) and _has_text(self._cua_path)
+
+    def consent(self) -> Optional[bool]:
+        loader = self._load_consent
+        if not callable(loader):
+            return None
+        try:
+            value = loader()
+        except Exception:
+            return None
+        if value is True:
+            return True
+        if value is False:
+            return False
+        return None
+
+    def enabled(self) -> bool:
+        if not self.available():
+            return False
+        return self.consent() is not False
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._runner is not None
+
+    def takes_notes(self) -> bool:
+        """▼ talks to the task while it runs, and to its finished card for a while after."""
+        if self.active:
+            return True
+        ended = self._last_ended
+        return (
+            self._panel_shown
+            and self._panel_state in FINAL_STATES
+            and ended is not None
+            and time.monotonic() - ended < CONTEXT_SECONDS
+        )
+
+    def put_away_result(self) -> None:
+        """The user moved on to something new: a finished card stops taking ▼."""
+        self._post(self._put_away_on_thread)
+
+    def _put_away_on_thread(self) -> None:
+        if self._panel_state in FINAL_STATES and self._current_runner() is None:
+            self._hide_panel()
+
+    def _persist_consent(self, value: bool) -> None:
+        saver = self._save_consent
+        if not callable(saver):
+            return
+        try:
+            saver(bool(value))
+        except Exception:
+            pass
+
+    def _emit(self, name: str, number: int) -> None:
+        callback = self._on_event
+        if not callable(callback):
+            return
+        try:
+            callback(name, int(number))
+        except Exception:
+            pass
+
+    def _work_area(self) -> Any:
+        try:
+            return _primary_work_area()
+        except Exception:
+            return (0, 0, 1920, 1080)
+
+    def _ensure_panel(self) -> Any:
+        if self._panel is not None:
+            return self._panel
+        factory = self._panel_factory
+        try:
+            if callable(factory):
+                panel = factory(self._root, self._scale)
+            elif self._root is not None:
+                scale = self._scale if self._scale is not None else 1.0
+                panel = TaskPanel(self._root, scale)
+            else:
+                panel = None
+        except Exception:
+            panel = None
+        if panel is None:
+            return None
+        try:
+            panel.on_allow = self._on_allow
+            panel.on_deny = self._on_deny
+            panel.on_stop = self._on_stop
+            panel.on_close = self._on_close
+            panel.on_continue = self._on_continue
+            panel.on_open = self._on_open
+        except Exception:
+            pass
+        self._panel = panel
+        return panel
+
+    def prepare(self) -> None:
+        """Build the panel ahead of time, so the first task starts without a hitch."""
+        panel = self._ensure_panel()
+        try:
+            panel.prepare()
+        except Exception:
+            pass
+
+    def _wave(self) -> Any:
+        """The wave that is listening now, which the card can grow out of."""
+        try:
+            return self._origin() if callable(self._origin) else None
+        except Exception:
+            return None
+
+    def _show_view(self, view: TaskPanelView) -> None:
+        panel = self._ensure_panel()
+        self._panel_state = view.state
+        if panel is None:
+            return
+        try:
+            if not self._panel_shown:
+                panel.show(view, self._work_area(), origin=self._wave())
+                self._panel_shown = True
+            else:
+                panel.update(view)
+        except Exception:
+            pass
+
+    def _hide_panel(self) -> None:
+        self._panel_shown = False
+        self._panel_state = None
+        panel = self._panel
+        if panel is None:
+            return
+        try:
+            panel.hide()
+        except Exception:
+            pass
+
+    def start(self, goal: Any, background: Any = False) -> None:
+        if not _has_text(goal):
+            return
+        flag = bool(background)
+        text = str(goal)
+        self._post(lambda: self._start_on_thread(text, flag))
+
+    def add_note(self, text: Any) -> None:
+        """The user spoke while a task ran. The task takes it, or it starts a follow-up."""
+        if not _has_text(text):
+            return
+        note = str(text)
+        self._post(lambda: self._note_on_thread(note))
+
+    def _note_on_thread(self, note: str) -> None:
+        runner = self._current_runner()
+        if runner is not None:
+            try:
+                taken = bool(runner.add_note(note))
+            except Exception:
+                taken = False
+            if taken:
+                self._emit("task_note", 0)
+                return
+        self._start_on_thread(note, self._last_background)
+
+    def _start_on_thread(self, goal: str, background: bool) -> None:
+        if not self.available():
+            return
+        consent = self.consent()
+        if consent is False:
+            return
+        if consent is None:
+            self._pending_goal = goal
+            self._pending_background = background
+            self._show_view(
+                TaskPanelView(
+                    state="consent",
+                    goal=goal,
+                    title=CONSENT_TITLE,
+                    background=background,
+                )
+            )
+            return
+        self._run_task(goal, background)
+
+    def _composed_goal(self, goal: str) -> str:
+        old = self._last_goal
+        last = self._last_ended or self._last_started
+        if old is None or last is None or time.monotonic() - last >= CONTEXT_SECONDS:
+            return goal
+        composed = f"{goal}\n\nEarlier request, for context: {old}"
+        if self._last_result:
+            composed += f"\nIt ended with: {self._last_result[:MAX_RESULT_CONTEXT]}"
+        return composed
+
+    def _run_task(self, goal: str, background: bool) -> None:
+        if not self.available():
+            return
+        if self._runner is not None:
+            self.stop()
+        run_goal = self._composed_goal(goal)
+        stepper = MinutesTaskStepper(self._exe)
+        cua_path = self._cua_path
+
+        def on_update(update: TaskUpdate) -> None:
+            self._post(lambda: self._apply_update(runner_ref, update, goal, background))
+
+        runner_ref: Any = None
+        try:
+            if self._runner_factory is not None:
+                runner = self._runner_factory(
+                    run_goal,
+                    background=background,
+                    stepper=stepper,
+                    client_factory=lambda: CuaClient(cua_path),
+                    on_update=on_update,
+                )
+            else:
+                runner = TaskRunner(
+                    run_goal,
+                    background=background,
+                    stepper=stepper,
+                    client_factory=lambda: CuaClient(cua_path),
+                    on_update=on_update,
+                )
+            if runner is None:
+                raise RuntimeError("no task runner")
+        except Exception:
+            self._emit("task_failed", 0)
+            self._show_view(
+                TaskPanelView(
+                    state="failed",
+                    goal=goal,
+                    title=TITLE_START_FAILED,
+                    background=background,
+                )
+            )
+            return
+        runner_ref = runner
+        with self._lock:
+            self._runner = runner
+        self._show_view(
+            TaskPanelView(
+                state="working",
+                goal=goal,
+                title=TITLE_STARTING,
+                background=background,
+            )
+        )
+        self._emit("task_started", 1 if background else 0)
+        try:
+            runner.start()
+        except Exception:
+            with self._lock:
+                if self._runner is runner:
+                    self._runner = None
+            self._emit("task_failed", 0)
+            self._show_view(
+                TaskPanelView(
+                    state="failed",
+                    goal=goal,
+                    title=TITLE_START_FAILED,
+                    background=background,
+                )
+            )
+            return
+        self._last_goal = goal
+        self._last_started = time.monotonic()
+        self._last_result = None
+        self._last_ended = None
+        self._last_state = None
+        self._last_background = background
+
+    def _apply_update(
+        self,
+        runner: Any,
+        update: TaskUpdate,
+        goal: str,
+        background: bool,
+    ) -> None:
+        with self._lock:
+            current = self._runner
+        if current is not None and current is not runner:
+            return
+        state = getattr(update, "state", None)
+        title = getattr(update, "title", "")
+        steps = getattr(update, "steps", ())
+        detail = getattr(update, "detail", "")
+        count = _completed_steps(steps)
+        previous, self._last_state = self._last_state, state
+        if state == "working" and previous in ("waiting", "confirm"):
+            self._emit("task_resumed", count)
+        if state in FINAL_STATES and update.calls:
+            self._emit("task_seconds", round(time.monotonic() - self._last_started))
+            self._emit("task_calls", update.calls)
+            self._emit("task_launches", update.launches)
+        if state == "confirm":
+            self._emit("task_confirm", count)
+        elif state == "waiting":
+            self._emit("task_waiting", count)
+        elif state == "done":
+            self._emit("task_done", count)
+        elif state == "partial":
+            self._emit("task_partial", count)
+        elif state == "failed":
+            self._emit("task_failed", count)
+        elif state == "stopped":
+            self._emit("task_stopped", count)
+        if state in FINAL_STATES:
+            with self._lock:
+                if self._runner is runner:
+                    self._runner = None
+            self._last_result = f"{title}\n{detail}".strip()
+            self._last_ended = time.monotonic()
+        output = getattr(update, "output", None)
+        self._output = output if isinstance(output, TaskOutput) else None
+        try:
+            view = TaskPanelView(
+                state=state,
+                goal=goal,
+                title=title,
+                detail=detail,
+                steps=steps,
+                background=background,
+                open_label=self._output.label if self._output else "",
+            )
+        except Exception:
+            return
+        self._show_view(view)
+
+    def _current_runner(self) -> Any:
+        with self._lock:
+            return self._runner
+
+    def _clear_current(self, runner: Any) -> None:
+        with self._lock:
+            if self._runner is runner:
+                self._runner = None
+
+    def stop(self) -> None:
+        runner = self._current_runner()
+        if runner is None:
+            return
+        try:
+            runner.stop()
+        except Exception:
+            pass
+        self._clear_current(runner)
+
+    def _on_allow(self) -> None:
+        state = self._panel_state
+        if state == "consent":
+            goal = self._pending_goal
+            background = self._pending_background
+            self._pending_goal = None
+            self._pending_background = False
+            self._persist_consent(True)
+            if goal is not None:
+                self._run_task(goal, background)
+            return
+        if state == "confirm":
+            runner = self._current_runner()
+            if runner is not None:
+                try:
+                    runner.approve(True)
+                except Exception:
+                    pass
+
+    def _on_deny(self) -> None:
+        if self._panel_state != "consent":
+            return
+        self._pending_goal = None
+        self._pending_background = False
+        self._persist_consent(False)
+        self._hide_panel()
+
+    def _on_stop(self) -> None:
+        state = self._panel_state
+        runner = self._current_runner()
+        if state == "confirm":
+            if runner is not None:
+                try:
+                    runner.approve(False)
+                except Exception:
+                    pass
+            self.stop()
+            return
+        if state in ("working", "waiting"):
+            self.stop()
+
+    def _on_continue(self) -> None:
+        runner = self._current_runner()
+        if self._panel_state == "waiting" and runner is not None:
+            try:
+                runner.resume()
+            except Exception:
+                pass
+
+    def _on_open(self) -> None:
+        output = self._output
+        if output is None or self._panel_state not in ("done", "partial"):
+            return
+        try:
+            opened = bool(self._opener(output))
+        except Exception:
+            opened = False
+        self._emit("task_opened" if opened else "task_open_failed", 0 if output.kind == "file" else 1)
+        if opened:
+            self._hide_panel()
+
+    def _on_close(self) -> None:
+        self._hide_panel()

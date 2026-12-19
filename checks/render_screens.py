@@ -68,7 +68,25 @@ answered_block = (
     "    step(HS_RESULT_SENT_MS + 20);\n"
     "    EXPECT(shown() == HS_SCREEN_READY);\n"
 )
-driver_source = driver_source.replace(marker, marker + answered_block, 1)
+task_shots = (
+    ("RADIO_RESULT_TASK_WORKING", "0", "HS_SCREEN_TASK_WORKING", "65000", "28-task-working"),
+    ("RADIO_RESULT_TASK_WAITING", "0", "HS_SCREEN_TASK_WAITING", "1000", "29-task-waiting"),
+    ("RADIO_RESULT_TASK_ENDED", "RADIO_TASK_DONE", "HS_SCREEN_TASK_DONE", "1000", "30-task-done"),
+    ("RADIO_RESULT_TASK_ENDED", "RADIO_TASK_PARTIAL", "HS_SCREEN_TASK_DONE", "1000", "31-task-partial"),
+    ("RADIO_RESULT_TASK_ENDED", "RADIO_TASK_STOPPED", "HS_SCREEN_TASK_STOPPED", "1000", "32-task-stopped"),
+    ("RADIO_RESULT_TASK_ENDED", "RADIO_TASK_FAILED", "HS_SCREEN_TASK_FAILED", "1000", "33-task-failed"),
+)
+task_block = "".join(
+    f"    g_result = (radio_result_t){{{kind}, {value}, {16 + i}}};\n"
+    f"    step({wait});\n"
+    f"    EXPECT(shown() == {screen});\n"
+    f'    shot("{name}");\n'
+    for i, (kind, value, screen, wait, name) in enumerate(task_shots)
+) + (
+    "    step(HS_RESULT_TASK_ENDED_MS + 20);\n"
+    "    EXPECT(shown() == HS_SCREEN_READY);\n"
+)
+driver_source = driver_source.replace(marker, marker + answered_block + task_block, 1)
 driver = work / "render_driver.c"
 driver.write_text(driver_source)
 exe = work / "render.exe"

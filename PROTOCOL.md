@@ -54,16 +54,21 @@ The computer sends STATUS after DONE so the device can show what happens to the 
 | 2 | TYPED | characters pasted | Text was pasted at the cursor. |
 | 3 | SENT | 0 | Cable mode: audio handed to Minutes, which pastes it itself. |
 | 4 | FAILED | reason | Nothing was pasted. |
-| 6 | EDITING | 0 | Applying the voice edit. |
+| 6 | EDITING | 0 | Working on a voice edit, a question or a task request. |
 | 7 | UPDATED | characters updated | Edited text replaced the selected text. |
 | 8 | SELECT_TEXT_FIRST | 0 | No text was selected; nothing changed. |
 | 9 | EDIT_FAILED | reason (0 if unknown) | Edit failed; the original text was kept. |
 | 10 | READY_TO_COPY | 0 | Edited text is ready to copy. |
 | 11 | ANSWERED | answer length | The answer is shown on the computer; the selection is unchanged. |
+| 12 | TASK_WORKING | 0 | A computer task is running. |
+| 13 | TASK_WAITING | 0 | The task waits for the user on the computer. |
+| 14 | TASK_ENDED | ending | The task ended: 0 done, 1 partly done, 2 stopped, 3 failed. |
 
 FAILED reasons: 1 timed out, 2 Minutes not found, 3 window changed, 4 no speech, 5 audio error, 6 paste error, 7 other. After FAILED the computer keeps the audio so the dictation can be retried.
 
-If no final STATUS arrives within 6 minutes of DONE, the device stops waiting and shows ready.
+If no final STATUS arrives within 6 minutes of DONE, the device stops waiting and shows ready. The device also stops showing TASK_WORKING or TASK_WAITING 6 minutes after it arrives.
+
+A press of the talk button while a task runs stops the task. The computer answers that press with CANCEL, then STATUS TASK_ENDED 2 on the same session.
 
 ## Rules
 

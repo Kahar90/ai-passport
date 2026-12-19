@@ -299,6 +299,114 @@ class AskConversationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             AskTurn("q", "a", sources=["bad"])
 
+    def test_companion_fields_and_is_companion(self):
+        conversation = AskConversation.companion(1234, web=False)
+        self.assertEqual(conversation.window, 1234)
+        self.assertIsNone(conversation.snapshot)
+        self.assertEqual(conversation.original_text, "")
+        self.assertEqual(conversation.text, "")
+        self.assertFalse(conversation.editable)
+        self.assertEqual(conversation.turns, ())
+        self.assertIsNone(conversation.image)
+        self.assertFalse(conversation.web)
+        self.assertTrue(conversation.is_companion)
+        self.assertFalse(AskConversation.start(SimpleNamespace(text="hi")).is_companion)
+        self.assertFalse(
+            AskConversation.from_image(AskImage("image/png", b"x")).is_companion
+        )
+        for bad in (-1, True, "5", None):
+            with self.subTest(window=bad):
+                with self.assertRaises(ValueError):
+                    AskConversation.companion(bad)
+        with self.assertRaises(ValueError):
+            AskConversation.companion(5, web="yes")
+        zero = AskConversation.companion(0)
+        self.assertEqual(zero.window, 0)
+        self.assertTrue(zero.is_companion)
+
+    def test_request_adds_screen_only_for_companion_with_screen(self):
+        companion = AskConversation.companion(7)
+        screen = AskImage("image/jpeg", b"\xff\xd8jpeg")
+        self.assertEqual(
+            companion.request("what is this?", screen),
+            {
+                "text": "",
+                "instruction": "what is this?",
+                "editable": False,
+                "history": [],
+                "web": True,
+                "screen": {"mime": "image/jpeg", "data": "/9hqcGVn"},
+            },
+        )
+        self.assertNotIn("screen", companion.request("what is this?"))
+        self.assertNotIn("screen", companion.request("what is this?", None))
+        selection = AskConversation.start(SimpleNamespace(text="hello"))
+        self.assertNotIn("screen", selection.request("next", screen))
+        image = AskConversation.from_image(AskImage("image/png", b"x"))
+        self.assertNotIn("screen", image.request("describe", screen))
+
+    def test_task_result_mode_and_background_validation(self):
+        task = AskResult("task", "open notepad", background=True)
+        self.assertEqual(task.mode, "task")
+        self.assertEqual(task.text, "open notepad")
+        self.assertIs(task.background, True)
+        self.assertIs(task.sources, ())
+        self.assertIs(AskResult("task", "x").background, False)
+        for text in ("", "   ", None, 5):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    AskResult("task", text)
+        source = AskSource("One", "https://one.example")
+        with self.assertRaises(ValueError):
+            AskResult("task", "x", (source,))
+        for background in ("yes", 1, None):
+            with self.subTest(background=background):
+                with self.assertRaises(ValueError):
+                    AskResult("task", "x", background=background)
+        with self.assertRaises(ValueError):
+            AskResult("answer", "x", background="yes")
+
+    def test_request_adds_task_only_for_companion(self):
+        companion = AskConversation.companion(7)
+        self.assertIs(companion.request("open notepad", task=True)["task"], True)
+        self.assertNotIn("task", companion.request("what is this?"))
+        self.assertNotIn("task", companion.request("what is this?", task=False))
+        screen = AskImage("image/jpeg", b"\xff\xd8jpeg")
+        payload = companion.request("open notepad", screen, task=True)
+        self.assertEqual(
+            payload["screen"], {"mime": "image/jpeg", "data": "/9hqcGVn"}
+        )
+        self.assertIs(payload["task"], True)
+        selection = AskConversation.start(SimpleNamespace(text="hello"))
+        self.assertNotIn("task", selection.request("next", task=True))
+        image = AskConversation.from_image(AskImage("image/png", b"x"))
+        self.assertNotIn("task", image.request("describe", task=True))
+
+    def test_after_keeps_window_and_used_screen(self):
+        companion = AskConversation.companion(7)
+        updated = companion.after(
+            "q", AskResult("answer", "a", used_screen=True)
+        )
+        self.assertEqual(updated.window, 7)
+        self.assertTrue(updated.is_companion)
+        self.assertTrue(updated.turns[0].used_screen)
+        self.assertFalse(updated.turns[0].typed)
+        plain = companion.after("q", AskResult("answer", "a"))
+        self.assertFalse(plain.turns[0].used_screen)
+        self.assertEqual(plain.window, 7)
+
+    def test_is_follow_up_for_companion(self):
+        companion = AskConversation.companion(7)
+        for snapshot in (
+            None,
+            SimpleNamespace(),
+            SimpleNamespace(text=None),
+            SimpleNamespace(text=""),
+        ):
+            with self.subTest(snapshot=snapshot):
+                self.assertTrue(companion.is_follow_up(snapshot))
+        self.assertFalse(companion.is_follow_up(SimpleNamespace(text="other")))
+
 
 class AnswerMarkdownTests(unittest.TestCase):
     def test_bold_bullets_and_headings_become_runs_without_markers(self):
@@ -447,6 +555,192 @@ class MinutesAskerTests(unittest.TestCase):
         self.assertEqual(len(fake.calls), 1)
         self.assertGreaterEqual(process.waits[0], ASK_ONLINE_TIMEOUT)
 
+    def test_used_screen_only_real_true_counts(self):
+        cases = [
+            ({"mode": "answer", "text": "ok", "used_screen": True}, True),
+            ({"mode": "answer", "text": "ok", "used_screen": False}, False),
+            ({"mode": "answer", "text": "ok"}, False),
+            ({"mode": "answer", "text": "ok", "used_screen": "true"}, False),
+            ({"mode": "answer", "text": "ok", "used_screen": 1}, False),
+        ]
+        for reply, expected in cases:
+            with self.subTest(reply=reply):
+                process = FakeProcess(
+                    stdout=json.dumps(reply).encode("utf-8")
+                )
+                _, asker = self.make(process)
+                result = asker.ask(make_payload())
+                self.assertIs(result.used_screen, expected)
+
+    def test_companion_payload_forwards_screen(self):
+        screen = AskImage("image/jpeg", b"\xff\xd8jpeg")
+        conversation = AskConversation.companion(7)
+        process = FakeProcess(
+            stdout=json.dumps(
+                {"mode": "answer", "text": "It is an error", "used_screen": True}
+            ).encode("utf-8")
+        )
+        fake, asker = self.make(process)
+        result = asker.ask(conversation.request("what's this error", screen))
+        self.assertEqual(result, AskResult("answer", "It is an error", (), True))
+        sent = json.loads(process.stdin.data.decode("utf-8"))
+        self.assertEqual(sent["text"], "")
+        self.assertEqual(sent["editable"], False)
+        self.assertEqual(
+            sent["screen"], {"mime": "image/jpeg", "data": "/9hqcGVn"}
+        )
+        self.assertNotIn("image", sent)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertGreaterEqual(process.waits[0], ASK_ONLINE_TIMEOUT)
+
+    def test_companion_payload_without_screen_is_valid(self):
+        conversation = AskConversation.companion(7)
+        process = FakeProcess(
+            stdout=json.dumps(
+                {"mode": "answer", "text": "ok", "used_screen": False}
+            ).encode("utf-8")
+        )
+        fake, asker = self.make(process)
+        result = asker.ask(conversation.request("hello there"))
+        self.assertEqual(result, AskResult("answer", "ok", (), False))
+        sent = json.loads(process.stdin.data.decode("utf-8"))
+        self.assertEqual(sent["text"], "")
+        self.assertNotIn("screen", sent)
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_task_request_is_forwarded_and_parsed(self):
+        def task_payload(**extra):
+            payload = {
+                "text": "",
+                "instruction": "open notepad",
+                "editable": False,
+                "history": [],
+                "web": False,
+                "task": True,
+            }
+            payload.update(extra)
+            return payload
+
+        process = FakeProcess(
+            stdout=json.dumps(
+                {"mode": "task", "text": "open notepad", "background": True}
+            ).encode("utf-8")
+        )
+        fake, asker = self.make(process)
+        result = asker.ask(task_payload())
+        self.assertEqual(
+            result, AskResult("task", "open notepad", background=True)
+        )
+        sent = json.loads(process.stdin.data.decode("utf-8"))
+        self.assertIs(sent["task"], True)
+        self.assertEqual(len(fake.calls), 1)
+
+        process = FakeProcess(
+            stdout=json.dumps({"mode": "task", "text": "open notepad"}).encode("utf-8")
+        )
+        _, asker = self.make(process)
+        result = asker.ask(task_payload())
+        self.assertIs(result.background, False)
+
+        for background in ("yes", 1, None):
+            with self.subTest(background=background):
+                process = FakeProcess(
+                    stdout=json.dumps(
+                        {
+                            "mode": "task",
+                            "text": "open notepad",
+                            "background": background,
+                        }
+                    ).encode("utf-8")
+                )
+                _, asker = self.make(process)
+                with self.assertRaises(EditError):
+                    asker.ask(task_payload())
+
+        for reply in (
+            {"mode": "task", "text": ""},
+            {"mode": "task", "text": "   "},
+            {
+                "mode": "task",
+                "text": "open notepad",
+                "sources": [{"title": "One", "url": "https://one.example"}],
+            },
+        ):
+            with self.subTest(reply=reply):
+                process = FakeProcess(stdout=json.dumps(reply).encode("utf-8"))
+                _, asker = self.make(process)
+                with self.assertRaises(EditError):
+                    asker.ask(task_payload())
+
+    def test_task_reply_rejected_when_not_requested_or_invalid_input(self):
+        reply = b'{"mode": "task", "text": "open notepad"}'
+        process = FakeProcess(stdout=reply)
+        fake, asker = self.make(process)
+        payload = {
+            "text": "",
+            "instruction": "open notepad",
+            "editable": False,
+            "history": [],
+            "web": False,
+        }
+        with self.assertRaises(EditError):
+            asker.ask(payload)
+        self.assertEqual(len(fake.calls), 1)
+
+        invalid = []
+        for extra in (
+            {"text": "hello"},
+            {"editable": True},
+            {"image": {"mime": "image/jpeg", "data": "/9j/"}},
+            {"task": "yes"},
+            {"task": None},
+        ):
+            item = {
+                "text": "",
+                "instruction": "open notepad",
+                "editable": False,
+                "history": [],
+                "web": False,
+                "task": True,
+            }
+            item.update(extra)
+            invalid.append(item)
+        for item in invalid:
+            with self.subTest(payload=item):
+                process = FakeProcess(stdout=reply)
+                fake, asker = self.make(process)
+                with self.assertRaises(EditError):
+                    asker.ask(item)
+                self.assertEqual(fake.calls, [])
+
+    def test_screen_rejected_with_selection_or_editable(self):
+        screen = AskImage("image/jpeg", b"\xff\xd8jpeg")
+        for payload in (
+            {
+                "text": "hello",
+                "instruction": "q",
+                "editable": False,
+                "history": [],
+                "web": True,
+                "screen": {"mime": "image/jpeg", "data": "/9hqcGVn"},
+            },
+            {
+                "text": "",
+                "instruction": "q",
+                "editable": True,
+                "history": [],
+                "web": True,
+                "screen": {"mime": "image/jpeg", "data": "/9hqcGVn"},
+            },
+        ):
+            with self.subTest(payload=payload):
+                process = FakeProcess(stdout=b'{"mode": "answer", "text": "x"}')
+                fake, asker = self.make(process)
+                with self.assertRaises(EditError):
+                    asker.ask(payload)
+                self.assertEqual(fake.calls, [])
+        self.assertIsInstance(screen, AskImage)
+
     def test_web_answers_get_the_online_timeout_and_offline_stay_short(self):
         online = FakeProcess(stdout=b'{"mode": "answer", "text": "x"}')
         _, asker = self.make(online)
@@ -464,7 +758,6 @@ class MinutesAskerTests(unittest.TestCase):
         fake, asker = self.make(process)
         good_image = {"mime": "image/jpeg", "data": "/9j/"}
         invalid = [
-            {"text": "", "instruction": "q", "editable": False, "history": []},
             {
                 "text": "",
                 "instruction": "q",
@@ -590,7 +883,6 @@ class MinutesAskerTests(unittest.TestCase):
             None,
             [],
             {},
-            make_payload(text=""),
             make_payload(text=None),
             make_payload(instruction=""),
             make_payload(instruction=None),
@@ -684,7 +976,7 @@ class FakeAsker:
         self.payloads = []
         self.cancel_count = 0
 
-    def ask(self, payload):
+    def ask(self, payload, on_progress=None):
         self.payloads.append(payload)
         if self.error is not None:
             raise self.error
@@ -1327,7 +1619,7 @@ class PipelineAskWireTests(unittest.TestCase):
             def __init__(self):
                 self.cancelled = 0
 
-            def ask(self, payload):
+            def ask(self, payload, on_progress=None):
                 entered.set()
                 release.wait(5.0)
                 return AskResult("answer", "late answer")
@@ -1408,6 +1700,306 @@ class PipelineAskWireTests(unittest.TestCase):
             self.assertEqual(len(controller.conversations), 1)
         finally:
             pipeline.close()
+
+
+class TaskControllerFake:
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.tasks = []
+        self.events = []
+        self.states = []
+        self.conversations = []
+        self.pipeline = None
+        self.active = False
+        self.stops = 0
+
+    def attach_pipeline(self, pipeline):
+        self.pipeline = pipeline
+
+    def web_enabled(self):
+        return False
+
+    def task_enabled(self):
+        return self.enabled
+
+    def task_active(self):
+        return self.active
+
+    def task_takes_notes(self):
+        return self.active
+
+    def stop_task(self):
+        self.stops += 1
+        self.active = False
+
+    def on_task(self, text, background):
+        self.tasks.append((text, background))
+
+    def on_task_note(self, text):
+        self.tasks.append(("note", text))
+
+    def on_companion_event(self, name, data):
+        self.events.append((name, dict(data)))
+
+    def on_ask_state(self, state, question):
+        self.states.append((state, question))
+
+    def __call__(self, conversation, result):
+        self.conversations.append((conversation, result))
+
+
+class PipelineTaskTests(unittest.TestCase):
+    def make(
+        self,
+        asker,
+        *,
+        companion=True,
+        selection=None,
+        task_enabled=None,
+        on_conversation=None,
+    ):
+        self.transcriber = FakeTranscriber()
+        self.selection = selection if selection is not None else FakeSelection()
+        self.events = []
+        self.statuses = []
+        self.conversations = []
+        self.recovery = []
+        return DirectPipeline(
+            FakeDecoder(),
+            self.transcriber,
+            FakePaster(),
+            FakeFocus(),
+            on_status=lambda name, number: self.events.append((name, number)),
+            on_dictation_status=self.statuses.append,
+            editor=None,
+            asker=asker,
+            selection=self.selection,
+            on_edit_recovery=lambda original, result: self.recovery.append(
+                (original, result)
+            ),
+            on_conversation=on_conversation,
+            companion=companion,
+            task_enabled=task_enabled,
+        )
+
+    def run_edit(self, pipeline, snapshot, window=0):
+        self.assertTrue(
+            pipeline.submit_edit([b"\x01"], 1, snapshot, lambda token: True, window=window)
+        )
+        self.assertTrue(pipeline.wait_idle(5.0))
+
+    def test_companion_task_result_runs_task_and_ends_conversation(self):
+        controller = TaskControllerFake(True)
+        asker = FakeAsker([AskResult("task", "open notepad", background=True)])
+        pipeline = self.make(
+            asker,
+            companion=True,
+            task_enabled=controller.task_enabled,
+            on_conversation=controller,
+        )
+        try:
+            self.run_edit(pipeline, SimpleNamespace(text=""))
+        finally:
+            pipeline.close()
+        self.assertIs(asker.payloads[0]["task"], True)
+        self.assertIs(asker.payloads[0]["web"], False)
+        self.assertEqual(controller.tasks, [("open notepad", True)])
+        self.assertEqual(controller.events[-1], ("ended", {"reason": "task"}))
+        self.assertNotIn("answered", [name for name, _ in controller.events])
+        self.assertIn(("task", None), controller.states)
+        self.assertNotIn(("done", None), controller.states)
+        self.assertEqual(controller.conversations, [])
+        self.assertEqual(self.selection.replaces, [])
+        self.assertIsNone(pipeline.conversation)
+        self.assertIn(("task", 0), self.events)
+
+    def test_a_note_for_the_running_task_skips_ask_and_the_selection(self):
+        controller = TaskControllerFake(True)
+        asker = FakeAsker([])
+        pipeline = self.make(asker, companion=False, on_conversation=controller)
+        try:
+            self.assertTrue(
+                pipeline.submit_edit(
+                    [b"\x01"], 1, SimpleNamespace(text=""), lambda token: True, task_note=True
+                )
+            )
+            self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        self.assertEqual(asker.payloads, [])
+        self.assertEqual(controller.tasks, [("note", self.transcriber.text)])
+        self.assertEqual(controller.events[-1], ("ended", {"reason": "task"}))
+        self.assertNotIn(("select_text", 0), self.events)
+
+    def test_a_note_that_cannot_be_heard_clears_the_orb(self):
+        controller = TaskControllerFake(True)
+        pipeline = self.make(FakeAsker([]), companion=True, on_conversation=controller)
+        self.transcriber.text = ""
+        try:
+            pipeline.submit_edit(
+                [b"\x01"], 1, SimpleNamespace(text=""), lambda token: True, task_note=True
+            )
+            self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        self.assertEqual(controller.tasks, [])
+        self.assertEqual(controller.events[-1], ("ended", {"reason": "failed"}))
+
+    def test_task_enabled_falls_back_to_conversation_callback(self):
+        controller = TaskControllerFake(True)
+        asker = FakeAsker([AskResult("task", "open notepad")])
+        pipeline = self.make(
+            asker, companion=True, on_conversation=controller
+        )
+        try:
+            self.run_edit(pipeline, SimpleNamespace(text=""))
+        finally:
+            pipeline.close()
+        self.assertIs(asker.payloads[0]["task"], True)
+        self.assertEqual(controller.tasks, [("open notepad", False)])
+
+    def test_task_disabled_omits_flag_and_rejects_task_reply(self):
+        cases = [
+            (None, None),
+            (lambda: False, None),
+            (None, TaskControllerFake(False)),
+        ]
+        for task_enabled, controller in cases:
+            with self.subTest(task_enabled=task_enabled, controller=controller):
+                self.events = []
+                self.statuses = []
+                asker = FakeAsker([AskResult("task", "open notepad")])
+                pipeline = self.make(
+                    asker,
+                    companion=True,
+                    task_enabled=task_enabled,
+                    on_conversation=controller,
+                )
+                try:
+                    self.run_edit(pipeline, SimpleNamespace(text=""))
+                finally:
+                    pipeline.close()
+                payload = asker.payloads[0]
+                self.assertNotIn("task", payload)
+                self.assertIn(("edit_failed", 0), self.events)
+                self.assertIsNone(pipeline.conversation)
+                self.assertEqual(self.selection.replaces, [])
+                if controller is not None:
+                    self.assertEqual(
+                        controller.events[-1], ("ended", {"reason": "failed"})
+                    )
+                    self.assertEqual(controller.tasks, [])
+                    self.assertEqual(controller.conversations, [])
+
+    def test_task_enabled_exception_means_disabled(self):
+        def boom():
+            raise RuntimeError("no")
+
+        asker = FakeAsker([AskResult("answer", "ok")])
+        pipeline = self.make(asker, companion=True, task_enabled=boom)
+        try:
+            self.run_edit(pipeline, SimpleNamespace(text=""))
+        finally:
+            pipeline.close()
+        self.assertNotIn("task", asker.payloads[0])
+        self.assertIn(("answered", 2), self.events)
+
+    def test_task_disabled_by_conversation_overrides_enabled_marker(self):
+        cases = [
+            (lambda: True, TaskControllerFake(False)),
+            (lambda: False, TaskControllerFake(True)),
+        ]
+        for task_enabled, controller in cases:
+            with self.subTest(
+                marker=task_enabled(), controller_enabled=controller.enabled
+            ):
+                asker = FakeAsker([AskResult("answer", "ok")])
+                pipeline = self.make(
+                    asker,
+                    companion=True,
+                    task_enabled=task_enabled,
+                    on_conversation=controller,
+                )
+                try:
+                    self.run_edit(pipeline, SimpleNamespace(text=""))
+                finally:
+                    pipeline.close()
+                self.assertNotIn("task", asker.payloads[0])
+                self.assertIn(("answered", 2), self.events)
+                self.assertEqual(controller.tasks, [])
+                self.assertEqual(len(controller.conversations), 1)
+                self.assertEqual(controller.conversations[0][1].mode, "answer")
+                self.assertEqual(controller.conversations[0][1].text, "ok")
+
+    def test_selection_ask_never_sends_task_and_rejects_task_reply(self):
+        controller = TaskControllerFake(True)
+        selection = FakeSelection(text="hello", editable=True)
+        asker = FakeAsker([AskResult("task", "open notepad")])
+        pipeline = self.make(
+            asker,
+            companion=True,
+            selection=selection,
+            task_enabled=controller.task_enabled,
+            on_conversation=controller,
+        )
+        try:
+            self.run_edit(pipeline, selection.snapshot)
+        finally:
+            pipeline.close()
+        self.assertNotIn("task", asker.payloads[0])
+        self.assertEqual(controller.tasks, [])
+        self.assertIn(("ended", {"reason": "failed"}), controller.events)
+        self.assertIsNone(pipeline.conversation)
+        self.assertEqual(selection.replaces, [])
+        self.assertEqual(controller.conversations, [])
+
+    def test_task_reply_with_invalid_background_or_sources_fails_closed(self):
+        source = AskSource("One", "https://one.example")
+        cases = [
+            SimpleNamespace(mode="task", text="open notepad", background="yes"),
+            SimpleNamespace(mode="task", text="open notepad", sources=(source,)),
+        ]
+        for result in cases:
+            with self.subTest(result=result):
+                controller = TaskControllerFake(True)
+                asker = FakeAsker([result])
+                pipeline = self.make(
+                    asker,
+                    companion=True,
+                    task_enabled=controller.task_enabled,
+                    on_conversation=controller,
+                )
+                try:
+                    self.run_edit(pipeline, SimpleNamespace(text=""))
+                finally:
+                    pipeline.close()
+                self.assertEqual(controller.tasks, [])
+                self.assertIn(("ended", {"reason": "failed"}), controller.events)
+                self.assertIn(("edit_failed", 0), self.events)
+                self.assertIsNone(pipeline.conversation)
+
+    def test_task_callback_error_is_swallowed(self):
+        controller = TaskControllerFake(True)
+
+        def broken(text, background):
+            raise RuntimeError("no")
+
+        controller.on_task = broken
+        asker = FakeAsker([AskResult("task", "open notepad")])
+        pipeline = self.make(
+            asker,
+            companion=True,
+            task_enabled=controller.task_enabled,
+            on_conversation=controller,
+        )
+        try:
+            self.run_edit(pipeline, SimpleNamespace(text=""))
+        finally:
+            pipeline.close()
+        self.assertIn(("ended", {"reason": "task"}), controller.events)
+        self.assertIn(("task", 0), self.events)
+        self.assertNotIn(("edit_failed", 0), self.events)
+        self.assertIsNone(pipeline.conversation)
 
 
 class AnsweredProtocolTests(unittest.TestCase):

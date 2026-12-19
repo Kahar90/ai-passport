@@ -1075,6 +1075,27 @@ static void test_edit_statuses(void)
     assert(RADIO_RESULT_EDIT_FAILED == 9);
     assert(RADIO_RESULT_EDIT_READY_TO_COPY == 10);
     assert(RADIO_RESULT_ANSWERED == 11);
+
+    make_status(&p, 0x1234, RADIO_RESULT_TASK_WORKING, 0);
+    assert(radio_session_on_packet(&s, &p, 0));
+    assert(radio_session_result(&s).kind == RADIO_RESULT_TASK_WORKING);
+    make_status(&p, 0x1234, RADIO_RESULT_TASK_WORKING, 1);
+    assert(!radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, RADIO_RESULT_TASK_WAITING, 0);
+    assert(radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, RADIO_RESULT_TASK_WAITING, 2);
+    assert(!radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, RADIO_RESULT_TASK_ENDED, RADIO_TASK_FAILED);
+    assert(radio_session_on_packet(&s, &p, 0));
+    r = radio_session_result(&s);
+    assert(r.kind == RADIO_RESULT_TASK_ENDED && r.value == RADIO_TASK_FAILED);
+    make_status(&p, 0x1234, RADIO_RESULT_TASK_ENDED, 4);
+    assert(!radio_session_on_packet(&s, &p, 0));
+    make_status(&p, 0x1234, 15, 0);
+    assert(!radio_session_on_packet(&s, &p, 0));
+    assert(RADIO_RESULT_TASK_WORKING == 12);
+    assert(RADIO_RESULT_TASK_WAITING == 13);
+    assert(RADIO_RESULT_TASK_ENDED == 14);
 }
 
 static void test_connect_window_policy(void)

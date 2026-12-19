@@ -36,7 +36,18 @@ typedef enum {
     RADIO_RESULT_READY_TO_COPY = 10,
     RADIO_RESULT_EDIT_READY_TO_COPY = RADIO_RESULT_READY_TO_COPY,
     RADIO_RESULT_ANSWERED = 11,
+    RADIO_RESULT_TASK_WORKING = 12,
+    RADIO_RESULT_TASK_WAITING = 13,
+    RADIO_RESULT_TASK_ENDED = 14,
 } radio_result_kind_t;
+
+// The value of RADIO_RESULT_TASK_ENDED.
+typedef enum {
+    RADIO_TASK_DONE = 0,
+    RADIO_TASK_PARTIAL = 1,
+    RADIO_TASK_STOPPED = 2,
+    RADIO_TASK_FAILED = 3,
+} radio_task_ending_t;
 
 typedef struct {
     radio_result_kind_t kind;

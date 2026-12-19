@@ -150,7 +150,7 @@ class PresenterTests(unittest.TestCase):
         self.assertIn("recording_edit", overlay.PHASES)
         for phase, label in (
             ("recording", "Recording"),
-            ("recording_edit", "Recording edit"),
+            ("recording_edit", "Listening"),
         ):
             with self.subTest(phase=phase):
                 pill = overlay.pill_view(
@@ -217,6 +217,11 @@ class PresenterTests(unittest.TestCase):
             ("polishing", "Command 1s", "Applying edit", "6s"),
         )
         self.assertFalse(applying.show_skip)
+        thinking = overlay.pill_view(snap(phase="thinking", job_id=9, transcription_s=1.6, polishing_s=2.2))
+        self.assertEqual(
+            (thinking.stage, thinking.previous, thinking.label, thinking.timer),
+            ("polishing", "Command 1s", "Thinking", "2s"),
+        )
         updated = overlay.pill_view(
             snap(phase="edited", job_id=9, total_s=7.8, outcome="updated")
         )
@@ -572,10 +577,10 @@ class UiOverlayTests(unittest.TestCase):
         self.ui._sync_progress()
         self.ui.root.update_idletasks()
         self.assertTrue(window.visible)
-        self.assertEqual(window._view.label, "Recording edit")
+        self.assertEqual(window._view.label, "Listening")
         self.assertEqual(window._view.timer, "5s")
         self.assertFalse(window.button_visible)
-        self.assertEqual(home._breakdown_heading.cget("text"), "Recording edit")
+        self.assertEqual(home._breakdown_heading.cget("text"), "Listening")
         self.assertEqual(home._breakdown_total.cget("text"), "5s total")
         self.assertIsNotNone(self.ui._progress_after)
         self.assertIsNone(self.ui._typed_hide_after)

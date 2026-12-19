@@ -60,7 +60,7 @@ SUPERSAMPLE = 4
 
 ORIGINAL_OUTCOMES = frozenset(("fallback", "skipped", "timeout"))
 RECORDING_PHASES = frozenset(("recording", "recording_edit"))
-EDIT_ACTIVE_PHASES = frozenset(("edit_transcribing", "applying"))
+EDIT_ACTIVE_PHASES = frozenset(("edit_transcribing", "applying", "thinking"))
 EDIT_DONE_PHASES = frozenset(("edited", "edit_failed"))
 PHASES = frozenset(
     ("idle", "recording", "recording_edit", "transcribing", "polishing", "typed", "failed")
@@ -333,7 +333,7 @@ def pill_view(snapshot: Any) -> PillView:
         return PillView(
             visible=True,
             stage=phase,
-            label="Recording edit" if phase == "recording_edit" else "Recording",
+            label="Listening" if phase == "recording_edit" else "Recording",
             timer=_seconds(_field(snapshot, "total_s", 0.0)),
             job_id=job_id,
             outcome=outcome,
@@ -367,12 +367,12 @@ def pill_view(snapshot: Any) -> PillView:
             job_id=job_id,
             outcome=outcome,
         )
-    if phase == "applying":
+    if phase in ("applying", "thinking"):
         return PillView(
             visible=True,
             stage="polishing",
             previous=f"Command {_seconds(_field(snapshot, 'transcription_s', 0.0))}",
-            label="Applying edit",
+            label="Applying edit" if phase == "applying" else "Thinking",
             timer=_seconds(_field(snapshot, "polishing_s", 0.0)),
             job_id=job_id,
             outcome=outcome,
@@ -545,9 +545,9 @@ def _edit_breakdown(phase: str, outcome: str, snapshot: Any) -> BreakdownView:
         return BreakdownView(
             phase=phase,
             outcome=outcome,
-            heading="Recording edit",
+            heading="Listening",
             total=f"{elapsed} total",
-            detail="Listening for your instruction to edit the selection.",
+            detail="Listening for what you want done.",
             outcome_label="In progress",
             transcription=elapsed,
             polishing="Pending",
@@ -571,13 +571,17 @@ def _edit_breakdown(phase: str, outcome: str, snapshot: Any) -> BreakdownView:
             live=True,
             **labels,
         )
-    if phase == "applying":
+    if phase in ("applying", "thinking"):
         return BreakdownView(
             phase=phase,
             outcome=outcome,
-            heading="Applying edit",
+            heading="Applying edit" if phase == "applying" else "Thinking",
             total=total,
-            detail="Waiting for DeepSeek to edit the selection.",
+            detail=(
+                "Waiting for DeepSeek to edit the selection."
+                if phase == "applying"
+                else "DeepSeek is working out whether to edit, answer or start a task."
+            ),
             outcome_label="In progress",
             transcription=command,
             polishing=applied,

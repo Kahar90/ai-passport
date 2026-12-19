@@ -45,7 +45,7 @@ class FakePipeline:
         self.submissions.append((args, kwargs))
         return self.accepted
 
-    def submit_edit(self, *args):
+    def submit_edit(self, *args, window=0):
         if self.error is not None:
             raise self.error
         self.edits.append(args)

@@ -655,7 +655,7 @@ class RecordingPipeline:
         self.calls.append((tuple(frames), token, expected_hwnd, validator, session))
         return self.accepted
 
-    def submit_edit(self, frames, token, snapshot, validator=None, session=None):
+    def submit_edit(self, frames, token, snapshot, validator=None, session=None, window=0):
         self.edit_calls.append((tuple(frames), token, snapshot, validator, session))
         return self.accepted
 

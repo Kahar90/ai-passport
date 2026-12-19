@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -386,6 +386,8 @@ def run_fake_tray(args, play, **kwargs):
     kwargs.setdefault("load_ask", lambda: True)
     kwargs.setdefault("save_ask_web", lambda enabled: None)
     kwargs.setdefault("load_ask_web", lambda: True)
+    kwargs.setdefault("save_computer_use", lambda enabled: None)
+    kwargs.setdefault("load_computer_use", lambda: None)
     kwargs.setdefault("last_window", FakeLastWindow())
     code = passport.run_tray(
         args, pystray_module=pystray, pil_module=FAKE_PIL, ui=ui, **kwargs
@@ -2570,6 +2572,9 @@ def ask_controller(
     post=None,
     snip_factory=None,
     web_enabled=None,
+    task_controller_factory=None,
+    visuals_factory=None,
+    escape_factory=None,
 ):
     state = {"panels": []}
 
@@ -2587,11 +2592,35 @@ def ask_controller(
         post=post,
         snip_factory=snip_factory,
         web_enabled=web_enabled,
+        task_controller_factory=task_controller_factory,
+        visuals_factory=visuals_factory,
+        escape_factory=escape_factory,
     )
     return controller, state
 
 
 class AskTrayTests(unittest.TestCase):
+    def test_escape_closes_the_answer_while_it_shows(self):
+        escapes = []
+
+        def escape_factory(trigger):
+            escapes.append(FakeHotkey(trigger))
+            return escapes[-1]
+
+        snapshot = SimpleNamespace(text="hello world", editable=True)
+        controller, state = ask_controller(
+            FakeSelectionSource(snapshot), post=lambda work: work(), escape_factory=escape_factory
+        )
+        controller.attach_pipeline(FakeAskPipeline())
+        controller.trigger()
+        self.assertEqual([(e.starts, e.stops) for e in escapes], [(1, 0)])
+        escapes[0].trigger()
+        panel = state["panels"][0]
+        self.assertEqual(panel.shows[-1][0].mode, "closed")
+        self.assertEqual([(e.starts, e.stops) for e in escapes], [(1, 1)])
+        controller.trigger()
+        self.assertEqual([(e.starts, e.stops) for e in escapes], [(1, 1), (1, 0)])
+
     def test_hotkey_to_panel_opens_with_selection_and_focus(self):
         from bridge.ask import AskConversation
 
@@ -3381,6 +3410,760 @@ class AskTrayTests(unittest.TestCase):
             observed["notifications"],
             ["Ask is off for this session. Restart restores the saved setting."],
         )
+
+
+class CompanionVisualsWiringTests(unittest.TestCase):
+    def _controller(self):
+        events = []
+        state = {"visuals": None, "closed": 0, "prepared": False}
+
+        class FakeVisuals:
+            def handle(self, name, data):
+                events.append((name, data))
+
+            def prepare(self):
+                state["prepared"] = True
+
+            def panel_closed(self):
+                state["closed"] += 1
+
+            def close(self):
+                pass
+
+        def factory(root, scale):
+            state["visuals"] = FakeVisuals()
+            return state["visuals"]
+
+        controller = passport.AskPanelController(
+            object(),
+            1.0,
+            panel_factory=lambda on_action: FakeAskPanel(on_action),
+            post=lambda work: work(),
+            visuals_factory=factory,
+        )
+        return controller, events, state
+
+    def test_on_companion_event_reaches_visuals(self):
+        controller, events, state = self._controller()
+        controller.on_companion_event("press", {"window": 1, "bounds": None})
+        self.assertEqual(events, [("press", {"window": 1, "bounds": None})])
+        self.assertIsNotNone(state["visuals"])
+        self.assertTrue(state.get("prepared"))
+
+    def test_closing_panel_clears_visuals(self):
+        controller, events, state = self._controller()
+        from bridge.ask_panel import PanelView
+
+        controller.on_companion_event("press", {"window": 1, "bounds": None})
+        controller._show(PanelView(), False)
+        self.assertGreaterEqual(state["closed"], 1)
+
+    def test_attach_pipeline_prepares_visuals(self):
+        controller, events, state = self._controller()
+        controller.attach_pipeline(object())
+        self.assertIsNotNone(state["visuals"])
+        self.assertTrue(state["prepared"])
+        self.assertEqual(events, [])
+
+
+class FakeTaskController:
+    def __init__(self):
+        self.started = []
+        self.stops = 0
+        self.enabled_value = True
+        self.active_value = False
+
+    def enabled(self):
+        return self.enabled_value
+
+    @property
+    def active(self):
+        return self.active_value
+
+    def start(self, goal, background=False):
+        self.started.append((goal, background))
+
+    def stop(self):
+        self.stops += 1
+        self.active_value = False
+
+
+class ComputerUseConfigTests(unittest.TestCase):
+    def test_computer_use_round_trips_and_starts_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.json"
+            with patch.object(passport.config, "config_path", return_value=target):
+                self.assertIsNone(passport.load_computer_use())
+                passport.save_computer_use(True)
+                self.assertIs(passport.load_computer_use(), True)
+                data = json.loads(target.read_text(encoding="utf-8"))
+                self.assertIs(data["computer_use"], True)
+                self.assertEqual(data["mode"], "direct")
+                self.assertIs(data["polish"], False)
+                self.assertIs(data["edit"], False)
+                passport.save_computer_use(False)
+                self.assertIs(passport.load_computer_use(), False)
+                self.assertEqual([p.name for p in Path(tmp).iterdir()], ["config.json"])
+
+    def test_computer_use_is_preserved_by_other_saves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.json"
+            with patch.object(passport.config, "config_path", return_value=target):
+                passport.save_computer_use(False)
+                passport.save_mode("cable")
+                data = json.loads(target.read_text(encoding="utf-8"))
+                self.assertEqual(data["mode"], "cable")
+                self.assertIs(data["computer_use"], False)
+                passport.save_polish(True)
+                data = json.loads(target.read_text(encoding="utf-8"))
+                self.assertIs(data["computer_use"], False)
+                passport.save_edit(True)
+                data = json.loads(target.read_text(encoding="utf-8"))
+                self.assertIs(data["computer_use"], False)
+                passport.save_ask(True)
+                passport.save_ask_web(True)
+                data = json.loads(target.read_text(encoding="utf-8"))
+                self.assertIs(data["computer_use"], False)
+                self.assertIs(data["ask"], True)
+                passport.save_computer_use(True)
+                self.assertIs(passport.load_computer_use(), True)
+                data = json.loads(target.read_text(encoding="utf-8"))
+                self.assertIs(data["ask_web"], True)
+                self.assertIs(data["computer_use"], True)
+
+    def test_computer_use_ignores_missing_or_invalid_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.json"
+            with patch.object(passport.config, "config_path", return_value=target):
+                for text in (
+                    "{broken",
+                    "[]",
+                    "{}",
+                    '{"computer_use": "yes"}',
+                    '{"computer_use": 1}',
+                    '{"computer_use": null}',
+                ):
+                    target.write_text(text, encoding="utf-8")
+                    self.assertIsNone(passport.load_computer_use(), text)
+
+
+class ComputerUseControllerTests(unittest.TestCase):
+    def test_on_task_reaches_task_controller(self):
+        fake = FakeTaskController()
+        controller, _state = ask_controller(
+            task_controller_factory=lambda: fake
+        )
+        self.assertTrue(controller.task_enabled())
+        controller.on_task("open notepad", True)
+        controller.on_task("write a list")
+        self.assertEqual(
+            fake.started, [("open notepad", True), ("write a list", False)]
+        )
+
+    def test_task_events_reach_the_passport_screen(self):
+        from bridge.protocol import TASK_DONE, DictationStatus
+
+        controller, _state = ask_controller()
+        sent = []
+        with patch("sys.stdout", new=io.StringIO()):
+            controller.task_event("task_started", 0)
+            controller.attach_device_status(sent.append)
+            controller.task_event("task_waiting", 1)
+            controller.task_event("task_seconds", 30)
+            controller.task_event("task_done", 2)
+            controller.attach_device_status(None)
+            controller.task_event("task_failed", 0)
+        self.assertEqual(
+            sent, [DictationStatus.TASK_WAITING, DictationStatus.TASK_ENDED(TASK_DONE)]
+        )
+
+    def test_task_controller_built_lazily_once_and_stopped_on_close(self):
+        built = []
+
+        def factory():
+            fake = FakeTaskController()
+            built.append(fake)
+            return fake
+
+        controller, _state = ask_controller(task_controller_factory=factory)
+        self.assertFalse(controller.task_active())
+        controller.stop_task()
+        self.assertEqual(built, [])
+        self.assertTrue(controller.task_enabled())
+        self.assertTrue(controller.task_enabled())
+        controller.on_task("open notepad")
+        self.assertEqual(len(built), 1)
+        fake = built[0]
+        fake.active_value = True
+        self.assertTrue(controller.task_active())
+        controller.close()
+        self.assertEqual(fake.stops, 1)
+        self.assertFalse(controller.task_active())
+
+    def test_task_enabled_false_when_consent_false(self):
+        fake = FakeTaskController()
+        fake.enabled_value = False
+        controller, _state = ask_controller(
+            task_controller_factory=lambda: fake
+        )
+        self.assertFalse(controller.task_enabled())
+        controller.on_task("open notepad")
+        self.assertEqual(fake.started, [("open notepad", False)])
+
+    def test_broken_or_missing_task_controller_degrades_quietly(self):
+        def raising():
+            raise RuntimeError("no pipeline")
+
+        controller, _state = ask_controller(task_controller_factory=raising)
+        self.assertFalse(controller.task_enabled())
+        self.assertFalse(controller.task_active())
+        controller.on_task("open notepad")
+        controller.stop_task()
+
+        controller, _state = ask_controller(task_controller_factory=lambda: None)
+        self.assertFalse(controller.task_enabled())
+        controller.on_task("open notepad")
+        controller.close()
+
+        class Broken:
+            def enabled(self):
+                raise RuntimeError("boom")
+
+            @property
+            def active(self):
+                raise RuntimeError("boom")
+
+            def start(self, goal, background=False):
+                raise RuntimeError("boom")
+
+            def stop(self):
+                raise RuntimeError("boom")
+
+        controller, _state = ask_controller(task_controller_factory=Broken)
+        self.assertFalse(controller.task_enabled())
+        self.assertFalse(controller.task_active())
+        controller.on_task("open notepad")
+        controller.stop_task()
+
+    def test_on_ask_state_task_closes_panel_like_close_action(self):
+        selection = FakeSelectionSource(SimpleNamespace(text="hello", editable=True))
+        visuals_state = {"closed": 0}
+
+        class FakeVisuals:
+            def prepare(self):
+                pass
+
+            def handle(self, name, data):
+                pass
+
+            def panel_closed(self):
+                visuals_state["closed"] += 1
+
+            def close(self):
+                pass
+
+        controller, state = ask_controller(
+            selection,
+            root=object(),
+            post=lambda work: work(),
+            visuals_factory=lambda root, scale: FakeVisuals(),
+        )
+        pipeline = FakeAskPipeline()
+        controller.attach_pipeline(pipeline)
+        controller.trigger()
+        panel = state["panels"][0]
+        self.assertEqual(panel.view.mode, "compact")
+        controller.on_ask_state("thinking", "why?")
+        self.assertEqual(controller._last_question, "why?")
+        controller.on_ask_state("task")
+        self.assertEqual(panel.view.mode, "closed")
+        self.assertEqual(panel.shows[-1][0].mode, "closed")
+        self.assertFalse(panel.shows[-1][1])
+        self.assertEqual(pipeline.end_calls, 1)
+        self.assertIsNone(controller._last_question)
+        self.assertGreaterEqual(visuals_state["closed"], 1)
+
+    def test_on_ask_state_task_without_open_panel_does_not_open_one(self):
+        controller, state = ask_controller()
+        controller.on_ask_state("task")
+        self.assertEqual(state["panels"], [])
+        self.assertEqual(controller._view_state().mode, "closed")
+
+
+class ComputerUseTrayTests(unittest.TestCase):
+    def _launcher(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        return fake, launcher
+
+    def test_computer_use_item_visible_checked_and_saves(self):
+        fake, launcher = self._launcher()
+        saved = []
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            item = icon.menu.find("Advanced").action.find(
+                "Let Passport use my computer"
+            )
+            observed["visible"] = item.visible()
+            observed["checked_initial"] = item.checked()
+            item.action(icon, item)
+            observed["checked_on"] = item.checked()
+            observed["saved_on"] = list(saved)
+            item.action(icon, item)
+            observed["checked_off"] = item.checked()
+            observed["saved_off"] = list(saved)
+
+        with patch(
+            "bridge.task_cua.find_cua_driver",
+            return_value="C:/Cua/cua-driver.exe",
+        ):
+            code, _pystray, _ui = run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                save_computer_use=saved.append,
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(observed["visible"])
+        self.assertFalse(observed["checked_initial"])
+        self.assertTrue(observed["checked_on"])
+        self.assertEqual(observed["saved_on"], [True])
+        self.assertFalse(observed["checked_off"])
+        self.assertEqual(observed["saved_off"], [True, False])
+
+    def test_computer_use_item_hidden_without_driver_or_in_cable_mode(self):
+        observed = {}
+
+        fake, launcher = self._launcher()
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            observed["visible_no_driver"] = icon.menu.find("Advanced").action.find(
+                "Let Passport use my computer"
+            ).visible()
+
+        with patch("bridge.task_cua.find_cua_driver", return_value=None):
+            run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+            )
+
+        fake, launcher = self._launcher()
+
+        def play_cable(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            observed["visible_cable"] = icon.menu.find("Advanced").action.find(
+                "Let Passport use my computer"
+            ).visible()
+
+        with patch(
+            "bridge.task_cua.find_cua_driver",
+            return_value="C:/Cua/cua-driver.exe",
+        ):
+            run_fake_tray(
+                passport.parse_tray_args(
+                    cli, ["--mode", "cable", "--audio-device", "1"]
+                ),
+                play_cable,
+                bridge_cli=fake,
+                launcher=launcher,
+            )
+        self.assertFalse(observed["visible_no_driver"])
+        self.assertFalse(observed["visible_cable"])
+
+    def test_computer_use_loads_saved_checked_state(self):
+        fake, launcher = self._launcher()
+        observed = {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            item = icon.menu.find("Advanced").action.find(
+                "Let Passport use my computer"
+            )
+            observed["checked"] = item.checked()
+
+        with patch(
+            "bridge.task_cua.find_cua_driver",
+            return_value="C:/Cua/cua-driver.exe",
+        ):
+            run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                load_computer_use=lambda: True,
+            )
+        self.assertTrue(observed["checked"])
+
+    def test_computer_use_save_failure_on_enable_stays_off(self):
+        fake, launcher = self._launcher()
+        observed = {}
+
+        def fail_save(enabled):
+            raise OSError("read only")
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            item = icon.menu.find("Advanced").action.find(
+                "Let Passport use my computer"
+            )
+            self.assertTrue(item.visible())
+            self.assertFalse(item.checked())
+            item.action(icon, item)
+            observed["checked_after"] = item.checked()
+            observed["notifications"] = [m for m, _t in icon.notifications]
+
+        with patch(
+            "bridge.task_cua.find_cua_driver",
+            return_value="C:/Cua/cua-driver.exe",
+        ):
+            run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                save_computer_use=fail_save,
+            )
+        self.assertFalse(observed["checked_after"])
+        self.assertEqual(
+            observed["notifications"],
+            ["Could not save the computer use setting. Computer use stays off."],
+        )
+
+    def test_computer_use_save_failure_on_disable_turns_off_for_session(self):
+        fake, launcher = self._launcher()
+        observed = {}
+
+        def fail_save(enabled):
+            raise OSError("read only")
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            item = icon.menu.find("Advanced").action.find(
+                "Let Passport use my computer"
+            )
+            self.assertTrue(item.checked())
+            item.action(icon, item)
+            observed["checked_after"] = item.checked()
+            observed["notifications"] = [m for m, _t in icon.notifications]
+
+        with patch(
+            "bridge.task_cua.find_cua_driver",
+            return_value="C:/Cua/cua-driver.exe",
+        ):
+            run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                load_computer_use=lambda: True,
+                save_computer_use=fail_save,
+            )
+        self.assertFalse(observed["checked_after"])
+        self.assertEqual(
+            observed["notifications"],
+            [
+                "Computer use is off for this session. "
+                "Restart restores the saved setting."
+            ],
+        )
+
+    def test_tray_task_reaches_controller_and_logs_events(self):
+        from bridge import task_controller as task_controller_module
+
+        fake, launcher = self._launcher()
+        runners = []
+        observed = {}
+        output = io.StringIO()
+
+        class FakeRunner:
+            def __init__(
+                self,
+                goal,
+                *,
+                background=False,
+                stepper=None,
+                client_factory=None,
+                on_update=None,
+            ):
+                self.goal = goal
+                self.background = background
+                self.started = False
+                self.stopped = False
+                runners.append(self)
+
+            def start(self):
+                self.started = True
+
+            def stop(self):
+                self.stopped = True
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            controller = fake.on_conversation
+            observed["enabled"] = controller.task_enabled()
+            observed["active_before"] = controller.task_active()
+            with redirect_stdout(output):
+                controller.on_task("open notepad", False)
+            observed["active_during"] = controller.task_active()
+            observed["first"] = (runners[0].goal, runners[0].background)
+            with redirect_stdout(output):
+                controller.on_task("write a list", True)
+            observed["first_stopped"] = runners[0].stopped
+            observed["second"] = (runners[1].goal, runners[1].background)
+            controller.stop_task()
+            observed["second_stopped"] = runners[1].stopped
+            observed["active_after"] = controller.task_active()
+
+        with patch(
+            "bridge.task_cua.find_cua_driver",
+            return_value="C:/Cua/cua-driver.exe",
+        ), patch(
+            "bridge.direct.find_minutes_exe",
+            return_value="C:/Minutes/minutes.exe",
+        ), patch.object(task_controller_module, "TaskRunner", FakeRunner):
+            code, _pystray, _ui = run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                load_computer_use=lambda: True,
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(observed["enabled"])
+        self.assertFalse(observed["active_before"])
+        self.assertTrue(observed["active_during"])
+        self.assertEqual(observed["first"], ("open notepad", False))
+        self.assertTrue(observed["first_stopped"])
+        self.assertTrue(observed["second"][0].startswith("write a list"))
+        self.assertIs(observed["second"][1], True)
+        self.assertTrue(observed["second_stopped"])
+        self.assertFalse(observed["active_after"])
+        lines = output.getvalue().splitlines()
+        self.assertIn("event task_started 0", lines)
+        self.assertIn("event task_started 1", lines)
+
+    def test_turning_off_computer_use_stops_running_task(self):
+        from bridge import task_controller as task_controller_module
+
+        fake, launcher = self._launcher()
+        saved = []
+        runners = []
+        observed = {}
+
+        class FakeRunner:
+            def __init__(self, goal, **kwargs):
+                self.goal = goal
+                self.stopped = False
+                runners.append(self)
+
+            def start(self):
+                pass
+
+            def stop(self):
+                self.stopped = True
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            controller = fake.on_conversation
+            item = icon.menu.find("Advanced").action.find(
+                "Let Passport use my computer"
+            )
+            with redirect_stdout(io.StringIO()):
+                controller.on_task("open notepad", False)
+            observed["active_before"] = controller.task_active()
+            observed["stopped_before"] = runners[0].stopped
+            item.action(icon, item)
+            observed["checked_after"] = item.checked()
+            observed["stopped_after"] = runners[0].stopped
+            observed["active_after"] = controller.task_active()
+
+        with patch(
+            "bridge.task_cua.find_cua_driver",
+            return_value="C:/Cua/cua-driver.exe",
+        ), patch(
+            "bridge.direct.find_minutes_exe",
+            return_value="C:/Minutes/minutes.exe",
+        ), patch.object(task_controller_module, "TaskRunner", FakeRunner):
+            code, _pystray, _ui = run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                load_computer_use=lambda: True,
+                save_computer_use=saved.append,
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(observed["active_before"])
+        self.assertFalse(observed["stopped_before"])
+        self.assertFalse(observed["checked_after"])
+        self.assertTrue(observed["stopped_after"])
+        self.assertFalse(observed["active_after"])
+        self.assertEqual(saved, [False])
+
+    def test_turning_off_computer_use_stops_task_even_if_save_fails(self):
+        from bridge import task_controller as task_controller_module
+
+        fake, launcher = self._launcher()
+        runners = []
+        observed = {}
+
+        class FakeRunner:
+            def __init__(self, goal, **kwargs):
+                self.goal = goal
+                self.stopped = False
+                runners.append(self)
+
+            def start(self):
+                pass
+
+            def stop(self):
+                self.stopped = True
+
+        def fail_save(enabled):
+            raise OSError("read only")
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            controller = fake.on_conversation
+            item = icon.menu.find("Advanced").action.find(
+                "Let Passport use my computer"
+            )
+            with redirect_stdout(io.StringIO()):
+                controller.on_task("open notepad", False)
+            item.action(icon, item)
+            observed["checked_after"] = item.checked()
+            observed["stopped_after"] = runners[0].stopped
+            observed["active_after"] = controller.task_active()
+
+        with patch(
+            "bridge.task_cua.find_cua_driver",
+            return_value="C:/Cua/cua-driver.exe",
+        ), patch(
+            "bridge.direct.find_minutes_exe",
+            return_value="C:/Minutes/minutes.exe",
+        ), patch.object(task_controller_module, "TaskRunner", FakeRunner):
+            run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                load_computer_use=lambda: True,
+                save_computer_use=fail_save,
+            )
+        self.assertFalse(observed["checked_after"])
+        self.assertTrue(observed["stopped_after"])
+        self.assertFalse(observed["active_after"])
+
+    def test_tray_task_disabled_when_consent_false(self):
+        from bridge import task_controller as task_controller_module
+
+        fake, launcher = self._launcher()
+        runners = []
+        observed = {}
+
+        class FakeRunner:
+            def __init__(self, goal, **kwargs):
+                runners.append(goal)
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            controller = fake.on_conversation
+            observed["enabled"] = controller.task_enabled()
+            controller.on_task("open notepad", False)
+            observed["runners"] = list(runners)
+            observed["active"] = controller.task_active()
+
+        with patch(
+            "bridge.task_cua.find_cua_driver",
+            return_value="C:/Cua/cua-driver.exe",
+        ), patch(
+            "bridge.direct.find_minutes_exe",
+            return_value="C:/Minutes/minutes.exe",
+        ), patch.object(task_controller_module, "TaskRunner", FakeRunner):
+            run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                load_computer_use=lambda: False,
+            )
+        self.assertFalse(observed["enabled"])
+        self.assertEqual(observed["runners"], [])
+        self.assertFalse(observed["active"])
+
+    def test_tray_first_task_asks_permission_and_remembers_allow(self):
+        from bridge import task_controller as task_controller_module
+
+        fake, launcher = self._launcher()
+        saved = []
+        runners = []
+        observed = {}
+
+        class FakeRunner:
+            def __init__(self, goal, **kwargs):
+                self.goal = goal
+                runners.append(self)
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            controller = fake.on_conversation
+            item = icon.menu.find("Advanced").action.find(
+                "Let Passport use my computer"
+            )
+            observed["checked_initial"] = item.checked()
+            with redirect_stdout(io.StringIO()):
+                controller.on_task("open notepad", False)
+            task_controller = controller._task_controller
+            observed["state"] = task_controller._panel_state
+            observed["runners_before"] = [r.goal for r in runners]
+            task_controller._on_allow()
+            observed["saved"] = list(saved)
+            observed["checked_after"] = item.checked()
+            observed["runners_after"] = [r.goal for r in runners]
+            observed["active"] = controller.task_active()
+            controller.stop_task()
+
+        with patch(
+            "bridge.task_cua.find_cua_driver",
+            return_value="C:/Cua/cua-driver.exe",
+        ), patch(
+            "bridge.direct.find_minutes_exe",
+            return_value="C:/Minutes/minutes.exe",
+        ), patch.object(task_controller_module, "TaskRunner", FakeRunner):
+            run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                load_computer_use=lambda: None,
+                save_computer_use=saved.append,
+            )
+        self.assertFalse(observed["checked_initial"])
+        self.assertEqual(observed["state"], "consent")
+        self.assertEqual(observed["runners_before"], [])
+        self.assertEqual(observed["saved"], [True])
+        self.assertTrue(observed["checked_after"])
+        self.assertEqual(observed["runners_after"], ["open notepad"])
+        self.assertTrue(observed["active"])
 
 
 if __name__ == "__main__":

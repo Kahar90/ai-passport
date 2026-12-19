@@ -134,6 +134,21 @@ below. Audio stays local. Leave both features off to keep dictation local.
 Editing by voice works only with the official DeepSeek endpoint. If Minutes
 uses another provider, the edit fails and your text stays as it was.
 
+## Do things on your PC
+
+Passport can carry out a task on your computer, such as opening Notepad and
+writing a shopping list. Install [Cua Driver](https://cua.ai/cua-driver)
+first and finish step 5.
+
+Hold ▼ and say what to do, or type it in the Ask panel. The first task asks
+for permission. Press ▲ or click **Stop** to end a task. Say "in the
+background" to keep working while Passport carries on. A report or comparison
+appears on the task card, where **Copy** keeps it. Passport asks before
+clicks like Send, Delete, or Buy. DeepSeek sees the windows Passport works
+in, as screenshots and accessibility text; audio never leaves the computer.
+You can turn computer use off in the tray under **Advanced** with **Let
+Passport use my computer**.
+
 ## Use it
 
 | Button | What it does |

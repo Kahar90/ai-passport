@@ -21,7 +21,8 @@ _RECORDING_PHASES = ("recording", "recording_edit")
 # A voice edit runs the same two timed stages as dictation: the spoken command
 # is transcribed locally, then DeepSeek applies it to the selection.
 _FIRST_STAGES = ("transcribing", "edit_transcribing")
-_SECOND_STAGES = ("polishing", "applying")
+# A ▼ request goes to DeepSeek, which decides whether it edits, answers or starts a task.
+_SECOND_STAGES = ("polishing", "applying", "thinking")
 _ACTIVE_PHASES = _RECORDING_PHASES + _FIRST_STAGES + _SECOND_STAGES
 _TERMINAL_PHASES = ("typed", "failed", "edited", "edit_failed")
 _OUTCOMES = (
@@ -262,6 +263,9 @@ class DictationProgress:
 
     def _enter_applying(self, job_id: int) -> bool:
         return self._enter_second_stage(job_id, "edit_transcribing", "applying")
+
+    def _enter_thinking(self, job_id: int) -> bool:
+        return self._enter_second_stage(job_id, "edit_transcribing", "thinking")
 
     def _enter_second_stage(self, job_id: int, current: str, target: str) -> bool:
         with self._lock:

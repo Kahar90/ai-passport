@@ -249,12 +249,12 @@ int main(int argc, char **argv)
     g_edit_enabled = false;
     step(1000);
     EXPECT(shown() == HS_SCREEN_READY);
-    EXPECT(strstr(lv_label_get_text(s_hint.label), "edit") == NULL);
+    EXPECT(strstr(lv_label_get_text(s_hint.label), "ask") == NULL);
     press(APP_EV_DOWN_PRESS, APP_EV_DOWN_RELEASE);
     EXPECT(g_state == RADIO_READY && shown() == HS_SCREEN_READY);
     g_edit_enabled = true;
     step(1000);
-    EXPECT(strstr(lv_label_get_text(s_hint.label), "edit") != NULL);
+    EXPECT(strstr(lv_label_get_text(s_hint.label), "ask") != NULL);
     shot("19-ready-edit");
     EXPECT(s_ctx.talk == HS_TALK_TAP);
     press(APP_EV_DOWN_PRESS, APP_EV_NONE);
@@ -264,6 +264,8 @@ int main(int argc, char **argv)
     EXPECT(strstr(lv_label_get_text(s_hint.label), "cancel") != NULL);
     shot("20-edit-recording");
     press(APP_EV_DOWN_RELEASE, APP_EV_NONE);
+    EXPECT(shown() == HS_SCREEN_RECORDING);
+    press(APP_EV_DOWN_PRESS, APP_EV_DOWN_RELEASE);
     EXPECT(g_state == RADIO_FINISHING);
     EXPECT(shown() == HS_SCREEN_SENDING);
     EXPECT(strstr(lv_label_get_text(s_hint.label), "cancel") != NULL);

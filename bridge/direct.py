@@ -45,7 +45,9 @@ from .audio import (
 )
 from .config import app_dir
 from .protocol import STATUS_FAILED, TYPE_DONE, DictationStatus, status_packet
+from .screen import capture_window
 from .status import status_from_direct_event
+from .voice_level import VoiceMeter
 
 MAX_OPUS_FRAMES = 6000
 MAX_OPUS_BYTES = 720000
@@ -73,6 +75,12 @@ class OverlapError(DirectError):
     """A previous dictation is still being processed."""
 
     overlap = True
+
+
+class TaskStopPress(DirectError):
+    """The ▲ press stopped a running task, so it records nothing."""
+
+    task_stop = True
 
 
 class MinutesNotFoundError(DirectError):
@@ -222,8 +230,6 @@ def retry_latest_failed_wav(
 
 class FocusTracker(Protocol):
     def current(self) -> int: ...
-
-
 class Paster(Protocol):
     def paste(self, text: str) -> None: ...
 
@@ -435,6 +441,49 @@ def _read_bounded(stream: Any, cap: int, buffer: bytearray, overflow: List[bool]
                 buffer.extend(chunk[:remaining])
             if len(chunk) > remaining:
                 overflow[index] = True
+    except Exception:
+        return
+
+
+def _read_bounded_lines(
+    stream: Any,
+    cap: int,
+    buffer: bytearray,
+    overflow: List[bool],
+    index: int,
+    on_progress: Callable[[str], None],
+) -> None:
+    try:
+        pending = bytearray()
+        while True:
+            chunk = stream.read(IO_CHUNK_BYTES)
+            if not chunk:
+                break
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", errors="replace")
+            chunk = bytes(chunk)
+            remaining = cap - len(buffer)
+            if remaining > 0:
+                buffer.extend(chunk[:remaining])
+            if len(chunk) > remaining:
+                overflow[index] = True
+            pending.extend(chunk)
+            if len(pending) > cap:
+                del pending[: len(pending) - cap]
+            while True:
+                newline = pending.find(b"\n")
+                if newline < 0:
+                    break
+                line = bytes(pending[:newline])
+                del pending[: newline + 1]
+                word = _parse_progress_line(
+                    line.decode("utf-8", errors="replace").strip()
+                )
+                if word is not None:
+                    try:
+                        on_progress(word)
+                    except Exception:
+                        pass
     except Exception:
         return
 
@@ -901,9 +950,23 @@ class _EditOperation:
         self.process: Any = None
 
 
+def _parse_progress_line(line: str) -> Optional[str]:
+    """Return ``"screen"`` or ``"no_screen"`` for a progress line, else None."""
+
+    try:
+        obj = json.loads(line)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    word = obj.get("progress")
+    if word in ("screen", "no_screen"):
+        return word
+    return None
+
+
 class _MinutesJsonProcess:
     """Shared bounded subprocess runner for Minutes JSON modes."""
-
     def __init__(
         self,
         exe: str,
@@ -946,6 +1009,7 @@ class _MinutesJsonProcess:
         payload: bytes,
         timeout: float,
         label: str,
+        on_progress: Optional[Callable[[str], None]] = None,
     ) -> str:
         argv = [self._exe, *args]
         kwargs: Dict[str, Any] = {
@@ -986,10 +1050,25 @@ class _MinutesJsonProcess:
                 raise EditError(f"Minutes {label} streams unavailable")
             stdout_buffer = bytearray()
             overflow = [False]
-            reader = threading.Thread(
-                target=_read_bounded,
-                args=(stdout, MAX_EDIT_STDOUT_BYTES, stdout_buffer, overflow, 0),
-                daemon=True,
+            if on_progress is not None:
+                reader = threading.Thread(
+                    target=_read_bounded_lines,
+                    args=(
+                        stdout,
+                        MAX_EDIT_STDOUT_BYTES,
+                        stdout_buffer,
+                        overflow,
+                        0,
+                        on_progress,
+                    ),
+                    daemon=True,
+                    name=f"bridge-{label}-stdout",
+                )
+            else:
+                reader = threading.Thread(
+                    target=_read_bounded,
+                    args=(stdout, MAX_EDIT_STDOUT_BYTES, stdout_buffer, overflow, 0),
+                    daemon=True,
                 name=f"bridge-{label}-stdout",
             )
             try:
@@ -1049,7 +1128,13 @@ class _MinutesJsonProcess:
                 raise EditError(f"Minutes {label} output was not UTF-8") from exc
             if not raw:
                 raise EditError(f"Minutes {label} produced no JSON output")
-            return raw
+            final = raw
+            if on_progress is not None:
+                lines = [line for line in raw.splitlines() if line.strip()]
+                if not lines:
+                    raise EditError(f"Minutes {label} produced no JSON output")
+                final = lines[-1]
+            return final
         finally:
             with self._lock:
                 self._active.discard(operation)
@@ -1135,6 +1220,16 @@ class MinutesAsker(_MinutesJsonProcess):
     selection stays unchanged.
     """
 
+    def __init__(
+        self,
+        exe: str,
+        *,
+        progress: bool = False,
+        popen: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        super().__init__(exe, popen=popen)
+        self._progress = bool(progress)
+
     @staticmethod
     def _parse_image(raw: Any) -> Dict[str, str]:
         if not isinstance(raw, dict):
@@ -1180,7 +1275,11 @@ class MinutesAsker(_MinutesJsonProcess):
             parsed.append(source)
         return tuple(parsed)
 
-    def ask(self, payload: Any) -> AskResult:
+    def ask(
+        self,
+        payload: Any,
+        on_progress: Optional[Callable[[str], None]] = None,
+    ) -> AskResult:
         if not isinstance(payload, dict):
             raise EditError("invalid ask input")
         text = payload.get("text")
@@ -1188,12 +1287,14 @@ class MinutesAsker(_MinutesJsonProcess):
         editable = payload.get("editable")
         history = payload.get("history", [])
         web = payload.get("web", True)
+        task = payload.get("task", False)
         if (
             not isinstance(text, str)
             or not isinstance(instruction, str)
             or not instruction
             or not isinstance(editable, bool)
             or not isinstance(web, bool)
+            or not isinstance(task, bool)
             or len(text) > MAX_TEXT_CHARS
             or len(instruction) > MAX_TEXT_CHARS
             or not _is_supported_text(text)
@@ -1205,8 +1306,13 @@ class MinutesAsker(_MinutesJsonProcess):
             image = self._parse_image(payload.get("image"))
             if editable:
                 raise EditError("ask image must be read-only")
-        if image is None and not text:
-            raise EditError("invalid ask input")
+        screen = None
+        if payload.get("screen") is not None:
+            screen = self._parse_image(payload.get("screen"))
+            if image is not None or text.strip() or editable:
+                raise EditError("invalid ask screen")
+        if task and (text.strip() or editable or image is not None):
+            raise EditError("invalid ask task input")
         if not isinstance(history, list) or len(history) > 12:
             raise EditError("invalid ask history")
         normalized_history: List[Dict[str, str]] = []
@@ -1236,6 +1342,13 @@ class MinutesAsker(_MinutesJsonProcess):
         }
         if image is not None:
             body_obj["image"] = image
+        if screen is not None:
+            body_obj["screen"] = screen
+        if task:
+            body_obj["task"] = True
+        progress = bool(self._progress) and screen is not None
+        if progress:
+            body_obj["progress"] = True
         try:
             body = json.dumps(body_obj, ensure_ascii=False).encode(
                 "utf-8", errors="strict"
@@ -1243,9 +1356,15 @@ class MinutesAsker(_MinutesJsonProcess):
         except (TypeError, ValueError, UnicodeEncodeError) as exc:
             raise EditError("invalid ask input") from exc
         timeout = self._timeout_for_chars(len(text) + len(instruction) + extra_chars)
-        if web or image is not None:
+        if web or image is not None or screen is not None:
             timeout = max(timeout, ASK_ONLINE_TIMEOUT)
-        raw = self._run_json(["--ask-selection", "--json"], body, timeout, "ask")
+        raw = self._run_json(
+            ["--ask-selection", "--json"],
+            body,
+            timeout,
+            "ask",
+            on_progress=on_progress if progress else None,
+        )
         try:
             payload_obj = json.loads(raw)
         except (ValueError, TypeError) as exc:
@@ -1253,7 +1372,7 @@ class MinutesAsker(_MinutesJsonProcess):
         if not isinstance(payload_obj, dict):
             raise EditError("Minutes ask JSON is not an object")
         mode = payload_obj.get("mode")
-        if mode not in ("replace", "answer"):
+        if mode not in ("replace", "answer") and not (mode == "task" and task):
             raise EditError("Minutes ask returned an invalid mode")
         result = payload_obj.get("text")
         if not isinstance(result, str):
@@ -1266,12 +1385,22 @@ class MinutesAsker(_MinutesJsonProcess):
             raise EditError("Minutes ask returned a replacement for read-only text")
         if mode == "replace" and image is not None:
             raise EditError("Minutes ask returned a replacement for an image")
+        if mode == "replace" and screen is not None:
+            raise EditError("Minutes ask returned a replacement for a screen")
+        used_screen = payload_obj.get("used_screen") is True
+        if mode == "task":
+            background = payload_obj.get("background", False)
+            if not isinstance(background, bool):
+                raise EditError("Minutes ask background is not a bool")
+            if payload_obj.get("sources"):
+                raise EditError("Minutes task result cannot include sources")
+            return AskResult(mode, result, (), used_screen, background)
         sources = (
             self._parse_sources(payload_obj.get("sources"))
             if mode == "answer"
             else ()
         )
-        return AskResult(mode, result, sources)
+        return AskResult(mode, result, sources, used_screen)
 
 
 class DirectPipeline:
@@ -1299,6 +1428,9 @@ class DirectPipeline:
         on_conversation: Optional[Callable[[Any, Any], None]] = None,
         on_ask_state: Optional[Callable[[str, Optional[str]], None]] = None,
         web_enabled: Optional[Callable[[], bool]] = None,
+        task_enabled: Optional[Callable[[], bool]] = None,
+        companion: bool = False,
+        screen_enabled: Optional[Callable[[], bool]] = None,
     ) -> None:
         if max_frames < 1:
             raise ValueError("max_frames must be >= 1")
@@ -1314,6 +1446,9 @@ class DirectPipeline:
         self._editor = editor
         self._asker = asker
         self._web_enabled = web_enabled
+        self._task_enabled = task_enabled
+        self._companion = bool(companion)
+        self._screen_enabled = screen_enabled
         self._selection = selection
         self._on_edit_recovery = on_edit_recovery
         self._on_conversation = on_conversation
@@ -1328,6 +1463,24 @@ class DirectPipeline:
             getter = getattr(on_conversation, "web_enabled", None)
             if callable(getter):
                 self._web_enabled = getter
+        getter = getattr(on_conversation, "task_enabled", None)
+        if not callable(getter):
+            getter = None
+        if self._task_enabled is None:
+            self._task_enabled = getter
+        elif getter is not None:
+            marker = self._task_enabled
+
+            def combined_task_enabled() -> bool:
+                for callback in (marker, getter):
+                    try:
+                        if not bool(callback()):
+                            return False
+                    except Exception:
+                        return False
+                return True
+
+            self._task_enabled = combined_task_enabled
         self._focus = focus
         self._on_status = on_status
         self._on_dictation_status = on_dictation_status
@@ -1347,6 +1500,7 @@ class DirectPipeline:
         self._conversation: Optional[AskConversation] = None
         self._ask_epoch = 0
         self._active_fast_session: Any = None
+        self._transcript_last = 0.0
 
     @property
     def busy(self) -> bool:
@@ -1662,8 +1816,13 @@ class DirectPipeline:
         snapshot: Any,
         validator: Optional[Callable[[int], bool]] = None,
         session: Any = None,
+        window: int = 0,
+        task_note: bool = False,
     ) -> bool:
-        """Submit an edit instruction with the selection captured at EDIT_START."""
+        """Submit an edit instruction with the selection captured at EDIT_START.
+
+        A ``task_note`` is words for the running task, which skip Ask and the selection.
+        """
 
         try:
             frame_snapshot = tuple(bytes(frame) for frame in frames)
@@ -1697,6 +1856,8 @@ class DirectPipeline:
                     snapshot,
                     validator,
                     session=session,
+                    window=window,
+                    task_note=task_note,
                 )
             except Exception:
                 self._active_fast_session = None
@@ -1714,6 +1875,24 @@ class DirectPipeline:
 
     def _web_search_enabled(self) -> bool:
         callback = self._web_enabled
+        if callback is None:
+            return True
+        try:
+            return bool(callback())
+        except Exception:
+            return False
+
+    def _task_mode_enabled(self) -> bool:
+        callback = self._task_enabled
+        if callback is None:
+            return False
+        try:
+            return bool(callback())
+        except Exception:
+            return False
+
+    def _screen_capture_enabled(self) -> bool:
+        callback = self._screen_enabled
         if callback is None:
             return True
         try:
@@ -1895,6 +2074,58 @@ class DirectPipeline:
             except Exception:
                 pass
 
+    def _companion_event(self, name: str, data: Dict[str, Any]) -> None:
+        callback = getattr(self._on_conversation, "on_companion_event", None)
+        if callable(callback):
+            try:
+                callback(name, data)
+            except Exception:
+                pass
+
+    def _live_transcript(self, text: str) -> None:
+        if not isinstance(text, str) or not text.strip():
+            return
+        now = time.monotonic()
+        if now - self._transcript_last < 0.1:
+            return
+        self._transcript_last = now
+        self._companion_event("transcript", {"text": text, "live": True})
+
+    def _emit_press(self, snapshot: Any, window: int) -> None:
+        if self._asker is None:
+            return
+        selected = getattr(snapshot, "text", None)
+        has_text = isinstance(selected, str) and bool(selected)
+        with self._lock:
+            existing = self._conversation
+        kind: Optional[str] = None
+        if has_text:
+            kind = "selection"
+        elif existing is not None and existing.is_follow_up(snapshot):
+            kind = "follow_up"
+        elif self._companion or existing is not None:
+            kind = "companion"
+        if kind is None:
+            return
+        raw_bounds = getattr(snapshot, "bounds", ())
+        bounds: tuple = ()
+        if isinstance(raw_bounds, tuple):
+            bounds = tuple(
+                rect
+                for rect in raw_bounds
+                if isinstance(rect, tuple)
+                and len(rect) == 4
+                and all(isinstance(v, int) and not isinstance(v, bool) for v in rect)
+            )
+        self._companion_event(
+            "press",
+            {
+                "kind": kind,
+                "bounds": bounds,
+                "window": window if isinstance(window, int) and not isinstance(window, bool) else 0,
+            },
+        )
+
     def _run_edit_job(
         self,
         frames: tuple,
@@ -1904,6 +2135,8 @@ class DirectPipeline:
         typed_text: Optional[str] = None,
         ask_epoch: Optional[int] = None,
         session: Any = None,
+        window: int = 0,
+        task_note: bool = False,
     ) -> None:
         temp_path: Optional[str] = None
         progress_job = self._progress_begin(edit=True)
@@ -1944,7 +2177,7 @@ class DirectPipeline:
             if not valid():
                 emit("cancelled", 0)
                 return
-            use_asker = self._asker is not None
+            use_asker = self._asker is not None and not task_note
             ask_job = use_asker
             if use_asker:
                 with self._lock:
@@ -1962,26 +2195,41 @@ class DirectPipeline:
                 else:
                     selected = getattr(snapshot, "text", None)
                     if not isinstance(selected, str) or not selected:
-                        emit("select_text", 0)
-                        return
-                    if not _is_supported_text(selected) or len(selected) > MAX_TEXT_CHARS:
-                        fail()
-                        return
-                    conversation = replace(
-                        AskConversation.start(snapshot),
-                        web=self._web_search_enabled(),
-                    )
+                        if self._companion and self._asker is not None:
+                            try:
+                                conversation = replace(
+                                    AskConversation.companion(window),
+                                    web=self._web_search_enabled(),
+                                )
+                            except Exception:
+                                fail()
+                                return
+                        else:
+                            emit("select_text", 0)
+                            return
+                    else:
+                        if not _is_supported_text(selected) or len(selected) > MAX_TEXT_CHARS:
+                            fail()
+                            return
+                        conversation = replace(
+                            AskConversation.start(snapshot),
+                            web=self._web_search_enabled(),
+                        )
                 selected = conversation.text
                 if (
                     not isinstance(selected, str)
                     or len(selected) > MAX_TEXT_CHARS
                     or not _is_supported_text(selected)
-                    or (not selected and conversation.image is None)
+                    or (
+                        not selected
+                        and conversation.image is None
+                        and not conversation.is_companion
+                    )
                 ):
                     fail()
                     return
                 self._notify_edit_recovery(selected, None)
-            else:
+            elif not task_note:
                 selected = getattr(snapshot, "text", None)
                 if not isinstance(selected, str) or not selected:
                     emit("select_text", 0)
@@ -2059,30 +2307,91 @@ class DirectPipeline:
             ):
                 fail()
                 return
+            if task_note:
+                self._companion_event("ended", {"reason": "task"})
+                callback = getattr(self._on_conversation, "on_task_note", None)
+                if callable(callback):
+                    try:
+                        callback(instruction)
+                    except Exception:
+                        pass
+                return
             if use_asker:
                 if not ask_live():
                     emit("cancelled", 0)
                     return
+                self._companion_event(
+                    "transcript", {"text": instruction, "live": False}
+                )
                 self._ask_state("thinking", instruction)
-                self._progress_enter_polishing(progress_job, "_enter_applying")
+                self._progress_enter_polishing(progress_job, "_enter_thinking")
+                screen: Optional[AskImage] = None
+                if (
+                    conversation.is_companion
+                    and conversation.window != 0
+                    and self._screen_capture_enabled()
+                ):
+                    started = time.monotonic()
+                    try:
+                        captured = capture_window(conversation.window)
+                    except Exception:
+                        captured = None
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    self._status("screen_ms", elapsed_ms)
+                    if isinstance(captured, AskImage):
+                        screen = captured
+                task_requested = (
+                    conversation.is_companion and self._task_mode_enabled()
+                )
                 try:
-                    result = self._asker.ask(conversation.request(instruction))
+                    result = self._asker.ask(
+                        conversation.request(
+                            instruction, screen, task=task_requested
+                        ),
+                        on_progress=lambda word: self._companion_event(
+                            "screen", {"used": word == "screen"}
+                        ),
+                    )
                 except Exception:
                     fail()
                     return
                 if not valid() or not ask_live():
                     emit("cancelled", 0)
                     return
+                if conversation.is_companion:
+                    self._status(
+                        "used_screen",
+                        1 if getattr(result, "used_screen", False) is True else 0,
+                    )
                 mode = getattr(result, "mode", None)
                 text = getattr(result, "text", None)
                 if (
-                    mode not in ("replace", "answer")
+                    mode not in ("replace", "answer", "task")
                     or not isinstance(text, str)
                     or not text.strip()
                     or len(text) > MAX_TEXT_CHARS
                     or not _is_supported_text(text)
                 ):
                     fail()
+                    return
+                if mode == "task":
+                    background = getattr(result, "background", False)
+                    if (
+                        not task_requested
+                        or not isinstance(background, bool)
+                        or getattr(result, "sources", ())
+                    ):
+                        fail()
+                        return
+                    self._companion_event("ended", {"reason": "task"})
+                    self._ask_state("task", None)
+                    emit("task", 0)
+                    callback = getattr(self._on_conversation, "on_task", None)
+                    if callable(callback):
+                        try:
+                            callback(text, background)
+                        except Exception:
+                            pass
                     return
                 if mode == "replace" and not conversation.editable:
                     fail()
@@ -2104,6 +2413,13 @@ class DirectPipeline:
                     self._remember_conversation(
                         next_conversation, ask_result, job_epoch
                     )
+                    self._companion_event(
+                        "answered",
+                        {
+                            "mode": mode,
+                            "used_screen": getattr(ask_result, "used_screen", False) is True,
+                        },
+                    )
                     emit("answered", len(text))
                     self._ask_state("done", None)
                     return
@@ -2117,6 +2433,13 @@ class DirectPipeline:
                     except Exception:
                         applied = False
                 self._remember_conversation(next_conversation, ask_result, job_epoch)
+                self._companion_event(
+                    "answered",
+                    {
+                        "mode": mode,
+                        "used_screen": getattr(ask_result, "used_screen", False) is True,
+                    },
+                )
                 if applied:
                     emit("updated", len(text))
                 else:
@@ -2160,6 +2483,16 @@ class DirectPipeline:
         except Exception:
             fail()
         finally:
+            if ask_job or task_note:
+                reason = None
+                if last_event == "cancelled":
+                    reason = "cancelled"
+                elif last_event == "select_text":
+                    reason = "select_text"
+                elif last_event == "edit_failed":
+                    reason = "failed"
+                if reason is not None:
+                    self._companion_event("ended", {"reason": reason})
             if progress_job is not None:
                 terminal = _EDIT_PROGRESS_OUTCOMES.get(last_event)
                 if terminal is None:
@@ -2523,12 +2856,34 @@ class DirectSink:
         self._kind = "dictation"
         self._snapshot: Any = None
         self._session: Any = None
+        self._window = 0
         self._recording_active = False
         self._recording_job: Optional[int] = None
+        self._meter: Optional[VoiceMeter] = None
+        self._meter_active = False
 
     @property
     def buffered_frames(self) -> int:
         return len(self._frames)
+
+    def _emit_level(self, level: float) -> None:
+        emit = getattr(self._pipeline, "_companion_event", None)
+        if not callable(emit):
+            return
+        try:
+            emit("level", {"level": float(level)})
+        except Exception:
+            pass
+
+    def _end_companion(self) -> None:
+        """Nothing will answer this press, so the orb must not keep listening."""
+        self._emit_level(0.0)
+        emit = getattr(self._pipeline, "_companion_event", None)
+        if callable(emit):
+            try:
+                emit("ended", {"reason": "cancelled"})
+            except Exception:
+                pass
 
     @staticmethod
     def _cancel_session(session: Any) -> None:
@@ -2620,13 +2975,58 @@ class DirectSink:
             except Exception:
                 pass
 
-    def _new_session(self) -> Any:
+    def _new_session(self, on_text: Optional[Callable[[str], None]] = None) -> Any:
         if self._fast is None:
             return None
         try:
-            return self._fast.begin_session()
+            if on_text is None:
+                return self._fast.begin_session()
+            return self._fast.begin_session(on_text=on_text)
         except Exception:
             return None
+
+    def _task_active(self) -> bool:
+        conversation = getattr(self._pipeline, "_on_conversation", None)
+        active = getattr(conversation, "task_active", None)
+        if not callable(active):
+            return False
+        try:
+            return bool(active())
+        except Exception:
+            return False
+
+    def _task_takes_notes(self) -> bool:
+        conversation = getattr(self._pipeline, "_on_conversation", None)
+        takes = getattr(conversation, "task_takes_notes", None)
+        if not callable(takes):
+            return False
+        try:
+            return bool(takes())
+        except Exception:
+            return False
+
+    def _put_away_task_result(self) -> None:
+        conversation = getattr(self._pipeline, "_on_conversation", None)
+        put_away = getattr(conversation, "put_away_task_result", None)
+        if callable(put_away):
+            try:
+                put_away()
+            except Exception:
+                pass
+
+    def stop_task_press(self) -> bool:
+        """Stop a running task; True means this ▲ press was the stop."""
+        if not self._task_active():
+            return False
+        conversation = getattr(self._pipeline, "_on_conversation", None)
+        stop = getattr(conversation, "stop_task", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:
+                pass
+        self._emit_event("task_stop_press", 0)
+        return True
 
     def begin(
         self,
@@ -2646,6 +3046,7 @@ class DirectSink:
         self._kind = "dictation"
         self._snapshot = None
         self._session = None
+        self._meter_active = False
         self._cancel_session(stale)
         self._session = self._new_session()
         self._start_recording(False)
@@ -2655,8 +3056,15 @@ class DirectSink:
         token: int,
         snapshot: Any,
         validator: Optional[Callable[[int], bool]] = None,
+        window: int = 0,
     ) -> None:
         stale = self._session
+        # While a task runs, ▼ talks to it. A finished card takes a follow-up, unless
+        # the user selected text: that is a new request, so the card goes away.
+        selected = bool(str(getattr(snapshot, "text", None) or "").strip())
+        note = self._task_active() or (not selected and self._task_takes_notes())
+        if selected and not note:
+            self._put_away_task_result()
         self._stop_recording()
         self._capturing = True
         self._frames = []
@@ -2664,14 +3072,30 @@ class DirectSink:
         self._overflow = False
         self._token = int(token)
         self._hwnd = 0
+        self._window = window if isinstance(window, int) and not isinstance(window, bool) else 0
         self._validator = validator
-        self._kind = "edit"
+        self._kind = "note" if note else "edit"
         self._snapshot = snapshot
         self._session = None
         self._cancel_session(stale)
-        self._session = self._new_session()
+        pipeline = self._pipeline
+        has_asker = getattr(pipeline, "_asker", None) is not None
+        if has_asker:
+            if self._meter is None:
+                self._meter = VoiceMeter(self._emit_level)
+            self._meter.reset()
+        self._meter_active = has_asker
+        emit_live = getattr(pipeline, "_live_transcript", None)
+        on_text = emit_live if callable(emit_live) and has_asker else None
+        self._session = self._new_session(on_text=on_text)
         self._start_recording(True)
         pipeline = self._pipeline
+        emit_press = getattr(pipeline, "_emit_press", None)
+        if callable(emit_press):
+            try:
+                emit_press(snapshot, self._window)
+            except Exception:
+                pass
         if getattr(pipeline, "conversation", None) is not None:
             notify = getattr(pipeline, "_ask_state", None)
             if callable(notify):
@@ -2695,6 +3119,8 @@ class DirectSink:
             return
         self._frames.append(data)
         self._bytes += len(data)
+        if self._meter_active and self._meter is not None:
+            self._meter.feed(data)
         session = self._session
         if session is not None:
             try:
@@ -2706,6 +3132,8 @@ class DirectSink:
     def flush(self) -> None:
         if not self._capturing:
             return
+        metered = self._meter_active
+        self._meter_active = False
         frames = tuple(self._frames)
         token = self._token
         hwnd = self._hwnd
@@ -2714,12 +3142,14 @@ class DirectSink:
         kind = self._kind
         snapshot = self._snapshot
         session = self._session
+        window = self._window
         self._capturing = False
         self._frames = []
         self._bytes = 0
         self._overflow = False
         self._token = 0
         self._hwnd = 0
+        self._window = 0
         self._validator = None
         self._kind = "dictation"
         self._snapshot = None
@@ -2727,6 +3157,8 @@ class DirectSink:
         if overflow or not frames:
             self._cancel_session(session)
             self._stop_recording()
+            if metered:
+                self._end_companion()
             return
         if session is not None:
             try:
@@ -2734,22 +3166,26 @@ class DirectSink:
             except Exception:
                 self._cancel_session(session)
                 session = None
-        if kind == "edit":
+        if kind in ("edit", "note"):
             handoff_job = self._stop_recording(handoff=True)
             submit_edit = getattr(self._pipeline, "submit_edit", None)
             accepted = False
+            extra: Dict[str, Any] = {"window": window}
+            if session is not None:
+                extra["session"] = session
+            if kind == "note":
+                extra["task_note"] = True
             try:
                 if submit_edit is not None:
-                    if session is None:
-                        accepted = submit_edit(frames, token, snapshot, validator)
-                    else:
-                        accepted = submit_edit(
-                            frames, token, snapshot, validator, session=session
-                        )
+                    accepted = submit_edit(frames, token, snapshot, validator, **extra)
             finally:
                 if accepted is False:
                     self._cancel_session(session)
                     self._cancel_progress(handoff_job)
+                    if metered:
+                        self._end_companion()
+                elif metered:
+                    self._emit_level(0.0)
             return
         handoff_job = self._stop_recording(handoff=True)
         try:
@@ -2781,8 +3217,11 @@ class DirectSink:
         self._validator = None
         self._kind = "dictation"
         self._snapshot = None
+        metered, self._meter_active = self._meter_active, False
         self._cancel_session(session)
         self._stop_recording()
+        if metered:
+            self._end_companion()
 
 
 class DirectControl:
@@ -2845,6 +3284,9 @@ class DirectControl:
     def press(self) -> None:
         if self._closed:
             raise DirectError("direct control is closed")
+        stop = getattr(self._sink, "stop_task_press", None)
+        if callable(stop) and stop():
+            raise TaskStopPress("the press stopped the running task")
         if self._pipeline is not None and self._pipeline.busy:
             raise OverlapError("previous dictation is still processing")
         self._epoch += 1
@@ -2866,7 +3308,15 @@ class DirectControl:
             snapshot = self._selection.capture()
         except Exception:
             snapshot = None
-        self._sink.begin_edit(self._epoch, snapshot, self.is_edit_valid)
+        try:
+            window = self._focus.current()
+        except Exception:
+            window = 0
+        if not isinstance(window, int) or isinstance(window, bool):
+            window = 0
+        self._sink.begin_edit(
+            self._epoch, snapshot, self.is_edit_valid, window=window
+        )
         self.presses += 1
         return True
 
@@ -2945,6 +3395,7 @@ __all__ = [
     "MinutesPolisher",
     "MinutesTranscriber",
     "OverlapError",
+    "TaskStopPress",
     "POLISH_CHARS_PER_SECOND",
     "POLISH_MAX_TIMEOUT",
     "POLISH_MIN_TIMEOUT",

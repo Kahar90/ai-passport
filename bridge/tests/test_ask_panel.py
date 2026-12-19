@@ -717,5 +717,88 @@ class ClickOutsideTests(unittest.TestCase):
         self.assertEqual(actions, ["close"])
 
 
+class ScreenChipTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import tkinter as tk
+        except Exception:
+            self.skipTest("tkinter unavailable")
+        try:
+            self.root = tk.Tk()
+        except Exception:
+            self.skipTest("no display for tkinter")
+        self.root.withdraw()
+
+    def tearDown(self):
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _chip_labels(self, panel, turn):
+        import tkinter as tk
+
+        panel._ensure_window()
+        parent = tk.Frame(self.root)
+        panel._add_turn(parent, turn, 300, None)
+        texts = []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                try:
+                    if child.winfo_class() == "Label":
+                        texts.append(child.cget("text"))
+                except Exception:
+                    pass
+                walk(child)
+
+        walk(parent)
+        parent.destroy()
+        return texts
+
+    def test_chip_shown_for_used_screen_turn(self):
+        panel = AskPanel(self.root, lambda name, payload: None, scale=1.0)
+        turn = AskTurn("what is this?", "an answer", used_screen=True)
+        texts = self._chip_labels(panel, turn)
+        self.assertIn("Looked at your screen", texts)
+
+    def test_chip_absent_for_normal_turn(self):
+        panel = AskPanel(self.root, lambda name, payload: None, scale=1.0)
+        turn = AskTurn("what is this?", "an answer", used_screen=False)
+        texts = self._chip_labels(panel, turn)
+        self.assertNotIn("Looked at your screen", texts)
+
+
+class PanelGuardCaptureTests(unittest.TestCase):
+    def test_attach_excludes_wrapper_from_capture(self):
+        from unittest import mock
+        from bridge import ask_panel
+
+        calls = []
+
+        class User32:
+            def GetParent(self, hwnd):
+                return 500
+
+            def SetWindowDisplayAffinity(self, hwnd, affinity):
+                calls.append((hwnd, affinity))
+                return 1
+
+            def GetWindowLongPtrW(self, hwnd, index):
+                return 0
+
+            def SetWindowLongPtrW(self, hwnd, index, value):
+                return 0
+
+        top = SimpleNamespace(winfo_id=lambda: 400)
+        with mock.patch.object(ask_panel, "_IS_WINDOWS", True), mock.patch.object(
+            ask_panel, "_user32", User32()
+        ):
+            guard = ask_panel._PanelGuard()
+            guard.attach(top)
+        self.assertEqual(calls, [(500, 0x11)])
+        self.assertEqual(guard.wrapper, 500)
+
+
 if __name__ == "__main__":
     unittest.main()

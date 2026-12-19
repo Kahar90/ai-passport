@@ -991,6 +991,61 @@ static void test_answered_screen(void)
     CHECK(hs_press_intent(HS_SCREEN_ANSWERED, HS_BTN_DOWN) == HS_INTENT_NONE);
 }
 
+static void test_task_screens(void)
+{
+    hs_view_t v = make_view(RADIO_READY, 1);
+    v.done_valid = true;
+    v.last_done_ms = 1000u;
+    v.result.kind = RADIO_RESULT_TASK_WORKING;
+    v.result_changed_ms = 2000u;
+    v.now_ms = 2000u + HS_RESULT_TASK_MS - 1u;
+    CHECK(hs_screen(&v) == HS_SCREEN_TASK_WORKING);
+    CHECK(!hs_view_can_deep_sleep(&v, false));
+    v.now_ms = 2000u + HS_RESULT_TASK_MS;
+    CHECK(hs_screen(&v) == HS_SCREEN_READY);
+
+    v.result.kind = RADIO_RESULT_TASK_WAITING;
+    v.now_ms = 3000u;
+    CHECK(hs_screen(&v) == HS_SCREEN_TASK_WAITING);
+    CHECK(!hs_view_can_deep_sleep(&v, false));
+    // A press leaves the task screen for the press's own screens.
+    v.press_valid = true;
+    v.last_press_ms = 2500u;
+    CHECK(hs_screen(&v) == HS_SCREEN_READY);
+    v.press_valid = false;
+
+    v.result.kind = RADIO_RESULT_TASK_ENDED;
+    v.result.value = RADIO_TASK_DONE;
+    CHECK(hs_screen(&v) == HS_SCREEN_TASK_DONE);
+    v.result.value = RADIO_TASK_PARTIAL;
+    CHECK(hs_screen(&v) == HS_SCREEN_TASK_DONE);
+    v.result.value = RADIO_TASK_STOPPED;
+    CHECK(hs_screen(&v) == HS_SCREEN_TASK_STOPPED);
+    v.result.value = RADIO_TASK_FAILED;
+    CHECK(hs_screen(&v) == HS_SCREEN_TASK_FAILED);
+    CHECK(hs_view_can_deep_sleep(&v, false));
+    v.now_ms = 2000u + HS_RESULT_TASK_ENDED_MS;
+    CHECK(hs_screen(&v) == HS_SCREEN_READY);
+
+    // A stop answers a press whose recording the computer cancelled.
+    v.capture = HS_CAP_IDLE;
+    v.press_valid = true;
+    v.last_press_ms = 1900u;
+    v.result.value = RADIO_TASK_STOPPED;
+    v.now_ms = 2100u;
+    CHECK(hs_screen(&v) == HS_SCREEN_TASK_STOPPED);
+
+    static const hs_screen_t task_screens[] = {
+        HS_SCREEN_TASK_WORKING, HS_SCREEN_TASK_WAITING, HS_SCREEN_TASK_DONE,
+        HS_SCREEN_TASK_STOPPED, HS_SCREEN_TASK_FAILED,
+    };
+    for (size_t i = 0; i < sizeof(task_screens) / sizeof(task_screens[0]); ++i) {
+        CHECK(hs_press_intent(task_screens[i], HS_BTN_UP) == HS_INTENT_TALK);
+        CHECK(hs_press_intent(task_screens[i], HS_BTN_OK) == HS_INTENT_MENU_OPEN);
+        CHECK(hs_press_intent(task_screens[i], HS_BTN_DOWN) == HS_INTENT_NONE);
+    }
+}
+
 static void test_normal_edit_failure_result(void)
 {
     hs_ctx_t ctx;
@@ -1137,6 +1192,7 @@ int main(void)
     test_edit_preserves_other_modes_and_resets_on_loss();
     test_edit_status_screens();
     test_answered_screen();
+    test_task_screens();
     test_device_c_string_literals_ascii();
 
     if (g_failures != 0) {

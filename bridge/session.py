@@ -31,6 +31,9 @@ from .protocol import (
     TYPE_RESEND,
     TYPE_DONE,
     TYPE_EDIT_START,
+    TASK_STOPPED,
+    DictationStatus,
+    status_packet,
 )
 
 
@@ -207,6 +210,16 @@ class Receiver:
         except Exception as exc:
             if self._is_overlap(exc):
                 self._reject_overlap(session)
+                return
+            if getattr(exc, "task_stop", False) is True:
+                # The press stopped a task: the device stops recording and says so.
+                self._reject_overlap(session)
+                try:
+                    self._control.send(
+                        status_packet(session, DictationStatus.TASK_ENDED(TASK_STOPPED))
+                    )
+                except Exception:
+                    pass
                 return
             self._cleanup_failed_begin()
             self._last_session = previous_last

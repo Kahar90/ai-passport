@@ -14,6 +14,10 @@ from .protocol import (
     FAILED_PASTE_ERROR,
     FAILED_REASONS,
     FAILED_TIMEOUT,
+    TASK_DONE,
+    TASK_FAILED,
+    TASK_PARTIAL,
+    TASK_STOPPED,
 )
 
 TRANSCRIBING = DictationStatus.TRANSCRIBING
@@ -59,7 +63,31 @@ def status_from_direct_event(event: str, number: int = 0) -> Optional[DictationS
         return DictationStatus.READY_TO_COPY
     if name == "answered":
         return DictationStatus.ANSWERED(value)
-    return DictationStatus.FAILED(FAILED_OTHER)
+    if name == "task":
+        return DictationStatus.TASK_WORKING
+    if name in ("transcribe_error", "temp_error", "invalid_text", "internal_error", "overlap_skipped"):
+        return DictationStatus.FAILED(FAILED_OTHER)
+    # Progress and timing events, such as screen_ms and used_screen, are not results.
+    return None
 
 
-__all__ = ["SENT", "TRANSCRIBING", "status_from_direct_event"]
+_TASK_STATUSES = {
+    "task_started": DictationStatus.TASK_WORKING,
+    "task_note": DictationStatus.TASK_WORKING,
+    "task_resumed": DictationStatus.TASK_WORKING,
+    "task_confirm": DictationStatus.TASK_WAITING,
+    "task_waiting": DictationStatus.TASK_WAITING,
+    "task_done": DictationStatus.TASK_ENDED(TASK_DONE),
+    "task_partial": DictationStatus.TASK_ENDED(TASK_PARTIAL),
+    "task_stopped": DictationStatus.TASK_ENDED(TASK_STOPPED),
+    "task_failed": DictationStatus.TASK_ENDED(TASK_FAILED),
+}
+
+
+def status_from_task_event(event: str) -> Optional[DictationStatus]:
+    """Return the STATUS to send for one TaskController event, or ``None``."""
+
+    return _TASK_STATUSES.get(str(event))
+
+
+__all__ = ["SENT", "TRANSCRIBING", "status_from_direct_event", "status_from_task_event"]

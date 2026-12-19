@@ -389,6 +389,8 @@ static inline bool hs_format_passkey(uint32_t passkey, char *out, size_t out_len
 #define HS_RESULT_SENT_MS               3000u
 #define HS_RESULT_FAILED_MS             10000u
 #define HS_REFUSED_SHOW_MS              6000u
+#define HS_RESULT_TASK_MS               (6u * 60u * 1000u)
+#define HS_RESULT_TASK_ENDED_MS         6000u
 #define HS_MENU_IDLE_MS                 15000u
 // The computer drops a dictation longer than 6 minutes, so send before that.
 #define HS_RECORD_MAX_MS                (5u * 60u * 1000u)
@@ -518,11 +520,16 @@ typedef enum {
     HS_SCREEN_EDIT_FAILED,
     HS_SCREEN_EDIT_READY_COPY,
     HS_SCREEN_ANSWERED,
+    HS_SCREEN_TASK_WORKING,
+    HS_SCREEN_TASK_WAITING,
+    HS_SCREEN_TASK_DONE,
+    HS_SCREEN_TASK_STOPPED,
+    HS_SCREEN_TASK_FAILED,
     HS_SCREEN_SELECT_TEXT_FIRST = HS_SCREEN_SELECT_TEXT,
     HS_SCREEN_READY_TO_COPY = HS_SCREEN_EDIT_READY_COPY,
 } hs_screen_t;
 
-#define HS_SCREEN_COUNT (HS_SCREEN_ANSWERED + 1)
+#define HS_SCREEN_COUNT (HS_SCREEN_TASK_FAILED + 1)
 
 typedef struct {
     hs_capture_state_t capture;
@@ -671,6 +678,38 @@ static inline bool hs_result_screen(const hs_view_t *v, hs_screen_t *out)
             return true;
         }
         return false;
+    case RADIO_RESULT_TASK_WORKING:
+    case RADIO_RESULT_TASK_WAITING:
+        if (hs_result_predates_done(v)) {
+            return hs_transcribing_screen(v, out);
+        }
+        if (hs_elapsed_within(v->now_ms, v->result_changed_ms, HS_RESULT_TASK_MS) &&
+            !hs_pressed_since(v, v->result_changed_ms)) {
+            *out = v->result.kind == RADIO_RESULT_TASK_WORKING ? HS_SCREEN_TASK_WORKING
+                                                               : HS_SCREEN_TASK_WAITING;
+            return true;
+        }
+        return false;
+    case RADIO_RESULT_TASK_ENDED:
+        if (hs_result_predates_done(v)) {
+            return hs_transcribing_screen(v, out);
+        }
+        if (hs_elapsed_within(v->now_ms, v->result_changed_ms, HS_RESULT_TASK_ENDED_MS) &&
+            !hs_pressed_since(v, v->result_changed_ms)) {
+            switch (v->result.value) {
+            case RADIO_TASK_STOPPED:
+                *out = HS_SCREEN_TASK_STOPPED;
+                break;
+            case RADIO_TASK_FAILED:
+                *out = HS_SCREEN_TASK_FAILED;
+                break;
+            default:
+                *out = HS_SCREEN_TASK_DONE;
+                break;
+            }
+            return true;
+        }
+        return false;
     case RADIO_RESULT_TRANSCRIBING:
     case RADIO_RESULT_NONE:
         return hs_transcribing_screen(v, out);
@@ -740,6 +779,8 @@ static inline bool hs_screen_keeps_awake(hs_screen_t screen)
     case HS_SCREEN_SENDING:
     case HS_SCREEN_TRANSCRIBING:
     case HS_SCREEN_EDITING:
+    case HS_SCREEN_TASK_WORKING:
+    case HS_SCREEN_TASK_WAITING:
     case HS_SCREEN_PAIR_WAIT:
     case HS_SCREEN_PAIR_CODE:
         return true;
@@ -788,6 +829,11 @@ static inline hs_intent_t hs_press_intent(hs_screen_t screen, hs_button_t btn)
     case HS_SCREEN_EDIT_FAILED:
     case HS_SCREEN_EDIT_READY_COPY:
     case HS_SCREEN_ANSWERED:
+    case HS_SCREEN_TASK_WORKING:
+    case HS_SCREEN_TASK_WAITING:
+    case HS_SCREEN_TASK_DONE:
+    case HS_SCREEN_TASK_STOPPED:
+    case HS_SCREEN_TASK_FAILED:
         if (btn == HS_BTN_DOWN) {
             return HS_INTENT_NONE;
         }

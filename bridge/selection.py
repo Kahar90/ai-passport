@@ -28,6 +28,7 @@ No text, selection, or clipboard content is logged.
 from __future__ import annotations
 
 import ctypes
+import math
 import sys
 import time
 import uuid
@@ -36,6 +37,7 @@ from typing import Any, List, Optional, Tuple
 
 MAX_TEXT_CHARS = 200000
 CONTEXT_CHARS = 256
+_MAX_BOUNDS_BOXES = 32
 # Bounded probe used to measure the selection start offset without ever
 # reading the document text. A move that consumes the whole probe is
 # ambiguous (the selection may be farther away), so it fails closed.
@@ -114,6 +116,7 @@ class SelectionSnapshot:
 
     text: Optional[str] = None
     editable: Optional[bool] = None
+    bounds: Tuple[Tuple[int, int, int, int], ...] = ()
     _valid: bool = False
     _runtime_id: Tuple[int, ...] = ()
     _process_id: int = 0
@@ -155,6 +158,7 @@ class _LiveSelection:
     start_offset: Optional[int] = None
     context_ok: bool = False
     read_only_selection: bool = False
+    bounds: Tuple[Tuple[int, int, int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +246,7 @@ def _snapshot_from_live(live: _LiveSelection) -> SelectionSnapshot:
     return SelectionSnapshot(
         text=live.text,
         editable=True,
+        bounds=live.bounds if isinstance(live.bounds, tuple) else (),
         _valid=True,
         _runtime_id=live.runtime_id,
         _process_id=live.process_id,
@@ -252,6 +257,27 @@ def _snapshot_from_live(live: _LiveSelection) -> SelectionSnapshot:
         _suffix=live.suffix or "",
         _start_offset=live.start_offset if isinstance(live.start_offset, int) else -1,
     )
+
+
+def _boxes_from_doubles(values: Any) -> Tuple[Tuple[int, int, int, int], ...]:
+    try:
+        data = [float(value) for value in values]
+    except (TypeError, ValueError):
+        return ()
+    boxes: List[Tuple[int, int, int, int]] = []
+    for index in range(0, len(data) - 3, 4):
+        left, top, width, height = data[index:index + 4]
+        if not all(math.isfinite(value) for value in (left, top, width, height)):
+            continue
+        if width <= 0 or height <= 0:
+            continue
+        box = (int(left), int(top), int(left + width), int(top + height))
+        if box[2] <= box[0] or box[3] <= box[1]:
+            continue
+        boxes.append(box)
+        if len(boxes) >= _MAX_BOUNDS_BOXES:
+            break
+    return tuple(boxes)
 
 
 def _sleep(seconds: float) -> None:
@@ -317,6 +343,13 @@ if sys.platform == "win32":
         ctypes.POINTER(ctypes.c_long),
     ]
     _OLEAUT32.SafeArrayGetElement.restype = ctypes.c_long
+    _OLEAUT32.SafeArrayAccessData.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _OLEAUT32.SafeArrayAccessData.restype = ctypes.c_long
+    _OLEAUT32.SafeArrayUnaccessData.argtypes = [ctypes.c_void_p]
+    _OLEAUT32.SafeArrayUnaccessData.restype = ctypes.c_long
 
     _USER32.GetForegroundWindow.argtypes = []
     _USER32.GetForegroundWindow.restype = ctypes.c_void_p
@@ -800,6 +833,54 @@ class _UiaSession:
         _check_hr(hr)
         return int(variant.vt) == _VT_BOOL and int(variant.boolVal) == _VARIANT_TRUE
 
+    @staticmethod
+    def _range_bounds(text_range: int) -> Tuple[Tuple[int, int, int, int], ...]:
+        try:
+            array_out = ctypes.c_void_p()
+            hr = _com_call(
+                text_range,
+                10,  # GetBoundingRectangles
+                ctypes.c_long,
+                [ctypes.POINTER(ctypes.c_void_p)],
+                ctypes.byref(array_out),
+            )
+            if not array_out.value:
+                _check_hr(hr)
+                return ()
+            safe_array = int(array_out.value)
+            try:
+                _check_hr(hr)
+                lower = ctypes.c_long()
+                upper = ctypes.c_long()
+                _check_hr(_OLEAUT32.SafeArrayGetLBound(safe_array, 1, ctypes.byref(lower)))
+                _check_hr(_OLEAUT32.SafeArrayGetUBound(safe_array, 1, ctypes.byref(upper)))
+                count = int(upper.value) - int(lower.value) + 1
+                if count <= 0:
+                    return ()
+                data_out = ctypes.c_void_p()
+                _check_hr(
+                    _OLEAUT32.SafeArrayAccessData(safe_array, ctypes.byref(data_out))
+                )
+                try:
+                    if not data_out.value:
+                        return ()
+                    values = ctypes.cast(data_out, ctypes.POINTER(ctypes.c_double))
+                    limit = min(count, _MAX_BOUNDS_BOXES * 4)
+                    raw = [values[index] for index in range(limit)]
+                finally:
+                    try:
+                        _OLEAUT32.SafeArrayUnaccessData(safe_array)
+                    except Exception:
+                        pass
+                return _boxes_from_doubles(raw)
+            finally:
+                try:
+                    _OLEAUT32.SafeArrayDestroy(safe_array)
+                except Exception:
+                    pass
+        except Exception:
+            return ()
+
     def _get_tree_walker(self) -> Optional[int]:
         if not self._automation:
             return None
@@ -986,6 +1067,10 @@ class _UiaSession:
                     live.text = text
                     if not text:
                         return live
+                    try:
+                        live.bounds = self._range_bounds(text_range)
+                    except Exception:
+                        live.bounds = ()
                     live.prefix = self._range_context(text_range, before=True)
                     live.suffix = self._range_context(text_range, before=False)
                     live.start_offset = self._range_start_offset(text_range)

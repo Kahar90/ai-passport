@@ -224,6 +224,32 @@ Ask sends the selected text, or the captured screen area as an image, to
 DeepSeek. With **Ask can search the web** on, DeepSeek may search the web or
 open links for the question. Audio never leaves the computer.
 
+### Do things on your PC
+
+Install Cua Driver from https://cua.ai/cua-driver and keep Minutes set up
+with the Custom provider at `https://api.deepseek.com`. Passport can then
+carry out a task on your computer.
+
+Hold ▼ and say what to do, for example "open Notepad and write a shopping
+list", or type it in the Ask panel. The first task asks for permission.
+Press ▲ or click **Stop** to end a task. Say "in the background" to keep
+working while Passport carries on.
+
+When you ask for a comparison, a review or a report, the result appears on
+the task card. Click **Copy** to keep it. To get it in a document, name the
+app, for example "write the summary in Notepad". A task takes at most 40
+actions or 5 minutes. After that the card shows what Passport found so far.
+
+A task browses in a new window of your default browser, unless you name
+another one, for example "open Edge and go to example.com". It never accepts
+terms or a company notice for you, and it never opens a blocked page through
+another site. It tells you which page it could not open.
+
+Passport asks before clicks like Send, Delete, or Buy. DeepSeek sees the
+windows Passport works in, as screenshots and accessibility text. Audio
+never leaves the computer. Turn computer use off in the tray under
+**Advanced** with **Let Passport use my computer**.
+
 ### Remember a spelling
 
 Select a correctly spelled word or short name (up to 60 characters) in
@@ -289,6 +315,17 @@ It compiles the real `firmware/main/device.c` with LVGL, presses the buttons,
 checks which screen each press reaches, and writes one PNG per screen to
 `out`. It also refreshes the pictures in `assets/screens` that the setup
 window uses.
+
+Film a spoken task without opening a window:
+
+```powershell
+.\.venv\Scripts\python.exe checks/render_motion.py out
+```
+
+It plays the real orb and task card on a virtual clock. It writes `flow.mp4`
+and `sheet.png` to `out` and prints the largest change between two frames. Add
+`--background` for a background task, or `--still` for the same flow without
+motion.
 
 Drive a real Passport from your computer over its USB cable:
 

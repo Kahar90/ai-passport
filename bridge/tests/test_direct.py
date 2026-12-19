@@ -4,21 +4,29 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import io
+import json
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
+import bridge.direct as direct_mod
 from bridge.audio import write_wav
 from bridge.direct import (
     MAX_TRANSCRIBE_TIMEOUT,
     MAX_WORKER_STDOUT_BYTES,
+    DirectSink,
     MinutesNotFoundError,
+    MinutesAsker,
     MinutesTranscriber,
     TranscriptionError,
     _numeric_code,
     find_minutes_exe,
 )
+from bridge.voice_level import VoiceMeter
 
 
 class FakeProcess:
@@ -194,6 +202,349 @@ class FindMinutesExeTests(unittest.TestCase):
             ):
                 self.assertEqual(find_minutes_exe(env=env), str(engine))
             self.assertEqual(find_minutes_exe(env=env), str(minutes_app))
+
+
+class _ProgressStdin:
+    def __init__(self):
+        self.data = b""
+        self.closed = False
+
+    def write(self, chunk):
+        self.data += chunk
+
+    def close(self):
+        self.closed = True
+
+
+class _ProgressStdout:
+    def __init__(self, data=b""):
+        self._stream = io.BytesIO(data)
+
+    def read(self, size=-1):
+        return self._stream.read(size)
+
+
+class _StreamingStdout:
+    def __init__(self, first, rest, seen):
+        self._parts = [first, rest]
+        self._index = 0
+        self._seen = seen
+
+    def read(self, size=-1):
+        if self._index == 1:
+            if not self._seen.wait(5.0):
+                raise AssertionError("on_progress was not called before the result")
+        if self._index >= len(self._parts):
+            return b""
+        part = self._parts[self._index]
+        self._index += 1
+        return part
+
+
+class _ProgressProcess:
+    def __init__(self, stdout=b"", returncode=0):
+        self.stdin = _ProgressStdin()
+        self.stdout = _ProgressStdout(stdout)
+        self.returncode = returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+
+
+class _ProgressPopen:
+    def __init__(self, process):
+        self.process = process
+        self.calls = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        return self.process
+
+
+def _companion_payload():
+    return {
+        "text": "",
+        "instruction": "what is this error",
+        "editable": False,
+        "history": [],
+        "web": False,
+        "screen": {"mime": "image/png", "data": "aGVsbG8="},
+    }
+
+
+class MinutesAskerProgressTests(unittest.TestCase):
+    def _asker(self, process, progress=True):
+        fake = _ProgressPopen(process)
+        return fake, MinutesAsker("C:/Apps/Minutes.exe", progress=progress, popen=fake)
+
+    def test_progress_line_then_result(self):
+        process = _ProgressProcess(
+            stdout=b'{"progress": "screen"}\n{"mode": "answer", "text": "hi"}\n'
+        )
+        fake, asker = self._asker(process)
+        seen = []
+        result = asker.ask(_companion_payload(), on_progress=seen.append)
+        self.assertEqual(seen, ["screen"])
+        self.assertEqual(result.mode, "answer")
+        self.assertEqual(result.text, "hi")
+        body = json.loads(process.stdin.data.decode("utf-8"))
+        self.assertIs(body.get("progress"), True)
+
+    def test_no_progress_line(self):
+        process = _ProgressProcess(stdout=b'{"mode": "answer", "text": "hi"}')
+        fake, asker = self._asker(process)
+        seen = []
+        result = asker.ask(_companion_payload(), on_progress=seen.append)
+        self.assertEqual(seen, [])
+        self.assertEqual(result.text, "hi")
+
+    def test_progress_requested_but_old_minutes_sends_no_field(self):
+        process = _ProgressProcess(stdout=b'{"mode": "answer", "text": "hi"}')
+        fake, asker = self._asker(process, progress=False)
+        result = asker.ask(_companion_payload(), on_progress=lambda w: None)
+        self.assertEqual(result.text, "hi")
+        body = json.loads(process.stdin.data.decode("utf-8"))
+        self.assertNotIn("progress", body)
+
+    def test_malformed_progress_line_ignored(self):
+        process = _ProgressProcess(
+            stdout=b'not json\n{"progress": "weird"}\n{"mode": "answer", "text": "hi"}\n'
+        )
+        fake, asker = self._asker(process)
+        seen = []
+        result = asker.ask(_companion_payload(), on_progress=seen.append)
+        self.assertEqual(seen, [])
+        self.assertEqual(result.text, "hi")
+
+    def test_two_lines_final_result_parses(self):
+        process = _ProgressProcess(
+            stdout=b'{"progress": "no_screen"}\n{"mode": "answer", "text": "ok"}\n'
+        )
+        fake, asker = self._asker(process)
+        seen = []
+        result = asker.ask(_companion_payload(), on_progress=seen.append)
+        self.assertEqual(seen, ["no_screen"])
+        self.assertEqual(result.text, "ok")
+
+    def test_progress_fires_before_result_streams(self):
+        seen_event = threading.Event()
+        seen = []
+
+        def on_progress(word):
+            seen.append(word)
+            seen_event.set()
+
+        process = _ProgressProcess()
+        process.stdout = _StreamingStdout(
+            b'{"progress": "screen"}\n',
+            b'{"mode": "answer", "text": "hi"}\n',
+            seen_event,
+        )
+        fake, asker = self._asker(process)
+        result = asker.ask(_companion_payload(), on_progress=on_progress)
+        self.assertEqual(seen, ["screen"])
+        self.assertEqual(result.text, "hi")
+
+
+class _LevelClock:
+    def __init__(self, now=0.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class _LevelDecoder:
+    def __init__(self, pcm=b"", error=None):
+        self.pcm = pcm
+        self.error = error
+        self.calls = []
+
+    def decode(self, payload):
+        self.calls.append(payload)
+        if self.error is not None:
+            raise self.error
+        return self.pcm
+
+
+class _FakeLevelPipeline:
+    def __init__(self, asker=object()):
+        self._asker = asker
+        self.events = []
+        self.edits = []
+        self.submissions = []
+
+    def _companion_event(self, name, data):
+        self.events.append((name, dict(data)))
+
+    def submit(self, frames, token, hwnd, validator=None, **kwargs):
+        self.submissions.append((tuple(frames), token, hwnd))
+        return True
+
+    def submit_edit(self, frames, token, snapshot, validator=None, **kwargs):
+        self.edits.append((tuple(frames), token, snapshot))
+        return True
+
+
+_LOUD_PCM = b"\x00\x40" * 320
+_SILENT_PCM = bytes(640)
+
+
+def _patched_meter(pcm=_SILENT_PCM, error=None, clock=None):
+    clock = clock if clock is not None else _LevelClock()
+    decoder = _LevelDecoder(pcm, error)
+
+    def make(emit):
+        return VoiceMeter(emit, decoder_factory=lambda: decoder, clock=clock)
+
+    return mock.patch.object(direct_mod, "VoiceMeter", make), decoder, clock
+
+
+class DirectSinkLevelTests(unittest.TestCase):
+    def test_edit_with_asker_feeds_meter_and_ends_at_zero(self):
+        clock = _LevelClock()
+        patch, decoder, _ = _patched_meter(_LOUD_PCM, clock=clock)
+        with patch:
+            pipeline = _FakeLevelPipeline()
+            sink = DirectSink(pipeline)
+            snapshot = SimpleNamespace(text="hello")
+            sink.begin_edit(1, snapshot, lambda token: True)
+            sink.write(b"\x01")
+            clock.now = 0.01
+            sink.write(b"\x02")
+            self.assertEqual(len(pipeline.events), 1)
+            self.assertEqual(pipeline.events[0][0], "level")
+            self.assertEqual(pipeline.events[0][1]["level"], 1.0)
+            sink.flush()
+        self.assertEqual(decoder.calls, [b"\x01", b"\x02"])
+        self.assertEqual(pipeline.edits, [((b"\x01", b"\x02"), 1, snapshot)])
+        self.assertEqual(pipeline.events[1], ("level", {"level": 0.0}))
+        self.assertEqual(len(pipeline.events), 2)
+
+    def test_dictation_emits_no_level(self):
+        feeds = []
+
+        class FakeMeter:
+            def __init__(self, emit, *args, **kwargs):
+                feeds.append("created")
+
+            def reset(self):
+                feeds.append("reset")
+
+            def feed(self, payload):
+                feeds.append(payload)
+
+        with mock.patch.object(direct_mod, "VoiceMeter", FakeMeter):
+            pipeline = _FakeLevelPipeline()
+            sink = DirectSink(pipeline)
+            sink.begin(1, 7, lambda token: True)
+            sink.write(b"\x01")
+            sink.flush()
+        self.assertEqual(feeds, [])
+        self.assertEqual(pipeline.events, [])
+        self.assertEqual(pipeline.submissions, [((b"\x01",), 1, 7)])
+
+    def test_edit_without_asker_emits_no_level(self):
+        feeds = []
+
+        class FakeMeter:
+            def __init__(self, emit, *args, **kwargs):
+                feeds.append("created")
+
+            def reset(self):
+                feeds.append("reset")
+
+            def feed(self, payload):
+                feeds.append(payload)
+
+        with mock.patch.object(direct_mod, "VoiceMeter", FakeMeter):
+            pipeline = _FakeLevelPipeline(asker=None)
+            sink = DirectSink(pipeline)
+            snapshot = SimpleNamespace(text="hello")
+            sink.begin_edit(2, snapshot)
+            sink.write(b"\x01")
+            sink.flush()
+        self.assertEqual(feeds, [])
+        self.assertEqual(pipeline.events, [])
+        self.assertEqual(pipeline.edits, [((b"\x01",), 2, snapshot)])
+
+    def test_broken_meter_decoder_is_silent_and_frames_still_flush(self):
+        clock = _LevelClock()
+        patch, decoder, _ = _patched_meter(error=RuntimeError("broken"), clock=clock)
+        with patch:
+            pipeline = _FakeLevelPipeline()
+            sink = DirectSink(pipeline)
+            snapshot = SimpleNamespace(text="hello")
+            sink.begin_edit(3, snapshot)
+            sink.write(b"\x01")
+            sink.write(b"\x02")
+            self.assertEqual(pipeline.events, [])
+            sink.flush()
+        self.assertEqual(decoder.calls, [b"\x01"])
+        self.assertEqual(pipeline.edits, [((b"\x01", b"\x02"), 3, snapshot)])
+        self.assertEqual(pipeline.events, [("level", {"level": 0.0})])
+
+    def test_overflowed_edit_still_ends_level(self):
+        clock = _LevelClock()
+        patch, _, _ = _patched_meter(_LOUD_PCM, clock=clock)
+        with patch:
+            pipeline = _FakeLevelPipeline()
+            sink = DirectSink(pipeline, max_frames=1)
+            sink.begin_edit(1, SimpleNamespace(text="x"))
+            sink.write(b"\x01")
+            sink.write(b"\x02")
+            sink.flush()
+        self.assertEqual(pipeline.edits, [])
+        self.assertEqual(
+            pipeline.events,
+            [
+                ("level", {"level": 1.0}),
+                ("level", {"level": 0.0}),
+                ("ended", {"reason": "cancelled"}),
+            ],
+        )
+
+    def test_a_press_that_nothing_answers_ends_the_orb(self):
+        ended = [("level", {"level": 0.0}), ("ended", {"reason": "cancelled"})]
+        for name in ("flush", "abort"):
+            pipeline = _FakeLevelPipeline()
+            sink = DirectSink(pipeline)
+            sink.begin_edit(1, SimpleNamespace(text="x"))
+            getattr(sink, name)()
+            self.assertEqual(pipeline.events, ended, name)
+            sink.abort()
+            self.assertEqual(pipeline.events, ended, "a later abort says nothing more")
+
+    def test_second_edit_resets_meter(self):
+        clock = _LevelClock()
+        decoder = _LevelDecoder(_LOUD_PCM)
+
+        def make(emit):
+            return VoiceMeter(emit, decoder_factory=lambda: decoder, clock=clock)
+
+        with mock.patch.object(direct_mod, "VoiceMeter", make):
+            pipeline = _FakeLevelPipeline()
+            sink = DirectSink(pipeline)
+            sink.begin_edit(1, SimpleNamespace(text="a"))
+            sink.write(b"\x01")
+            sink.flush()
+            self.assertEqual(
+                [data["level"] for _, data in pipeline.events], [1.0, 0.0]
+            )
+            decoder.pcm = _SILENT_PCM
+            sink.begin_edit(2, SimpleNamespace(text="b"))
+            sink.write(b"\x02")
+            self.assertEqual(
+                [data["level"] for _, data in pipeline.events], [1.0, 0.0, 0.0]
+            )
+            sink.flush()
+            self.assertEqual(
+                [data["level"] for _, data in pipeline.events],
+                [1.0, 0.0, 0.0, 0.0],
+            )
 
 
 if __name__ == "__main__":

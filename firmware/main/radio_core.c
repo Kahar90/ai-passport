@@ -327,7 +327,11 @@ static bool radio_status_valid(uint8_t code, uint32_t value)
     case RADIO_RESULT_EDITING:
     case RADIO_RESULT_SELECT_TEXT:
     case RADIO_RESULT_READY_TO_COPY:
+    case RADIO_RESULT_TASK_WORKING:
+    case RADIO_RESULT_TASK_WAITING:
         return value == 0u;
+    case RADIO_RESULT_TASK_ENDED:
+        return value <= (uint32_t)RADIO_TASK_FAILED;
     case RADIO_RESULT_UPDATED:
     case RADIO_RESULT_ANSWERED:
         return true;

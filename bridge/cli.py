@@ -590,6 +590,36 @@ def _build_direct_runtime(
                 ask_supported = False
             if ask_supported:
                 asker = MinutesAsker(exe)
+    companion_supported = False
+    if asker is not None:
+        try:
+            companion_supported = bool(minutes_supports(exe, "screen-router"))
+        except Exception:
+            companion_supported = False
+    companion_progress = False
+    if companion_supported:
+        try:
+            companion_progress = bool(minutes_supports(exe, "screen-progress"))
+        except Exception:
+            companion_progress = False
+    task_supported = None
+
+    def task_enabled() -> bool:
+        nonlocal task_supported
+        if task_supported is not None:
+            return task_supported
+        supported = False
+        if companion_supported:
+            try:
+                supported = bool(minutes_supports(exe, "task-router")) and bool(
+                    minutes_supports(exe, "task-step")
+                )
+            except Exception:
+                supported = False
+        task_supported = supported
+        return task_supported
+    if asker is not None:
+        asker = MinutesAsker(exe, progress=companion_progress)
 
     def edit_enabled() -> bool:
         return bool(getattr(args, "edit", False)) and edit_supported
@@ -633,6 +663,8 @@ def _build_direct_runtime(
         on_edit_recovery=on_edit_recovery,
         progress=progress,
         on_conversation=on_conversation,
+        companion=companion_supported,
+        task_enabled=task_enabled,
     )
     fast = None
     if bool(getattr(args, "fast_ac", False)):
@@ -652,6 +684,9 @@ def _build_direct_runtime(
         edit_enabled=edit_enabled,
     )
     control_holder["control"] = control
+    attach = getattr(on_conversation, "attach_device_status", None)
+    if callable(attach):
+        attach(control.send_status)
 
     def close() -> None:
         try:

@@ -29,6 +29,7 @@ from bridge.protocol import (
     encode_packet,
     hello_packet,
     status_packet,
+    TASK_STOPPED,
 )
 from bridge.runner import BridgeRunner
 from bridge.session import Receiver
@@ -636,6 +637,52 @@ class CancellationStatusTests(unittest.TestCase):
         self.assertEqual(
             outbound.sent,
             [Packet(TYPE_CANCEL, 40, 0)],
+        )
+
+    def test_up_press_during_a_task_stops_it_and_tells_the_device(self):
+        class Outbound:
+            def __init__(self):
+                self.sent = []
+
+            def send(self, packet):
+                self.sent.append(packet)
+
+        class Conversation:
+            def __init__(self):
+                self.active = True
+
+            def task_active(self):
+                return self.active
+
+            def stop_task(self):
+                self.active = False
+
+        conversation = Conversation()
+        outbound = Outbound()
+        pipeline = DirectPipeline(
+            FakeDecoder(),
+            FakeTranscriber(),
+            FakePaster(),
+            FakeFocus(),
+            on_conversation=conversation,
+            task_enabled=lambda: True,
+        )
+        sink = DirectSink(pipeline)
+        control = DirectControl(sink, FakeFocus(), outbound, pipeline=pipeline)
+        receiver = Receiver(sink, control)
+        try:
+            receiver.feed(encode_packet(Packet(TYPE_START, 41, 0)), 1.0)
+            receiver.feed(encode_packet(Packet(TYPE_START, 41, 0)), 1.01)
+        finally:
+            pipeline.close()
+        self.assertFalse(conversation.active)
+        self.assertFalse(receiver.is_active)
+        self.assertEqual(
+            outbound.sent,
+            [
+                Packet(TYPE_CANCEL, 41, 0),
+                status_packet(41, DictationStatus.TASK_ENDED(TASK_STOPPED)),
+            ],
         )
 
 

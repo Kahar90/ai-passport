@@ -64,6 +64,14 @@ STATUS_SELECT_TEXT_FIRST = 8
 STATUS_EDIT_FAILED = 9
 STATUS_READY_TO_COPY = 10
 STATUS_ANSWERED = 11
+STATUS_TASK_WORKING = 12
+STATUS_TASK_WAITING = 13
+STATUS_TASK_ENDED = 14
+TASK_DONE = 0
+TASK_PARTIAL = 1
+TASK_STOPPED = 2
+TASK_FAILED = 3
+TASK_ENDINGS = frozenset({TASK_DONE, TASK_PARTIAL, TASK_STOPPED, TASK_FAILED})
 STATUS_CODES = frozenset(
     {
         STATUS_TRANSCRIBING,
@@ -76,6 +84,9 @@ STATUS_CODES = frozenset(
         STATUS_EDIT_FAILED,
         STATUS_READY_TO_COPY,
         STATUS_ANSWERED,
+        STATUS_TASK_WORKING,
+        STATUS_TASK_WAITING,
+        STATUS_TASK_ENDED,
     }
 )
 _ZERO_VALUE_STATUSES = frozenset(
@@ -85,6 +96,8 @@ _ZERO_VALUE_STATUSES = frozenset(
         STATUS_EDITING,
         STATUS_SELECT_TEXT_FIRST,
         STATUS_READY_TO_COPY,
+        STATUS_TASK_WORKING,
+        STATUS_TASK_WAITING,
     }
 )
 STATUS_SELECT_TEXT = STATUS_SELECT_TEXT_FIRST
@@ -136,6 +149,8 @@ class DictationStatus:
             and value not in FAILED_REASONS
         ):
             raise ValueError("unknown edit failure reason")
+        if code == STATUS_TASK_ENDED and value not in TASK_ENDINGS:
+            raise ValueError("unknown task ending")
         object.__setattr__(self, "code", code)
         object.__setattr__(self, "value", value)
 
@@ -199,6 +214,9 @@ DictationStatus.SELECT_TEXT_FIRST = DictationStatus(  # type: ignore[attr-define
 DictationStatus.READY_TO_COPY = DictationStatus(  # type: ignore[attr-defined]
     STATUS_READY_TO_COPY, 0
 )
+DictationStatus.TASK_WORKING = DictationStatus(STATUS_TASK_WORKING, 0)  # type: ignore[attr-defined]
+DictationStatus.TASK_WAITING = DictationStatus(STATUS_TASK_WAITING, 0)  # type: ignore[attr-defined]
+DictationStatus.TASK_ENDED = lambda ending: DictationStatus(STATUS_TASK_ENDED, ending)  # type: ignore[attr-defined]
 DictationStatus.TYPED = _status_typed  # type: ignore[attr-defined]
 DictationStatus.FAILED = _status_failed  # type: ignore[attr-defined]
 DictationStatus.UPDATED = _status_updated  # type: ignore[attr-defined]
@@ -360,6 +378,14 @@ __all__ = [
     "STATUS_FAILED",
     "STATUS_EDITING",
     "STATUS_UPDATED",
+    "STATUS_TASK_WORKING",
+    "STATUS_TASK_WAITING",
+    "STATUS_TASK_ENDED",
+    "TASK_DONE",
+    "TASK_PARTIAL",
+    "TASK_STOPPED",
+    "TASK_FAILED",
+    "TASK_ENDINGS",
     "STATUS_SELECT_TEXT_FIRST",
     "STATUS_SELECT_TEXT",
     "STATUS_EDIT_FAILED",

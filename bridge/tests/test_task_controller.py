@@ -1,0 +1,624 @@
+import time
+import unittest
+from unittest import mock
+
+from bridge import task_controller as tc
+from bridge.task_session import TaskOutput, TaskUpdate
+
+
+class FakePanel:
+    def __init__(self):
+        self.calls = []
+        self.shows = []
+        self.updates = []
+        self.hides = 0
+        self.on_allow = None
+        self.on_deny = None
+        self.on_stop = None
+        self.on_close = None
+        self.on_continue = None
+        self.on_open = None
+        self.origins = []
+
+    def show(self, view, work_area, origin=None):
+        self.origins.append(origin)
+        self.calls.append(("show", view))
+        self.shows.append(view)
+
+    def update(self, view):
+        self.calls.append(("update", view))
+        self.updates.append(view)
+
+    def hide(self):
+        self.calls.append(("hide",))
+        self.hides += 1
+
+
+class FakeRunner:
+    def __init__(self, goal, **kwargs):
+        self.goal = goal
+        self.background = kwargs.get("background")
+        self.stepper = kwargs.get("stepper")
+        self.client_factory = kwargs.get("client_factory")
+        self.on_update = kwargs.get("on_update")
+        self.started = 0
+        self.stop_calls = 0
+        self.approvals = []
+        self.actions = []
+
+    def start(self):
+        self.started += 1
+
+    def stop(self):
+        self.stop_calls += 1
+        self.actions.append(("stop",))
+
+    def approve(self, allowed):
+        self.approvals.append(allowed)
+        self.actions.append(("approve", allowed))
+
+    accepts_notes = True
+
+    def add_note(self, text):
+        self.actions.append(("note", text))
+        return self.accepts_notes
+
+    def resume(self):
+        self.actions.append(("resume",))
+
+
+class ControllerHarness:
+    def __init__(self, consent=None, exe="minutes.exe", cua="cua-driver.exe", origin=None):
+        self.consent = consent
+        self.saved = []
+        self.events = []
+        self.panel = FakePanel()
+        self.runners = []
+        self.load_error = None
+        self.save_error = None
+        self.panel_inputs = []
+        self.opened = []
+
+    def load_consent(self):
+        if self.load_error is not None:
+            raise self.load_error
+        return self.consent
+
+    def save_consent(self, value):
+        if self.save_error is not None:
+            raise self.save_error
+        self.consent = value
+        self.saved.append(value)
+
+    def panel_factory(self, root, scale):
+        self.panel_inputs.append((root, scale))
+        return self.panel
+
+    def runner_factory(self, goal, **kwargs):
+        runner = FakeRunner(goal, **kwargs)
+        self.runners.append(runner)
+        return runner
+
+    def event(self, name, number):
+        self.events.append((name, number))
+
+    def build(self, root=None, scale=1.0, exe="minutes.exe", cua="cua-driver.exe", origin=None):
+        return tc.TaskController(
+            root,
+            scale,
+            exe=exe,
+            post=lambda work: work(),
+            load_consent=self.load_consent,
+            save_consent=self.save_consent,
+            on_event=self.event,
+            panel_factory=self.panel_factory,
+            runner_factory=self.runner_factory,
+            cua_path=cua,
+            origin=origin,
+            opener=lambda output: self.opened.append(output) or True,
+        )
+
+
+class TaskControllerAvailabilityTests(unittest.TestCase):
+    def test_available_and_enabled_require_exe_and_driver(self):
+        harness = ControllerHarness(consent=True)
+        self.assertTrue(harness.build().available())
+        self.assertTrue(harness.build().enabled())
+        self.assertFalse(harness.build(exe="").available())
+        self.assertFalse(harness.build(exe="  ").available())
+        self.assertFalse(harness.build(exe=None).available())
+        self.assertFalse(harness.build(cua="").available())
+        self.assertFalse(harness.build(cua=" ").available())
+        self.assertFalse(harness.build(exe="").enabled())
+        self.assertFalse(harness.build(cua="").enabled())
+
+    def test_consent_rejects_non_boolean_and_load_errors(self):
+        harness = ControllerHarness(consent="yes")
+        controller = harness.build()
+        self.assertIsNone(controller.consent())
+        self.assertTrue(controller.enabled())
+        harness.load_error = OSError("broken")
+        self.assertIsNone(controller.consent())
+        self.assertTrue(controller.enabled())
+
+    def test_consent_false_disables_and_blocks_start(self):
+        harness = ControllerHarness(consent=False)
+        controller = harness.build()
+        self.assertFalse(controller.enabled())
+        controller.start("Open Notepad", False)
+        self.assertEqual(harness.runners, [])
+        self.assertEqual(harness.panel.calls, [])
+        self.assertFalse(controller.active)
+
+
+class TaskControllerConsentTests(unittest.TestCase):
+    def test_first_use_allow_persists_and_runs(self):
+        harness = ControllerHarness(consent=None)
+        controller = harness.build()
+        controller.start("Open Notepad and write a list", False)
+        self.assertEqual(len(harness.panel.shows), 1)
+        consent_view = harness.panel.shows[0]
+        self.assertEqual(consent_view.state, "consent")
+        self.assertEqual(consent_view.goal, "Open Notepad and write a list")
+        self.assertEqual(consent_view.title, "Let Passport use your computer?")
+        self.assertEqual(harness.runners, [])
+        self.assertFalse(controller.active)
+        harness.panel.on_allow()
+        self.assertEqual(harness.saved, [True])
+        self.assertEqual(len(harness.runners), 1)
+        runner = harness.runners[0]
+        self.assertEqual(runner.started, 1)
+        self.assertEqual(runner.goal, "Open Notepad and write a list")
+        last = harness.panel.calls[-1][1]
+        self.assertEqual(last.state, "working")
+        self.assertEqual(last.title, "Getting started")
+        self.assertEqual(last.goal, "Open Notepad and write a list")
+        self.assertEqual(harness.panel_inputs, [(None, 1.0)])
+        self.assertTrue(controller.active)
+
+    def test_first_use_not_now_persists_and_hides(self):
+        harness = ControllerHarness(consent=None)
+        controller = harness.build()
+        controller.start("Open Notepad", False)
+        harness.panel.on_deny()
+        self.assertEqual(harness.saved, [False])
+        self.assertEqual(harness.panel.hides, 1)
+        self.assertEqual(harness.runners, [])
+        self.assertFalse(controller.enabled())
+        controller.start("Open Notepad again", False)
+        self.assertEqual(harness.runners, [])
+        self.assertEqual(len(harness.panel.shows), 1)
+
+    def test_consent_remembered_runs_without_prompt(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("Open Notepad", False)
+        self.assertEqual(harness.saved, [])
+        self.assertEqual(len(harness.runners), 1)
+        self.assertEqual(harness.runners[0].started, 1)
+        self.assertEqual(harness.panel.shows[0].state, "working")
+        self.assertTrue(controller.active)
+
+    def test_consent_save_error_still_runs_on_allow(self):
+        harness = ControllerHarness(consent=None)
+        harness.save_error = OSError("read only")
+        controller = harness.build()
+        controller.start("Open Notepad", False)
+        harness.panel.on_allow()
+        self.assertEqual(harness.saved, [])
+        self.assertEqual(len(harness.runners), 1)
+
+
+class TaskControllerRunTests(unittest.TestCase):
+    def test_the_listening_wave_reaches_only_the_first_card(self):
+        harness = ControllerHarness(consent=True)
+        wave = object()
+        controller = harness.build(origin=lambda: wave)
+        controller.start("Open Notepad", False)
+        harness.runners[0].on_update(TaskUpdate("working", "Typing", ()))
+        self.assertEqual(harness.panel.origins, [wave])
+
+    def test_a_broken_wave_still_shows_the_card(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build(origin=lambda: 1 / 0)
+        controller.start("Open Notepad", False)
+        self.assertEqual(harness.panel.origins, [None])
+
+    def test_prepare_never_raises(self):
+        harness = ControllerHarness(consent=True)
+        harness.build().prepare()
+        harness.panel_factory = lambda root, scale: 1 / 0
+        harness.build().prepare()
+
+    def test_updates_map_to_panel_and_spoken_goal(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("open Notepad", True)
+        runner = harness.runners[0]
+        steps = (("Opening Notepad", True), ("Typing", False))
+        runner.on_update(TaskUpdate("working", "Opening Notepad", steps))
+        view = harness.panel.calls[-1][1]
+        self.assertEqual(view.state, "working")
+        self.assertEqual(view.goal, "open Notepad")
+        self.assertEqual(view.title, "Opening Notepad")
+        self.assertEqual(view.steps, steps)
+        self.assertTrue(view.background)
+        runner.on_update(
+            TaskUpdate(
+                "confirm",
+                "Click “Send”?",
+                steps,
+                "This action may send something. Confirm first.",
+            )
+        )
+        view = harness.panel.calls[-1][1]
+        self.assertEqual(view.state, "confirm")
+        self.assertEqual(view.title, "Click “Send”?")
+        self.assertEqual(view.detail, "This action may send something. Confirm first.")
+        self.assertEqual(view.goal, "open Notepad")
+
+    def test_stop_in_working_state_stops_runner(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("Open Notepad", False)
+        runner = harness.runners[0]
+        runner.on_update(TaskUpdate("working", "Opening Notepad", ()))
+        harness.panel.on_stop()
+        self.assertEqual(runner.stop_calls, 1)
+        self.assertFalse(controller.active)
+        controller.stop()
+        self.assertEqual(runner.stop_calls, 1)
+
+    def test_confirm_allow_and_stop_actions(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("Send an email", False)
+        runner = harness.runners[0]
+        runner.on_update(TaskUpdate("confirm", "Click “Send”?", ()))
+        harness.panel.on_allow()
+        self.assertEqual(runner.approvals, [True])
+        self.assertEqual(runner.stop_calls, 0)
+        harness.panel.on_stop()
+        self.assertEqual(runner.approvals, [True, False])
+        self.assertEqual(runner.stop_calls, 1)
+        self.assertEqual(runner.actions, [("approve", True), ("approve", False), ("stop",)])
+        self.assertFalse(controller.active)
+
+    def test_confirm_stop_approves_deny_before_stopping(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("Send an email", False)
+        runner = harness.runners[0]
+        runner.on_update(TaskUpdate("confirm", "Click “Send”?", ()))
+        harness.panel.on_stop()
+        self.assertEqual(runner.actions, [("approve", False), ("stop",)])
+        self.assertFalse(controller.active)
+
+    def test_restart_while_active_stops_and_adds_context(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("open Notepad", False)
+        first = harness.runners[0]
+        controller.start("write a shopping list", False)
+        self.assertEqual(first.stop_calls, 1)
+        self.assertEqual(len(harness.runners), 2)
+        second = harness.runners[1]
+        self.assertEqual(
+            second.goal,
+            "write a shopping list\n\nEarlier request, for context: open Notepad",
+        )
+        self.assertEqual(harness.panel.calls[-1][1].goal, "write a shopping list")
+        self.assertTrue(controller.active)
+
+    def test_restart_after_two_minutes_has_no_context(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        with mock.patch.object(
+            tc.time, "monotonic", side_effect=[1000.0, 1121.0, 1121.0]
+        ):
+            controller.start("open Notepad", False)
+            controller.start("write a shopping list", False)
+        second = harness.runners[1]
+        self.assertEqual(second.goal, "write a shopping list")
+
+    def test_failed_start_does_not_seed_context(self):
+        class FailingStartRunner(FakeRunner):
+            def start(self):
+                raise RuntimeError("cannot start")
+
+        for kind in ("create", "start"):
+            with self.subTest(kind=kind):
+                harness = ControllerHarness(consent=True)
+                attempts = []
+
+                def factory(goal, **kwargs):
+                    attempts.append(goal)
+                    if len(attempts) == 1:
+                        if kind == "create":
+                            raise RuntimeError("boom")
+                        return FailingStartRunner(goal, **kwargs)
+                    return FakeRunner(goal, **kwargs)
+
+                controller = tc.TaskController(
+                    None,
+                    1.0,
+                    exe="minutes.exe",
+                    post=lambda work: work(),
+                    load_consent=harness.load_consent,
+                    save_consent=harness.save_consent,
+                    on_event=harness.event,
+                    panel_factory=harness.panel_factory,
+                    runner_factory=factory,
+                    cua_path="cua-driver.exe",
+                )
+                controller.start("open Notepad", False)
+                controller.start("write a shopping list", False)
+                self.assertEqual(attempts[1], "write a shopping list")
+                self.assertIn(("task_failed", 0), harness.events)
+
+    def test_events_carry_only_names_and_counts(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("Secret goal text", True)
+        runner = harness.runners[0]
+        runner.on_update(
+            TaskUpdate(
+                "confirm",
+                "Secret title text",
+                (("Secret step", True), ("Other", False)),
+                "Secret detail text",
+            )
+        )
+        runner.on_update(
+            TaskUpdate(
+                "done",
+                "Secret done text",
+                (("Secret step", True), ("Other", True)),
+                "Secret done detail",
+            )
+        )
+        controller.start("Another secret", False)
+        second = harness.runners[1]
+        second.on_update(
+            TaskUpdate(
+                "stopped",
+                "Secret stopped text",
+                (("One", True), ("Pending", False)),
+            )
+        )
+        self.assertEqual(
+            harness.events,
+            [
+                ("task_started", 1),
+                ("task_confirm", 1),
+                ("task_done", 2),
+                ("task_started", 0),
+                ("task_stopped", 1),
+            ],
+        )
+        for entry in harness.events:
+            self.assertEqual(len(entry), 2)
+            self.assertIsInstance(entry[0], str)
+            self.assertIsInstance(entry[1], int)
+            self.assertNotIn("Secret", entry[0])
+            self.assertNotIn("Secret", str(entry[1]))
+
+    def test_the_log_gets_how_much_a_task_did(self):
+        harness = ControllerHarness(consent=True)
+        harness.build().start("Open Notepad", False)
+        harness.runners[0].on_update(
+            TaskUpdate("done", "Secret", (("One", True),), "Secret", calls=12, launches=2)
+        )
+        self.assertEqual(
+            harness.events[1:],
+            [("task_seconds", 0), ("task_calls", 12), ("task_launches", 2), ("task_done", 1)],
+        )
+
+    def test_failed_update_emits_task_failed_and_clears_active(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("Open Notepad", False)
+        runner = harness.runners[0]
+        runner.on_update(TaskUpdate("failed", "Couldn't control the computer", (("One", True),)))
+        self.assertEqual(harness.events[-1], ("task_failed", 1))
+        self.assertFalse(controller.active)
+        self.assertEqual(harness.panel.calls[-1][1].state, "failed")
+
+    def test_close_hides_and_next_task_shows_again(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("Open Notepad", False)
+        harness.panel.on_close()
+        self.assertEqual(harness.panel.hides, 1)
+        controller.start("Write a list", False)
+        self.assertEqual(len(harness.panel.shows), 2)
+        self.assertEqual(harness.runners[0].stop_calls, 1)
+
+    def test_invalid_goal_is_ignored(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("", False)
+        controller.start("   ", False)
+        controller.start(None, False)
+        self.assertEqual(harness.runners, [])
+        self.assertEqual(harness.panel.calls, [])
+
+    def test_runner_factory_failure_shows_failed(self):
+        harness = ControllerHarness(consent=True)
+        controller = tc.TaskController(
+            None,
+            1.0,
+            exe="minutes.exe",
+            post=lambda work: work(),
+            load_consent=harness.load_consent,
+            save_consent=harness.save_consent,
+            on_event=harness.event,
+            panel_factory=harness.panel_factory,
+            runner_factory=mock.Mock(side_effect=RuntimeError("boom")),
+            cua_path="cua-driver.exe",
+        )
+        controller.start("Open Notepad", False)
+        self.assertEqual(harness.events, [("task_failed", 0)])
+        self.assertEqual(harness.panel.calls[-1][1].state, "failed")
+        self.assertFalse(controller.active)
+
+    def test_default_runner_factory_builds_runner_and_client(self):
+        created = []
+
+        class CapturedRunner(FakeRunner):
+            def __init__(self, goal, **kwargs):
+                super().__init__(goal, **kwargs)
+                created.append(self)
+
+        class FakeCua:
+            def __init__(self, exe):
+                self.exe = exe
+
+        harness = ControllerHarness(consent=True)
+        controller = tc.TaskController(
+            None,
+            1.0,
+            exe="C:/Minutes/minutes.exe",
+            post=lambda work: work(),
+            load_consent=harness.load_consent,
+            save_consent=harness.save_consent,
+            on_event=harness.event,
+            panel_factory=harness.panel_factory,
+            cua_path="C:/Cua/cua-driver.exe",
+        )
+        with mock.patch.object(tc, "TaskRunner", CapturedRunner), mock.patch.object(
+            tc, "CuaClient", FakeCua
+        ):
+            controller.start("Open Notepad", True)
+            self.assertEqual(len(created), 1)
+            runner = created[0]
+            self.assertEqual(runner.goal, "Open Notepad")
+            self.assertTrue(runner.background)
+            self.assertIsInstance(runner.stepper, tc.MinutesTaskStepper)
+            client = runner.client_factory()
+            self.assertIsInstance(client, FakeCua)
+            self.assertEqual(client.exe, "C:/Cua/cua-driver.exe")
+
+
+class TaskControllerConversationTests(unittest.TestCase):
+    def test_a_note_goes_to_the_running_task(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("compare OpenAI and Claude", False)
+        controller.add_note("compare with Mistral instead")
+        self.assertEqual(len(harness.runners), 1)
+        self.assertEqual(harness.runners[0].actions, [("note", "compare with Mistral instead")])
+        self.assertIn(("task_note", 0), harness.events)
+
+    def test_a_note_after_the_task_ended_starts_a_follow_up(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("compare OpenAI and Claude", False)
+        first = harness.runners[0]
+        first.accepts_notes = False
+        controller.add_note("now Mistral too")
+        self.assertEqual(len(harness.runners), 2)
+        self.assertEqual(
+            harness.runners[1].goal,
+            "now Mistral too\n\nEarlier request, for context: compare OpenAI and Claude",
+        )
+
+    def test_a_finished_card_takes_notes_with_its_result_as_context(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("look up the weather in Jakarta", False)
+        harness.runners[0].on_update(TaskUpdate("done", "Jakarta is 31 °C and sunny.", ()))
+        self.assertFalse(controller.active)
+        self.assertTrue(controller.takes_notes())
+        controller.add_note("now do the same for Surabaya")
+        self.assertEqual(
+            harness.runners[1].goal,
+            "now do the same for Surabaya\n\nEarlier request, for context: look up the weather "
+            "in Jakarta\nIt ended with: Jakarta is 31 °C and sunny.",
+        )
+
+    def test_moving_on_puts_a_finished_card_away(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("look up the weather in Tokyo", False)
+        harness.runners[0].on_update(TaskUpdate("done", "Sunny.", ()))
+        self.assertTrue(controller.takes_notes())
+        controller.put_away_result()
+        self.assertFalse(controller.takes_notes())
+
+    def test_moving_on_leaves_a_running_task_alone(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("look up the weather in Tokyo", False)
+        controller.put_away_result()
+        self.assertTrue(controller.takes_notes())
+
+    def test_a_closed_or_old_card_takes_no_notes(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("look up the weather in Jakarta", False)
+        harness.runners[0].on_update(TaskUpdate("done", "Sunny.", ()))
+        with mock.patch.object(tc.time, "monotonic", return_value=time.monotonic() + 121):
+            self.assertFalse(controller.takes_notes())
+        harness.panel.on_close()
+        self.assertFalse(controller.takes_notes())
+
+    def test_a_note_with_no_task_starts_one(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.add_note("open Notepad")
+        self.assertEqual([runner.goal for runner in harness.runners], ["open Notepad"])
+
+    def test_waiting_shows_the_question_and_continue_resumes(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("open chatgpt.com", True)
+        runner = harness.runners[0]
+        runner.on_update(TaskUpdate("waiting", "Accept the ICPM notice, then continue.", ()))
+        shown = harness.panel.calls[-1][1]
+        self.assertEqual((shown.state, shown.title), ("waiting", "Accept the ICPM notice, then continue."))
+        self.assertIn(("task_waiting", 0), harness.events)
+        harness.panel.on_continue()
+        self.assertEqual(runner.actions, [("resume",)])
+        self.assertTrue(controller.active)
+        runner.on_update(TaskUpdate("working", "Opening chatgpt.com", ()))
+        runner.on_update(TaskUpdate("working", "Typing the question", ()))
+        self.assertEqual(harness.events.count(("task_resumed", 0)), 1)
+
+    def test_stop_while_waiting_stops(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("open chatgpt.com", False)
+        runner = harness.runners[0]
+        runner.on_update(TaskUpdate("waiting", "Sign in, then continue.", ()))
+        harness.panel.on_stop()
+        self.assertEqual(runner.stop_calls, 1)
+        self.assertFalse(controller.active)
+
+
+class TaskControllerOutputTests(unittest.TestCase):
+    def test_the_finished_card_offers_what_the_task_made_and_opens_it(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("write a report in Word", False)
+        output = TaskOutput("file", "C:\\Users\\me\\report.docx", "Open report.docx")
+        harness.runners[0].on_update(TaskUpdate("done", "Report saved.", (), "", 9, 1, output))
+        shown = harness.panel.calls[-1][1]
+        self.assertEqual(shown.open_label, "Open report.docx")
+        harness.panel.on_open()
+        self.assertEqual(harness.opened, [output])
+        self.assertEqual(harness.panel.calls[-1], ("hide",))
+        self.assertIn(("task_opened", 0), harness.events)
+
+    def test_a_card_without_output_has_no_open_button(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        controller.start("open Notepad", False)
+        harness.runners[0].on_update(TaskUpdate("done", "Done.", ()))
+        self.assertEqual(harness.panel.calls[-1][1].open_label, "")
+        harness.panel.on_open()
+        self.assertEqual(harness.opened, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

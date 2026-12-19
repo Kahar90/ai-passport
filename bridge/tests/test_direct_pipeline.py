@@ -7,7 +7,10 @@ import struct
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
+from bridge.ask import AskConversation, AskImage, AskResult
 from bridge.audio import AudioError
 from bridge.direct import (
     DirectControl,
@@ -30,9 +33,13 @@ from bridge.protocol import (
     Packet,
     TYPE_DONE,
     TYPE_STATUS,
+    TASK_DONE,
+    TASK_FAILED,
+    TASK_PARTIAL,
+    TASK_STOPPED,
     status_packet,
 )
-from bridge.status import status_from_direct_event
+from bridge.status import status_from_direct_event, status_from_task_event
 
 
 class FakeDecoder:
@@ -220,6 +227,29 @@ class PipelineTests(unittest.TestCase):
 
 
 class StatusMappingTests(unittest.TestCase):
+    def test_a_task_shows_on_the_device_from_start_to_end(self):
+        self.assertEqual(status_from_direct_event("task", 0), DictationStatus.TASK_WORKING)
+        expected = {
+            "task_started": DictationStatus.TASK_WORKING,
+            "task_note": DictationStatus.TASK_WORKING,
+            "task_resumed": DictationStatus.TASK_WORKING,
+            "task_confirm": DictationStatus.TASK_WAITING,
+            "task_waiting": DictationStatus.TASK_WAITING,
+            "task_done": DictationStatus.TASK_ENDED(TASK_DONE),
+            "task_partial": DictationStatus.TASK_ENDED(TASK_PARTIAL),
+            "task_stopped": DictationStatus.TASK_ENDED(TASK_STOPPED),
+            "task_failed": DictationStatus.TASK_ENDED(TASK_FAILED),
+        }
+        for name, status in expected.items():
+            self.assertEqual(status_from_task_event(name), status, name)
+        for name in ("task_seconds", "task_calls", "task_opened", "task_stop_press"):
+            self.assertIsNone(status_from_task_event(name))
+        self.assertEqual(DictationStatus.TASK_ENDED(TASK_STOPPED).sequence, (14 << 24) | 2)
+        with self.assertRaises(ValueError):
+            DictationStatus.TASK_ENDED(4)
+        with self.assertRaises(ValueError):
+            DictationStatus(12, 1)
+
     def test_maps_every_direct_event(self):
         self.assertEqual(
             status_from_direct_event("transcribing", 0), DictationStatus.TRANSCRIBING
@@ -261,12 +291,15 @@ class StatusMappingTests(unittest.TestCase):
             "invalid_text",
             "internal_error",
             "overlap_skipped",
-            "unknown",
-            "",
         ):
             self.assertEqual(
                 status_from_direct_event(name), DictationStatus.FAILED(FAILED_OTHER)
             )
+
+    def test_timing_events_are_not_failures(self):
+        # A ▼ request reports how long the screenshot took; that is not a result.
+        for name in ("screen_ms", "used_screen", "fast_segments", "unknown", ""):
+            self.assertIsNone(status_from_direct_event(name, 77), name)
 
 
 class DictationStatusFlowTests(unittest.TestCase):
@@ -417,6 +450,185 @@ class DirectSinkTests(unittest.TestCase):
         self.assertEqual(pipeline.submissions, [])
 
 
+class FakeTaskConversation:
+    def __init__(self, active=True, fail_active=False, fail_stop=False, finished_card=False):
+        self.active = active
+        self.finished_card = finished_card
+        self.fail_active = fail_active
+        self.fail_stop = fail_stop
+        self.calls = []
+
+    def task_active(self):
+        if self.fail_active:
+            raise RuntimeError("task state unavailable")
+        return self.active
+
+    def task_takes_notes(self):
+        if self.fail_active:
+            raise RuntimeError("task state unavailable")
+        return self.active or self.finished_card
+
+    def put_away_task_result(self):
+        self.calls.append("put_away")
+        self.finished_card = False
+
+    def stop_task(self):
+        self.calls.append("stop_task")
+        if self.fail_stop:
+            raise RuntimeError("stop failed")
+        self.active = False
+
+
+class FakeTaskPipeline:
+    def __init__(self, conversation):
+        self._on_conversation = conversation
+        self.submissions = []
+        self.edits = []
+
+    def submit(self, frames, token, expected_hwnd, validator=None):
+        self.submissions.append((tuple(frames), token, expected_hwnd))
+        return True
+
+    def submit_edit(
+        self, frames, token, snapshot, validator=None, *, session=None, window=0, task_note=False
+    ):
+        self.edits.append((tuple(frames), token, snapshot, window, task_note))
+        return True
+
+
+class DirectSinkTaskTests(unittest.TestCase):
+    def test_stop_press_stops_a_running_task_once(self):
+        conversation = FakeTaskConversation(active=True)
+        pipeline = FakeTaskPipeline(conversation)
+        events = []
+        sink = DirectSink(pipeline, on_event=lambda name, number: events.append((name, number)))
+        self.assertTrue(sink.stop_task_press())
+        self.assertEqual(conversation.calls, ["stop_task"])
+        self.assertIn(("task_stop_press", 0), events)
+        self.assertNotIn(("recording", 0), events)
+        self.assertFalse(sink.stop_task_press())
+        sink.begin(4, 9, lambda token: True)
+        sink.write(b"\x03")
+        sink.flush()
+        self.assertEqual(conversation.calls, ["stop_task"])
+        self.assertEqual(pipeline.submissions, [((b"\x03",), 4, 9)])
+        self.assertEqual(events.count(("task_stop_press", 0)), 1)
+
+    def test_press_without_active_task_keeps_dictation(self):
+        conversation = FakeTaskConversation(active=False)
+        pipeline = FakeTaskPipeline(conversation)
+        events = []
+        sink = DirectSink(pipeline, on_event=lambda name, number: events.append((name, number)))
+        sink.begin(3, 9)
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertEqual(conversation.calls, [])
+        self.assertNotIn(("task_stop_press", 0), events)
+        self.assertEqual(pipeline.submissions, [((b"\x01",), 3, 9)])
+
+    def test_edit_press_during_a_task_talks_to_it(self):
+        conversation = FakeTaskConversation(active=True)
+        pipeline = FakeTaskPipeline(conversation)
+        events = []
+        sink = DirectSink(pipeline, on_event=lambda name, number: events.append((name, number)))
+        snapshot = SimpleNamespace(text="hello", editable=True)
+        sink.begin_edit(5, snapshot, lambda token: True, window=11)
+        self.assertEqual(conversation.calls, [])
+        self.assertTrue(conversation.active)
+        self.assertIn(("recording_edit", 0), events)
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertEqual(pipeline.submissions, [])
+        self.assertEqual(pipeline.edits, [((b"\x01",), 5, snapshot, 11, True)])
+
+    def test_edit_press_on_a_finished_task_card_follows_up(self):
+        conversation = FakeTaskConversation(active=False, finished_card=True)
+        pipeline = FakeTaskPipeline(conversation)
+        sink = DirectSink(pipeline)
+        snapshot = SimpleNamespace(text="", editable=False)
+        sink.begin_edit(5, snapshot, lambda token: True, window=11)
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertEqual(pipeline.edits, [((b"\x01",), 5, snapshot, 11, True)])
+
+    def test_selected_text_with_a_finished_card_is_a_new_request(self):
+        conversation = FakeTaskConversation(active=False, finished_card=True)
+        pipeline = FakeTaskPipeline(conversation)
+        sink = DirectSink(pipeline)
+        snapshot = SimpleNamespace(text="Tokyo forecast", editable=True)
+        sink.begin_edit(5, snapshot, lambda token: True, window=11)
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertEqual(pipeline.edits, [((b"\x01",), 5, snapshot, 11, False)])
+        self.assertEqual(conversation.calls, ["put_away"])
+
+    def test_selected_text_still_steers_a_running_task(self):
+        conversation = FakeTaskConversation(active=True)
+        pipeline = FakeTaskPipeline(conversation)
+        sink = DirectSink(pipeline)
+        snapshot = SimpleNamespace(text="Tokyo forecast", editable=True)
+        sink.begin_edit(5, snapshot, lambda token: True, window=11)
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertEqual(pipeline.edits, [((b"\x01",), 5, snapshot, 11, True)])
+        self.assertEqual(conversation.calls, [])
+
+    def test_up_press_on_a_finished_task_card_is_dictation(self):
+        conversation = FakeTaskConversation(active=False, finished_card=True)
+        pipeline = FakeTaskPipeline(conversation)
+        sink = DirectSink(pipeline)
+        sink.begin(3, 9)
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertEqual(conversation.calls, [])
+        self.assertEqual(pipeline.submissions, [((b"\x01",), 3, 9)])
+
+    def test_edit_press_without_a_task_is_an_edit(self):
+        conversation = FakeTaskConversation(active=False)
+        pipeline = FakeTaskPipeline(conversation)
+        sink = DirectSink(pipeline)
+        snapshot = SimpleNamespace(text="hello", editable=True)
+        sink.begin_edit(5, snapshot, lambda token: True, window=11)
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertEqual(pipeline.edits, [((b"\x01",), 5, snapshot, 11, False)])
+
+    def test_task_hook_errors_do_not_break_voice_input(self):
+        conversation = FakeTaskConversation(active=True, fail_active=True)
+        pipeline = FakeTaskPipeline(conversation)
+        events = []
+        sink = DirectSink(pipeline, on_event=lambda name, number: events.append((name, number)))
+        self.assertFalse(sink.stop_task_press())
+        sink.begin(1, 7)
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertNotIn(("task_stop_press", 0), events)
+        self.assertEqual(pipeline.submissions, [((b"\x01",), 1, 7)])
+        conversation = FakeTaskConversation(active=True, fail_stop=True)
+        pipeline = FakeTaskPipeline(conversation)
+        events = []
+        sink = DirectSink(pipeline, on_event=lambda name, number: events.append((name, number)))
+        self.assertTrue(sink.stop_task_press())
+        self.assertEqual(conversation.calls, ["stop_task"])
+        self.assertIn(("task_stop_press", 0), events)
+
+    def test_edit_without_task_support_still_submits(self):
+        pipeline = FakePipeline()
+        sink = DirectSink(pipeline)
+        snapshot = SimpleNamespace(text="hello", editable=True)
+        calls = []
+
+        def submit_edit(frames, token, snap, validator=None, *, session=None, window=0):
+            calls.append((tuple(frames), token, snap, window))
+            return True
+
+        pipeline.submit_edit = submit_edit
+        sink.begin_edit(6, snapshot, None, window=1)
+        sink.write(b"\x02")
+        sink.flush()
+        self.assertEqual(calls, [((b"\x02",), 6, snapshot, 1)])
+
+
 class FakeSink:
     def __init__(self):
         self.begins = []
@@ -504,6 +716,438 @@ class DirectControlTests(unittest.TestCase):
                 getattr(control, action)()
                 control.send_status(DictationStatus.TYPED(1))
                 self.assertEqual(len(outbound.sent), 1)
+
+
+class _FakeDecoder:
+    def reset(self):
+        pass
+
+    def decode(self, frame):
+        return b"\x00\x00"
+
+
+class _FakeTranscriber:
+    def __init__(self, text="make it formal"):
+        self.text = text
+        self.paths = []
+
+    def transcribe(self, path):
+        self.paths.append(path)
+        return self.text
+
+
+class _FakeSelection:
+    def __init__(self, text="hello", editable=True):
+        self.snapshot = SimpleNamespace(text=text, editable=editable)
+        self.replaces = []
+
+    def replace(self, snapshot, text):
+        self.replaces.append((snapshot, text))
+        return True
+
+
+class _FakeFocus:
+    def __init__(self, hwnd=7):
+        self.hwnd = hwnd
+
+    def current(self):
+        return self.hwnd
+
+
+class _FakePaster:
+    def paste(self, text):
+        raise AssertionError("paste must not run for asks")
+
+
+class _FakeAsker:
+    def __init__(self, results=None):
+        self.results = list(results or [])
+        self.payloads = []
+
+    def ask(self, payload, on_progress=None):
+        self.payloads.append(payload)
+        if not self.results:
+            raise AssertionError("missing fake result")
+        return self.results.pop(0)
+
+    def cancel(self):
+        pass
+
+
+class _RecordingConversation:
+    def __init__(self):
+        self.companion_events = []
+        self.ask_states = []
+        self.pipeline = None
+
+    def attach_pipeline(self, pipeline):
+        self.pipeline = pipeline
+
+    def on_companion_event(self, name, data):
+        self.companion_events.append((name, dict(data)))
+
+    def on_ask_state(self, state, question):
+        self.ask_states.append((state, question))
+
+    def web_enabled(self):
+        return False
+
+    def names(self):
+        return [name for name, _ in self.companion_events]
+
+
+class CompanionPipelineTests(unittest.TestCase):
+    def make(self, asker, *, companion=False, screen_enabled=None, selection=None, conversation=None):
+        self.transcriber = _FakeTranscriber()
+        self.events = []
+        self.statuses = []
+        return DirectPipeline(
+            _FakeDecoder(),
+            self.transcriber,
+            _FakePaster(),
+            _FakeFocus(),
+            on_status=lambda name, number: self.events.append((name, number)),
+            on_dictation_status=self.statuses.append,
+            editor=None,
+            asker=asker,
+            selection=selection if selection is not None else _FakeSelection(),
+            companion=companion,
+            screen_enabled=screen_enabled,
+            on_conversation=conversation,
+        )
+
+    def run_edit(self, pipeline, snapshot, window=0):
+        self.assertTrue(
+            pipeline.submit_edit([b"\x01"], 1, snapshot, lambda token: True, window=window)
+        )
+        self.assertTrue(pipeline.wait_idle(5.0))
+
+    def test_companion_starts_conversation_and_passes_screen(self):
+        asker = _FakeAsker([AskResult("answer", "ok", used_screen=True)])
+        pipeline = self.make(asker, companion=True)
+        captured = AskImage("image/jpeg", b"\xff\xd8jpeg")
+        try:
+            with mock.patch(
+                "bridge.direct.capture_window", return_value=captured
+            ) as grab:
+                self.run_edit(pipeline, SimpleNamespace(text=""), window=1234)
+        finally:
+            pipeline.close()
+        grab.assert_called_once_with(1234)
+        self.assertEqual(len(asker.payloads), 1)
+        self.assertEqual(
+            asker.payloads[0]["screen"], {"mime": "image/jpeg", "data": "/9hqcGVn"}
+        )
+        self.assertNotIn(("select_text", 0), self.events)
+        self.assertTrue(any(name == "screen_ms" for name, _ in self.events))
+        self.assertIn(("used_screen", 1), self.events)
+        self.assertTrue(pipeline.conversation.is_companion)
+        self.assertEqual(pipeline.conversation.window, 1234)
+
+    def test_no_companion_still_emits_select_text(self):
+        asker = _FakeAsker([])
+        pipeline = self.make(asker, companion=False)
+        try:
+            with mock.patch("bridge.direct.capture_window") as grab:
+                self.run_edit(pipeline, SimpleNamespace(text=""), window=1234)
+        finally:
+            pipeline.close()
+        grab.assert_not_called()
+        self.assertIn(("select_text", 0), self.events)
+        self.assertEqual(asker.payloads, [])
+
+    def test_companion_with_zero_window_answers_without_screen(self):
+        asker = _FakeAsker([AskResult("answer", "ok")])
+        pipeline = self.make(asker, companion=True)
+        try:
+            with mock.patch("bridge.direct.capture_window") as grab:
+                self.run_edit(pipeline, SimpleNamespace(text=""), window=0)
+        finally:
+            pipeline.close()
+        grab.assert_not_called()
+        self.assertNotIn(("select_text", 0), self.events)
+        self.assertEqual(len(asker.payloads), 1)
+        self.assertNotIn("screen", asker.payloads[0])
+        self.assertIn(("used_screen", 0), self.events)
+        self.assertTrue(pipeline.conversation.is_companion)
+        self.assertEqual(pipeline.conversation.window, 0)
+
+    def test_screen_disabled_sends_no_screen(self):
+        asker = _FakeAsker([AskResult("answer", "ok")])
+        pipeline = self.make(
+            asker, companion=True, screen_enabled=lambda: False
+        )
+        try:
+            with mock.patch("bridge.direct.capture_window") as grab:
+                self.run_edit(pipeline, SimpleNamespace(text=""), window=55)
+        finally:
+            pipeline.close()
+        grab.assert_not_called()
+        self.assertEqual(len(asker.payloads), 1)
+        self.assertNotIn("screen", asker.payloads[0])
+        self.assertNotIn(("screen_ms", 0), self.events)
+        self.assertIn(("used_screen", 0), self.events)
+
+    def test_screen_enabled_exception_means_disabled(self):
+        def boom():
+            raise RuntimeError("no")
+
+        asker = _FakeAsker([AskResult("answer", "ok")])
+        pipeline = self.make(asker, companion=True, screen_enabled=boom)
+        try:
+            with mock.patch("bridge.direct.capture_window") as grab:
+                self.run_edit(pipeline, SimpleNamespace(text=""), window=55)
+        finally:
+            pipeline.close()
+        grab.assert_not_called()
+        self.assertNotIn("screen", asker.payloads[0])
+
+    def test_capture_none_sends_no_screen_and_still_answers(self):
+        asker = _FakeAsker([AskResult("answer", "ok")])
+        pipeline = self.make(asker, companion=True)
+        try:
+            with mock.patch("bridge.direct.capture_window", return_value=None):
+                self.run_edit(pipeline, SimpleNamespace(text=""), window=55)
+        finally:
+            pipeline.close()
+        self.assertEqual(len(asker.payloads), 1)
+        self.assertNotIn("screen", asker.payloads[0])
+        self.assertIn(("answered", 2), self.events)
+        self.assertTrue(any(name == "screen_ms" for name, _ in self.events))
+
+    def test_typed_follow_up_in_companion_captures_again(self):
+        asker = _FakeAsker([AskResult("answer", "one"), AskResult("answer", "two")])
+        pipeline = self.make(asker, companion=True)
+        captured = AskImage("image/jpeg", b"\xff\xd8jpeg")
+        try:
+            with mock.patch(
+                "bridge.direct.capture_window", return_value=captured
+            ) as grab:
+                self.run_edit(pipeline, SimpleNamespace(text=""), window=99)
+                self.assertTrue(pipeline.submit_typed("more"))
+                self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        self.assertEqual(grab.call_count, 2)
+        self.assertEqual(len(asker.payloads), 2)
+        self.assertEqual(
+            asker.payloads[1]["screen"], {"mime": "image/jpeg", "data": "/9hqcGVn"}
+        )
+        self.assertEqual(asker.payloads[1]["instruction"], "more")
+
+    def test_selection_conversation_never_sends_screen(self):
+        selection = _FakeSelection(text="hello", editable=True)
+        asker = _FakeAsker([AskResult("answer", "ok")])
+        pipeline = self.make(asker, companion=True, selection=selection)
+        try:
+            with mock.patch("bridge.direct.capture_window") as grab:
+                self.run_edit(pipeline, selection.snapshot, window=99)
+        finally:
+            pipeline.close()
+        grab.assert_not_called()
+        self.assertNotIn("screen", asker.payloads[0])
+        self.assertFalse(pipeline.conversation.is_companion)
+
+    def test_image_conversation_never_sends_screen(self):
+        asker = _FakeAsker([AskResult("answer", "ok")])
+        pipeline = self.make(asker, companion=True)
+        image = AskImage("image/jpeg", b"\xff\xd8\xff")
+        sink = DirectSink(pipeline)
+        try:
+            with mock.patch("bridge.direct.capture_window") as grab:
+                self.assertTrue(pipeline.start_image_conversation(image))
+                sink.begin_edit(1, SimpleNamespace(text=""), window=99)
+                sink.write(b"\x01")
+                sink.flush()
+                self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        grab.assert_not_called()
+        self.assertNotIn("screen", asker.payloads[0])
+        self.assertIn("image", asker.payloads[0])
+
+
+class CompanionEventTests(unittest.TestCase):
+    def make(self, asker, *, companion=True, selection=None, conversation=None):
+        self.transcriber = _FakeTranscriber()
+        self.events = []
+        return DirectPipeline(
+            _FakeDecoder(),
+            self.transcriber,
+            _FakePaster(),
+            _FakeFocus(),
+            on_status=lambda name, number: self.events.append((name, number)),
+            editor=None,
+            asker=asker,
+            selection=selection if selection is not None else _FakeSelection(),
+            companion=companion,
+            on_conversation=conversation,
+        )
+
+    def run_via_sink(self, pipeline, snapshot, window=0):
+        sink = DirectSink(pipeline)
+        sink.begin_edit(1, snapshot, window=window)
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertTrue(pipeline.wait_idle(5.0))
+
+    def test_companion_turn_with_screen_event_order(self):
+        conversation = _RecordingConversation()
+        asker = _FakeAsker([AskResult("answer", "ok", used_screen=True)])
+        pipeline = self.make(asker, conversation=conversation)
+        captured = AskImage("image/jpeg", b"\xff\xd8jpeg")
+        try:
+            with mock.patch("bridge.direct.capture_window", return_value=captured):
+                self.run_via_sink(pipeline, SimpleNamespace(text="", bounds=()), window=1234)
+        finally:
+            pipeline.close()
+        names = conversation.names()
+        self.assertEqual(names[0], "press")
+        press = conversation.companion_events[0][1]
+        self.assertEqual(press["kind"], "companion")
+        self.assertEqual(press["window"], 1234)
+        self.assertEqual(press["bounds"], ())
+        self.assertIn("transcript", names)
+        final = [d for n, d in conversation.companion_events if n == "transcript" and d["live"] is False]
+        self.assertEqual(final[0]["text"], "make it formal")
+        self.assertIn("answered", names)
+        answered = [d for n, d in conversation.companion_events if n == "answered"][0]
+        self.assertEqual(answered["mode"], "answer")
+        self.assertIs(answered["used_screen"], True)
+        self.assertNotIn("ended", names)
+
+    def test_companion_turn_without_screen(self):
+        conversation = _RecordingConversation()
+        asker = _FakeAsker([AskResult("answer", "ok")])
+        pipeline = self.make(asker, conversation=conversation)
+        try:
+            with mock.patch("bridge.direct.capture_window") as grab:
+                self.run_via_sink(pipeline, SimpleNamespace(text="", bounds=()), window=0)
+        finally:
+            pipeline.close()
+        grab.assert_not_called()
+        answered = [d for n, d in conversation.companion_events if n == "answered"][0]
+        self.assertIs(answered["used_screen"], False)
+
+    def test_selection_edit_replace_event_order(self):
+        conversation = _RecordingConversation()
+        selection = _FakeSelection(text="hello", editable=True)
+        asker = _FakeAsker([AskResult("replace", "formal hello")])
+        pipeline = self.make(asker, selection=selection, conversation=conversation)
+        try:
+            self.run_via_sink(pipeline, selection.snapshot, window=0)
+        finally:
+            pipeline.close()
+        press = conversation.companion_events[0][1]
+        self.assertEqual(press["kind"], "selection")
+        answered = [d for n, d in conversation.companion_events if n == "answered"][0]
+        self.assertEqual(answered["mode"], "replace")
+        self.assertNotIn("ended", conversation.names())
+
+    def test_selection_answer(self):
+        conversation = _RecordingConversation()
+        selection = _FakeSelection(text="hello", editable=True)
+        asker = _FakeAsker([AskResult("answer", "it is a greeting")])
+        pipeline = self.make(asker, selection=selection, conversation=conversation)
+        try:
+            self.run_via_sink(pipeline, selection.snapshot, window=0)
+        finally:
+            pipeline.close()
+        press = conversation.companion_events[0][1]
+        self.assertEqual(press["kind"], "selection")
+        answered = [d for n, d in conversation.companion_events if n == "answered"][0]
+        self.assertEqual(answered["mode"], "answer")
+
+    def test_follow_up_press_kind(self):
+        conversation = _RecordingConversation()
+        asker = _FakeAsker([AskResult("answer", "one"), AskResult("answer", "two")])
+        pipeline = self.make(asker, conversation=conversation)
+        try:
+            with mock.patch("bridge.direct.capture_window", return_value=None):
+                self.run_via_sink(pipeline, SimpleNamespace(text="", bounds=()), window=5)
+                self.run_via_sink(pipeline, SimpleNamespace(text="", bounds=()), window=5)
+        finally:
+            pipeline.close()
+        presses = [d for n, d in conversation.companion_events if n == "press"]
+        self.assertEqual(presses[0]["kind"], "companion")
+        self.assertEqual(presses[1]["kind"], "follow_up")
+
+    def test_failure_emits_ended_failed(self):
+        conversation = _RecordingConversation()
+        asker = _FakeAsker([RuntimeError("boom")])
+        pipeline = self.make(asker, conversation=conversation)
+        try:
+            with mock.patch("bridge.direct.capture_window", return_value=None):
+                self.run_via_sink(pipeline, SimpleNamespace(text="", bounds=()), window=5)
+        finally:
+            pipeline.close()
+        ended = [d for n, d in conversation.companion_events if n == "ended"]
+        self.assertEqual(ended, [{"reason": "failed"}])
+
+    def test_cancel_emits_ended_cancelled(self):
+        conversation = _RecordingConversation()
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _BlockingAsker:
+            def ask(self, payload, on_progress=None):
+                entered.set()
+                release.wait(5.0)
+                return AskResult("answer", "ok")
+
+            def cancel(self):
+                pass
+
+        pipeline = self.make(_BlockingAsker(), conversation=conversation)
+        try:
+            with mock.patch("bridge.direct.capture_window", return_value=None):
+                sink = DirectSink(pipeline)
+                sink.begin_edit(1, SimpleNamespace(text="", bounds=()), window=5)
+                sink.write(b"\x01")
+                sink.flush()
+                self.assertTrue(entered.wait(5.0))
+                pipeline.end_conversation()
+                release.set()
+                self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        ended = [d for n, d in conversation.companion_events if n == "ended"]
+        self.assertEqual(ended, [{"reason": "cancelled"}])
+
+    def test_live_transcript_throttled(self):
+        conversation = _RecordingConversation()
+        asker = _FakeAsker([AskResult("answer", "ok")])
+        pipeline = self.make(asker, conversation=conversation)
+        try:
+            pipeline._transcript_last = 0.0
+            with mock.patch("bridge.direct.time.monotonic", return_value=100.0):
+                pipeline._live_transcript("a")
+                pipeline._live_transcript("ab")
+                pipeline._live_transcript("abc")
+        finally:
+            pipeline.close()
+        live = [d for n, d in conversation.companion_events if n == "transcript" and d["live"]]
+        self.assertEqual(len(live), 1)
+        self.assertEqual(live[0]["text"], "a")
+
+
+class BoundedLineReaderTests(unittest.TestCase):
+    def test_progress_after_long_unbroken_output(self):
+        from bridge import direct
+
+        chunks = [b"x" * 200 for _ in range(50)] + [b'\n{"progress":"screen"}\n', b""]
+
+        class Stream:
+            def read(self, size):
+                return chunks.pop(0)
+
+        words = []
+        buffer = bytearray()
+        overflow = [False]
+        direct._read_bounded_lines(Stream(), 256, buffer, overflow, 0, words.append)
+        self.assertEqual(words, ["screen"])
+        self.assertEqual(len(buffer), 256)
+        self.assertTrue(overflow[0])
 
 
 if __name__ == "__main__":
