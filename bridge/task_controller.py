@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import datetime
 import os
+import re
 import threading
 import time
-from typing import Any, Callable, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, List, Optional
 
 from .orb import _primary_work_area
 from .task_cua import CuaClient, find_cua_driver, show_window
@@ -13,6 +16,8 @@ from .claude_engine import ClaudeDocumentRunner, find_claude_exe, is_document_ta
 
 CONTEXT_SECONDS = 60.0
 MAX_RESULT_CONTEXT = 800
+MAX_TARGET_CONTEXT = 200
+MAX_TURN_HISTORY = 8
 TITLE_STARTING = "Getting started"
 TITLE_START_FAILED = "Couldn't start the computer controller"
 
@@ -20,9 +25,49 @@ TITLE_START_FAILED = "Couldn't start the computer controller"
 FINAL_STATES = ("done", "partial", "failed", "stopped")
 CONSENT_TITLE = "Let Passport use your computer?"
 
+_RELATIVE_DATE_WORDS = ("tomorrow", "today", "yesterday", "besok", "hari ini")
+_YEAR_RE = re.compile(r"\b\d{4}\b")
+
 
 def _has_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _is_bare_result(result: Optional[str]) -> bool:
+    """A bare 'Done' (or empty) tells a follow-up nothing worth repeating."""
+    if not isinstance(result, str):
+        return True
+    stripped = result.strip()
+    if not stripped:
+        return True
+    return stripped.lower() == "done"
+
+
+def _output_target(output: Any) -> Optional[str]:
+    """The file path or window label a finished task produced, for context."""
+    if not isinstance(output, TaskOutput):
+        return None
+    if output.kind == "file":
+        target = output.target
+        if isinstance(target, str) and target.strip():
+            return target.strip()[:MAX_TARGET_CONTEXT]
+        return None
+    label = output.label
+    if isinstance(label, str) and label.strip():
+        return label.strip()[:MAX_TARGET_CONTEXT]
+    return None
+
+
+@dataclass
+class _TaskTurnRecord:
+    """One task in a follow-up chain: what was asked, how it ended, what it made."""
+
+    goal: str
+    state: Optional[str] = None
+    result: Optional[str] = None
+    target: Optional[str] = None
+    started: Optional[float] = None
+    ended: Optional[float] = None
 
 
 def _accepts_kwarg(target: Any, name: str) -> bool:
@@ -80,6 +125,7 @@ class TaskController:
         doc_engine: Optional[Callable[[], str]] = None,
         claude_exe: Optional[Callable[[], Optional[str]]] = None,
         claude_runner_factory: Optional[Callable[..., Any]] = None,
+        now: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._root = root
         self._scale = scale
@@ -99,6 +145,7 @@ class TaskController:
         self._doc_engine = doc_engine
         self._claude_exe = claude_exe
         self._claude_runner_factory = claude_runner_factory
+        self._now = now if callable(now) else datetime.datetime.now
         self._output: Optional[TaskOutput] = None
         self._lock = threading.RLock()
         self._panel: Any = None
@@ -113,6 +160,9 @@ class TaskController:
         self._last_result: Optional[str] = None
         self._last_ended: Optional[float] = None
         self._last_state: Optional[str] = None
+        self._turns: List[_TaskTurnRecord] = []
+        self._current_turn: Optional[_TaskTurnRecord] = None
+        self._chain_stopped = False
 
     def available(self) -> bool:
         if _has_text(self._exe) and _has_text(self._cua_path):
@@ -329,22 +379,102 @@ class TaskController:
             return
         self._run_task(goal, background)
 
+    def _recent_turns(self) -> List[_TaskTurnRecord]:
+        """Prior turns still inside the follow-up window, oldest first."""
+        if not self._turns:
+            return []
+        now = time.monotonic()
+        recent: List[_TaskTurnRecord] = []
+        for turn in self._turns:
+            last = turn.ended if turn.ended is not None else turn.started
+            if last is None:
+                continue
+            if now - last < CONTEXT_SECONDS:
+                recent.append(turn)
+        return recent
+
     def _composed_goal(self, goal: str) -> str:
-        old = self._last_goal
-        last = self._last_ended or self._last_started
-        if old is None or last is None or time.monotonic() - last >= CONTEXT_SECONDS:
+        if self._chain_stopped:
             return goal
-        composed = f"{goal}\n\nEarlier request, for context: {old}"
-        if self._last_result:
-            composed += f"\nIt ended with: {self._last_result[:MAX_RESULT_CONTEXT]}"
+        recent = self._recent_turns()
+        if not recent:
+            return goal
+        if len(recent) == 1:
+            turn = recent[0]
+            composed = f"{goal}\n\nEarlier request, for context: {turn.goal}"
+            if not _is_bare_result(turn.result):
+                composed += f"\nIt ended with: {turn.result[:MAX_RESULT_CONTEXT]}"
+            if turn.target:
+                composed += f"\nTarget output: {turn.target}"
+            return composed
+        root = recent[0]
+        latest = recent[-1]
+        composed = f"{goal}\n\nEarlier request, for context: {root.goal}"
+        if latest is not root:
+            composed += f"\nRecent request, for context: {latest.goal}"
+        if not _is_bare_result(latest.result):
+            composed += f"\nIt ended with: {latest.result[:MAX_RESULT_CONTEXT]}"
+        if latest.target:
+            composed += f"\nTarget output: {latest.target}"
         return composed
+
+    def _record_turn_start(self, goal: str, started: Optional[float] = None) -> None:
+        turn = _TaskTurnRecord(
+            goal=goal,
+            started=time.monotonic() if started is None else started,
+        )
+        self._turns.append(turn)
+        self._current_turn = turn
+        if len(self._turns) > MAX_TURN_HISTORY:
+            del self._turns[:-MAX_TURN_HISTORY]
+
+    def _finish_turn(
+        self, state: str, result: Optional[str], target: Optional[str]
+    ) -> None:
+        turn = self._current_turn
+        if turn is None:
+            return
+        turn.state = state
+        turn.result = result
+        turn.target = target
+        turn.ended = time.monotonic()
+        self._current_turn = None
+
+    def _date_anchor(self, goal: str) -> str:
+        """Append a short local calendar anchor when the goal uses relative dates."""
+        if not isinstance(goal, str) or not goal.strip():
+            return goal
+        lowered = goal.lower()
+        if not any(word in lowered for word in _RELATIVE_DATE_WORDS):
+            return goal
+        if _YEAR_RE.search(goal):
+            return goal
+        try:
+            today = self._now()
+        except Exception:
+            return goal
+        if not isinstance(today, datetime.datetime):
+            try:
+                today = datetime.datetime.fromisoformat(str(today))
+            except (TypeError, ValueError):
+                return goal
+        today = today.date()
+        tomorrow = today + datetime.timedelta(days=1)
+        anchor = (
+            f"Local date: {today.strftime('%A, %B %d, %Y')}; "
+            f"tomorrow is {tomorrow.strftime('%A, %B %d, %Y')}."
+        )
+        return f"{goal}\n\n{anchor}"
 
     def _run_task(self, goal: str, background: bool) -> None:
         if not self.available():
             return
+        if self._chain_stopped:
+            self._turns = []
+            self._current_turn = None
         if self._runner is not None:
             self.stop()
-        run_goal = self._composed_goal(goal)
+        run_goal = self._date_anchor(self._composed_goal(goal))
         stepper = MinutesTaskStepper(self._exe)
         cua_path = self._cua_path
 
@@ -453,12 +583,14 @@ class TaskController:
                 )
             )
             return
+        self._chain_stopped = False
         self._last_goal = goal
         self._last_started = time.monotonic()
         self._last_result = None
         self._last_ended = None
         self._last_state = None
         self._last_background = background
+        self._record_turn_start(goal, self._last_started)
 
     def _apply_update(
         self,
@@ -501,6 +633,17 @@ class TaskController:
                     self._runner = None
             self._last_result = f"{title}\n{detail}".strip()
             self._last_ended = time.monotonic()
+            output = getattr(update, "output", None)
+            if state == "stopped" and self._chain_stopped:
+                self._turns = []
+                self._current_turn = None
+                self._chain_stopped = False
+            else:
+                self._finish_turn(
+                    state,
+                    self._last_result,
+                    _output_target(output),
+                )
         output = getattr(update, "output", None)
         self._output = output if isinstance(output, TaskOutput) else None
         try:
@@ -567,6 +710,7 @@ class TaskController:
         state = self._panel_state
         runner = self._current_runner()
         if state == "confirm":
+            self._chain_stopped = True
             if runner is not None:
                 try:
                     runner.approve(False)
@@ -575,6 +719,7 @@ class TaskController:
             self.stop()
             return
         if state in ("working", "waiting"):
+            self._chain_stopped = True
             self.stop()
 
     def _on_continue(self) -> None:

@@ -620,5 +620,181 @@ class TaskControllerOutputTests(unittest.TestCase):
         self.assertEqual(harness.opened, [])
 
 
+class TaskControllerContinuityTests(unittest.TestCase):
+    def _controller(self, harness, now=None):
+        kwargs = {}
+        if now is not None:
+            kwargs["now"] = now
+        return tc.TaskController(
+            None,
+            1.0,
+            exe="minutes.exe",
+            post=lambda work: work(),
+            load_consent=harness.load_consent,
+            save_consent=harness.save_consent,
+            on_event=harness.event,
+            panel_factory=harness.panel_factory,
+            runner_factory=harness.runner_factory,
+            cua_path="cua-driver.exe",
+            **kwargs,
+        )
+
+    def test_single_prior_turn_without_result_is_exact(self):
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(harness)
+        controller.start("open Notepad", False)
+        controller.start("write a shopping list", False)
+        self.assertEqual(
+            harness.runners[1].goal,
+            "write a shopping list\n\nEarlier request, for context: open Notepad",
+        )
+
+    def test_single_prior_turn_with_result_is_exact(self):
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(harness)
+        controller.start("look up the weather in Jakarta", False)
+        harness.runners[0].on_update(
+            TaskUpdate("done", "Jakarta is 31 °C and sunny.", ())
+        )
+        controller.add_note("now do the same for Surabaya")
+        self.assertEqual(
+            harness.runners[1].goal,
+            "now do the same for Surabaya\n\nEarlier request, for context: look up the "
+            "weather in Jakarta\nIt ended with: Jakarta is 31 °C and sunny.",
+        )
+
+    def test_bare_done_result_is_skipped(self):
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(harness)
+        controller.start("open Notepad", False)
+        harness.runners[0].on_update(TaskUpdate("done", "Done", ()))
+        controller.add_note("now type a list")
+        self.assertEqual(
+            harness.runners[1].goal,
+            "now type a list\n\nEarlier request, for context: open Notepad",
+        )
+
+    def test_two_prior_turns_keep_root_goal_and_recent_goal(self):
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(harness)
+        controller.start("Find two used HEAD Speed Pro rackets under 2 million.", False)
+        harness.runners[0].on_update(
+            TaskUpdate("partial", "Couldn't confirm the task finished", ())
+        )
+        controller.add_note("Okay. Put your findings in Notepad.")
+        harness.runners[1].on_update(TaskUpdate("done", "Done", ()))
+        controller.add_note("Put it in Notepad. You didn't do it.")
+        goal = harness.runners[2].goal
+        self.assertIn("HEAD Speed Pro", goal)
+        self.assertIn("Okay. Put your findings in Notepad.", goal)
+        self.assertNotIn("It ended with: Done", goal)
+
+    def test_target_output_identity_is_carried_into_followup(self):
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(harness)
+        controller.start("Put tennis and dinner in a new Notepad tab.", False)
+        harness.runners[0].on_update(
+            TaskUpdate(
+                "done",
+                "Put both events in Notepad.",
+                (),
+                output=TaskOutput("file", r"C:\Users\Demo\Documents\schedule.txt", "Open file"),
+            )
+        )
+        controller.add_note("Move dinner 45 minutes earlier in the same note.")
+        self.assertIn(r"C:\Users\Demo\Documents\schedule.txt", harness.runners[1].goal)
+        self.assertIn("Target output:", harness.runners[1].goal)
+
+    def test_explicit_stop_isolates_next_task(self):
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(harness)
+        controller.start("Write a detailed ten-item packing list.", False)
+        harness.panel.on_stop()
+        controller.start("Open Calculator.", False)
+        self.assertEqual(harness.runners[1].goal, "Open Calculator.")
+
+    def test_restart_while_active_still_adds_context(self):
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(harness)
+        controller.start("open Notepad", False)
+        controller.start("write a shopping list", False)
+        self.assertEqual(
+            harness.runners[1].goal,
+            "write a shopping list\n\nEarlier request, for context: open Notepad",
+        )
+
+    def test_relative_date_goal_gets_local_anchor(self):
+        import datetime
+
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(
+            harness, now=lambda: datetime.datetime(2026, 12, 19, 17, 8, 34)
+        )
+        controller.start("Find me one game for tomorrow, 8 p.m. to 10 p.m.", False)
+        goal = harness.runners[0].goal
+        self.assertIn("2026", goal)
+        self.assertIn("December 20, 2026", goal)
+        self.assertIn("Sunday", goal)
+
+    def test_goal_with_year_is_not_anchored(self):
+        import datetime
+
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(
+            harness, now=lambda: datetime.datetime(2026, 12, 19, 17, 8, 34)
+        )
+        controller.start("Book a court tomorrow 2027", False)
+        self.assertEqual(harness.runners[0].goal, "Book a court tomorrow 2027")
+
+    def test_goal_without_relative_date_is_not_anchored(self):
+        import datetime
+
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(
+            harness, now=lambda: datetime.datetime(2026, 12, 19, 17, 8, 34)
+        )
+        controller.start("Open Calculator.", False)
+        self.assertEqual(harness.runners[0].goal, "Open Calculator.")
+
+    def test_broken_now_clock_does_not_anchor_or_raise(self):
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(harness, now=lambda: 1 / 0)
+        controller.start("Find me a game tomorrow.", False)
+        self.assertEqual(harness.runners[0].goal, "Find me a game tomorrow.")
+
+    def test_failed_start_does_not_seed_turn_history(self):
+        harness = ControllerHarness(consent=True)
+        attempts = []
+
+        def factory(goal, **kwargs):
+            attempts.append(goal)
+            if len(attempts) == 1:
+                raise RuntimeError("boom")
+            return FakeRunner(goal, **kwargs)
+
+        controller = tc.TaskController(
+            None,
+            1.0,
+            exe="minutes.exe",
+            post=lambda work: work(),
+            load_consent=harness.load_consent,
+            save_consent=harness.save_consent,
+            on_event=harness.event,
+            panel_factory=harness.panel_factory,
+            runner_factory=factory,
+            cua_path="cua-driver.exe",
+        )
+        controller.start("open Notepad", False)
+        controller.start("write a shopping list", False)
+        self.assertEqual(attempts[1], "write a shopping list")
+
+    def test_turn_history_is_bounded(self):
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(harness)
+        for index in range(tc.MAX_TURN_HISTORY + 5):
+            controller.start(f"task number {index}", False)
+        self.assertLessEqual(len(controller._turns), tc.MAX_TURN_HISTORY)
+
+
 if __name__ == "__main__":
     unittest.main()
