@@ -380,7 +380,7 @@ class TaskController:
                     client_factory=lambda: CuaClient(cua_path),
                     on_update=on_update,
                 )
-            elif workbench is not None:
+            elif workbench is not None and _accepts_kwarg(TaskRunner, "workbench"):
                 runner = TaskRunner(
                     run_goal,
                     background=background,

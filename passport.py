@@ -1004,7 +1004,7 @@ def needs_setup() -> bool:
         return True
 
 
-ASK_CONFIG_KEYS = ("ask", "ask_web", "computer_use")
+ASK_CONFIG_KEYS = ("ask", "ask_web", "computer_use", "doc_engine", "default_skills")
 
 
 def _saved_ask_keys() -> Dict[str, Any]:
@@ -1097,6 +1097,159 @@ def save_ask_web(enabled: bool) -> None:
 
 def save_computer_use(enabled: bool) -> None:
     _save_ask_flag("computer_use", enabled)
+
+
+def load_doc_engine() -> str:
+    try:
+        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
+    except Exception:
+        return "deepseek"
+    if not isinstance(data, dict):
+        return "deepseek"
+    return "claude" if data.get("doc_engine") == "claude" else "deepseek"
+
+
+def save_doc_engine(engine: str) -> None:
+    if engine not in ("deepseek", "claude"):
+        raise ValueError(f"invalid document engine: {engine!r}")
+    path = Path(config.config_path())
+    data: Optional[dict] = None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = dict(loaded)
+    except Exception:
+        data = None
+    if data is None:
+        data = {
+            "name": config.default_name(),
+            "mode": DEFAULT_MODE,
+            "polish": False,
+            "edit": False,
+        }
+    data["doc_engine"] = engine
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(temp, path)
+
+
+def load_default_skills() -> Dict[str, str]:
+    from bridge import skills
+
+    result: Dict[str, str] = dict(skills.DEFAULT_APP_SKILLS)
+    try:
+        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
+    except Exception:
+        return result
+    if not isinstance(data, dict):
+        return result
+    saved = data.get("default_skills")
+    if not isinstance(saved, dict):
+        return result
+    for app in skills.SKILL_APPS:
+        value = saved.get(app)
+        if isinstance(value, str):
+            result[app] = value
+    return result
+
+
+def save_default_skill(app: str, skill_name: str) -> None:
+    from bridge import skills
+
+    if app not in skills.SKILL_APPS:
+        raise ValueError(f"invalid skill app: {app!r}")
+    path = Path(config.config_path())
+    data: Optional[dict] = None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = dict(loaded)
+    except Exception:
+        data = None
+    if data is None:
+        data = {
+            "name": config.default_name(),
+            "mode": DEFAULT_MODE,
+            "polish": False,
+            "edit": False,
+        }
+    defaults = data.get("default_skills")
+    if not isinstance(defaults, dict):
+        defaults = {}
+    else:
+        defaults = dict(defaults)
+    defaults[app] = skill_name
+    data["default_skills"] = defaults
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(temp, path)
+
+
+def build_task_workbench(
+    goal: str,
+    *,
+    skills_root: Optional[Path] = None,
+    default_skills_loader: Callable[[], Dict[str, str]] = load_default_skills,
+) -> Any:
+    import uuid
+
+    from bridge import office_com, skills
+    from bridge.task_cua import front_window, window_program
+    from bridge.workbench import TaskWorkbench
+
+    foreground_program: Optional[str] = None
+    try:
+        front = front_window()
+        if front:
+            foreground_program = window_program(front.get("window_id"))
+    except Exception:
+        foreground_program = None
+    try:
+        active_doc = office_com.discover_active_document(
+            foreground_program=foreground_program
+        )
+    except Exception:
+        active_doc = None
+
+    work_dir = (
+        config.app_dir()
+        / "tasks"
+        / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    )
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    excel_backup = None
+    if active_doc is not None and getattr(active_doc, "app", None) == "excel":
+        try:
+            excel_backup = office_com.backup_excel_workbook(active_doc, work_dir)
+        except Exception:
+            excel_backup = None
+
+    root = skills_root or skills.skills_dir()
+    try:
+        installed = skills.list_skills(root)
+    except Exception:
+        installed = ()
+    try:
+        defaults = default_skills_loader()
+    except Exception:
+        defaults = dict(skills.DEFAULT_APP_SKILLS)
+    selection = skills.resolve_skills(
+        goal,
+        active_doc.app if active_doc else None,
+        installed,
+        defaults,
+    )
+
+    return TaskWorkbench(
+        work_dir=work_dir,
+        skills_dir=root,
+        active_doc=active_doc,
+        excel_backup=excel_backup,
+        selected_skills=selection,
+    )
 
 
 def save_mode(mode: str) -> None:
@@ -1385,6 +1538,7 @@ class AskPanelController:
 
     def _build_task_controller(self) -> Any:
         from bridge import direct
+        from bridge.claude_engine import find_claude_exe
         from bridge.task_controller import TaskController
 
         try:
@@ -1401,6 +1555,9 @@ class AskPanelController:
             on_event=self.task_event,
             cua_path=_find_cua_driver() or "",
             origin=self.wave_origin,
+            workbench_factory=build_task_workbench,
+            doc_engine=load_doc_engine,
+            claude_exe=find_claude_exe,
         )
 
     def _ensure_task_controller(self) -> Any:
@@ -1930,6 +2087,13 @@ def run_tray(
     load_ask_web: Callable[[], bool] = load_ask_web,
     save_computer_use: Callable[[bool], None] = save_computer_use,
     load_computer_use: Callable[[], Optional[bool]] = load_computer_use,
+    save_doc_engine: Callable[[str], None] = save_doc_engine,
+    load_doc_engine: Callable[[], str] = load_doc_engine,
+    save_default_skill: Callable[[str, str], None] = save_default_skill,
+    load_default_skills: Callable[[], Dict[str, str]] = load_default_skills,
+    skills_root: Optional[Path] = None,
+    pick_skill_archive: Optional[Callable[[], Optional[str]]] = None,
+    find_claude: Optional[Callable[[], Optional[str]]] = None,
     hotkey: Any = None,
     ask_controller: Any = None,
     panel_factory: Any = None,
@@ -1960,12 +2124,34 @@ def run_tray(
     consent = {"value": saved_consent}
     ask_holder: dict = {}
 
+    if find_claude is None:
+        from bridge.claude_engine import find_claude_exe as find_claude
+
+    def claude_finder() -> Optional[str]:
+        try:
+            found = find_claude()
+        except Exception:
+            return None
+        return found if isinstance(found, str) and found.strip() else None
+
+    doc_engine_state = {"value": "deepseek"}
+    try:
+        doc_engine_state["value"] = load_doc_engine()
+    except Exception:
+        doc_engine_state["value"] = "deepseek"
+    default_skills_state: Dict[str, str] = {}
+    try:
+        default_skills_state.update(load_default_skills())
+    except Exception:
+        default_skills_state = {}
+
     def save_live_consent(value: bool) -> None:
         save_computer_use(value)
         consent["value"] = value
 
     def build_task_controller() -> Any:
         from bridge import direct
+        from bridge.claude_engine import find_claude_exe
         from bridge.task_controller import TaskController
 
         try:
@@ -1982,6 +2168,9 @@ def run_tray(
             on_event=getattr(ask_holder["controller"], "task_event", _task_event),
             cua_path=_find_cua_driver() or "",
             origin=getattr(ask_holder["controller"], "wave_origin", None),
+            workbench_factory=build_task_workbench,
+            doc_engine=load_doc_engine,
+            claude_exe=find_claude_exe,
         )
 
     if ask_controller is None:
@@ -2270,6 +2459,180 @@ def run_tray(
             return
         consent["value"] = enabled
 
+    def rebuild_menu() -> None:
+        icon = icon_ref.get("icon")
+        if icon is None:
+            return
+        try:
+            icon.menu = build_menu()
+            icon.update_menu()
+        except Exception:
+            pass
+
+    def add_skill() -> None:
+        from bridge import skills
+
+        chosen: Optional[str] = None
+        if pick_skill_archive is not None:
+            try:
+                chosen = pick_skill_archive()
+            except Exception:
+                chosen = None
+        else:
+            try:
+                import tkinter as tk
+                from tkinter import filedialog
+
+                root = tk.Tk()
+                root.withdraw()
+                try:
+                    chosen = filedialog.askopenfilename(
+                        title="Add skill",
+                        filetypes=[
+                            ("Skill archives", "*.zip *.skill"),
+                            ("All files", "*.*"),
+                        ],
+                    )
+                finally:
+                    try:
+                        root.destroy()
+                    except Exception:
+                        pass
+            except Exception:
+                chosen = None
+        if not chosen:
+            return
+        try:
+            imported = skills.import_skill_archive(chosen, root=skills_root)
+        except skills.SkillImportError as exc:
+            notify(f"Could not add skill: {exc}")
+            return
+        except OSError as exc:
+            notify(f"Could not add skill: {exc}")
+            return
+        rebuild_menu()
+        notify(f"Added skill {imported.name}")
+
+    def set_default_skill(app: str, skill_name: str) -> None:
+        try:
+            save_default_skill(app, skill_name)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            notify("Could not save the default skill.")
+            return
+        default_skills_state[app] = skill_name
+        rebuild_menu()
+
+    def toggle_doc_engine() -> None:
+        new_value = "deepseek" if doc_engine_state["value"] == "claude" else "claude"
+        try:
+            save_doc_engine(new_value)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            notify("Could not save the document engine setting.")
+            return
+        doc_engine_state["value"] = new_value
+        rebuild_menu()
+
+    def _installed_skills() -> List[Any]:
+        from bridge import skills
+
+        try:
+            return list(skills.list_skills(skills_root))
+        except Exception:
+            return []
+
+    def _app_default_items(app: str) -> List[Any]:
+        from bridge import skills
+
+        installed = _installed_skills()
+        names = [info.name for info in installed]
+        configured = default_skills_state.get(app, "")
+        items: List[Any] = [
+            item(
+                "None",
+                lambda *_: set_default_skill(app, ""),
+                checked=lambda _, a=app: default_skills_state.get(a, "") not in names
+                or default_skills_state.get(a, "") == "",
+                radio=True,
+            )
+        ]
+        for info in installed:
+            name = info.name
+            items.append(
+                item(
+                    name,
+                    lambda *_, a=app, n=name: set_default_skill(a, n),
+                    checked=lambda _, a=app, n=name: default_skills_state.get(a, "") == n,
+                    radio=True,
+                )
+            )
+        if configured and configured not in names:
+            items.append(
+                item(
+                    configured,
+                    lambda *_, a=app, n=configured: set_default_skill(a, n),
+                    checked=lambda _, a=app, n=configured: default_skills_state.get(a, "") == n,
+                    radio=True,
+                )
+            )
+        return items
+
+    def build_menu() -> Any:
+        from bridge import skills
+
+        skill_items: List[Any] = [
+            item("Add skill\u2026", lambda *_: _in_thread(add_skill, "skill")),
+        ]
+        for app in skills.SKILL_APPS:
+            label = f"{skills.APP_LABELS.get(app, app)} default"
+            skill_items.append(item(label, pystray_module.Menu(*_app_default_items(app))))
+        return pystray_module.Menu(
+            item(lambda _: launcher.status, None, enabled=False),
+            item("Open Passport", lambda *_: open_home(), default=True),
+            item("Polish dictation with AI", lambda *_: toggle_polish(),
+                 checked=lambda _: launcher.polish,
+                 visible=lambda _: launcher.mode == "direct"),
+            item("Edit selected text by voice", lambda *_: toggle_edit(),
+                 checked=lambda _: launcher.edit,
+                 visible=lambda _: launcher.mode == "direct"),
+            item("Remember spelling",
+                 lambda *_: _in_thread(remember_spelling, "remember")),
+            item("Recover last dictation", lambda *_: launcher.retry_last_dictation(),
+                 visible=lambda _: launcher.can_retry_last),
+            item("Copy last edit", lambda *_: launcher.copy_last_edit(),
+                 visible=lambda _: launcher.can_copy_last_edit),
+            item("Copy original", lambda *_: launcher.copy_original(),
+                 visible=lambda _: launcher.can_copy_original),
+            item("Try again", lambda *_: _in_thread(launcher.retry, "retry"),
+                 visible=lambda _: launcher.needs_retry),
+            item("Set up Passport\u2026", lambda *_: open_setup()),
+            item("Skills", pystray_module.Menu(*skill_items)),
+            item(
+                "Advanced",
+                pystray_module.Menu(
+                    item("Type directly", lambda *_: switch_mode("direct"),
+                         checked=lambda _: launcher.mode == "direct", radio=True),
+                    item("Send audio to VB-Cable", lambda *_: switch_mode("cable"),
+                         checked=lambda _: launcher.mode == "cable", radio=True),
+                    item(ask_label, lambda *_: toggle_ask(),
+                         checked=lambda _: launcher.ask,
+                         enabled=lambda _: not hotkey_failed(),
+                         visible=lambda _: launcher.mode == "direct"),
+                    item("Ask can search the web", lambda *_: toggle_ask_web(),
+                         checked=lambda _: launcher.ask_web,
+                         visible=lambda _: launcher.mode == "direct"),
+                    item("Let Passport use my computer", lambda *_: toggle_computer_use(),
+                         checked=lambda _: consent["value"] is True,
+                         visible=lambda _: launcher.mode == "direct" and bool(_find_cua_driver())),
+                    item("Use Claude Code for documents", lambda *_: toggle_doc_engine(),
+                         checked=lambda _: doc_engine_state["value"] == "claude",
+                         visible=lambda _: launcher.mode == "direct" and bool(claude_finder())),
+                ),
+            ),
+            item("Quit", on_quit),
+        )
+
     tracker = last_window if last_window is not None else vocabulary.LastAppWindow()
     tracker.start()
 
@@ -2289,47 +2652,7 @@ def run_tray(
         ui.quit()
 
     item = pystray_module.MenuItem
-    menu = pystray_module.Menu(
-        item(lambda _: launcher.status, None, enabled=False),
-        item("Open Passport", lambda *_: open_home(), default=True),
-        item("Polish dictation with AI", lambda *_: toggle_polish(),
-             checked=lambda _: launcher.polish,
-             visible=lambda _: launcher.mode == "direct"),
-        item("Edit selected text by voice", lambda *_: toggle_edit(),
-             checked=lambda _: launcher.edit,
-             visible=lambda _: launcher.mode == "direct"),
-        item("Remember spelling",
-             lambda *_: _in_thread(remember_spelling, "remember")),
-        item("Recover last dictation", lambda *_: launcher.retry_last_dictation(),
-             visible=lambda _: launcher.can_retry_last),
-        item("Copy last edit", lambda *_: launcher.copy_last_edit(),
-             visible=lambda _: launcher.can_copy_last_edit),
-        item("Copy original", lambda *_: launcher.copy_original(),
-             visible=lambda _: launcher.can_copy_original),
-        item("Try again", lambda *_: _in_thread(launcher.retry, "retry"),
-             visible=lambda _: launcher.needs_retry),
-        item("Set up Passport\u2026", lambda *_: open_setup()),
-        item(
-            "Advanced",
-            pystray_module.Menu(
-                item("Type directly", lambda *_: switch_mode("direct"),
-                     checked=lambda _: launcher.mode == "direct", radio=True),
-                item("Send audio to VB-Cable", lambda *_: switch_mode("cable"),
-                     checked=lambda _: launcher.mode == "cable", radio=True),
-                item(ask_label, lambda *_: toggle_ask(),
-                     checked=lambda _: launcher.ask,
-                     enabled=lambda _: not hotkey_failed(),
-                     visible=lambda _: launcher.mode == "direct"),
-                item("Ask can search the web", lambda *_: toggle_ask_web(),
-                     checked=lambda _: launcher.ask_web,
-                     visible=lambda _: launcher.mode == "direct"),
-                item("Let Passport use my computer", lambda *_: toggle_computer_use(),
-                     checked=lambda _: consent["value"] is True,
-                     visible=lambda _: launcher.mode == "direct" and bool(_find_cua_driver())),
-            ),
-        ),
-        item("Quit", on_quit),
-    )
+    menu = build_menu()
     icon = pystray_module.Icon(
         "passport",
         create_icon_image(pil_module, launcher.icon_colour),
