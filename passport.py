@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import ctypes
 import faulthandler
@@ -18,10 +17,32 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
-from bridge import cli, config, engine, install, lifecycle, protocol, single_instance, vocabulary
+from bridge import cli, config, install, lifecycle, protocol, single_instance
 
 if TYPE_CHECKING:
+    import asyncio
+
     from bridge.progress import DictationProgress
+
+# Heavy modules are imported on first use so ``--version`` and second-instance
+# activation stay fast. ``asyncio`` and ``vocabulary`` (which pulls in
+# ``bridge.direct`` and the audio stack) load only when a session needs them.
+_LAZY_MODULES = {
+    "asyncio": "asyncio",
+    "engine": "bridge.engine",
+    "vocabulary": "bridge.vocabulary",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_MODULES.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    module = importlib.import_module(module_name)
+    globals()[name] = module
+    return module
 
 DEFAULT_MODE = "direct"
 DEFAULT_DEVICE = "Passport Minutes"
@@ -211,10 +232,12 @@ class _ActiveSession:
         self._on_edit_recovery = on_edit_recovery
         self._on_conversation = on_conversation
         self.progress = progress
+        import asyncio
+
         self.loop = asyncio.new_event_loop()
         self.stop_event = asyncio.Event()
         self._stop_requested = threading.Event()
-        self._task: Optional[asyncio.Task] = None
+        self._task: Optional[Any] = None
         self._thread = threading.Thread(
             target=self._run, name="passport-bridge", daemon=True
         )
@@ -225,6 +248,8 @@ class _ActiveSession:
         self._thread.start()
 
     def _run(self) -> None:
+        import asyncio
+
         code = 1
         error: Optional[BaseException] = None
         asyncio.set_event_loop(self.loop)
@@ -2611,6 +2636,8 @@ def run_tray(
             item("Quit", on_quit),
         )
 
+    from bridge import vocabulary
+
     tracker = last_window if last_window is not None else vocabulary.LastAppWindow()
     tracker.start()
 
@@ -2627,7 +2654,7 @@ def run_tray(
         notify(vocabulary.message_for(outcome, term))
 
     def open_dictation_settings() -> None:
-        from bridge import direct
+        from bridge import direct, engine
 
         try:
             engine.open_settings(direct.find_minutes_exe(getattr(args, "minutes_exe", None)))
@@ -2690,6 +2717,8 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
     if instance is not None and not instance.first:
         instance.ask_first_to_show()
         return 0
+    from bridge import engine
+
     sys.stdout = sys.stderr = _TimestampedLog(log_path())
     # A start line without a matching exit line means the process was killed.
     print(f"tray_start {os.getpid()}", flush=True)
