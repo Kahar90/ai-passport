@@ -199,13 +199,18 @@ class AudioProcessorTests(unittest.TestCase):
     def test_zero_gain_preserves_samples(self):
         processor = AudioProcessor(gain_db=0.0, limit=1.0)
         pcm = self.pcm(0, 1, -1, 32767, -32768)
-        self.assertEqual(self.unpack(processor.process(pcm)), [0, 1, -1, 32767, -32768])
+        self.assertEqual(self.unpack(processor.process(pcm)), [0, 1, -1, 32767, -32767])
 
-    def test_unity_gain_returns_input_unchanged_without_processing(self):
+    def test_unity_gain_returns_in_range_input_unchanged_and_limits_peaks(self):
         processor = AudioProcessor()
         self.assertEqual(processor._gain, 1.0)
-        pcm = self.pcm(0, 123, -456, 32767, -32768)
-        self.assertIs(processor.process(pcm), pcm)
+        quiet = self.pcm(0, 123, -456, 10000, -10000)
+        self.assertIs(processor.process(quiet), quiet)
+        loud = self.pcm(0, 32767, -32768)
+        self.assertEqual(
+            self.unpack(processor.process(loud)),
+            [0, processor._ceiling, processor._floor],
+        )
 
     def test_empty_and_unaligned(self):
         processor = AudioProcessor()

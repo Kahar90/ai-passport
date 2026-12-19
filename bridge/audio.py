@@ -221,11 +221,14 @@ class AudioProcessor:
             raise AudioError("PCM too large")
         if not pcm:
             return b""
-        if self._gain == 1.0:
-            return pcm
         import numpy as np
 
-        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
+        raw = np.frombuffer(pcm, dtype="<i2")
+        if self._gain == 1.0:
+            if int(raw.min()) >= self._floor and int(raw.max()) <= self._ceiling:
+                return pcm
+            return np.clip(raw, self._floor, self._ceiling).tobytes()
+        samples = raw.astype(np.float64)
         scaled = np.round(samples * self._gain)
         np.clip(scaled, self._floor, self._ceiling, out=scaled)
         return scaled.astype("<i2").tobytes()

@@ -2817,6 +2817,11 @@ class DirectPipeline:
                 if session_cancelled():
                     emit("cancelled", 0)
                     return
+                progress_job = self._progress_begin()
+                if validator is not None and not validator(token):
+                    emit("cancelled", 0)
+                    return
+                emit("transcribing", 0)
                 try:
                     text = session.wait_result(timeout=MAX_TRANSCRIBE_TIMEOUT)
                 except Exception:
@@ -2871,11 +2876,12 @@ class DirectPipeline:
                 if expected_hwnd == 0 or self._focus.current() != expected_hwnd:
                     emit("focus_changed", 0)
                     return
-            progress_job = self._progress_begin()
-            if validator is not None and not validator(token):
-                emit("cancelled", 0)
-                return
-            emit("transcribing", 0)
+            if progress_job is None:
+                progress_job = self._progress_begin()
+                if validator is not None and not validator(token):
+                    emit("cancelled", 0)
+                    return
+                emit("transcribing", 0)
             if text is None:
                 try:
                     text = self._transcriber.transcribe(temp_path)
