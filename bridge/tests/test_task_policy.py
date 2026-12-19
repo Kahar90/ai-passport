@@ -1587,12 +1587,16 @@ class GoalParsingEdgeTests(unittest.TestCase):
 
     def test_read_only_allows_other_read_shortcuts(self):
         policy = TaskPolicy(False, goal="Tell me what the note says, read only.")
-        for keys in (["ctrl", "c"], ["ctrl", "a"], ["ctrl", "insert"], ["shift", "insert"]):
+        for keys in (["ctrl", "c"], ["ctrl", "a"], ["ctrl", "insert"]):
             with self.subTest(keys=keys):
                 self.assertEqual(
                     policy.check("hotkey", {"pid": 100, "window_id": 10, "keys": keys}).kind,
                     "allow",
                 )
+        self.assertEqual(
+            policy.check("hotkey", {"pid": 100, "window_id": 10, "keys": ["shift", "insert"]}).kind,
+            "deny",
+        )
 
 
 if __name__ == "__main__":

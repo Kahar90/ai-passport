@@ -903,7 +903,14 @@ class TaskRunner:
                 return found, title, detail
         return None, title, detail
 
-    def _finish_final(self, state: str, title: str, detail: str = "") -> bool:
+    def _finish_final(
+        self,
+        state: str,
+        title: str,
+        detail: str = "",
+        *,
+        stop_reason: Optional[str] = None,
+    ) -> bool:
         output = None
         if state in ("done", "partial") and not self._stop_requested():
             try:
@@ -917,7 +924,8 @@ class TaskRunner:
                 # The user spoke while this reply was written. The task goes on.
                 return False
             self._final_emitted = True
-            self._stop_reason = state
+            self._final_state = state
+            self._stop_reason = stop_reason or state
             steps = self._active_steps_locked()
             self._invoke_callback(
                 TaskUpdate(state, title, steps, detail, self._calls, self._launches, output)
@@ -933,10 +941,11 @@ class TaskRunner:
             if self._trace_emitted:
                 return
             self._trace_emitted = True
+            state = getattr(self, "_final_state", "") or self._stop_reason or "stopped"
             report = {
                 "run_id": self._run_id,
-                "state": self._stop_reason or "stopped",
-                "stop_reason": self._stop_reason or "stopped",
+                "state": state,
+                "stop_reason": self._stop_reason or state,
                 "calls": int(self._calls),
                 "launches": int(self._launches),
                 "tools": sorted({str(name) for name in self._tool_names}),
@@ -1161,14 +1170,13 @@ class TaskRunner:
         Read-only calls with no writes and no errors never trigger anything."""
         is_error = bool(getattr(result, "is_error", False))
         tracked = isinstance(window_id, int) and not isinstance(window_id, bool)
-        if not tracked:
-            return ""
-        if tool_name == "get_window_state" and not is_error:
-            text = getattr(result, "text", "")
-            self._loop.observe(window_id, text)
-        elif tool_name in WRITE_TOOLS and tool_name != "launch_app" and not is_error:
-            signature = self._write_signature(tool_name, window_id, arguments)
-            self._loop.note_write(window_id, signature)
+        if tracked:
+            if tool_name == "get_window_state" and not is_error:
+                text = getattr(result, "text", "")
+                self._loop.observe(window_id, text)
+            elif tool_name in WRITE_TOOLS and tool_name != "launch_app" and not is_error:
+                signature = self._write_signature(tool_name, window_id, arguments)
+                self._loop.note_write(window_id, signature)
         if self._loop.no_progress >= NO_PROGRESS_HALT_AT:
             return "halt"
         if self._loop.errors >= ERROR_HALT_AT:
@@ -1186,7 +1194,10 @@ class TaskRunner:
         parts = [str(tool_name), str(window_id)]
         for key in ("text", "value", "keys", "key", "element_token", "x", "y", "name"):
             if key in arguments:
-                parts.append(f"{key}={arguments.get(key)!r}")
+                val = arguments.get(key)
+                if key == "element_token" and isinstance(val, str) and ":" in val:
+                    val = ":" + val.rsplit(":", 1)[1].strip()
+                parts.append(f"{key}={val!r}")
         return "|".join(parts)
 
     def _keep_in_front(self, client: Any, window: Dict[str, int], launch: bool) -> None:
@@ -1234,13 +1245,20 @@ class TaskRunner:
         except Exception:
             content, tool_calls = None, []
         result, detail = _split_result(content or "")
+        wrap_reason = (
+            "loop_stopped"
+            if title == TITLE_NO_PROGRESS
+            else "timeout"
+            if title == TITLE_TIMEOUT
+            else "max_steps"
+        )
         if result and not tool_calls:
             messages.append({"role": "assistant", "content": content})
-            if self._finish_final("partial", result, detail):
+            if self._finish_final("partial", result, detail, stop_reason=wrap_reason):
                 return False
         elif not self._has_notes():
             if title == TITLE_NO_PROGRESS:
-                self._finish_final("partial", title, "")
+                self._finish_final("partial", title, "", stop_reason="loop_stopped")
             else:
                 self._fail(title)
             return False
@@ -1379,7 +1397,10 @@ class TaskRunner:
                             )
                             continue
                         if self._finish_final(
-                            "partial", TITLE_UNCONFIRMED, ""
+                            "partial",
+                            TITLE_UNCONFIRMED,
+                            "",
+                            stop_reason="unconfirmed_partial",
                         ):
                             return
                         continue
@@ -1390,7 +1411,10 @@ class TaskRunner:
                     ):
                         title, detail = _split_result(content or "")
                         if self._finish_final(
-                            "partial", title or TITLE_UNCONFIRMED, detail
+                            "partial",
+                            title or TITLE_UNCONFIRMED,
+                            detail,
+                            stop_reason="incomplete_partial",
                         ):
                             return
                         continue
@@ -1399,6 +1423,7 @@ class TaskRunner:
                         return
                     continue
                 screenshot: Optional[Dict[str, Any]] = None
+                pending_loop_note = False
                 for index, call in enumerate(tool_calls):
                     if self._stop_requested():
                         return
@@ -1564,6 +1589,7 @@ class TaskRunner:
                     decision = policy.check(tool_name, arguments)
                     action_label = policy.label(tool_name, arguments)
                     if decision.kind == "deny":
+                        self._loop.note_error()
                         messages.append(
                             {
                                 "role": "tool",
@@ -1571,6 +1597,13 @@ class TaskRunner:
                                 "content": decision.reason,
                             }
                         )
+                        if self._loop.errors >= ERROR_HALT_AT:
+                            if not self._wrap_up(
+                                messages, tools, tool_calls[index + 1:], screenshot, TITLE_NO_PROGRESS
+                            ):
+                                return
+                            screenshot = None
+                            break
                         continue
                     note = ""
                     if decision.kind == "confirm":
@@ -1726,7 +1759,7 @@ class TaskRunner:
                         screenshot = None
                         break
                     if loop_halt == "note":
-                        messages.append({"role": "user", "content": LOOP_NOTE_TEXT})
+                        pending_loop_note = True
                     raw_image = result.image
                     if (
                         isinstance(raw_image, (tuple, list))
@@ -1761,6 +1794,8 @@ class TaskRunner:
                 if screenshot is not None:
                     _remove_older_screenshots(messages)
                     messages.append(screenshot)
+                if pending_loop_note:
+                    messages.append({"role": "user", "content": LOOP_NOTE_TEXT})
         except Exception as exc:
             if not self._stop_requested():
                 self._fail(TITLE_UNEXPECTED, exc)

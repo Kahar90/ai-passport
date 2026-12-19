@@ -2203,6 +2203,24 @@ class DirectCopyPipelineTests(unittest.TestCase):
         finally:
             pipeline.close()
 
+    def test_transform_with_negated_copy_does_not_copy_to_clipboard(self):
+        clipboard = FakeClipboard()
+        asker = FakeAsker(
+            [
+                AskResult("answer", "Fifteen percent of 800,000 is 120,000."),
+                AskResult("answer", "seratus dua puluh ribu"),
+            ]
+        )
+        pipeline = self.make(asker, clipboard)
+        empty = SimpleNamespace(text="", editable=False)
+        try:
+            self.run_edit(pipeline, empty, "What is 15 percent of 800,000?")
+            self.run_edit(pipeline, empty, "Translate it, don't copy it.")
+            self.assertEqual(self.tasks, [])
+            self.assertEqual(clipboard.values, [])
+        finally:
+            pipeline.close()
+
     def test_task_handoff_appends_previous_answer_context(self):
         clipboard = FakeClipboard()
         asker = FakeAsker(

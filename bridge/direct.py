@@ -1438,7 +1438,7 @@ _COPY_NUMBER_WORDS = (
 _NUMBER_TOKEN = re.compile(r"-?\d(?:[\d,]*\d)?(?:\.\d+)?")
 
 _NEGATION_CLAUSE = re.compile(
-    r"(?:don't|do not|dont|without|no need to|never)\b[^.!?]*", re.I
+    r"(?:don't|do not|dont|without|no need to|never)\b[^.,;!?]*", re.I
 )
 
 
@@ -2159,8 +2159,8 @@ class DirectPipeline:
     def _asks_to_copy(instruction: str) -> bool:
         if not isinstance(instruction, str):
             return False
-        lowered = instruction.lower()
-        return any(word in lowered for word in _COPY_REQUEST_WORDS)
+        effective = _strip_negations(instruction.lower())
+        return any(word in effective for word in _COPY_REQUEST_WORDS)
 
     def _task_goal_with_context(
         self, goal: str, conversation: AskConversation

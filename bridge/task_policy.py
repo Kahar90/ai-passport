@@ -286,7 +286,6 @@ _MUTATION_READ_SHORTCUTS = frozenset(
         frozenset({"ctrl", "c"}),
         frozenset({"ctrl", "a"}),
         frozenset({"ctrl", "insert"}),
-        frozenset({"shift", "insert"}),
         frozenset({"ctrl", "shift", "c"}),
     }
 )
