@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -156,6 +157,18 @@ def _is_macosx(name: str) -> bool:
     return name.replace("\\", "/").split("/")[0] == "__MACOSX"
 
 
+def _replace_with_retry(src: Path, dst: Path, retries: int = 5) -> None:
+    """Retry directory rename briefly on Windows transient PermissionError (AV/indexer)."""
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= retries:
+                raise
+            time.sleep(0.05 * (2 ** attempt))
+
+
 def import_skill_archive(
     archive_path: Union[str, Path], root: Optional[Path] = None
 ) -> SkillInfo:
@@ -242,13 +255,13 @@ def import_skill_archive(
             old_dir: Optional[Path] = None
             if target.exists() or target.is_symlink():
                 old_dir = Path(tempfile.mkdtemp(prefix="skill-old-", dir=str(target_root)))
-                os.replace(target, old_dir / "previous")
+                _replace_with_retry(target, old_dir / "previous")
             try:
-                os.replace(temp_dir, target)
+                _replace_with_retry(temp_dir, target)
             except OSError:
                 if old_dir is not None:
                     try:
-                        os.replace(old_dir / "previous", target)
+                        _replace_with_retry(old_dir / "previous", target)
                     except OSError:
                         pass
                 raise

@@ -666,5 +666,51 @@ class TaskControllerRoutingTests(unittest.TestCase):
         self.assertFalse(harness.build(exe="", cua="cua-driver.exe").available())
 
 
+class WorkbenchBudgetTests(unittest.TestCase):
+    def test_workbench_calls_enforce_max_steps(self):
+        import json
+
+        stepper = FakeStepper(
+            [
+                {
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "name": "read_skill",
+                            "arguments": json.dumps({"skill": "deck"}),
+                        }
+                    ],
+                },
+                {
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "c2",
+                            "name": "read_skill",
+                            "arguments": json.dumps({"skill": "deck"}),
+                        }
+                    ],
+                },
+                {"content": "Wrapped up after hitting the step cap.", "tool_calls": []},
+            ]
+        )
+        wb = FakeWorkbench()
+        updates = []
+        runner = TaskRunner(
+            "Check skill",
+            background=False,
+            stepper=stepper,
+            client_factory=lambda: None,
+            on_update=updates.append,
+            workbench=wb,
+            max_steps=1,
+        )
+        runner.start()
+        runner.join(timeout=5.0)
+        self.assertEqual(len(wb.executed), 1)
+        self.assertEqual(updates[-1].state, "partial")
+
+
 if __name__ == "__main__":
     unittest.main()
