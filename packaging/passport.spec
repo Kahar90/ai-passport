@@ -70,7 +70,10 @@ a = Analysis(
     [str(ROOT / "passport.py")],
     pathex=[str(ROOT)],
     binaries=[],
-    datas=[(str(ROOT / "assets" / "screens"), "assets/screens")],
+    datas=[
+        (str(ROOT / "assets" / "screens"), "assets/screens"),
+        (str(ROOT / "bridge" / "fence"), "bridge/fence"),
+    ],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

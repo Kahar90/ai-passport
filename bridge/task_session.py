@@ -17,6 +17,7 @@ from bridge.task_policy import (
     default_browser,
     named_browsers,
 )
+from bridge.workbench import WORKBENCH_TOOLS
 
 TASK_STEP_TIMEOUT = 90.0
 MAX_STEPS = 40
@@ -201,7 +202,7 @@ class TaskUpdate:
 
 # Files the card may open: documents, never programs or scripts.
 DOCUMENT_EXTENSIONS = frozenset(
-    "pdf doc docx odt rtf txt md csv xls xlsx ods ppt pptx odp png jpg jpeg gif html htm".split()
+    "pdf doc docx odt rtf txt md csv xls xlsx ods ppt pptx odp png jpg jpeg gif html htm drawio".split()
 )
 MAX_LABEL_CHARS = 16
 MAX_PATH_CHARS = 260
@@ -503,6 +504,7 @@ class TaskRunner:
         max_steps: int = MAX_STEPS,
         max_seconds: float = MAX_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        workbench: Optional[Any] = None,
     ) -> None:
         self._goal = goal
         self._background = bool(background)
@@ -512,6 +514,7 @@ class TaskRunner:
         self._max_steps = int(max_steps)
         self._max_seconds = float(max_seconds)
         self._clock = clock
+        self._workbench = workbench
         self._lock = threading.RLock()
         self._stopped = False
         self._started = False
@@ -680,6 +683,11 @@ class TaskRunner:
             self._stepper.cancel()
         except Exception:
             pass
+        if self._workbench is not None:
+            try:
+                self._workbench.kill_running()
+            except Exception:
+                pass
         if sync_client is not None:
             self._close_quietly(sync_client)
         if should_emit:
@@ -693,6 +701,16 @@ class TaskRunner:
     def _output(self, title: str, detail: str) -> Tuple[Optional[TaskOutput], str, str]:
         """What the task made, and the reply with a guessed folder, such as
         C:\\Users\\YourName, put right."""
+        if self._workbench is not None:
+            try:
+                wb_path = self._workbench.best_output_file(f"{title}\n{detail}")
+            except Exception:
+                wb_path = None
+            if isinstance(wb_path, str) and wb_path:
+                output = TaskOutput(
+                    "file", wb_path, _label("Open", os.path.basename(wb_path), "file")
+                )
+                return output, title, detail
         saved = saved_file(f"{title}\n{detail}", self._since, self._typed)
         if saved is not None:
             named, path = saved
@@ -857,10 +875,14 @@ class TaskRunner:
         try:
             client = self._client_factory()
         except Exception as exc:
+            if self._workbench is not None:
+                return None
             if not self._stop_requested():
                 self._fail(TITLE_CLIENT_ERROR, exc)
             return None
         if client is None:
+            if self._workbench is not None:
+                return None
             if not self._stop_requested():
                 self._fail(TITLE_CLIENT_ERROR, "no controller")
             return None
@@ -953,14 +975,27 @@ class TaskRunner:
             deadline = self._clock() + self._max_seconds
             client = self._acquire_client()
             if client is None:
-                return
-            try:
-                client.start()
-                raw_tools = client.tools()
-            except Exception as exc:
-                if not self._stop_requested():
-                    self._fail(TITLE_CLIENT_ERROR, exc)
-                return
+                if self._workbench is None:
+                    return
+                client = None
+            if client is not None:
+                try:
+                    client.start()
+                    raw_tools = client.tools()
+                except Exception as exc:
+                    if self._workbench is not None:
+                        try:
+                            client.close()
+                        except Exception:
+                            pass
+                        client = None
+                        raw_tools = []
+                    else:
+                        if not self._stop_requested():
+                            self._fail(TITLE_CLIENT_ERROR, exc)
+                        return
+            else:
+                raw_tools = []
             if self._stop_requested():
                 return
             if self._background:
@@ -976,11 +1011,21 @@ class TaskRunner:
                 ),
             )
             self._policy = policy
+            tool_defs = policy.tool_defs(raw_tools) + [ASK_USER_TOOL]
+            if self._workbench is not None:
+                tool_defs = tool_defs + list(self._workbench.tool_defs())
             tools = sorted(
-                policy.tool_defs(raw_tools) + [ASK_USER_TOOL],
+                tool_defs,
                 key=lambda tool: tool["function"]["name"],
             )
             messages: List[Dict[str, Any]] = []
+            if self._workbench is not None:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": self._workbench.context_message(self._goal),
+                    }
+                )
             used_calls = 0
             warn_at = self._max_steps // 5
             while True:
@@ -1069,6 +1114,82 @@ class TaskRunner:
                                 "content": ANSWER_TEXT.format(answer) if answer else CONTINUE_TEXT,
                             }
                         )
+                        continue
+                    if self._workbench is not None and call["name"] in WORKBENCH_TOOLS:
+                        tool_name = call["name"]
+                        call_id = call["id"]
+                        wb_arguments = _parse_tool_arguments(call["arguments"])
+                        if wb_arguments is None:
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call_id,
+                                    "content": "Arguments must be a JSON object.",
+                                }
+                            )
+                            continue
+                        if self._workbench.needs_script_consent(tool_name):
+                            title, detail = self._workbench.consent_prompt()
+                            approved, waited = self._ask_confirmation(
+                                title,
+                                self._workbench.label(tool_name, wb_arguments),
+                                detail,
+                            )
+                            deadline += waited
+                            if approved is None:
+                                return
+                            if not approved:
+                                messages.append(
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": call_id,
+                                        "content": DECLINED_TEXT,
+                                    }
+                                )
+                                continue
+                            self._workbench.grant_script_consent()
+                        action_label = self._workbench.label(tool_name, wb_arguments)
+                        if not self._begin_step(action_label):
+                            return
+                        try:
+                            result = self._workbench.execute(tool_name, wb_arguments)
+                        except Exception as exc:
+                            if self._stop_requested():
+                                return
+                            self._fail(TITLE_CALL_ERROR, exc)
+                            return
+                        if self._stop_requested():
+                            return
+                        self._calls += 1
+                        self._complete_step(action_label)
+                        result_text = getattr(result, "text", "")
+                        if not isinstance(result_text, str):
+                            result_text = ""
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "content": result_text[:MAX_TOOL_TEXT_CHARS],
+                            }
+                        )
+                        result_images = getattr(result, "images", ()) or ()
+                        if result_images:
+                            parts: List[Dict[str, Any]] = [
+                                {
+                                    "type": "text",
+                                    "text": f"Rendered output from {tool_name}.",
+                                }
+                            ]
+                            for mime, encoded in list(result_images)[:3]:
+                                parts.append(
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {
+                                            "url": f"data:{mime};base64,{encoded}",
+                                        },
+                                    }
+                                )
+                            screenshot = {"role": "user", "content": parts}
                         continue
                     over = None
                     if self._clock() > deadline:

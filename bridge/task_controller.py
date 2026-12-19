@@ -9,6 +9,7 @@ from .orb import _primary_work_area
 from .task_cua import CuaClient, find_cua_driver, show_window
 from .task_panel import TaskPanel, TaskPanelView
 from .task_session import MinutesTaskStepper, TaskOutput, TaskRunner, TaskUpdate
+from .claude_engine import ClaudeDocumentRunner, find_claude_exe, is_document_task
 
 CONTEXT_SECONDS = 60.0
 MAX_RESULT_CONTEXT = 800
@@ -22,6 +23,21 @@ CONSENT_TITLE = "Let Passport use your computer?"
 
 def _has_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _accepts_kwarg(target: Any, name: str) -> bool:
+    try:
+        import inspect
+
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in params.values()
+    )
 
 
 def open_output(output: TaskOutput) -> bool:
@@ -60,6 +76,10 @@ class TaskController:
         cua_path: Optional[str] = None,
         origin: Optional[Callable[[], Any]] = None,
         opener: Callable[[TaskOutput], bool] = open_output,
+        workbench_factory: Optional[Callable[[str], Any]] = None,
+        doc_engine: Optional[Callable[[], str]] = None,
+        claude_exe: Optional[Callable[[], Optional[str]]] = None,
+        claude_runner_factory: Optional[Callable[..., Any]] = None,
     ) -> None:
         self._root = root
         self._scale = scale
@@ -75,6 +95,10 @@ class TaskController:
         )
         self._origin = origin
         self._opener = opener
+        self._workbench_factory = workbench_factory
+        self._doc_engine = doc_engine
+        self._claude_exe = claude_exe
+        self._claude_runner_factory = claude_runner_factory
         self._output: Optional[TaskOutput] = None
         self._lock = threading.RLock()
         self._panel: Any = None
@@ -91,7 +115,37 @@ class TaskController:
         self._last_state: Optional[str] = None
 
     def available(self) -> bool:
-        return _has_text(self._exe) and _has_text(self._cua_path)
+        if _has_text(self._exe) and _has_text(self._cua_path):
+            return True
+        if callable(self._workbench_factory):
+            if _has_text(self._exe):
+                return True
+            if (
+                self._resolve_doc_engine() == "claude"
+                and _has_text(self._resolve_claude_exe())
+            ):
+                return True
+        return False
+
+    def _resolve_doc_engine(self) -> str:
+        loader = self._doc_engine
+        if not callable(loader):
+            return "deepseek"
+        try:
+            value = loader()
+        except Exception:
+            return "deepseek"
+        return "claude" if value == "claude" else "deepseek"
+
+    def _resolve_claude_exe(self) -> Optional[str]:
+        finder = self._claude_exe
+        if not callable(finder):
+            return find_claude_exe()
+        try:
+            value = finder()
+        except Exception:
+            return None
+        return value if _has_text(value) else None
 
     def consent(self) -> Optional[bool]:
         loader = self._load_consent
@@ -298,14 +352,57 @@ class TaskController:
             self._post(lambda: self._apply_update(runner_ref, update, goal, background))
 
         runner_ref: Any = None
+        workbench: Any = None
+        if callable(self._workbench_factory):
+            try:
+                workbench = self._workbench_factory(goal)
+            except Exception:
+                workbench = None
         try:
-            if self._runner_factory is not None:
+            claude_path = self._resolve_claude_exe() if workbench is not None else None
+            route_claude = (
+                workbench is not None
+                and self._resolve_doc_engine() == "claude"
+                and _has_text(claude_path)
+                and is_document_task(
+                    goal,
+                    getattr(workbench, "active_doc", None),
+                    getattr(workbench, "selected_skills", None),
+                )
+            )
+            if route_claude:
+                if self._claude_runner_factory is not None:
+                    runner = self._claude_runner_factory(
+                        run_goal,
+                        background=background,
+                        claude_exe=claude_path,
+                        workbench=workbench,
+                        on_update=on_update,
+                    )
+                else:
+                    runner = ClaudeDocumentRunner(
+                        run_goal,
+                        background=background,
+                        claude_exe=claude_path,
+                        workbench=workbench,
+                        on_update=on_update,
+                    )
+            elif self._runner_factory is not None:
                 runner = self._runner_factory(
                     run_goal,
                     background=background,
                     stepper=stepper,
                     client_factory=lambda: CuaClient(cua_path),
                     on_update=on_update,
+                )
+            elif workbench is not None and _accepts_kwarg(TaskRunner, "workbench"):
+                runner = TaskRunner(
+                    run_goal,
+                    background=background,
+                    stepper=stepper,
+                    client_factory=lambda: CuaClient(cua_path),
+                    on_update=on_update,
+                    workbench=workbench,
                 )
             else:
                 runner = TaskRunner(
