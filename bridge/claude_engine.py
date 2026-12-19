@@ -495,6 +495,16 @@ class ClaudeDocumentRunner:
             TaskUpdate("failed", TITLE_CLAUDE_FAILED, steps, detail)
         )
 
+    def _finish_timeout(self) -> None:
+        with self._lock:
+            if self._stopped or self._final_emitted:
+                return
+            self._final_emitted = True
+            steps = self._done_steps_locked()
+        self._invoke_callback(
+            TaskUpdate("failed", TITLE_CLAUDE_TIMEOUT, steps)
+        )
+
     def _emit_starting(self) -> None:
         """Show the task as starting before the Claude Code process is spawned."""
         self._invoke_callback(
@@ -575,14 +585,7 @@ class ClaudeDocumentRunner:
                 returncode = None
             if timed_out:
                 self._kill_process(process)
-                with self._lock:
-                    if self._stopped or self._final_emitted:
-                        return
-                    self._final_emitted = True
-                    steps = self._done_steps_locked()
-                self._invoke_callback(
-                    TaskUpdate("failed", TITLE_CLAUDE_TIMEOUT, steps)
-                )
+                self._finish_timeout()
                 return
             if error_text is not None:
                 self._finish_failed(error_text[:200])
