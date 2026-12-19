@@ -22,7 +22,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from bridge.dsh_profile import is_allowed, prepare_profile, remember_allowed
+from bridge.dsh_profile import (
+    APP_AS_NODE,
+    is_allowed,
+    prepare_app_as_node,
+    prepare_profile,
+    remember_allowed,
+)
 from bridge.task_session import (
     MAX_NOTE_CHARS,
     NOTE_LABEL,
@@ -39,7 +45,7 @@ CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 REQUEST_TIMEOUT = 30.0
-PROMPT_TIMEOUT = 300.0
+PROMPT_TIMEOUT = 600.0
 CONFIRM_TIMEOUT = 300.0
 # DeepSeek Harness gives up on a desktop call after 60 seconds, so a question that such a
 # call waits for must end sooner. Otherwise its card blocks every later question.
@@ -74,6 +80,14 @@ DSH_FAILED_DETAIL = "DeepSeek Harness stopped before finishing."
 DSH_TIMEOUT_DETAIL = "DeepSeek Harness did not finish in time."
 DSH_UNCONFIRMED_DETAIL = "DeepSeek Harness finished without saying what it did."
 DSH_UNAVAILABLE_DETAIL = "The DeepSeek Harness runtime could not be started."
+TITLE_DSH_SIGN_IN = "Sign in to DeepSeek Harness first"
+DSH_SIGN_IN_DETAIL = (
+    "Open the DeepSeek Harness app and sign in, or add your DeepSeek API key there. "
+    "Then ask again."
+)
+# How DeepSeek Harness says that it has no key, and that nobody is signed in.
+_SIGNED_OUT_RE = re.compile(r"no API key for provider|Sign in to DeepSeek", re.IGNORECASE)
+ACCOUNT_PROVIDER = "deepseek-account"
 TITLE_DSH_PERMISSION = "Allow this action?"
 DSH_PERMISSION_DETAIL = (
     "DeepSeek Harness asked for permission for one action. "
@@ -108,7 +122,12 @@ DSH_WRAP_UP_TEXT = (
 DSH_PROMPT_PREFIX = (
     "Use the desktop MCP server's native computer-use tools first for browser and "
     "desktop work. Get a reference of the current screen first; use one dedicated "
-    "working browser tab and respect preexisting tabs. Do not save, submit, or "
+    "working browser tab and respect preexisting tabs. "
+    "The user must allow each app you look at, so leave apps alone that the request does not "
+    "need. Open a program with cua.getApp, which starts it when it is not running. Never open a "
+    "program, a file or a page from the shell or a script: windows cannot start there, and the "
+    "user gets an error message. Do not control the mouse, the keyboard or other windows from "
+    "there either. Do not save, submit, or "
     "change anything the user did not request, and keep to every limit the user sets. "
     "Never send, post, buy, pay, delete, accept terms, or install software or packages "
     "unless the user asked for exactly that. If an action is denied, do not "
@@ -146,10 +165,10 @@ UNSAFE_ENV_NAMES = frozenset(
 _RELAY_JS_TEMPLATE = r"""
 const{spawn}=require('node:child_process');
 const http=require('node:http');
-const bin=process.argv[1];
+const[command,...args]=process.argv.slice(1);
 const port=__PORT__;
 const nonce=__NONCE__;
-const child=spawn(process.execPath,[bin,'--profile',process.argv[2]],{stdio:['pipe','pipe','inherit'],windowsHide:true});
+const child=spawn(command,args,{stdio:['pipe','pipe','inherit'],windowsHide:true});
 function writeChild(raw){try{child.stdin.write(raw)}catch(e){}}
 function labelsOf(msg){
   const params=msg&&typeof msg==='object'&&msg.params&&typeof msg.params==='object'?msg.params:{};
@@ -222,12 +241,24 @@ child.on('exit',code=>{try{process.exit(code||0)}catch(e){}});
 
 @dataclass(frozen=True)
 class DshRuntime:
-    """Absolute paths for the bundled Node runtime and the installed dsh CLI entry."""
+    """Absolute paths for the bundled Node runtime and the dsh CLI entry.
+
+    ``app`` is the desktop app's program. It is set when only that program can read the CLI,
+    which then sits inside the app's archive.
+    """
 
     node: str
     bin_path: str
     dsh_cmd: str = ""
     animator: str = ""
+    app: str = ""
+
+    def command(self, profile: str) -> Tuple[List[str], Dict[str, str]]:
+        """The command that runs a profile, and what to add to its environment."""
+        if not self.app:
+            return [self.node, self.bin_path, "--profile", profile], {}
+        command = [self.app, "--expose-internals", "-r", prepare_app_as_node()]
+        return [*command, self.bin_path, "--profile", profile], {APP_AS_NODE: "1"}
 
 
 def dsh_workspace() -> Path:
@@ -285,11 +316,16 @@ def _find_animator(localappdata: str) -> str:
     return os.path.abspath(path) if os.path.isfile(path) else ""
 
 
+_APP_CLI = os.path.join(
+    "dsh", "node_modules", "@deepseek-ai", "dsh-desktop-host", "lib", "cli.js"
+)
+
+
 def find_dsh_runtime(
     preferred_cmd: Optional[str] = None,
     localappdata: Optional[str] = None,
 ) -> Optional[DshRuntime]:
-    """Resolve bundled Node and lib/bin.js next to the resolved dsh.cmd."""
+    """Resolve bundled Node with the npm CLI, or with the one inside the desktop app."""
     base = localappdata or os.environ.get("LOCALAPPDATA")
     if not base:
         return None
@@ -310,13 +346,10 @@ def find_dsh_runtime(
             return None
     except OSError:
         return None
-    cmd = _resolve_dsh_cmd(preferred_cmd)
-    if cmd is None:
-        return None
-    folder = os.path.dirname(cmd)
+    cmd = _resolve_dsh_cmd(preferred_cmd) or ""
     candidates: List[str] = []
-    current = folder
-    for _ in range(5):
+    current = os.path.dirname(cmd)
+    for _ in range(5 if cmd else 0):
         candidates.append(
             os.path.join(
                 current, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"
@@ -340,7 +373,18 @@ def find_dsh_runtime(
                 )
         except OSError:
             continue
-    return None
+    home = os.path.abspath(os.path.join(base, "Programs", "DeepSeek Harness"))
+    app = os.path.join(home, "DeepSeek Harness.exe")
+    archive = os.path.join(home, "resources", "app.asar")
+    if not (os.path.isfile(app) and os.path.isfile(archive)):
+        return None
+    return DshRuntime(
+        node=os.path.abspath(node),
+        bin_path=os.path.join(archive, _APP_CLI),
+        dsh_cmd=cmd,
+        animator=_find_animator(base),
+        app=app,
+    )
 
 
 def task_brief(goal: str, workbench: Any = None, background: bool = False) -> str:
@@ -594,6 +638,18 @@ def _tool_label(update: Dict[str, Any]) -> str:
     return "Using the computer"
 
 
+def _account_model(options: Any) -> str:
+    """The first model DeepSeek Harness offers through its account. None when signed out."""
+    for option in options if isinstance(options, list) else []:
+        if _dict(option).get("id") != "model":
+            continue
+        for group in option.get("options") or []:
+            if _dict(group).get("group") == ACCOUNT_PROVIDER:
+                for model in group.get("options") or []:
+                    return str(_dict(model).get("value") or "")
+    return ""
+
+
 class _AbortRun(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -658,6 +714,7 @@ class DshTaskRunner:
         self._confirm_decision: Optional[bool] = None
         self._next_id = 0
         self._session_id = self._resume_session_id
+        self._account_model = ""
         self._completed: List[str] = []
         self._active_label: Optional[str] = None
         self._notes: List[str] = []
@@ -1158,7 +1215,8 @@ class DshTaskRunner:
             if message.get("id") != req_id:
                 continue
             if "error" in message:
-                raise _AbortRun("failed")
+                error = str(_dict(message["error"]).get("message"))
+                raise _AbortRun("signed out" if _SIGNED_OUT_RE.search(error) else "failed")
             result = message.get("result")
             return result if isinstance(result, dict) else {}
 
@@ -1187,19 +1245,15 @@ class DshTaskRunner:
     def _session_params(
         self, workspace: str, relay_js: str, runtime: DshRuntime
     ) -> Dict[str, Any]:
+        command, env = runtime.command(prepare_profile(runtime.animator))
         params: Dict[str, Any] = {
             "cwd": workspace,
             "mcpServers": [
                 {
                     "name": "desktop",
                     "command": runtime.node,
-                    "args": [
-                        "-e",
-                        relay_js,
-                        runtime.bin_path,
-                        prepare_profile(runtime.animator),
-                    ],
-                    "env": [],
+                    "args": ["-e", relay_js, *command],
+                    "env": [{"name": name, "value": value} for name, value in env.items()],
                 }
             ],
         }
@@ -1227,6 +1281,7 @@ class DshTaskRunner:
         if not isinstance(session_id, str) or not session_id:
             raise _AbortRun("failed")
         self._session_id = session_id
+        self._account_model = _account_model(result.get("configOptions"))
         self._notify_session(session_id)
         return session_id
 
@@ -1256,6 +1311,21 @@ class DshTaskRunner:
         stop_reason = result.get("stopReason")
         return stop_reason if isinstance(stop_reason, str) else None
 
+    def _prompt_signed_in(self, session_id: str, text: str) -> Optional[str]:
+        """Prompt with the API key, or with the account that the user signed in to."""
+        try:
+            return self._prompt(session_id, text)
+        except _AbortRun as abort:
+            if abort.reason != "signed out" or not self._account_model:
+                raise
+        self._request_wait(
+            "session/set_config_option",
+            {"sessionId": session_id, "configId": "model", "value": self._account_model},
+            self._work_clock() + self._request_timeout,
+        )
+        self._account_model = ""
+        return self._prompt(session_id, text)
+
     def _converse(self, session_id: str) -> Optional[str]:
         """Run the goal, then a further turn for whatever the user added meanwhile."""
         text = task_brief(self._goal, self._workbench, self._background)
@@ -1264,7 +1334,7 @@ class DshTaskRunner:
                 notes, self._notes = self._notes, []
             if notes:
                 text = f"{text}\n\n{NOTE_TEXT.format(' '.join(notes))}".strip()
-            stop_reason = self._prompt(session_id, text)
+            stop_reason = self._prompt_signed_in(session_id, text)
             text = ""
             with self._lock:
                 if self._notes:
@@ -1314,18 +1384,13 @@ class DshTaskRunner:
     def _spawn(
         self, runtime: DshRuntime, workspace: str
     ) -> Any:
-        cmd = [
-            runtime.node,
-            runtime.bin_path,
-            "--profile",
-            "acp",
-        ]
+        cmd, env = runtime.command("acp")
         kwargs: Dict[str, Any] = {
             "cwd": workspace,
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
-            "env": _sanitized_env(),
+            "env": {**_sanitized_env(), **env},
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",
@@ -1413,13 +1478,10 @@ class DshTaskRunner:
                 TITLE_DSH_UNCONFIRMED, DSH_UNCONFIRMED_DETAIL, reset=False
             )
             return
-        title, detail = _split_result(text)
         output = None
-        published = self._publish_output(text)
-        if published is not None:
-            # The user gets the copy next to their document, so name that one.
-            source, path = published
-            title, detail = _split_result(text.replace(source, path))
+        text, path = self._publish_output(text)
+        title, detail = _split_result(text)
+        if path:
             output = TaskOutput("file", path, _label("Open", os.path.basename(path), "file"))
         if output is not None and output.target.lower() not in f"{title}\n{detail}".lower():
             detail = f"{detail}\nSaved to {output.target}".strip()
@@ -1432,14 +1494,14 @@ class DshTaskRunner:
             "done", title or TITLE_DSH_DONE, detail, output=output
         )
 
-    def _publish_output(self, reply: str) -> Optional[Tuple[str, str]]:
-        """Copy the file the task made next to the user's document: where from and where to."""
+    def _publish_output(self, reply: str) -> Tuple[str, Optional[str]]:
+        """Give the user the finished files: the reply with their paths, and the one to open."""
         if self._workbench is None:
-            return None
+            return reply, None
         try:
             return self._workbench.publish_output(reply)
         except Exception:
-            return None
+            return reply, None
 
     def _elicitation_question(
         self, message: str, labels: List[str]
@@ -1590,6 +1652,9 @@ class DshTaskRunner:
                 elif reason == "timeout":
                     self._close_process(own_process, kill=True)
                     self._finish_partial(TITLE_DSH_TIMEOUT, DSH_TIMEOUT_DETAIL)
+                elif reason == "signed out":
+                    self._close_process(own_process, kill=True)
+                    self._finish_partial(TITLE_DSH_SIGN_IN, DSH_SIGN_IN_DETAIL)
                 elif reason == "cancelled":
                     self._close_process(own_process, kill=True)
                     self._finish_partial(

@@ -12,28 +12,17 @@ import time
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
-from .office_com import needs_excel_to_edit
+from .office_com import needs_excel_to_edit, results_dir
 
-WORKBENCH_EXTENSIONS = frozenset(
+# What a task can hand over, with the documents it is usually asked for.
+DOCUMENT_EXTENSIONS = frozenset(
     {
-        ".pptx",
-        ".pptm",
-        ".xlsx",
-        ".xlsm",
-        ".xls",
-        ".drawio",
-        ".pdf",
-        ".docx",
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".csv",
-        ".txt",
-        ".md",
+        ".pptx", ".pptm", ".xlsx", ".xlsm", ".xls", ".drawio", ".pdf", ".docx",
+        ".csv", ".txt", ".md", ".html",
     }
 )
-_OUTPUT_SCAN_EXTENSIONS = frozenset({".pptx", ".xlsx", ".xlsm", ".drawio", ".pdf", ".docx"})
-_SKIP_DIR_NAMES = frozenset({"_render", "backup"})
+OUTPUT_EXTENSIONS = DOCUMENT_EXTENSIONS | {".png", ".jpg", ".jpeg", ".svg"}
+_SKIP_DIR_NAMES = frozenset({"_render", "backup", "scratch"})
 
 
 def _first_existing(paths: Sequence[Optional[str]]) -> Optional[str]:
@@ -58,11 +47,20 @@ def find_script_python(preferred: Optional[str] = None) -> Optional[str]:
         )
     if not getattr(sys, "frozen", False):
         candidates.append(sys.executable)
+    installed = shutil.which("python")
+    if installed and (Path(installed).parent / "Lib/site-packages/openpyxl").is_dir():
+        candidates.append(installed)
+    if localappdata:
+        # DeepSeek Harness brings a Python with the Office libraries.
+        candidates.append(
+            os.path.join(
+                localappdata,
+                "Programs/DeepSeek Harness/resources/runtime/primary-runtime",
+                "dependencies/python/python.exe",
+            )
+        )
     found = _first_existing(candidates)
-    if found:
-        return found
-    which = shutil.which("python") or shutil.which("py")
-    return which
+    return os.path.normpath(found) if found else installed or shutil.which("py")
 
 
 def find_drawio_exe(preferred: Optional[str] = None) -> Optional[str]:
@@ -99,13 +97,7 @@ class TaskWorkbench:
         self.active_doc = active_doc
         self.excel_backup = excel_backup
         self.selected_skills = selected_skills
-        if output_dir is not None:
-            self.output_dir: Optional[Path] = Path(output_dir)
-        elif active_doc is not None and getattr(active_doc, "path", ""):
-            parent = Path(getattr(active_doc, "path", "")).parent
-            self.output_dir = parent if parent.is_dir() else None
-        else:
-            self.output_dir = None
+        self.output_dir = Path(output_dir) if output_dir is not None else results_dir()
         self.python_exe = find_script_python(python_exe)
         self.drawio_exe = find_drawio_exe(drawio_exe)
         self._started_at = time.time()
@@ -142,14 +134,14 @@ class TaskWorkbench:
                 lines.append(
                     "Keep original sheets unchanged; put changes on new sheets. "
                     + source + "and save the updated workbook as "
-                    "a new file in the working folder (Passport will automatically "
-                    "save it into the active folder)."
+                    "a new file in the working folder."
                 )
                 if needs_excel_to_edit(backup_path or path):
                     lines.append(
                         "This workbook has shapes, macros or other parts that openpyxl "
                         "drops. Edit a copy of the backup in a new hidden Excel "
-                        "(win32com.client.DispatchEx('Excel.Application')), keep its file "
+                        "(win32com.client.DispatchEx('Excel.Application'), or New-Object "
+                        "-ComObject Excel.Application in PowerShell), keep its file "
                         "format, and quit that Excel. Starting it takes about a minute, so do "
                         "the whole edit in one script. Add a sheet with "
                         "book.Worksheets.Add(None, last_sheet); the After= keyword puts it "
@@ -164,14 +156,12 @@ class TaskWorkbench:
             elif self._is_powerpoint(doc):
                 lines.append(
                     "Never overwrite the original presentation; write a new styled .pptx "
-                    "file with a clear filename in the working folder (Passport will "
-                    "automatically save it into the active folder next to the original)."
+                    "file with a clear filename in the working folder."
                 )
-        if self.output_dir is not None:
-            lines.append(
-                "Destination folder after completion: %s (write into the working folder "
-                "only; Passport publishes the final file there for you)." % self.output_dir
-            )
+        lines.append(
+            "Write into the working folder only. When you finish, Passport copies every file "
+            "that your reply names to %s for the user." % self.output_dir
+        )
         return lines
 
     def selected_skill(self) -> str:
@@ -236,43 +226,26 @@ class TaskWorkbench:
         path = getattr(doc, "path", "") or ""
         return os.path.splitext(str(path))[1].lower() in {".pptx", ".pptm"}
 
-    @staticmethod
-    def _is_within(path: Path, root: Path) -> bool:
-        try:
-            path.relative_to(root)
-            return True
-        except ValueError:
-            return False
+    # -- finished files ---------------------------------------------------
 
-    # -- output detection -------------------------------------------------
+    def publish_output(self, reply: str = "") -> Tuple[str, Optional[str]]:
+        """Copy the finished files to the user's folder, without overwriting anything.
 
-    def publish_output(self, reply_text: str = "") -> Optional[Tuple[str, str]]:
-        """Copy a newly produced output from the isolated work_dir into output_dir.
-
-        Returns ``(source_path, published_path)``, or ``None`` if no output exists.
-        Tasks can write only in ``work_dir``; this step puts the single finished file
-        in ``output_dir`` without overwriting existing files.
+        Returns the reply with the new paths in it, and the file to offer to the user.
         """
-        source = self.best_output_file(reply_text)
-        if not source:
-            return None
-        if self.output_dir is None:
-            return source, source
-        try:
-            src_path = Path(source).resolve()
-            work_root = self.work_dir.resolve()
-        except OSError:
-            return source, source
-        if not self._is_within(src_path, work_root):
-            return source, source
-        dest_dir = Path(self.output_dir)
-        try:
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            target = self._unique_dest(dest_dir, src_path)
-            shutil.copy2(src_path, target)
-        except OSError:
-            return source, source
-        return source, str(target)
+        first: Optional[str] = None
+        for source in self.finished_files(reply):
+            path = str(source)
+            try:
+                self.output_dir.mkdir(parents=True, exist_ok=True)
+                target = self._unique_dest(self.output_dir, source)
+                shutil.copy2(source, target)
+                reply = reply.replace(path, str(target))
+                path = str(target)
+            except OSError:
+                pass
+            first = first or path
+        return reply, first or self._edited_original()
 
     def _unique_dest(self, dest_dir: Path, src_path: Path) -> Path:
         doc = self.active_doc
@@ -305,87 +278,38 @@ class TaskWorkbench:
                 return numbered
             counter += 1
 
-    def best_output_file(self, reply_text: str = "") -> Optional[str]:
-        doc = self.active_doc
-        doc_path = getattr(doc, "path", "") if doc is not None else ""
+    def finished_files(self, reply: str = "") -> List[Path]:
+        """The files that the reply names, in that order, or else the newest document."""
+        made: List[Tuple[float, Path]] = []
+        for folder, names, files in os.walk(self.work_dir.resolve()):
+            names[:] = [name for name in names if name.lower() not in _SKIP_DIR_NAMES]
+            for name in files:
+                path = Path(folder) / name
+                if path.suffix.lower() in OUTPUT_EXTENSIONS:
+                    try:
+                        made.append((path.stat().st_mtime, path))
+                    except OSError:
+                        pass
+        # A reply often names the user's own document, which the task may have copied.
+        own = os.path.basename(getattr(self.active_doc, "path", "") or "").lower()
+        named: List[Tuple[int, Path]] = []
+        for _, path in made:
+            text = str(path) if path.name.lower() == own else path.name
+            found = re.search(r"(?<![\w-])" + re.escape(text), reply, re.IGNORECASE)
+            if found:
+                named.append((found.start(), path))
+        if named:
+            return [path for _, path in sorted(named)]
+        documents = [item for item in made if item[1].suffix.lower() in DOCUMENT_EXTENSIONS]
+        return [max(documents)[1]] if documents else []
+
+    def _edited_original(self) -> Optional[str]:
+        """The open workbook, when the task changed that instead of making a file."""
+        path = getattr(self.active_doc, "path", "") or ""
         try:
-            work_root = self.work_dir.resolve()
+            if path and self._is_excel(self.active_doc):
+                if Path(path).stat().st_mtime >= self._started_at - 2.0:
+                    return path
         except OSError:
-            work_root = self.work_dir
-
-        original: Optional[str] = None
-        for candidate in self._mentioned_paths(reply_text or ""):
-            try:
-                resolved = Path(candidate)
-                if not resolved.is_absolute():
-                    resolved = self.work_dir / resolved
-                resolved = resolved.resolve()
-            except OSError:
-                continue
-            if not resolved.is_file():
-                continue
-            if resolved.suffix.lower() not in WORKBENCH_EXTENSIONS:
-                continue
-            if self._is_excluded_output(resolved, work_root, doc_path):
-                continue
-            if self._is_within(resolved, work_root):
-                return str(resolved)
-            if doc_path and self._is_excel(doc):
-                try:
-                    if resolved == Path(doc_path).resolve():
-                        original = str(resolved)
-                except OSError:
-                    pass
-
-        newest: Optional[Tuple[float, Path]] = None
-        try:
-            entries = list(work_root.iterdir())
-        except OSError:
-            entries = []
-        threshold = self._started_at - 2.0
-        for entry in entries:
-            try:
-                if entry.is_dir():
-                    continue
-                if entry.suffix.lower() not in _OUTPUT_SCAN_EXTENSIONS:
-                    continue
-                if entry.name in _SKIP_DIR_NAMES:
-                    continue
-                mtime = entry.stat().st_mtime
-            except OSError:
-                continue
-            if mtime < threshold:
-                continue
-            if newest is None or mtime > newest[0]:
-                newest = (mtime, entry)
-        if newest is not None:
-            return str(newest[1])
-        if original is not None:
-            return original
-
-        if doc_path and self._is_excel(doc):
-            try:
-                if Path(doc_path).stat().st_mtime >= threshold:
-                    return doc_path
-            except OSError:
-                pass
+            pass
         return None
-
-    def _mentioned_paths(self, reply_text: str) -> List[str]:
-        found: List[str] = []
-        for match in re.finditer(r"[A-Za-z]:\\[^\n\r\"'<>|]+", reply_text):
-            found.append(match.group(0).strip())
-        for match in re.finditer(r"[\w./\\-]+\.(?:pptx|pptm|xlsx|xlsm|xls|drawio|pdf|docx|png|jpg|jpeg|csv|txt|md)", reply_text, re.IGNORECASE):
-            found.append(match.group(0).strip())
-        return found
-
-    def _is_excluded_output(self, resolved: Path, work_root: Path, doc_path: str) -> bool:
-        if resolved.suffix.lower() == ".py":
-            return True
-        try:
-            parts = resolved.relative_to(work_root).parts
-        except ValueError:
-            return False
-        if parts and parts[0] in _SKIP_DIR_NAMES:
-            return True
-        return False

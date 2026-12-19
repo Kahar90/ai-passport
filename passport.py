@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+import webbrowser
 from ctypes import wintypes
 from dataclasses import replace
 from pathlib import Path
@@ -64,6 +65,7 @@ STARTING_TEXT = "Passport is still starting."
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
 DEFAULT_ICON_COLOUR = (24, 94, 168, 255)
+TASKS_URL = "https://github.com/Kahar90/ai-passport/blob/main/SETUP.md#do-things-on-your-pc"
 FAILURE_MESSAGES = {
     protocol.FAILED_TIMEOUT: "Minutes took too long",
     protocol.FAILED_MINUTES_NOT_FOUND: "Minutes not found",
@@ -1239,16 +1241,6 @@ def build_task_workbench(
         defaults,
     )
 
-    explorer_dir: Optional[str] = None
-    if active_doc is None:
-        try:
-            explorer_dir = office_com.discover_active_explorer_dir()
-        except Exception:
-            explorer_dir = None
-    output_dir = office_com.resolve_output_dir(
-        active_doc=active_doc,
-        explorer_dir=explorer_dir,
-    )
     print(
         f"workbench doc={active_doc.app if active_doc else 'none'} skills={len(installed)}",
         flush=True,
@@ -1260,7 +1252,6 @@ def build_task_workbench(
         active_doc=active_doc,
         excel_backup=excel_backup,
         selected_skills=selection,
-        output_dir=output_dir,
     )
 
 
@@ -2611,6 +2602,8 @@ def run_tray(
                     item("Let Passport use my computer", lambda *_: toggle_computer_use(),
                          checked=lambda _: consent["value"] is True,
                          visible=lambda _: launcher.mode == "direct" and _task_runtime() is not None),
+                    item("Set up computer use\u2026", lambda *_: webbrowser.open(TASKS_URL),
+                         visible=lambda _: launcher.mode == "direct" and _task_runtime() is None),
                     item("Forget allowed apps", lambda *_: forget_allowed_apps(),
                          visible=lambda _: launcher.mode == "direct" and _task_runtime() is not None),
                 ),

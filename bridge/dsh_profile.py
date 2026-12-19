@@ -103,6 +103,48 @@ export function apply(ctx) {
 """
 
 
+# The desktop app's program runs as Node only while this variable is set.
+APP_AS_NODE = "ELECTRON_RUN_AS_NODE"
+
+# A program that inherits the variable breaks if it is built like the desktop app, as VS Code
+# and Slack are. This keeps it away from everything that a task starts.
+_APP_AS_NODE_JS = r"""
+const cp = require('node:child_process')
+const { syncBuiltinESMExports } = require('node:module')
+
+const name = '__NAME__'
+const own = file => typeof file === 'string' && file.toLowerCase() === process.execPath.toLowerCase()
+// The app often starts itself through helpers, each of which takes its command after "--".
+const starts = (args, at) => args[at - 1] === '--' && own(args[at])
+if (!process.argv.some((_, at) => starts(process.argv, at))) delete process.env[name]
+
+const spawn = cp.spawn
+cp.spawn = function (file, args, options) {
+  if (!own(file)) return spawn.apply(this, arguments)
+  if (!Array.isArray(args)) { options = args; args = [] }
+  // Only the first one: what a sandbox helper starts in turn may not read this file.
+  const nested = args.findIndex((_, at) => starts(args, at))
+  args = [...args]
+  if (nested > 0) args.splice(nested + 1, 0, '-r', __filename)
+  args.unshift('-r', __filename)
+  const env = { ...(options?.env ?? process.env), [name]: '1' }
+  const child = spawn.call(this, file, args, { ...options, env })
+  if (nested > 0 && child.send) {
+    // The first helper gets the environment for its command in a message.
+    const send = child.send
+    child.send = function (message, ...rest) {
+      if (message?.type === 'start' && message.env) {
+        message = { ...message, env: { ...message.env, [name]: '1' } }
+      }
+      return send.call(this, message, ...rest)
+    }
+  }
+  return child
+}
+syncBuiltinESMExports()
+"""
+
+
 def profile_dir() -> Path:
     home = (os.environ.get("DSH_HOME") or "").strip()
     root = Path(os.path.expanduser(home)) if home else Path.home() / ".dsh"
@@ -124,6 +166,14 @@ def _write(path: Path, text: str) -> None:
     except (OSError, UnicodeDecodeError):
         pass
     path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def prepare_app_as_node() -> str:
+    """Write the script that the desktop app's program loads first, and return its path."""
+    path = profile_dir() / "app-as-node.cjs"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write(path, _APP_AS_NODE_JS.replace("__NAME__", APP_AS_NODE).lstrip())
+    return str(path)
 
 
 def prepare_profile(animator: str = "") -> str:

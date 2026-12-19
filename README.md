@@ -227,8 +227,9 @@ open links for the question. Audio never leaves the computer.
 
 ### Do things on your PC
 
-Install the DeepSeek Harness desktop app, sign in to it or add your DeepSeek
-key there, and keep Minutes set up with the Custom provider at
+Install the [DeepSeek Harness](https://www.deepseek.com/en/harness/) desktop
+app, sign in to it or add your DeepSeek key there, and keep Minutes set up with
+the Custom provider at
 `https://api.deepseek.com`. Passport can then carry out a task on your
 computer.
 
@@ -240,7 +241,7 @@ working while Passport carries on.
 When you ask for a comparison, a review or a report, the result appears on
 the task card. Click **Copy** to keep it. To get it in a document, name the
 app, for example "write the summary in Notepad". Hold ▼ while a task runs to
-add to it or correct it. After 5 minutes of work the card shows what Passport
+add to it or correct it. After 10 minutes of work the card shows what Passport
 found so far.
 
 While a task works in an app, a glow surrounds the window and a second pointer
@@ -275,8 +276,10 @@ skill by name in your request or set a default skill per app under **Skills**
 (PowerPoint defaults to `huawei-customer-deck` when installed).
 
 Passport saves a backup copy of an open workbook before an Excel task.
-PowerPoint and draw.io tasks put new files into your active document or File
-Explorer folder and offer **Open** on the finished card.
+
+Every file that a task makes goes to the **Passport** folder in your Documents:
+workbooks, decks, diagrams, reports and notes. The finished card offers **Open**.
+Passport never overwrites a file there, and your original stays as it was.
 
 ### Remember a spelling
 

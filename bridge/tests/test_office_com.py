@@ -11,9 +11,8 @@ from bridge.office_com import (
     ActiveDocument,
     backup_excel_workbook,
     discover_active_document,
-    discover_active_explorer_dir,
     needs_excel_to_edit,
-    resolve_output_dir,
+    results_dir,
 )
 
 
@@ -162,51 +161,11 @@ class BackupTests(TempDirMixin, unittest.TestCase):
 
 
 class ActiveExplorerAndOutputDirTests(TempDirMixin, unittest.TestCase):
-    def test_discover_active_explorer_prefers_topmost_window_and_matching_tab(self):
-        folder_a = self.root / "ProjectA"
-        folder_b = self.root / "Passport-Office-Test"
-        folder_c = self.root / "Other"
-        for d in (folder_a, folder_b, folder_c):
-            d.mkdir()
-
-        entries = [
-            (10, str(folder_a)),
-            (10, str(folder_b)),
-            (20, str(folder_c)),
-        ]
-        visible = {
-            99: (500, "Notepad"),
-            10: (1000, "Passport-Office-Test - File Explorer"),
-            20: (1000, "Other - File Explorer"),
-        }
-        found = discover_active_explorer_dir(
-            shell_probe=lambda: entries,
-            top_windows_fn=lambda: visible,
-        )
-        self.assertEqual(found, str(folder_b.resolve()))
-
-    def test_resolve_output_dir_prefers_active_doc_then_explorer_then_fallback(self):
-        doc_dir = self.root / "docs"
-        exp_dir = self.root / "explorer"
-        fb_dir = self.root / "fallback"
-        doc_dir.mkdir()
-        exp_dir.mkdir()
-        doc_file = doc_dir / "deck.pptx"
-        doc_file.write_bytes(b"pptx")
-        doc = ActiveDocument(app="powerpoint", path=str(doc_file), name="deck.pptx")
-
-        self.assertEqual(
-            resolve_output_dir(active_doc=doc, explorer_dir=str(exp_dir), fallback_dir=fb_dir),
-            doc_dir,
-        )
-        self.assertEqual(
-            resolve_output_dir(active_doc=None, explorer_dir=str(exp_dir), fallback_dir=fb_dir),
-            exp_dir.resolve(),
-        )
-        self.assertEqual(
-            resolve_output_dir(active_doc=None, explorer_dir=None, fallback_dir=fb_dir),
-            fb_dir,
-        )
+    def test_results_go_to_a_passport_folder_in_documents(self):
+        folder = results_dir()
+        self.assertEqual(folder.name, "Passport")
+        self.assertTrue(folder.is_absolute())
+        self.assertTrue(folder.parent.is_dir())
 
 
 if __name__ == "__main__":

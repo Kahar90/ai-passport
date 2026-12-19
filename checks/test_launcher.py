@@ -1798,8 +1798,7 @@ class SetupTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.dict(os.environ, {"LOCALAPPDATA": tmp}), \
-                patch.object(office_com, "discover_active_document", return_value=None), \
-                patch.object(office_com, "discover_active_explorer_dir", return_value=None):
+                patch.object(office_com, "discover_active_document", return_value=None):
             workbench = passport.build_task_workbench("tidy a list", skills_root=Path(tmp))
             self.assertTrue(Path(workbench.work_dir).is_dir())
             self.assertIn(dsh_engine.dsh_workspace(), Path(workbench.work_dir).resolve().parents)

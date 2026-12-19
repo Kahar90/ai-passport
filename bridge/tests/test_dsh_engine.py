@@ -266,6 +266,28 @@ class RuntimeResolutionTests(unittest.TestCase):
             with mock.patch.object(de.shutil, "which", return_value=None):
                 self.assertIsNone(de.find_dsh_runtime())
 
+    def test_the_desktop_app_alone_is_enough(self):
+        temp = make_dir()
+        self.addCleanup(shutil.rmtree, temp, ignore_errors=True)
+        node, _, bin_path = self._fixture(temp)
+        os.remove(bin_path)
+        home = Path(temp) / "Programs" / "DeepSeek Harness"
+        env = {"LOCALAPPDATA": temp, "DSH_HOME": os.path.join(temp, "dsh")}
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            de.shutil, "which", return_value=None
+        ):
+            self.assertIsNone(de.find_dsh_runtime())
+            for name in ("DeepSeek Harness.exe", "resources/app.asar"):
+                (home / name).write_bytes(b"x")
+            runtime = de.find_dsh_runtime()
+            command, extra = runtime.command("acp")
+        self.assertEqual(os.path.normcase(runtime.node), os.path.normcase(node))
+        self.assertEqual(command[0], str(home / "DeepSeek Harness.exe"))
+        self.assertEqual(command[-2:], ["--profile", "acp"])
+        self.assertIn("app.asar", command[-3])
+        self.assertTrue(Path(command[command.index("-r") + 1]).is_file())
+        self.assertEqual(extra, {"ELECTRON_RUN_AS_NODE": "1"})
+
     def test_workspace_is_stable_and_outside_repo(self):
         temp = make_dir()
         self.addCleanup(shutil.rmtree, temp, ignore_errors=True)
@@ -282,7 +304,6 @@ class RuntimeResolutionTests(unittest.TestCase):
 class RelayAndElicitationTests(unittest.TestCase):
     def test_relay_js_is_a_compact_stdio_relay(self):
         js = de.build_relay_js(43210, "nonce-value")
-        self.assertIn("--profile", js)
         self.assertIn("43210", js)
         self.assertIn("nonce-value", js)
         self.assertIn("127.0.0.1", js)
@@ -369,7 +390,7 @@ process.stdin.on('data',c=>{
                 )
             relay_js = de.build_relay_js(server.server_address[1], nonce)
             proc = subprocess.Popen(
-                [node, "-e", relay_js, child, "passport"],
+                [node, "-e", relay_js, node, child, "--profile", "passport"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -617,10 +638,11 @@ class DshRunnerTests(unittest.TestCase):
         self.assertEqual(desktop["name"], "desktop")
         self.assertEqual(desktop["command"], os.path.abspath(FAKE_RUNTIME.node))
         self.assertEqual(desktop["env"], [])
-        self.assertEqual(len(desktop["args"]), 4)
-        self.assertEqual(desktop["args"][3], "passport")
         self.assertEqual(desktop["args"][0], "-e")
-        self.assertEqual(desktop["args"][2], os.path.abspath(FAKE_RUNTIME.bin_path))
+        self.assertEqual(
+            desktop["args"][2:],
+            [FAKE_RUNTIME.node, FAKE_RUNTIME.bin_path, "--profile", "passport"],
+        )
         self.assertIn("elicitation", desktop["args"][1])
         prompt = next(m for m in process.requests if m.get("method") == "session/prompt")
         prompt_text = prompt["params"]["prompt"][0]["text"]
@@ -876,6 +898,48 @@ class DshRunnerTests(unittest.TestCase):
         self.assertTrue((root / "out" / "plan.xlsx").is_file())
         self.assertIn(final.output.target, final.detail)
         self.assertNotIn(str(made), final.detail)
+
+    def _signed_out_script(self, accounts):
+        base = base_script(text="Done it.")
+        model = {"value": "[account, flash]", "name": "Flash"}
+        groups = [{"group": "deepseek-official", "options": [{"value": "key"}]}]
+        if accounts:
+            groups.append({"group": "deepseek-account", "options": [model]})
+        chosen = []
+
+        def script(process, message):
+            method = message.get("method")
+            reply = {"jsonrpc": "2.0", "id": message.get("id")}
+            if method == "session/new":
+                options = [{"id": "model", "options": groups}]
+                process.push({**reply, "result": {"sessionId": "s", "configOptions": options}})
+            elif method == "session/set_config_option":
+                chosen.append(message["params"]["value"])
+                process.push({**reply, "result": {}})
+            elif method == "session/prompt" and not chosen:
+                error = 'turn failed: no API key for provider route "deepseek-official"'
+                process.push({**reply, "error": {"code": -32603, "message": error}})
+            else:
+                base(process, message)
+
+        return script, chosen
+
+    def test_without_a_key_the_signed_in_account_is_used(self):
+        script, chosen = self._signed_out_script(accounts=True)
+        runner, popen, updates, workspace = self._make(script)
+        runner.start()
+        runner.join(timeout=4.0)
+        self.assertEqual(chosen, ["[account, flash]"])
+        self.assertEqual((updates[-1].state, updates[-1].title), ("done", "Done it."))
+
+    def test_without_a_key_or_an_account_the_user_is_told_to_sign_in(self):
+        script, chosen = self._signed_out_script(accounts=False)
+        runner, popen, updates, workspace = self._make(script)
+        runner.start()
+        runner.join(timeout=4.0)
+        self.assertEqual(chosen, [])
+        self.assertEqual(updates[-1].title, de.TITLE_DSH_SIGN_IN)
+        self.assertEqual(updates[-1].detail, de.DSH_SIGN_IN_DETAIL)
 
     def test_missing_stop_reason_is_partial(self):
         runner, popen, updates, workspace = self._make(

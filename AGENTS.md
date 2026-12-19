@@ -38,12 +38,16 @@ Continue with x64 Windows 10 or later when Windows lists at least one
 Bluetooth device. You need Python only to flash from the terminal. Without
 Python, use the browser flash in step 4.
 
+If the Passport already works with another computer, don't flash it. Flashing
+would erase that computer. Skip step 4. In step 5, the user presses OK on the
+Passport and chooses **Pair a computer**.
+
 ## 2. Download the release
 
 ```powershell
 $dir = Join-Path "$env:USERPROFILE\Downloads" ("ai-passport-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
-$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.7.0"
+$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.8.0"
 $files = "Passport.exe", "ai-passport-firmware.bin"
 foreach ($file in ($files + "SHA256SUMS.txt")) {
 	Invoke-WebRequest "$base/$file" -OutFile "$dir\$file"
@@ -217,6 +221,13 @@ nothing selected, Ctrl+Alt+/ starts a drag-to-capture overlay for a screen
 area. Answers appear in a panel, with up to three clickable source sites when
 web search was used. Turn **Ask can search the web** off if the user does not
 want DeepSeek to search the web or open links.
+
+For computer use, the user also installs the
+[DeepSeek Harness](https://www.deepseek.com/en/harness/) desktop app in the
+folder its installer suggests, opens it, and signs in or adds their key there.
+Then **Advanced** lists **Let Passport use my computer**. If it lists **Set up
+computer use…**, Passport can't find the app. Files that a task makes go to the
+**Passport** folder in the user's Documents.
 
 To test editing by voice, the user selects a word in Notepad, holds ▼, says
 "change this to hello", and lets go. The Passport shows **Updated**, and the

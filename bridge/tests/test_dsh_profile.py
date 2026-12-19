@@ -36,6 +36,35 @@ process.stdin.setEncoding('utf8').on('data', text => {
 })
 """
 
+# Starts another program, itself, and itself through a helper, as DeepSeek Harness does.
+APP_JS = r"""
+const { spawn, spawnSync } = require('node:child_process')
+const name = 'ELECTRON_RUN_AS_NODE'
+const run = (args, options) => new Promise(done => {
+  const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'inherit', 'ipc'], ...options })
+  let text = ''
+  child.stdout.on('data', data => { text += data })
+  child.on('close', () => done(text.trim()))
+  if (args.includes('--')) child.send({ type: 'start', env: { PATH: 'x' } })
+})
+const helper = `process.once('message', m => {
+  console.log(m.env['${name}'], process.argv.map(arg => arg === process.execPath ? 'app' : arg === '-r' ? arg : '').join(''))
+  process.disconnect()
+})`
+;(async () => {
+  const other = spawn('cmd.exe', ['/d', '/c', 'set'], { stdio: ['ignore', 'pipe', 'inherit'] })
+  let env = ''
+  other.stdout.on('data', data => { env += data })
+  await new Promise(done => other.on('close', done))
+  console.log(JSON.stringify({
+    other: env.includes(name),
+    itself: await run(['-e', `console.log('${name}' in process.env, process.execArgv[0])`]),
+    helper: await run(['-e', helper, '--', process.execPath, 'x.js', 'y']),
+    sandboxed: await run(['-e', helper, '--', process.execPath, 'x.js', '--', process.execPath]),
+  }))
+})()
+"""
+
 
 class ProfileTests(unittest.TestCase):
     def setUp(self):
@@ -45,6 +74,25 @@ class ProfileTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.folder = self.home / "profiles" / "passport"
+
+    def test_programs_a_task_starts_do_not_turn_into_node(self):
+        runtime = find_dsh_runtime()
+        if runtime is None:
+            self.skipTest("DeepSeek Harness is not installed")
+        preload = dp.prepare_app_as_node()
+        app = self.home / "app.js"
+        app.write_text(APP_JS, encoding="utf-8")
+        result = subprocess.run(
+            [runtime.node, "-r", preload, str(app)],
+            env={**os.environ, dp.APP_AS_NODE: "1"},
+            capture_output=True, text=True, timeout=30, creationflags=CREATE_NO_WINDOW,
+        )
+        # Each helper gets the variable for the app behind it, and this file goes to the first.
+        self.assertEqual(
+            json.loads(result.stdout or "null"),
+            {"other": False, "itself": "false -r", "helper": "1 appapp-r", "sandboxed": "1 appapp-rapp"},
+            result.stderr,
+        )
 
     def test_writes_a_profile_of_its_own_with_the_glow(self):
         self.assertEqual(dp.prepare_profile(r"C:\App\dsh-cua-animator.exe"), "passport")

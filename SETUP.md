@@ -14,7 +14,12 @@ pairing code yourself.
 - A Windows 10 or 11 x64 computer with Bluetooth.
 - Chrome or Edge, to flash the Passport from the browser.
 - Optional: a [DeepSeek API key](https://platform.deepseek.com/api_keys), for
-  AI polishing and editing by voice.
+  AI polishing, editing by voice, questions and computer use.
+- Optional: the [DeepSeek Harness](https://www.deepseek.com/en/harness/)
+  desktop app, for computer use.
+
+**Adding a second computer?** Follow [Add another computer](#add-another-computer)
+instead of steps 1 to 4.
 
 ## 1. Download the files
 
@@ -124,6 +129,24 @@ adds a Start menu shortcut, and starts when you sign in. You can turn off the
 sign-in start in the app window. Quit the downloaded app from the tray and
 open Passport from Start. Once it reconnects, delete the downloaded copy.
 
+### Add another computer
+
+A Passport that already works with one computer needs no flashing. Flashing it
+would erase the first computer.
+
+1. On the new computer, download `Passport.exe` from the
+   [latest release](https://github.com/Kahar90/ai-passport/releases/latest) and
+   run it.
+2. Type a name for this computer and choose a speech model, as above.
+3. When the window asks for pairing mode, press **OK** on the Passport and
+   choose **Pair a computer**.
+4. Type the 6-digit code in the window.
+5. For questions and computer use, do step 5 and
+   [Do things on your PC](#do-things-on-your-pc) on this computer too. Keys,
+   skills, allowed apps and custom words don't move between computers.
+
+To switch computers later, press **OK** on the Passport and pick one.
+
 ## 5. Optional: turn on the AI features
 
 AI polishing cleans up each dictation. Editing by voice rewrites text you've
@@ -149,8 +172,17 @@ uses another provider, the edit fails and your text stays as it was.
 ## Do things on your PC
 
 Passport can carry out a task on your computer, such as opening Notepad and
-writing a shopping list. Install the DeepSeek Harness desktop app, set it up
-with your DeepSeek account, and finish step 5 first.
+writing a shopping list. To set it up on a computer:
+
+1. Finish step 5. Passport uses that key to understand what you ask for.
+2. Install the desktop app from
+   [DeepSeek Harness](https://www.deepseek.com/en/harness/). Keep the folder
+   that its installer suggests.
+3. Open it once and sign in, or add your DeepSeek API key there. You can then
+   close it.
+4. Right-click the Passport tray icon and open **Advanced**. **Let Passport use
+   my computer** is now in the list. If you see **Set up computer use…**
+   instead, Passport can't find the app.
 
 Hold ▼ and say what to do, or type it in the Ask panel. The first task asks
 for permission. Press ▲ or click **Stop** to end a task. Say "in the
@@ -158,7 +190,8 @@ background" to keep working while Passport carries on. A report or comparison
 appears on the task card, where **Copy** keeps it. A task can also read and
 change files and run commands. Passport asks for permission once, then once for
 each app, and remembers it. **Forget allowed apps** in the tray under
-**Advanced** resets the apps. If the card says **Waiting for you**, clear what
+**Advanced** resets the apps. Files that a task makes go to the **Passport**
+folder in your Documents. If the card says **Waiting for you**, clear what
 it describes and click **Continue**. DeepSeek sees the windows a task works in, as
 screenshots and accessibility text; audio never leaves the computer.
 You can turn computer use off in the tray under **Advanced** with **Let
@@ -185,6 +218,7 @@ see the [README](README.md#use-the-passport).
 | The web flasher lists no port | Use a data cable. Try another USB port. |
 | **Install Minutes first** in the setup window | Your Passport.exe was built without Minutes. Download it again from the release page. |
 | **Edit failed** and **Original kept** on the Passport | Check the AI settings in step 5. Your text is unchanged. |
+| **Sign in to DeepSeek Harness first** | Open the DeepSeek Harness app, sign in or add your API key, and ask again. |
 | **Waiting for Passport** | Press any button on the Passport. Keep it within a few metres. |
 | Setup says Windows still remembers an old pairing | Open **Settings > Bluetooth & devices**, remove **Passport Minutes**, and select **Try again**. |
 | **Select text first** with text selected | Click in the text field again, select the text, and retry. In a terminal, voice editing is off on purpose. |
