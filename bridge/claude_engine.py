@@ -90,6 +90,9 @@ def find_claude_exe(preferred: Optional[str] = None) -> Optional[str]:
 def _has_explicit_skill(selected_skills: Any) -> bool:
     if not selected_skills:
         return False
+    explicit = getattr(selected_skills, "explicit", None)
+    if explicit is not None:
+        return bool(explicit)
     try:
         for skill in selected_skills:
             if isinstance(skill, dict):
@@ -127,9 +130,13 @@ def _active_doc_kind(active_doc: Any) -> Optional[str]:
         return None
     kind = active_doc
     if isinstance(active_doc, dict):
-        kind = active_doc.get("kind") or active_doc.get("type")
+        kind = active_doc.get("app") or active_doc.get("kind") or active_doc.get("type")
     elif not isinstance(active_doc, str):
-        kind = getattr(active_doc, "kind", None) or getattr(active_doc, "type", None)
+        kind = (
+            getattr(active_doc, "app", None)
+            or getattr(active_doc, "kind", None)
+            or getattr(active_doc, "type", None)
+        )
     if not isinstance(kind, str):
         return None
     kind = kind.lower()
@@ -287,6 +294,7 @@ class ClaudeDocumentRunner:
         self._thread: Optional[threading.Thread] = None
         self._process: Any = None
         self._completed: list = []
+        self._calls = 0
         self._confirm_event: Optional[threading.Event] = None
         self._confirm_decision: Optional[bool] = None
 
@@ -512,6 +520,7 @@ class ClaudeDocumentRunner:
         with self._lock:
             if self._stopped or self._final_emitted:
                 return
+            self._calls += 1
             if not self._completed or self._completed[-1] != label:
                 self._completed.append(label)
             steps = self._done_steps_locked()
@@ -536,13 +545,14 @@ class ClaudeDocumentRunner:
                 return
             self._final_emitted = True
             steps = self._done_steps_locked()
+            calls = self._calls
         self._invoke_callback(
             TaskUpdate(
                 "done",
                 title or TITLE_CLAUDE_DONE,
                 steps,
                 detail,
-                0,
+                calls,
                 0,
                 output,
             )

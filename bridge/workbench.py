@@ -54,6 +54,7 @@ WORKBENCH_EXTENSIONS = frozenset(
 )
 
 MAX_SCRIPT_OUTPUT_CHARS = 6000
+MAX_SKILL_FILE_CHARS = 30000
 MAX_RENDER_TEXT_CHARS = 4000
 MAX_RENDER_IMAGES = 3
 SCRIPT_TIMEOUT_SECONDS = 240.0
@@ -205,14 +206,14 @@ def pack_images_for_step(
     images = []
     for path in paths:
         try:
-            images.append(_load_rgb(path))
+            images.append((Path(path).stem or "page", _load_rgb(path)))
         except Exception:
             continue
     if not images:
         return ()
     if len(images) <= max_images:
         result = []
-        for image in images:
+        for _stem, image in images:
             scaled = _scale_to_edge(image, max_edge)
             result.append(("image/jpeg", _encode_jpeg(scaled, quality)))
         return tuple(result)
@@ -228,10 +229,7 @@ def pack_images_for_step(
         chunk = images[start : start + per_sheet]
         if not chunk:
             continue
-        tiles = []
-        for offset, image in enumerate(chunk):
-            stem = "tile%02d" % (start + offset + 1)
-            tiles.append((stem, image))
+        tiles = [(stem, image) for stem, image in chunk]
         result.append(("image/jpeg", _contact_sheet(tiles, max_edge, quality)))
     return tuple(result)
 
@@ -373,7 +371,11 @@ class TaskWorkbench:
             lines.append("Active document: %s (%s)" % (path, app) if app else "Active document: %s" % path)
             if self._is_excel(doc):
                 backup = self.excel_backup
-                backup_path = getattr(backup, "path", "") if backup is not None else ""
+                backup_path = (
+                    getattr(backup, "backup_path", "") or getattr(backup, "path", "")
+                    if backup is not None
+                    else ""
+                )
                 if backup_path:
                     lines.append("Excel backup: %s" % backup_path)
                 lines.append(
@@ -385,12 +387,18 @@ class TaskWorkbench:
                     "file in the working folder."
                 )
 
-        explicit = getattr(self.selected_skills, "explicit", None)
-        default = getattr(self.selected_skills, "default", None)
-        chosen = explicit or default
+        chosen = getattr(self.selected_skills, "primary", None)
+        if chosen is None:
+            explicit = getattr(self.selected_skills, "explicit", None)
+            if isinstance(explicit, (list, tuple)):
+                chosen = explicit[0] if explicit else None
+            else:
+                chosen = explicit
+            if chosen is None:
+                chosen = getattr(self.selected_skills, "default", None)
         if chosen is not None:
             name = getattr(chosen, "name", "") or str(chosen)
-            lines.append("Selected skill: %s" % name)
+            lines.append("Selected skill: %s (call read_skill first and follow it)" % name)
 
         skills = self._available_skills()
         if skills:
@@ -573,7 +581,7 @@ class TaskWorkbench:
             return WorkbenchToolResult(
                 text="read_skill could not read %s: %s" % (filename, exc), is_error=True
             )
-        return WorkbenchToolResult(text=_clip(text, MAX_SCRIPT_OUTPUT_CHARS))
+        return WorkbenchToolResult(text=_clip(text, MAX_SKILL_FILE_CHARS))
 
     def _execute_run_script(self, arguments: Dict[str, Any]) -> WorkbenchToolResult:
         code = arguments.get("code")
@@ -655,6 +663,11 @@ class TaskWorkbench:
         render_dir = self.work_dir / "_render"
         try:
             render_dir.mkdir(parents=True, exist_ok=True)
+            for old in render_dir.glob("*.png"):
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
         except OSError as exc:
             return WorkbenchToolResult(
                 text="Could not create the render folder: %s" % exc, is_error=True
@@ -676,12 +689,13 @@ class TaskWorkbench:
                 text="render failed: %s" % exc, is_error=True
             )
 
-        if not pngs:
+        is_excel = suffix in (".xlsx", ".xlsm", ".xls")
+        if not pngs and not (is_excel and note.strip()):
             return WorkbenchToolResult(
                 text=note or "render produced no images.", is_error=True
             )
 
-        images = pack_images_for_step(pngs, max_images=MAX_RENDER_IMAGES)
+        images = pack_images_for_step(pngs, max_images=MAX_RENDER_IMAGES) if pngs else ()
         self.render_count += 1
         text = note or ("Rendered %d image(s) of %s." % (len(images), resolved.name))
         text = _clip(text, MAX_RENDER_TEXT_CHARS)
@@ -770,15 +784,25 @@ class TaskWorkbench:
         except OSError as exc:
             return [], "Could not start the render helper: %s" % exc
         out = (proc.stdout or b"").decode("utf-8", "replace")
+        err = (proc.stderr or b"").decode("utf-8", "replace")
         pngs: List[Path] = []
+        notes: List[str] = []
         for line in out.splitlines():
-            line = line.strip()
-            if line.lower().endswith(".png") and os.path.isfile(line):
-                pngs.append(Path(line))
-        if not pngs:
-            err = (proc.stderr or b"").decode("utf-8", "replace")
+            stripped = line.strip()
+            if stripped.startswith("IMAGE:"):
+                candidate = stripped[len("IMAGE:") :].strip()
+                if candidate.lower().endswith(".png") and os.path.isfile(candidate):
+                    pngs.append(Path(candidate))
+            elif stripped.lower().endswith(".png") and os.path.isfile(stripped):
+                pngs.append(Path(stripped))
+            elif stripped:
+                notes.append(stripped)
+        if proc.returncode != 0 and not pngs:
+            return [], err or "\n".join(notes) or "The render helper failed."
+        summary = "\n".join(notes)
+        if not pngs and not summary:
             return [], err or "The render helper produced no images."
-        return pngs, ""
+        return pngs, summary
 
     # -- lifecycle --------------------------------------------------------
 
@@ -918,13 +942,14 @@ def render_powerpoint(win32, src, out_dir):
     app = win32.DispatchEx("PowerPoint.Application")
     presentation = None
     try:
-        presentation = app.Presentations.Open(src, WithWindow=False)
+        presentation = app.Presentations.Open(src, True, False, False)
         count = presentation.Slides.Count
+        print("powerpoint: %d slides" % count)
         for index in range(1, count + 1):
             target = os.path.join(out_dir, "slide%02d.png" % index)
-            presentation.Slides(index).Export(target, "PNG", 1600, 1200)
+            presentation.Slides(index).Export(target, "PNG", 1333, 750)
             if os.path.isfile(target):
-                print(target)
+                print("IMAGE:" + target)
     finally:
         if presentation is not None:
             try:
@@ -944,20 +969,37 @@ def render_excel(win32, src, out_dir):
     app.DisplayAlerts = False
     workbook = None
     try:
-        workbook = app.Workbooks.Open(src, ReadOnly=True)
-        for sheet_index in range(1, workbook.Sheets.Count + 1):
-            sheet = workbook.Sheets(sheet_index)
-            target = os.path.join(out_dir, "sheet%02d.png" % sheet_index)
-            try:
-                sheet.ExportAsFixedFormat(0, target)
-            except Exception:
-                pass
-            if os.path.isfile(target):
-                print(target)
+        workbook = app.Workbooks.Open(src, 0, True)
+        chart_num = 0
+        for sheet in workbook.Worksheets:
+            for co in sheet.ChartObjects():
+                chart_num += 1
+                safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(sheet.Name))[:20]
+                target = os.path.join(out_dir, "chart%02d-%s.png" % (chart_num, safe))
+                try:
+                    co.Chart.Export(target)
+                except Exception:
+                    continue
+                if os.path.isfile(target):
+                    print("IMAGE:" + target)
+            used = sheet.UsedRange
+            rows_count = int(used.Rows.Count)
+            cols_count = int(used.Columns.Count)
+            pivots_count = int(sheet.PivotTables().Count)
+            charts_count = int(sheet.ChartObjects().Count)
+            print(
+                "sheet %r: %d rows x %d cols, pivots=%d, charts=%d"
+                % (sheet.Name, rows_count, cols_count, pivots_count, charts_count)
+            )
+            max_r = min(rows_count, 12)
+            max_c = min(cols_count, 10)
+            for r in range(1, max_r + 1):
+                vals = [used.Cells(r, c).Text for c in range(1, max_c + 1)]
+                print("  ", vals)
     finally:
         if workbook is not None:
             try:
-                workbook.Close(SaveChanges=False)
+                workbook.Close(False)
             except Exception:
                 pass
         try:
