@@ -31,6 +31,14 @@ _LAZY_MODULES = {
     "asyncio": "asyncio",
     "engine": "bridge.engine",
     "vocabulary": "bridge.vocabulary",
+    "direct": "bridge.direct",
+    "screen": "bridge.screen",
+    "snip": "bridge.snip",
+    "ask": "bridge.ask",
+    "ask_panel": "bridge.ask_panel",
+    "task_controller": "bridge.task_controller",
+    "orb": "bridge.orb",
+    "overlay": "bridge.overlay",
 }
 
 
