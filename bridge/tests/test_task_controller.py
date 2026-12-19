@@ -38,8 +38,6 @@ class FakeRunner:
     def __init__(self, goal, **kwargs):
         self.goal = goal
         self.background = kwargs.get("background")
-        self.stepper = kwargs.get("stepper")
-        self.client_factory = kwargs.get("client_factory")
         self.on_update = kwargs.get("on_update")
         self.started = 0
         self.stop_calls = 0
@@ -68,7 +66,7 @@ class FakeRunner:
 
 
 class ControllerHarness:
-    def __init__(self, consent=None, exe="minutes.exe", cua="cua-driver.exe", origin=None):
+    def __init__(self, consent=None):
         self.consent = consent
         self.saved = []
         self.events = []
@@ -102,35 +100,29 @@ class ControllerHarness:
     def event(self, name, number):
         self.events.append((name, number))
 
-    def build(self, root=None, scale=1.0, exe="minutes.exe", cua="cua-driver.exe", origin=None):
+    def build(self, root=None, scale=1.0, runtime="runtime", origin=None):
         return tc.TaskController(
             root,
             scale,
-            exe=exe,
             post=lambda work: work(),
             load_consent=self.load_consent,
             save_consent=self.save_consent,
             on_event=self.event,
             panel_factory=self.panel_factory,
             runner_factory=self.runner_factory,
-            cua_path=cua,
+            find_runtime=lambda: runtime,
             origin=origin,
             opener=lambda output: self.opened.append(output) or True,
         )
 
 
 class TaskControllerAvailabilityTests(unittest.TestCase):
-    def test_available_and_enabled_require_exe_and_driver(self):
+    def test_available_and_enabled_require_the_runtime(self):
         harness = ControllerHarness(consent=True)
         self.assertTrue(harness.build().available())
         self.assertTrue(harness.build().enabled())
-        self.assertFalse(harness.build(exe="").available())
-        self.assertFalse(harness.build(exe="  ").available())
-        self.assertFalse(harness.build(exe=None).available())
-        self.assertFalse(harness.build(cua="").available())
-        self.assertFalse(harness.build(cua=" ").available())
-        self.assertFalse(harness.build(exe="").enabled())
-        self.assertFalse(harness.build(cua="").enabled())
+        self.assertFalse(harness.build(runtime=None).available())
+        self.assertFalse(harness.build(runtime=None).enabled())
 
     def test_consent_rejects_non_boolean_and_load_errors(self):
         harness = ControllerHarness(consent="yes")
@@ -342,14 +334,13 @@ class TaskControllerRunTests(unittest.TestCase):
                 controller = tc.TaskController(
                     None,
                     1.0,
-                    exe="minutes.exe",
                     post=lambda work: work(),
                     load_consent=harness.load_consent,
                     save_consent=harness.save_consent,
                     on_event=harness.event,
                     panel_factory=harness.panel_factory,
                     runner_factory=factory,
-                    cua_path="cua-driver.exe",
+                    find_runtime=lambda: "runtime",
                 )
                 controller.start("open Notepad", False)
                 controller.start("write a shopping list", False)
@@ -448,56 +439,29 @@ class TaskControllerRunTests(unittest.TestCase):
         controller = tc.TaskController(
             None,
             1.0,
-            exe="minutes.exe",
             post=lambda work: work(),
             load_consent=harness.load_consent,
             save_consent=harness.save_consent,
             on_event=harness.event,
             panel_factory=harness.panel_factory,
             runner_factory=mock.Mock(side_effect=RuntimeError("boom")),
-            cua_path="cua-driver.exe",
+            find_runtime=lambda: "runtime",
         )
         controller.start("Open Notepad", False)
         self.assertEqual(harness.events, [("task_failed", 0)])
         self.assertEqual(harness.panel.calls[-1][1].state, "failed")
         self.assertFalse(controller.active)
 
-    def test_default_runner_factory_builds_runner_and_client(self):
-        created = []
-
-        class CapturedRunner(FakeRunner):
-            def __init__(self, goal, **kwargs):
-                super().__init__(goal, **kwargs)
-                created.append(self)
-
-        class FakeCua:
-            def __init__(self, exe):
-                self.exe = exe
-
+    def test_default_runner_is_deepseek_harness(self):
         harness = ControllerHarness(consent=True)
         controller = tc.TaskController(
             None,
             1.0,
-            exe="C:/Minutes/minutes.exe",
             post=lambda work: work(),
             load_consent=harness.load_consent,
             save_consent=harness.save_consent,
-            on_event=harness.event,
-            panel_factory=harness.panel_factory,
-            cua_path="C:/Cua/cua-driver.exe",
         )
-        with mock.patch.object(tc, "TaskRunner", CapturedRunner), mock.patch.object(
-            tc, "CuaClient", FakeCua
-        ):
-            controller.start("Open Notepad", True)
-            self.assertEqual(len(created), 1)
-            runner = created[0]
-            self.assertEqual(runner.goal, "Open Notepad")
-            self.assertTrue(runner.background)
-            self.assertIsInstance(runner.stepper, tc.MinutesTaskStepper)
-            client = runner.client_factory()
-            self.assertIsInstance(client, FakeCua)
-            self.assertEqual(client.exe, "C:/Cua/cua-driver.exe")
+        self.assertIs(controller._runner_factory, tc.DshTaskRunner)
 
 
 class TaskControllerConversationTests(unittest.TestCase):
@@ -628,14 +592,13 @@ class TaskControllerContinuityTests(unittest.TestCase):
         return tc.TaskController(
             None,
             1.0,
-            exe="minutes.exe",
             post=lambda work: work(),
             load_consent=harness.load_consent,
             save_consent=harness.save_consent,
             on_event=harness.event,
             panel_factory=harness.panel_factory,
             runner_factory=harness.runner_factory,
-            cua_path="cua-driver.exe",
+            find_runtime=lambda: "runtime",
             **kwargs,
         )
 
@@ -819,14 +782,13 @@ class TaskControllerContinuityTests(unittest.TestCase):
         controller = tc.TaskController(
             None,
             1.0,
-            exe="minutes.exe",
             post=lambda work: work(),
             load_consent=harness.load_consent,
             save_consent=harness.save_consent,
             on_event=harness.event,
             panel_factory=harness.panel_factory,
             runner_factory=factory,
-            cua_path="cua-driver.exe",
+            find_runtime=lambda: "runtime",
         )
         controller.start("open Notepad", False)
         controller.start("write a shopping list", False)

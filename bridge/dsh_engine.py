@@ -1,6 +1,5 @@
-"""Experimental DeepSeek Harness ACP task engine with native computer use.
+"""Passport's task engine: DeepSeek Harness over ACP, with native computer use.
 
-TaskController selects it only when the saved task_engine setting is "dsh".
 It runs the official DeepSeek Harness ACP profile over stdio and attaches its
 native cua-mcp server through a small authenticated elicitation relay. Raw
 model/tool data is never logged or used as progress text.
@@ -23,13 +22,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from bridge.task_policy import _parse_goal_constraints
 from bridge.task_session import (
     MAX_NOTE_CHARS,
     NOTE_LABEL,
     NOTE_TEXT,
     TITLE_NOTE,
+    TaskOutput,
     TaskUpdate,
+    _label,
     _split_result,
 )
 
@@ -40,6 +40,9 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 REQUEST_TIMEOUT = 30.0
 PROMPT_TIMEOUT = 300.0
 CONFIRM_TIMEOUT = 300.0
+# DeepSeek Harness gives up on a desktop call after 60 seconds, so a question that such a
+# call waits for must end sooner. Otherwise its card blocks every later question.
+APP_CONFIRM_TIMEOUT = 50.0
 CLOSE_TIMEOUT = 5.0
 CANCEL_TIMEOUT = 10.0
 WRAP_UP_TIMEOUT = 45.0
@@ -54,10 +57,9 @@ TITLE_DSH_STARTING = "Starting DeepSeek Harness"
 TITLE_THINKING = "Thinking"
 TITLE_DSH_CONFIRM = "Let DeepSeek Harness run this task?"
 DSH_CONFIRM_DETAIL = (
-    "DeepSeek Harness gets broader access: it can read and change files on this "
-    "computer and run shell commands. You lose Passport's built-in tool "
-    "restrictions, browser guards and safety checks for this task. "
-    "Allow it to run this task now?"
+    "It can read and change files on this computer and run commands. "
+    "It asks before it uses each app, but not before each click. "
+    "You can stop it anytime."
 )
 TITLE_DSH_STOPPED = "Nothing else will run."
 TITLE_DSH_DONE = "Done"
@@ -68,6 +70,7 @@ TITLE_DSH_CANCELLED = "Task cancelled"
 TITLE_DSH_UNCONFIRMED = "Couldn't confirm what changed"
 TITLE_DSH_UNAVAILABLE = "DeepSeek Harness is not available"
 DSH_DENIED_DETAIL = "The action was not allowed, so the task stopped."
+DSH_UNANSWERED_DETAIL = "Nobody answered the question, so the task stopped. Ask again to go on."
 DSH_CANCELLED_DETAIL = "The DeepSeek Harness task was cancelled before it finished."
 DSH_FAILED_DETAIL = "DeepSeek Harness stopped before finishing."
 DSH_TIMEOUT_DETAIL = "DeepSeek Harness did not finish in time."
@@ -86,10 +89,28 @@ DSH_PROMPT_PREFIX = (
     "Use the desktop MCP server's native computer-use tools first for browser and "
     "desktop work. Get a reference of the current screen first; use one dedicated "
     "working browser tab and respect preexisting tabs. Do not save, submit, or "
-    "change anything the user did not request. If an action is denied, do not "
+    "change anything the user did not request, and keep to every limit the user sets. "
+    "Never send, post, buy, pay, delete, accept terms, or install software or packages "
+    "unless the user asked for exactly that. If an action is denied, do not "
     "switch to alternate tools; stop and report. Verify results before reporting. "
     "For Notepad, use setValue and read back the text to verify. "
     "Start the final reply with the answer itself in one short sentence."
+)
+
+DSH_BACKGROUND_TEXT = (
+    "The user keeps working on this computer meanwhile. Do not bring windows to the "
+    "front or move the focus unless there is no other way."
+)
+DSH_DOCUMENT_TEXT = (
+    "The active document matters only when the request is about it. Work on documents "
+    "with scripts or Office automation, not by clicking. Put finished files directly in "
+    "the working folder, and scripts and other scratch files in its scratch subfolder. "
+    "When the request is only about files or documents, leave the screen alone: do not "
+    "look at windows or ask to use apps. "
+    "Do what was asked and nothing more: no extra charts, sheets or restyling. Check "
+    "the finished file once, by reading a workbook back or by looking at rendered slides "
+    "and pages, and fix real defects. Then reply with a short summary and the full path "
+    "of the finished file."
 )
 
 UNSAFE_ENV_NAMES = frozenset(
@@ -100,14 +121,6 @@ UNSAFE_ENV_NAMES = frozenset(
         "DSH_TOOLS_MODE",
         "DSH_SYSTEM_PROMPT",
     }
-)
-
-_SAFETY_RE = re.compile(
-    r"\b(?:do\s+not|don['’]?t|never|without|avoid|read[-\s]?only|jangan|tanpa"
-    r"|only\s+(?:read|look|view|check|inspect)"
-    r"|no\s+(?:changes?|edits?|modifications?|saves?|saving|writes?|typing|clicks?|"
-    r"sending|deleting))\b",
-    re.IGNORECASE,
 )
 
 _RELAY_JS_TEMPLATE = r"""
@@ -289,21 +302,34 @@ def find_dsh_runtime(
     return None
 
 
-def has_safety_constraints(goal: Any) -> bool:
-    """Negative or safety-constrained goals keep Passport's built-in policy."""
-    if not isinstance(goal, str) or not goal.strip():
-        return False
-    try:
-        constraints = _parse_goal_constraints(goal)
-    except Exception:
-        return True
-    if (
-        constraints.forbid_save
-        or constraints.forbid_modify
-        or constraints.forbid_launch
-    ):
-        return True
-    return _SAFETY_RE.search(goal) is not None
+def task_brief(goal: str, workbench: Any = None, background: bool = False) -> str:
+    """The user's request with what Passport knows about files, skills and focus."""
+    parts = [DSH_PROMPT_PREFIX]
+    if background:
+        parts.append(DSH_BACKGROUND_TEXT)
+    if workbench is not None:
+        lines = [
+            "For files and Office documents:",
+            *workbench.document_lines(),
+            DSH_DOCUMENT_TEXT,
+        ]
+        if workbench.python_exe:
+            lines.append("Python with the Office libraries: %s" % workbench.python_exe)
+        if workbench.drawio_exe:
+            lines.append("draw.io: %s" % workbench.drawio_exe)
+        skill = workbench.selected_skill()
+        if skill:
+            lines.append("Follow this skill for this request: %s" % skill)
+        skills = workbench.skill_lines()
+        if skills:
+            lines.append(
+                "Skills are in: %s\\<name>\\SKILL.md. Read that file before you use one."
+                % workbench.skills_dir
+            )
+            lines.extend(skills)
+        parts.append("\n".join(lines))
+    parts.append(f"The user's request:\n{goal}")
+    return "\n\n".join(parts)
 
 
 def build_relay_js(port: int, nonce: str) -> str:
@@ -548,6 +574,7 @@ class DshTaskRunner:
         runtime: Optional[DshRuntime] = None,
         resume_session_id: Optional[str] = None,
         background: bool = False,
+        workbench: Any = None,
         on_session: Optional[Callable[[str], None]] = None,
         on_session_reset: Optional[Callable[[], None]] = None,
         popen: Any = None,
@@ -567,6 +594,7 @@ class DshTaskRunner:
             else None
         )
         self._background = bool(background)
+        self._workbench = workbench
         self._on_session = on_session
         self._on_session_reset = on_session_reset
         self._popen = popen
@@ -601,6 +629,7 @@ class DshTaskRunner:
         self._calls = 0
         self._assistant_parts: List[str] = []
         self._denied = False
+        self._unanswered = False
         self._reset_notified = False
         self._elicitation: Optional[ElicitationServer] = None
 
@@ -797,8 +826,9 @@ class DshTaskRunner:
         self._emit_working(self._active_label or TITLE_THINKING, self._steps_locked())
 
     def _ask_confirmation(
-        self, title: str, detail: str
+        self, title: str, detail: str, timeout: Optional[float] = None
     ) -> Optional[bool]:
+        limit = self._confirm_timeout if timeout is None else timeout
         with self._confirm_lock:
             event = threading.Event()
             with self._lock:
@@ -816,7 +846,7 @@ class DshTaskRunner:
             while True:
                 if self._stopped or self._final_emitted or self._denied:
                     break
-                remaining = self._confirm_timeout - (self._clock() - wait_started)
+                remaining = limit - (self._clock() - wait_started)
                 if remaining <= 0:
                     break
                 if event.wait(min(remaining, 0.05)):
@@ -835,6 +865,7 @@ class DshTaskRunner:
             if denied:
                 return False
             if decision is None:
+                self._unanswered = True
                 return False
             return bool(decision)
 
@@ -1179,7 +1210,7 @@ class DshTaskRunner:
 
     def _converse(self, session_id: str) -> Optional[str]:
         """Run the goal, then a further turn for whatever the user added meanwhile."""
-        text = f"{DSH_PROMPT_PREFIX}\n\n{self._goal}"
+        text = task_brief(self._goal, self._workbench, self._background)
         while True:
             with self._lock:
                 notes, self._notes = self._notes, []
@@ -1297,9 +1328,27 @@ class DshTaskRunner:
         if self._out_of_time:
             self._finish_partial(title or TITLE_DSH_TIMEOUT, detail, reset=False)
             return
+        output = None
+        published = self._publish_output(text)
+        if published is not None:
+            # The user gets the copy next to their document, so name that one.
+            source, path = published
+            title, detail = _split_result(text.replace(source, path))
+            output = TaskOutput("file", path, _label("Open", os.path.basename(path), "file"))
+        if output is not None and output.target.lower() not in f"{title}\n{detail}".lower():
+            detail = f"{detail}\nSaved to {output.target}".strip()
         self._finish_terminal(
-            "done", title or TITLE_DSH_DONE, detail
+            "done", title or TITLE_DSH_DONE, detail, output=output
         )
+
+    def _publish_output(self, reply: str) -> Optional[Tuple[str, str]]:
+        """Copy the file the task made next to the user's document: where from and where to."""
+        if self._workbench is None:
+            return None
+        try:
+            return self._workbench.publish_output(reply)
+        except Exception:
+            return None
 
     def _elicitation_question(
         self, message: str, labels: List[str]
@@ -1313,11 +1362,17 @@ class DshTaskRunner:
         note = "This access ends when the task ends."
         detail = f"{rest}\n\n{note}".strip() if rest else note
         decision = self._ask_confirmation(
-            title or "Allow computer use?", detail
+            title or "Allow computer use?",
+            detail,
+            min(self._confirm_timeout, APP_CONFIRM_TIMEOUT),
         )
         if decision is True:
             self._emit_resumed()
         return decision
+
+    def _finish_denied(self) -> None:
+        detail = DSH_UNANSWERED_DETAIL if self._unanswered else DSH_DENIED_DETAIL
+        self._finish_partial(TITLE_DSH_DENIED, detail)
 
     def _on_elicitation_denied(self) -> None:
         with self._lock:
@@ -1358,7 +1413,7 @@ class DshTaskRunner:
             if decision is None:
                 return
             if decision is False:
-                self._finish_partial(TITLE_DSH_DENIED, DSH_DENIED_DETAIL)
+                self._finish_denied()
                 return
             if self._stop_requested():
                 return
@@ -1436,7 +1491,7 @@ class DshTaskRunner:
                         self._finalize_result(stop_reason)
                 elif reason == "denied":
                     self._close_process(own_process, kill=True)
-                    self._finish_partial(TITLE_DSH_DENIED, DSH_DENIED_DETAIL)
+                    self._finish_denied()
                 elif reason == "timeout":
                     self._close_process(own_process, kill=True)
                     self._finish_partial(TITLE_DSH_TIMEOUT, DSH_TIMEOUT_DETAIL)

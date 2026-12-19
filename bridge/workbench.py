@@ -371,9 +371,9 @@ class TaskWorkbench:
 
     # -- context ----------------------------------------------------------
 
-    def context_message(self, goal: str) -> str:
+    def document_lines(self) -> List[str]:
+        """Where files go, the open document, and how to leave the original alone."""
         lines: List[str] = []
-        lines.append("Goal: %s" % goal)
         lines.append("Working folder: %s" % self.work_dir)
         lines.append("Skills folder: %s" % self.skills_dir)
 
@@ -392,7 +392,7 @@ class TaskWorkbench:
                 if backup_path:
                     lines.append("Excel backup: %s" % backup_path)
                 lines.append(
-                    "Keep original sheets unchanged; add cleaned/pivot/chart sheets. "
+                    "Keep original sheets unchanged; put changes on new sheets. "
                     "The workbook may be open and locked in Excel: update it via Excel COM "
                     "(win32com.client.GetActiveObject('Excel.Application')) or save the "
                     "updated workbook as a new .xlsx file in the working folder (Passport "
@@ -409,7 +409,9 @@ class TaskWorkbench:
                 "Destination folder after completion: %s (write into the working folder "
                 "only; Passport publishes the final file there for you)." % self.output_dir
             )
+        return lines
 
+    def selected_skill(self) -> str:
         chosen = getattr(self.selected_skills, "primary", None)
         if chosen is None:
             explicit = getattr(self.selected_skills, "explicit", None)
@@ -419,15 +421,20 @@ class TaskWorkbench:
                 chosen = explicit
             if chosen is None:
                 chosen = getattr(self.selected_skills, "default", None)
-        if chosen is not None:
-            name = getattr(chosen, "name", "") or str(chosen)
-            lines.append("Selected skill: %s (call read_skill first and follow it)" % name)
+        return (getattr(chosen, "name", "") or str(chosen)) if chosen is not None else ""
 
+    def skill_lines(self) -> List[str]:
         skills = self._available_skills()
-        if skills:
-            lines.append("Available skills:")
-            for name, description in skills:
-                lines.append("- %s: %s" % (name, description))
+        if not skills:
+            return []
+        return ["Available skills:", *("- %s: %s" % skill for skill in skills)]
+
+    def context_message(self, goal: str) -> str:
+        lines = ["Goal: %s" % goal, *self.document_lines()]
+        name = self.selected_skill()
+        if name:
+            lines.append("Selected skill: %s (call read_skill first and follow it)" % name)
+        lines.extend(self.skill_lines())
 
         lines.append(
             "Workbench tools: use read_skill, run_script (run skill scripts in-process "

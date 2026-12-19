@@ -6,6 +6,7 @@ import asyncio
 import copy
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -1788,6 +1789,17 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(observed["windows"], 2)
         self.assertEqual(observed["calls_after_close"], 2)
         self.assertEqual(fake.calls[1].args.name, "Desk PC")
+
+    def test_task_files_go_where_the_harness_sandbox_allows_writing(self):
+        from bridge import dsh_engine, office_com
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"LOCALAPPDATA": tmp}), \
+                patch.object(office_com, "discover_active_document", return_value=None), \
+                patch.object(office_com, "discover_active_explorer_dir", return_value=None):
+            workbench = passport.build_task_workbench("tidy a list", skills_root=Path(tmp))
+            self.assertTrue(Path(workbench.work_dir).is_dir())
+            self.assertIn(dsh_engine.dsh_workspace(), Path(workbench.work_dir).resolve().parents)
 
     def test_closing_setup_without_pairing_reconnects(self):
         fake = FakeBridge()
@@ -3717,8 +3729,8 @@ class ComputerUseTrayTests(unittest.TestCase):
             observed["saved_off"] = list(saved)
 
         with patch(
-            "bridge.task_cua.find_cua_driver",
-            return_value="C:/Cua/cua-driver.exe",
+            "bridge.dsh_engine.find_dsh_runtime",
+            return_value="runtime",
         ):
             code, _pystray, _ui = run_fake_tray(
                 passport.parse_tray_args(cli, []),
@@ -3735,18 +3747,18 @@ class ComputerUseTrayTests(unittest.TestCase):
         self.assertFalse(observed["checked_off"])
         self.assertEqual(observed["saved_off"], [True, False])
 
-    def test_computer_use_item_hidden_without_driver_or_in_cable_mode(self):
+    def test_computer_use_item_hidden_without_runtime_or_in_cable_mode(self):
         observed = {}
 
         fake, launcher = self._launcher()
 
         def play(icon, ui):
             self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
-            observed["visible_no_driver"] = icon.menu.find("Advanced").action.find(
+            observed["visible_no_runtime"] = icon.menu.find("Advanced").action.find(
                 "Let Passport use my computer"
             ).visible()
 
-        with patch("bridge.task_cua.find_cua_driver", return_value=None):
+        with patch("bridge.dsh_engine.find_dsh_runtime", return_value=None):
             run_fake_tray(
                 passport.parse_tray_args(cli, []),
                 play,
@@ -3763,8 +3775,8 @@ class ComputerUseTrayTests(unittest.TestCase):
             ).visible()
 
         with patch(
-            "bridge.task_cua.find_cua_driver",
-            return_value="C:/Cua/cua-driver.exe",
+            "bridge.dsh_engine.find_dsh_runtime",
+            return_value="runtime",
         ):
             run_fake_tray(
                 passport.parse_tray_args(
@@ -3774,7 +3786,7 @@ class ComputerUseTrayTests(unittest.TestCase):
                 bridge_cli=fake,
                 launcher=launcher,
             )
-        self.assertFalse(observed["visible_no_driver"])
+        self.assertFalse(observed["visible_no_runtime"])
         self.assertFalse(observed["visible_cable"])
 
     def test_computer_use_loads_saved_checked_state(self):
@@ -3789,8 +3801,8 @@ class ComputerUseTrayTests(unittest.TestCase):
             observed["checked"] = item.checked()
 
         with patch(
-            "bridge.task_cua.find_cua_driver",
-            return_value="C:/Cua/cua-driver.exe",
+            "bridge.dsh_engine.find_dsh_runtime",
+            return_value="runtime",
         ):
             run_fake_tray(
                 passport.parse_tray_args(cli, []),
@@ -3820,8 +3832,8 @@ class ComputerUseTrayTests(unittest.TestCase):
             observed["notifications"] = [m for m, _t in icon.notifications]
 
         with patch(
-            "bridge.task_cua.find_cua_driver",
-            return_value="C:/Cua/cua-driver.exe",
+            "bridge.dsh_engine.find_dsh_runtime",
+            return_value="runtime",
         ):
             run_fake_tray(
                 passport.parse_tray_args(cli, []),
@@ -3854,8 +3866,8 @@ class ComputerUseTrayTests(unittest.TestCase):
             observed["notifications"] = [m for m, _t in icon.notifications]
 
         with patch(
-            "bridge.task_cua.find_cua_driver",
-            return_value="C:/Cua/cua-driver.exe",
+            "bridge.dsh_engine.find_dsh_runtime",
+            return_value="runtime",
         ):
             run_fake_tray(
                 passport.parse_tray_args(cli, []),
@@ -3888,9 +3900,8 @@ class ComputerUseTrayTests(unittest.TestCase):
                 goal,
                 *,
                 background=False,
-                stepper=None,
-                client_factory=None,
                 on_update=None,
+                **kwargs,
             ):
                 self.goal = goal
                 self.background = background
@@ -3922,12 +3933,12 @@ class ComputerUseTrayTests(unittest.TestCase):
             observed["active_after"] = controller.task_active()
 
         with patch(
-            "bridge.task_cua.find_cua_driver",
-            return_value="C:/Cua/cua-driver.exe",
+            "bridge.dsh_engine.find_dsh_runtime",
+            return_value="runtime",
         ), patch(
             "bridge.direct.find_minutes_exe",
             return_value="C:/Minutes/minutes.exe",
-        ), patch.object(task_controller_module, "TaskRunner", FakeRunner):
+        ), patch.object(task_controller_module, "DshTaskRunner", FakeRunner):
             code, _pystray, _ui = run_fake_tray(
                 passport.parse_tray_args(cli, []),
                 play,
@@ -3985,12 +3996,12 @@ class ComputerUseTrayTests(unittest.TestCase):
             observed["active_after"] = controller.task_active()
 
         with patch(
-            "bridge.task_cua.find_cua_driver",
-            return_value="C:/Cua/cua-driver.exe",
+            "bridge.dsh_engine.find_dsh_runtime",
+            return_value="runtime",
         ), patch(
             "bridge.direct.find_minutes_exe",
             return_value="C:/Minutes/minutes.exe",
-        ), patch.object(task_controller_module, "TaskRunner", FakeRunner):
+        ), patch.object(task_controller_module, "DshTaskRunner", FakeRunner):
             code, _pystray, _ui = run_fake_tray(
                 passport.parse_tray_args(cli, []),
                 play,
@@ -4043,12 +4054,12 @@ class ComputerUseTrayTests(unittest.TestCase):
             observed["active_after"] = controller.task_active()
 
         with patch(
-            "bridge.task_cua.find_cua_driver",
-            return_value="C:/Cua/cua-driver.exe",
+            "bridge.dsh_engine.find_dsh_runtime",
+            return_value="runtime",
         ), patch(
             "bridge.direct.find_minutes_exe",
             return_value="C:/Minutes/minutes.exe",
-        ), patch.object(task_controller_module, "TaskRunner", FakeRunner):
+        ), patch.object(task_controller_module, "DshTaskRunner", FakeRunner):
             run_fake_tray(
                 passport.parse_tray_args(cli, []),
                 play,
@@ -4087,12 +4098,12 @@ class ComputerUseTrayTests(unittest.TestCase):
             observed["active"] = controller.task_active()
 
         with patch(
-            "bridge.task_cua.find_cua_driver",
-            return_value="C:/Cua/cua-driver.exe",
+            "bridge.dsh_engine.find_dsh_runtime",
+            return_value="runtime",
         ), patch(
             "bridge.direct.find_minutes_exe",
             return_value="C:/Minutes/minutes.exe",
-        ), patch.object(task_controller_module, "TaskRunner", FakeRunner):
+        ), patch.object(task_controller_module, "DshTaskRunner", FakeRunner):
             run_fake_tray(
                 passport.parse_tray_args(cli, []),
                 play,
@@ -4143,12 +4154,12 @@ class ComputerUseTrayTests(unittest.TestCase):
             controller.stop_task()
 
         with patch(
-            "bridge.task_cua.find_cua_driver",
-            return_value="C:/Cua/cua-driver.exe",
+            "bridge.dsh_engine.find_dsh_runtime",
+            return_value="runtime",
         ), patch(
             "bridge.direct.find_minutes_exe",
             return_value="C:/Minutes/minutes.exe",
-        ), patch.object(task_controller_module, "TaskRunner", FakeRunner):
+        ), patch.object(task_controller_module, "DshTaskRunner", FakeRunner):
             run_fake_tray(
                 passport.parse_tray_args(cli, []),
                 play,

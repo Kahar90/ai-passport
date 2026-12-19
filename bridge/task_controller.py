@@ -9,15 +9,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, List, Optional
 
 from .orb import _primary_work_area
-from .task_cua import CuaClient, find_cua_driver, show_window
+from .dsh_engine import DshTaskRunner, find_dsh_runtime
+from .task_cua import show_window
 from .task_panel import TaskPanel, TaskPanelView
-from .task_session import MinutesTaskStepper, TaskOutput, TaskRunner, TaskUpdate
-from .claude_engine import ClaudeDocumentRunner, find_claude_exe, is_document_task
-from .dsh_engine import (
-    DshTaskRunner,
-    find_dsh_runtime,
-    has_safety_constraints,
-)
+from .task_session import TaskOutput, TaskUpdate
 
 CONTEXT_SECONDS = 60.0
 MAX_RESULT_CONTEXT = 800
@@ -75,21 +70,6 @@ class _TaskTurnRecord:
     ended: Optional[float] = None
 
 
-def _accepts_kwarg(target: Any, name: str) -> bool:
-    try:
-        import inspect
-
-        params = inspect.signature(target).parameters
-    except (TypeError, ValueError):
-        return False
-    if name in params:
-        return True
-    return any(
-        param.kind is inspect.Parameter.VAR_KEYWORD
-        for param in params.values()
-    )
-
-
 def open_output(output: TaskOutput) -> bool:
     """Open a file the task saved, or bring forward the window it wrote in."""
     try:
@@ -116,42 +96,30 @@ class TaskController:
         root: Any,
         scale: Any,
         *,
-        exe: Any,
         post: Callable[[Callable[[], None]], None],
         load_consent: Callable[[], Any],
         save_consent: Callable[[bool], Any],
         on_event: Optional[Callable[[str, int], None]] = None,
         panel_factory: Optional[Callable[[Any, Any], Any]] = None,
         runner_factory: Optional[Callable[..., Any]] = None,
-        cua_path: Optional[str] = None,
+        find_runtime: Callable[[], Any] = find_dsh_runtime,
         origin: Optional[Callable[[], Any]] = None,
         opener: Callable[[TaskOutput], bool] = open_output,
         workbench_factory: Optional[Callable[[str], Any]] = None,
-        doc_engine: Optional[Callable[[], str]] = None,
-        task_engine: Optional[Callable[[], str]] = None,
-        claude_exe: Optional[Callable[[], Optional[str]]] = None,
-        claude_runner_factory: Optional[Callable[..., Any]] = None,
         now: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._root = root
         self._scale = scale
-        self._exe = exe
         self._post = post
         self._load_consent = load_consent
         self._save_consent = save_consent
         self._on_event = on_event
         self._panel_factory = panel_factory
-        self._runner_factory = runner_factory
-        self._cua_path = (
-            find_cua_driver() if cua_path is None else cua_path
-        )
+        self._runner_factory = runner_factory or DshTaskRunner
+        self._find_runtime = find_runtime
         self._origin = origin
         self._opener = opener
         self._workbench_factory = workbench_factory
-        self._doc_engine = doc_engine
-        self._task_engine = task_engine
-        self._claude_exe = claude_exe
-        self._claude_runner_factory = claude_runner_factory
         self._now = now if callable(now) else datetime.datetime.now
         self._output: Optional[TaskOutput] = None
         self._lock = threading.RLock()
@@ -173,40 +141,16 @@ class TaskController:
         self._turns: List[_TaskTurnRecord] = []
         self._current_turn: Optional[_TaskTurnRecord] = None
         self._chain_stopped = False
-        self._dsh_session_id: Optional[str] = None
+        self._session_id: Optional[str] = None
 
     def available(self) -> bool:
-        if _has_text(self._exe) and _has_text(self._cua_path):
-            return True
-        if callable(self._workbench_factory):
-            if _has_text(self._exe):
-                return True
-            if (
-                self._resolve_doc_engine() == "claude"
-                and _has_text(self._resolve_claude_exe())
-            ):
-                return True
-        return False
+        return self._runtime() is not None
 
-    def _resolve_doc_engine(self) -> str:
-        loader = self._doc_engine
-        if not callable(loader):
-            return "deepseek"
+    def _runtime(self) -> Any:
         try:
-            value = loader()
-        except Exception:
-            return "deepseek"
-        return "claude" if value == "claude" else "deepseek"
-
-    def _resolve_claude_exe(self) -> Optional[str]:
-        finder = self._claude_exe
-        if not callable(finder):
-            return find_claude_exe()
-        try:
-            value = finder()
+            return self._find_runtime()
         except Exception:
             return None
-        return value if _has_text(value) else None
 
     def consent(self) -> Optional[bool]:
         loader = self._load_consent
@@ -482,74 +426,45 @@ class TaskController:
         )
         return f"{goal}\n\n{anchor}"
 
-    def _uses_document_workbench(self, goal: str, workbench: Any) -> bool:
-        if workbench is None:
-            return False
-        if getattr(workbench, "active_doc", None) is not None:
-            return True
-        return is_document_task(
-            goal,
-            getattr(workbench, "active_doc", None),
-            getattr(workbench, "selected_skills", None),
-        )
-
-    def _dsh_selected(self) -> bool:
-        loader = self._task_engine
-        if not callable(loader):
-            return False
-        try:
-            return loader() == "dsh"
-        except Exception:
-            return False
-
-    def _resolve_dsh_runtime(self) -> Any:
-        try:
-            return find_dsh_runtime()
-        except Exception:
-            return None
-
-    def _remember_dsh_session(self, runner: Any, session_id: Any) -> None:
+    def _remember_session(self, runner: Any, session_id: Any) -> None:
         if not _has_text(session_id):
             return
         with self._lock:
             if self._runner is runner:
-                self._dsh_session_id = str(session_id)
+                self._session_id = str(session_id)
 
-    def _reset_dsh_session_for(self, runner: Any) -> None:
+    def _reset_session_for(self, runner: Any) -> None:
         with self._lock:
             if self._runner is runner:
-                self._dsh_session_id = None
+                self._session_id = None
 
-    def _reset_dsh_session(self) -> None:
+    def _reset_session(self) -> None:
         with self._lock:
-            self._dsh_session_id = None
+            self._session_id = None
 
     def _run_task(
         self, goal: str, background: bool, followup: bool = False
     ) -> None:
-        if not self.available():
+        runtime = self._runtime()
+        if runtime is None:
             return
         if self._chain_stopped:
             self._turns = []
             self._current_turn = None
-            self._dsh_session_id = None
+            self._session_id = None
         # Stopping a run that is only closing down must not cost a follow-up its session.
-        dsh_session_id = self._dsh_session_id
+        resume_id = self._session_id
         if self._runner is not None:
             self.stop()
         if not followup or not self._recent_turns():
-            dsh_session_id = None
-        self._dsh_session_id = dsh_session_id
-        base_goal = self._date_anchor(goal)
-        run_goal = self._composed_goal(base_goal)
-        stepper = MinutesTaskStepper(self._exe)
-        cua_path = self._cua_path
+            resume_id = None
+        self._session_id = resume_id
+        run_goal = self._composed_goal(self._date_anchor(goal))
 
         def on_update(update: TaskUpdate) -> None:
             self._post(lambda: self._apply_update(runner_ref, update, goal, background))
 
         runner_ref: Any = None
-        used_dsh = False
         workbench: Any = None
         if callable(self._workbench_factory):
             try:
@@ -557,94 +472,22 @@ class TaskController:
             except Exception:
                 workbench = None
         try:
-            claude_path = self._resolve_claude_exe() if workbench is not None else None
-            route_claude = (
-                workbench is not None
-                and self._resolve_doc_engine() == "claude"
-                and _has_text(claude_path)
-                and is_document_task(
-                    goal,
-                    getattr(workbench, "active_doc", None),
-                    getattr(workbench, "selected_skills", None),
-                )
+            runner = self._runner_factory(
+                run_goal,
+                background=background,
+                workbench=workbench,
+                runtime=runtime,
+                resume_session_id=resume_id,
+                on_update=on_update,
+                on_session=lambda session_id: self._remember_session(
+                    runner_ref, session_id
+                ),
+                on_session_reset=lambda: self._reset_session_for(runner_ref),
             )
-            dsh_runtime = None
-            if route_claude:
-                if self._claude_runner_factory is not None:
-                    runner = self._claude_runner_factory(
-                        run_goal,
-                        background=background,
-                        claude_exe=claude_path,
-                        workbench=workbench,
-                        on_update=on_update,
-                    )
-                else:
-                    runner = ClaudeDocumentRunner(
-                        run_goal,
-                        background=background,
-                        claude_exe=claude_path,
-                        workbench=workbench,
-                        on_update=on_update,
-                    )
-            elif self._runner_factory is not None:
-                runner = self._runner_factory(
-                    run_goal,
-                    background=background,
-                    stepper=stepper,
-                    client_factory=lambda: CuaClient(cua_path),
-                    on_update=on_update,
-                )
-            else:
-                if (
-                    not background
-                    and self._dsh_selected()
-                    and self._claude_runner_factory is None
-                    and not has_safety_constraints(goal)
-                    and not has_safety_constraints(base_goal)
-                    and not self._uses_document_workbench(goal, workbench)
-                ):
-                    dsh_runtime = self._resolve_dsh_runtime()
-                if dsh_runtime is not None:
-                    resume_id = self._dsh_session_id if followup else None
-                    if resume_id is None:
-                        self._reset_dsh_session()
-                    used_dsh = True
-                    runner = DshTaskRunner(
-                        run_goal if followup else base_goal,
-                        background=background,
-                        runtime=dsh_runtime,
-                        resume_session_id=resume_id,
-                        on_update=on_update,
-                        on_session=lambda session_id: self._remember_dsh_session(
-                            runner_ref, session_id
-                        ),
-                        on_session_reset=lambda: self._reset_dsh_session_for(
-                            runner_ref
-                        ),
-                    )
-                elif workbench is not None and _accepts_kwarg(
-                    TaskRunner, "workbench"
-                ):
-                    runner = TaskRunner(
-                        run_goal,
-                        background=background,
-                        stepper=stepper,
-                        client_factory=lambda: CuaClient(cua_path),
-                        on_update=on_update,
-                        workbench=workbench,
-                    )
-                else:
-                    runner = TaskRunner(
-                        run_goal,
-                        background=background,
-                        stepper=stepper,
-                        client_factory=lambda: CuaClient(cua_path),
-                        on_update=on_update,
-                    )
             if runner is None:
                 raise RuntimeError("no task runner")
         except Exception:
-            self._reset_dsh_session()
+            self._reset_session()
             self._emit("task_failed", 0)
             self._show_view(
                 TaskPanelView(
@@ -655,8 +498,6 @@ class TaskController:
                 )
             )
             return
-        if not used_dsh:
-            self._reset_dsh_session()
         runner_ref = runner
         with self._lock:
             self._runner = runner
@@ -675,8 +516,7 @@ class TaskController:
             with self._lock:
                 if self._runner is runner:
                     self._runner = None
-            if used_dsh:
-                self._reset_dsh_session_for(runner)
+            self._reset_session()
             self._emit("task_failed", 0)
             self._show_view(
                 TaskPanelView(
@@ -744,7 +584,7 @@ class TaskController:
                     self._cleared_runner = runner
                 self._terminal_runner = runner
                 if state in ("failed", "stopped"):
-                    self._dsh_session_id = None
+                    self._session_id = None
             self._last_result = f"{title}\n{detail}".strip()
             self._last_ended = time.monotonic()
             output = getattr(update, "output", None)
@@ -786,7 +626,7 @@ class TaskController:
 
     def stop(self) -> None:
         runner = self._current_runner()
-        self._reset_dsh_session()
+        self._reset_session()
         if runner is None:
             return
         try:

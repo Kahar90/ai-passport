@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -18,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from bridge import dsh_engine as de
 from bridge import task_controller as tc
 from bridge.task_session import TaskUpdate
+from bridge.workbench import TaskWorkbench
 
 
 class FakeStdin:
@@ -265,17 +267,6 @@ class RuntimeResolutionTests(unittest.TestCase):
             expected = (Path(temp) / "Passport" / "dsh-workspace").resolve()
             self.assertEqual(first, expected)
 
-    def test_safety_constraints_detected(self):
-        self.assertTrue(de.has_safety_constraints("Open Notepad without saving"))
-        self.assertTrue(de.has_safety_constraints("Read only, do not change anything"))
-        self.assertTrue(de.has_safety_constraints("Never open anything"))
-        self.assertFalse(de.has_safety_constraints("Open Notepad and type hello"))
-        self.assertFalse(
-            de.has_safety_constraints(
-                "Find two used rackets. Use one working browser tab. "
-                "Open actual listings and put links in a new Notepad tab."
-            )
-        )
 
 
 class RelayAndElicitationTests(unittest.TestCase):
@@ -566,9 +557,8 @@ class DshRunnerTests(unittest.TestCase):
         confirm = next(u for u in updates if u.state == "confirm")
         disclosure = f"{confirm.title}\n{confirm.detail}".lower()
         self.assertIn("file", disclosure)
-        self.assertIn("shell", disclosure)
-        self.assertIn("built-in", disclosure)
-        self.assertIn("restriction", disclosure)
+        self.assertIn("run commands", disclosure)
+        self.assertIn("not before each click", disclosure)
         self.assertEqual(popen.calls, [])
         runner.approve(True)
         runner.join(timeout=4.0)
@@ -679,7 +669,7 @@ class DshRunnerTests(unittest.TestCase):
             [
                 {
                     "type": "text",
-                    "text": f"{de.DSH_PROMPT_PREFIX}\n\nOpen Notepad and type hello",
+                    "text": de.task_brief("Open Notepad and type hello"),
                 }
             ],
         )
@@ -917,6 +907,28 @@ class DshRunnerTests(unittest.TestCase):
         self.assertEqual(runner._work_clock(), begin)
         now[0] += 5.0
         self.assertEqual(runner._work_clock(), begin + 5.0)
+
+    def test_finished_file_is_published_and_offered_on_the_card(self):
+        root = Path(make_dir("passport-output-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        workbench = TaskWorkbench(
+            work_dir=root / "work", skills_dir=root / "skills", output_dir=root / "out"
+        )
+        made = root / "work" / "plan.xlsx"
+        made.write_bytes(b"x")
+        runner, popen, updates, workspace = self._make(
+            base_script(text=f"Built the plan.\nFile: {made}"), workbench=workbench
+        )
+        runner.start()
+        self.assertTrue(wait_state(updates, "confirm"))
+        runner.approve(True)
+        runner.join(timeout=4.0)
+        final = updates[-1]
+        self.assertEqual(final.state, "done")
+        self.assertEqual(Path(final.output.target), root / "out" / "plan.xlsx")
+        self.assertTrue((root / "out" / "plan.xlsx").is_file())
+        self.assertIn(final.output.target, final.detail)
+        self.assertNotIn(str(made), final.detail)
 
     def test_missing_stop_reason_is_partial(self):
         runner, popen, updates, workspace = self._make(
@@ -1292,6 +1304,33 @@ class DshRunnerTests(unittest.TestCase):
         self.assertEqual(updates[-1].state, "partial")
         self.assertEqual(updates_reset, [True])
 
+    def test_an_unanswered_app_question_ends_the_task_before_the_harness_gives_up(self):
+        prompted = threading.Event()
+
+        def script(process, message):
+            if message.get("method") == "initialize":
+                process.push({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+            elif message.get("method") == "session/new":
+                process.push(
+                    {"jsonrpc": "2.0", "id": message["id"], "result": {"sessionId": "sid"}}
+                )
+            elif message.get("method") == "session/prompt":
+                prompted.set()
+
+        self.assertLess(de.APP_CONFIRM_TIMEOUT, 60.0)
+        with mock.patch.object(de, "APP_CONFIRM_TIMEOUT", 0.2):
+            runner, popen, updates, workspace = self._make(script, confirm_timeout=30.0)
+            runner.start()
+            self.assertTrue(wait_state(updates, "confirm"))
+            runner.approve(True)
+            self.assertTrue(prompted.wait(timeout=3.0))
+            server = runner._elicitation
+            self.assertIs(server._ask("Allow computer use to read Notepad?", []), False)
+            server._on_denied()
+            runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "partial")
+        self.assertEqual(updates[-1].detail, de.DSH_UNANSWERED_DETAIL)
+
     def test_elicitation_flows_through_existing_confirmation_and_denies_partial(self):
         state = {"prompt_id": None, "sid": None}
         prompted = threading.Event()
@@ -1457,32 +1496,38 @@ class DshRunnerTests(unittest.TestCase):
             self.assertNotIn("consent.json", names)
 
 
-class FakeBuiltinRunner:
-    instances = []
+class TaskBriefTests(unittest.TestCase):
+    def _workbench(self, **kwargs):
+        root = Path(make_dir("passport-brief-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        skill = root / "skills" / "my-deck"
+        skill.mkdir(parents=True)
+        return TaskWorkbench(
+            work_dir=root / "work", skills_dir=root / "skills", output_dir=root / "out", **kwargs
+        )
 
-    def __init__(self, goal, **kwargs):
-        self.goal = goal
-        self.kwargs = kwargs
-        self.started = 0
-        self.stop_calls = 0
-        self.approvals = []
-        self.started_at = None
-        FakeBuiltinRunner.instances.append(self)
+    def test_brief_carries_the_document_backup_skills_and_request(self):
+        doc = SimpleNamespace(app="excel", path=r"C:\Files\sales.xlsx", name="sales.xlsx")
+        workbench = self._workbench(
+            active_doc=doc,
+            excel_backup=SimpleNamespace(backup_path=r"C:\Files\backup.xlsx"),
+            selected_skills=SimpleNamespace(
+                primary=SimpleNamespace(name="my-deck"), available=None
+            ),
+        )
+        brief = de.task_brief("Clean this up, but don't save it", workbench)
+        for text in (
+            doc.path, r"C:\Files\backup.xlsx", "my-deck", str(workbench.work_dir),
+            "Keep original sheets unchanged",
+        ):
+            self.assertIn(text, brief)
+        self.assertTrue(brief.endswith("Clean this up, but don't save it"))
+        self.assertNotIn("read_skill", brief)
+        self.assertNotIn("run_script", brief)
 
-    def start(self):
-        self.started += 1
-
-    def stop(self):
-        self.stop_calls += 1
-
-    def approve(self, allowed):
-        self.approvals.append(allowed)
-
-    def add_note(self, text):
-        return True
-
-    def resume(self):
-        pass
+    def test_only_a_background_task_is_told_to_leave_the_focus_alone(self):
+        self.assertIn(de.DSH_BACKGROUND_TEXT, de.task_brief("x", background=True))
+        self.assertNotIn(de.DSH_BACKGROUND_TEXT, de.task_brief("x"))
 
 
 class FakeDshRunner:
@@ -1535,165 +1580,53 @@ class FakeDshRunner:
         pass
 
 
-class ControllerDshRoutingTests(unittest.TestCase):
+class ControllerSessionTests(unittest.TestCase):
     def setUp(self):
-        FakeBuiltinRunner.instances = []
         FakeDshRunner.instances = []
         FakeDshRunner.auto_session = None
         FakeDshRunner.finish_on_start = None
         FakeDshRunner.fail_on_start = False
         FakeDshRunner.reset_on_error = False
 
-    def _build(
-        self,
-        engine=None,
-        runtime=FAKE_RUNTIME,
-        runner_factory=None,
-        workbench_factory=None,
-        claude_runner_factory=None,
-        doc_engine=None,
-        claude_exe=None,
-        consent=True,
-        exe="minutes.exe",
-        cua="cua-driver.exe",
-    ):
-        patches = [
-            mock.patch.object(tc, "TaskRunner", FakeBuiltinRunner),
-            mock.patch.object(tc, "DshTaskRunner", FakeDshRunner),
-            mock.patch.object(tc, "find_dsh_runtime", lambda: runtime),
-        ]
-        for patch in patches:
-            patch.start()
-            self.addCleanup(patch.stop)
-        controller = tc.TaskController(
+    def _build(self, runtime=FAKE_RUNTIME, workbench_factory=None, consent=True):
+        return tc.TaskController(
             None,
             1.0,
-            exe=exe,
             post=lambda work: work(),
             load_consent=lambda: consent,
             save_consent=lambda value: None,
-            on_event=lambda name, number: None,
             panel_factory=lambda root, scale: None,
-            runner_factory=runner_factory,
-            cua_path=cua,
+            runner_factory=FakeDshRunner,
+            find_runtime=lambda: runtime,
             workbench_factory=workbench_factory,
-            doc_engine=doc_engine,
-            task_engine=(lambda: engine) if engine is not None else None,
-            claude_runner_factory=claude_runner_factory,
-            claude_exe=claude_exe,
         )
-        return controller
 
-    def test_default_engine_keeps_builtin_runner(self):
-        controller = self._build()
-        controller.start("Open Notepad", False)
-        self.assertEqual(len(FakeDshRunner.instances), 0)
-        self.assertEqual(len(FakeBuiltinRunner.instances), 1)
-
-    def test_dsh_setting_routes_foreground_ordinary_task_to_dsh(self):
-        controller = self._build(engine="dsh")
-        controller.start("Open Notepad and type hello", False)
-        self.assertEqual(len(FakeDshRunner.instances), 1)
-        self.assertEqual(FakeBuiltinRunner.instances, [])
-        runner = FakeDshRunner.instances[0]
-        self.assertIs(runner.kwargs["runtime"], FAKE_RUNTIME)
-        self.assertIsNone(runner.kwargs.get("resume_session_id"))
-        self.assertTrue(callable(runner.kwargs.get("on_update")))
-        self.assertTrue(callable(runner.kwargs.get("on_session")))
-
-    def test_background_stays_builtin(self):
-        controller = self._build(engine="dsh")
-        controller.start("Open Notepad", True)
-        self.assertEqual(FakeDshRunner.instances, [])
-        self.assertEqual(len(FakeBuiltinRunner.instances), 1)
-
-    def test_document_workbench_stays_builtin_or_existing_document_route(self):
+    def test_every_kind_of_task_takes_the_same_route(self):
         class Workbench:
             active_doc = {"app": "excel"}
-            selected_skills = None
 
-        controller = self._build(
-            engine="dsh",
-            workbench_factory=lambda goal: Workbench(),
-        )
-        controller.start("Clean up this Excel workbook", False)
-        self.assertEqual(FakeDshRunner.instances, [])
-        self.assertEqual(len(FakeBuiltinRunner.instances), 1)
-
-    def test_ordinary_desktop_with_non_document_workbench_can_use_dsh(self):
-        class Workbench:
-            active_doc = None
-            selected_skills = None
-
-        controller = self._build(
-            engine="dsh",
-            workbench_factory=lambda goal: Workbench(),
-        )
-        controller.start("Open Notepad", False)
-        self.assertEqual(len(FakeDshRunner.instances), 1)
-        self.assertEqual(FakeBuiltinRunner.instances, [])
-
-    def test_injected_runner_factory_is_kept(self):
-        injected = []
-
-        def factory(goal, **kwargs):
-            runner = FakeBuiltinRunner(goal, **kwargs)
-            injected.append(runner)
-            return runner
-
-        controller = self._build(
-            engine="dsh", runner_factory=factory
-        )
-        controller.start("Open Notepad", False)
-        self.assertEqual(FakeDshRunner.instances, [])
-        self.assertEqual(injected, FakeBuiltinRunner.instances)
-        self.assertEqual(len(injected), 1)
-
-    def test_explicit_negative_or_safety_constraint_stays_builtin(self):
-        for goal in (
-            "Open Notepad without saving anything",
-            "Read only check the screen, do not change anything",
-            "Never open any app",
+        workbench = Workbench()
+        for goal, background in (
+            ("Open Notepad and type hello", False),
+            ("Open Notepad", True),
+            ("Clean up this Excel workbook", False),
+            ("Open Notepad without saving anything", False),
+            ("Read only check the screen, do not change anything", False),
         ):
-            with self.subTest(goal=goal):
-                FakeBuiltinRunner.instances = []
+            with self.subTest(goal=goal, background=background):
                 FakeDshRunner.instances = []
-                controller = self._build(engine="dsh")
-                controller.start(goal, False)
-                self.assertEqual(FakeDshRunner.instances, [])
-                self.assertEqual(len(FakeBuiltinRunner.instances), 1)
-
-    def test_single_browser_tab_qa_goal_routes_to_dsh(self):
-        class Workbench:
-            pass
-
-        goal = (
-            "Find two used HEAD Speed Pro rackets in Indonesia under two million "
-            "rupiah each. Use one working browser tab. Open actual listings and put "
-            "prices, seller ratings, and direct links in a new Notepad tab."
-        )
-        controller = self._build(
-            engine="dsh",
-            workbench_factory=lambda goal: Workbench(),
-        )
-        controller.start(goal, False)
-        self.assertEqual(len(FakeDshRunner.instances), 1)
-        self.assertEqual(FakeBuiltinRunner.instances, [])
-        self.assertEqual(FakeDshRunner.instances[0].goal, goal)
-
-    def test_new_dsh_start_omits_prior_builtin_context(self):
-        controller = self._build(engine="dsh")
-        controller.start("Run a background check", True)
-        FakeBuiltinRunner.instances[0].kwargs["on_update"](
-            TaskUpdate("done", "PRIOR BUILTIN RESULT", ())
-        )
-        controller.start("Open Notepad", False)
-        dsh = FakeDshRunner.instances[0]
-        self.assertNotIn("PRIOR BUILTIN RESULT", dsh.goal)
-        self.assertNotIn("Run a background check", dsh.goal)
+                controller = self._build(workbench_factory=lambda goal: workbench)
+                controller.start(goal, background)
+                self.assertEqual(len(FakeDshRunner.instances), 1)
+                runner = FakeDshRunner.instances[0]
+                self.assertEqual(runner.started, 1)
+                self.assertEqual(runner.goal, goal)
+                self.assertEqual(runner.kwargs["background"], background)
+                self.assertIs(runner.kwargs["workbench"], workbench)
+                self.assertIs(runner.kwargs["runtime"], FAKE_RUNTIME)
 
     def test_resume_not_blocked_by_negative_text_in_prior_result(self):
-        controller = self._build(engine="dsh")
+        controller = self._build()
         controller.start("Open Notepad", False)
         first = FakeDshRunner.instances[0]
         first.kwargs["on_update"](
@@ -1704,7 +1637,7 @@ class ControllerDshRoutingTests(unittest.TestCase):
         self.assertEqual(FakeDshRunner.instances[1].kwargs.get("resume_session_id"), "sid-1")
 
     def test_followup_without_a_session_still_knows_the_earlier_request(self):
-        controller = self._build(engine="dsh")
+        controller = self._build()
         controller.start("Find two used rackets", False)
         first = FakeDshRunner.instances[0]
         first.kwargs["on_session_reset"]()
@@ -1715,7 +1648,7 @@ class ControllerDshRoutingTests(unittest.TestCase):
         self.assertIn("Find two used rackets", second.goal)
 
     def test_partial_result_keeps_the_session_unless_the_runner_drops_it(self):
-        controller = self._build(engine="dsh")
+        controller = self._build()
         controller.start("Find two used rackets", False)
         FakeDshRunner.instances[0].kwargs["on_update"](
             TaskUpdate("partial", "Found one so far", ())
@@ -1724,54 +1657,36 @@ class ControllerDshRoutingTests(unittest.TestCase):
         self.assertEqual(FakeDshRunner.instances[1].kwargs.get("resume_session_id"), "sid-1")
 
     def test_note_while_a_finished_run_closes_resumes_its_session(self):
-        controller = self._build(engine="dsh")
+        controller = self._build()
         controller.start("Find two used rackets", False)
         first = FakeDshRunner.instances[0]
         with mock.patch.object(first, "stop", side_effect=first.kwargs["on_session_reset"]):
             controller.add_note("Cheaper ones")
         self.assertEqual(FakeDshRunner.instances[1].kwargs.get("resume_session_id"), "sid-1")
 
-    def test_unavailable_runtime_stays_builtin(self):
-        controller = self._build(engine="dsh", runtime=None)
+    def test_without_the_runtime_no_task_starts(self):
+        controller = self._build(runtime=None)
+        self.assertFalse(controller.available())
+        self.assertFalse(controller.enabled())
         controller.start("Open Notepad", False)
         self.assertEqual(FakeDshRunner.instances, [])
-        self.assertEqual(len(FakeBuiltinRunner.instances), 1)
 
-    def test_no_fallback_replay_after_dispatch(self):
-        FakeDshRunner.finish_on_start = "partial"
-        FakeDshRunner.reset_on_error = True
-        controller = self._build(engine="dsh")
-        controller.start("Open Notepad", False)
-        self.assertEqual(len(FakeDshRunner.instances), 1)
-        self.assertEqual(FakeBuiltinRunner.instances, [])
+    def test_a_failed_task_is_not_replayed(self):
+        for setting in ({"finish_on_start": "partial"}, {"fail_on_start": True}):
+            with self.subTest(setting=setting):
+                FakeDshRunner.instances = []
+                with mock.patch.multiple(FakeDshRunner, **setting):
+                    self._build().start("Open Notepad", False)
+                self.assertEqual(len(FakeDshRunner.instances), 1)
 
-        FakeDshRunner.instances = []
-        FakeBuiltinRunner.instances = []
-        FakeDshRunner.finish_on_start = None
-        FakeDshRunner.fail_on_start = True
-        controller = self._build(engine="dsh")
-        controller.start("Open Notepad", False)
-        self.assertEqual(len(FakeDshRunner.instances), 1)
-        self.assertEqual(FakeBuiltinRunner.instances, [])
-
-    def test_consent_still_required_before_dsh(self):
-        controller = self._build(
-            engine="dsh", consent=None
-        )
+    def test_consent_still_required_before_a_task(self):
+        controller = self._build(consent=None)
         controller.start("Open Notepad", False)
         self.assertEqual(FakeDshRunner.instances, [])
-        self.assertEqual(FakeBuiltinRunner.instances, [])
         self.assertEqual(controller._panel_state, "consent")
 
-    def test_setup_requirements_still_require_exe_and_cua(self):
-        controller = self._build(engine="dsh", cua="")
-        self.assertFalse(controller.available())
-        controller.start("Open Notepad", False)
-        self.assertEqual(FakeDshRunner.instances, [])
-        self.assertEqual(FakeBuiltinRunner.instances, [])
-
     def test_followup_resumes_then_stop_new_task_error_and_expiry_reset(self):
-        controller = self._build(engine="dsh")
+        controller = self._build()
         controller.start("Open Notepad", False)
         first = FakeDshRunner.instances[0]
         self.assertIsNone(first.kwargs.get("resume_session_id"))
@@ -1803,23 +1718,17 @@ class ControllerDshRoutingTests(unittest.TestCase):
         fifth = FakeDshRunner.instances[4]
         self.assertIsNone(fifth.kwargs.get("resume_session_id"))
 
-    def test_non_dsh_task_in_between_resets_dsh_session(self):
-        controller = self._build(engine="dsh")
+    def test_a_new_request_starts_a_new_session(self):
+        controller = self._build()
         controller.start("Open Notepad", False)
-        first = FakeDshRunner.instances[0]
-        first.kwargs["on_update"](TaskUpdate("done", "Opened Notepad.", ()))
-        controller.start("Run in background", True)
-        self.assertEqual(len(FakeBuiltinRunner.instances), 1)
-        FakeBuiltinRunner.instances[0].kwargs["on_update"](
-            TaskUpdate("done", "Ran in background.", ())
+        FakeDshRunner.instances[0].kwargs["on_update"](
+            TaskUpdate("done", "Opened Notepad.", ())
         )
-        self.assertIsNone(controller._dsh_session_id)
         controller.start("Open Calculator", False)
-        self.assertEqual(len(FakeDshRunner.instances), 2)
         self.assertIsNone(FakeDshRunner.instances[1].kwargs.get("resume_session_id"))
 
     def test_stale_runner_callback_after_terminal_is_ignored(self):
-        controller = self._build(engine="dsh")
+        controller = self._build()
         controller._panel_factory = lambda root, scale: None
         controller.start("Open Notepad", False)
         runner = FakeDshRunner.instances[0]

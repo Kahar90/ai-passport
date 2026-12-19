@@ -853,13 +853,12 @@ class RoutingContinuityAndCopyRegressionTests(unittest.TestCase):
         controller = TaskController(
             None,
             1.0,
-            exe="minutes.exe",
             post=lambda fn: fn(),
             load_consent=lambda: True,
             save_consent=lambda _v: None,
             panel_factory=lambda _r, _s: panel,
             runner_factory=factory,
-            cua_path="cua.exe",
+            find_runtime=lambda: "runtime",
         )
         controller.start(
             "Find two used HEAD Speed Pro rackets in Indonesia under 2 million rupiah and put links in Notepad.",
@@ -887,13 +886,12 @@ class RoutingContinuityAndCopyRegressionTests(unittest.TestCase):
         controller = TaskController(
             None,
             1.0,
-            exe="minutes.exe",
             post=lambda fn: fn(),
             load_consent=lambda: True,
             save_consent=lambda _v: None,
             panel_factory=lambda _r, _s: panel,
             runner_factory=factory,
-            cua_path="cua.exe",
+            find_runtime=lambda: "runtime",
         )
         controller.start("Put tennis and dinner in a new Notepad tab.", False)
         runners[0].on_update(
@@ -919,13 +917,12 @@ class RoutingContinuityAndCopyRegressionTests(unittest.TestCase):
         controller = TaskController(
             None,
             1.0,
-            exe="minutes.exe",
             post=lambda fn: fn(),
             load_consent=lambda: True,
             save_consent=lambda _v: None,
             panel_factory=lambda _r, _s: panel,
             runner_factory=factory,
-            cua_path="cua.exe",
+            find_runtime=lambda: "runtime",
         )
         controller.start("Write a detailed ten-item packing list for a weekend tennis trip.", False)
         panel.on_stop()
@@ -947,13 +944,12 @@ class RoutingContinuityAndCopyRegressionTests(unittest.TestCase):
         controller = TaskController(
             None,
             1.0,
-            exe="minutes.exe",
             post=lambda fn: fn(),
             load_consent=lambda: True,
             save_consent=lambda _v: None,
             panel_factory=lambda _r, _s: panel,
             runner_factory=factory,
-            cua_path="cua.exe",
+            find_runtime=lambda: "runtime",
             now=lambda: datetime.datetime(2026, 12, 19, 17, 8, 34),
         )
         controller.start(

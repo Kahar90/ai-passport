@@ -254,46 +254,7 @@ def make_skill_zip(directory, name, description="A skill"):
 # -- config persistence -----------------------------------------------------
 
 
-class DocEnginePersistenceTests(unittest.TestCase):
-    def test_default_doc_engine_is_deepseek(self):
-        with _ConfigSandbox():
-            self.assertEqual(passport.load_doc_engine(), "deepseek")
-
-    def test_doc_engine_round_trip(self):
-        with _ConfigSandbox() as sandbox:
-            passport.save_doc_engine("claude")
-            self.assertEqual(passport.load_doc_engine(), "claude")
-            self.assertEqual(sandbox.read()["doc_engine"], "claude")
-            passport.save_doc_engine("deepseek")
-            self.assertEqual(passport.load_doc_engine(), "deepseek")
-
-    def test_invalid_doc_engine_is_rejected(self):
-        with _ConfigSandbox() as sandbox:
-            sandbox.write({"name": "PC", "mode": "direct"})
-            with self.assertRaises(ValueError):
-                passport.save_doc_engine("gpt")
-            self.assertEqual(sandbox.read().get("doc_engine"), None)
-
-    def test_default_task_engine_is_builtin(self):
-        with _ConfigSandbox():
-            self.assertEqual(passport.load_task_engine(), "builtin")
-
-    def test_task_engine_round_trip_keeps_doc_engine(self):
-        with _ConfigSandbox() as sandbox:
-            passport.save_doc_engine("claude")
-            passport.save_task_engine("dsh")
-            self.assertEqual(passport.load_task_engine(), "dsh")
-            self.assertEqual(sandbox.read()["doc_engine"], "claude")
-            passport.save_task_engine("builtin")
-            self.assertEqual(passport.load_task_engine(), "builtin")
-
-    def test_invalid_task_engine_is_rejected(self):
-        with _ConfigSandbox() as sandbox:
-            sandbox.write({"name": "PC", "mode": "direct"})
-            with self.assertRaises(ValueError):
-                passport.save_task_engine("claude")
-            self.assertEqual(sandbox.read().get("task_engine"), None)
-
+class DefaultSkillPersistenceTests(unittest.TestCase):
     def test_default_skills_default_powerpoint(self):
         with _ConfigSandbox():
             defaults = passport.load_default_skills()
@@ -321,25 +282,22 @@ class DocEnginePersistenceTests(unittest.TestCase):
     def test_corrupt_config_fails_closed(self):
         with _ConfigSandbox() as sandbox:
             sandbox.path.write_text("not json", encoding="utf-8")
-            self.assertEqual(passport.load_doc_engine(), "deepseek")
             defaults = passport.load_default_skills()
             self.assertEqual(defaults["powerpoint"], "huawei-customer-deck")
 
 
 class SaveModePreservesNewKeysTests(unittest.TestCase):
-    def test_save_mode_preserves_doc_engine_and_default_skills(self):
+    def test_save_mode_preserves_default_skills(self):
         with _ConfigSandbox() as sandbox:
             sandbox.write(
                 {
                     "name": "PC",
                     "mode": "direct",
-                    "doc_engine": "claude",
                     "default_skills": {"excel": "x"},
                 }
             )
             passport.save_mode("cable")
             data = sandbox.read()
-            self.assertEqual(data["doc_engine"], "claude")
             self.assertEqual(data["default_skills"], {"excel": "x"})
 
     def test_save_polish_and_edit_preserve_new_keys(self):
@@ -348,17 +306,14 @@ class SaveModePreservesNewKeysTests(unittest.TestCase):
                 {
                     "name": "PC",
                     "mode": "direct",
-                    "doc_engine": "claude",
                     "default_skills": {"excel": "x"},
                 }
             )
             passport.save_polish(True)
             data = sandbox.read()
-            self.assertEqual(data["doc_engine"], "claude")
             self.assertEqual(data["default_skills"], {"excel": "x"})
             passport.save_edit(True)
             data = sandbox.read()
-            self.assertEqual(data["doc_engine"], "claude")
             self.assertEqual(data["default_skills"], {"excel": "x"})
 
 
@@ -374,14 +329,12 @@ class SaveConfigKeepAskTests(unittest.TestCase):
                     "ask": False,
                     "ask_web": False,
                     "computer_use": True,
-                    "doc_engine": "claude",
                     "default_skills": {"excel": "x"},
                 }
             )
             cfg = config.Config(name="PC2", mode="cable")
             ui_module.save_config_keep_ask(cfg)
             data = sandbox.read()
-            self.assertEqual(data["doc_engine"], "claude")
             self.assertEqual(data["default_skills"], {"excel": "x"})
             self.assertEqual(data["computer_use"], True)
             self.assertEqual(data["ask"], False)
@@ -543,127 +496,28 @@ class TraySkillsMenuTests(unittest.TestCase):
                 self.assertEqual(sandbox.read()["default_skills"]["excel"], "")
 
 
-# -- Claude toggle ----------------------------------------------------------
-
-
-class ClaudeToggleTests(unittest.TestCase):
-    def _launcher(self):
+class NoEngineChoiceTests(unittest.TestCase):
+    def test_tray_offers_no_engine_choice(self):
         fake = FakeBridge()
         launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
         self.addCleanup(launcher.stop)
-        return fake, launcher
+        labels = []
 
-    def test_claude_item_hidden_when_cli_absent(self):
-        fake, launcher = self._launcher()
-        with _ConfigSandbox():
-            observed = {}
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            for entry in icon.menu.find("Advanced").action.items:
+                labels.append(entry.text if isinstance(entry.text, str) else "")
 
-            def play(icon, ui):
-                self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
-                observed["visible"] = icon.menu.find("Advanced").action.find(
-                    "Use Claude Code for documents"
-                ).visible()
-
-            run_fake_tray(
-                passport.parse_tray_args(cli, []),
-                play,
-                bridge_cli=fake,
-                launcher=launcher,
-                find_claude=lambda: None,
-            )
-            self.assertFalse(observed["visible"])
-
-    def test_claude_item_visible_unchecked_then_toggles_and_persists(self):
-        fake, launcher = self._launcher()
         with _ConfigSandbox() as sandbox:
-            observed = {}
-
-            def play(icon, ui):
-                self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
-                item = icon.menu.find("Advanced").action.find(
-                    "Use Claude Code for documents"
-                )
-                observed["visible"] = item.visible()
-                observed["checked_initial"] = item.checked()
-                item.action(icon, item)
-                after = icon.menu.find("Advanced").action.find(
-                    "Use Claude Code for documents"
-                )
-                observed["checked_on"] = after.checked()
-                observed["saved_on"] = sandbox.read().get("doc_engine")
-                after.action(icon, after)
-                after2 = icon.menu.find("Advanced").action.find(
-                    "Use Claude Code for documents"
-                )
-                observed["checked_off"] = after2.checked()
-                observed["saved_off"] = sandbox.read().get("doc_engine")
-
-            run_fake_tray(
-                passport.parse_tray_args(cli, []),
-                play,
-                bridge_cli=fake,
-                launcher=launcher,
-                find_claude=lambda: "C:\\claude\\claude.exe",
+            sandbox.write(
+                {"name": "PC", "mode": "direct", "task_engine": "builtin", "doc_engine": "claude"}
             )
-            self.assertTrue(observed["visible"])
-            self.assertFalse(observed["checked_initial"])
-            self.assertTrue(observed["checked_on"])
-            self.assertEqual(observed["saved_on"], "claude")
-            self.assertFalse(observed["checked_off"])
-            self.assertEqual(observed["saved_off"], "deepseek")
+            run_fake_tray(
+                passport.parse_tray_args(cli, []), play, bridge_cli=fake, launcher=launcher
+            )
+        self.assertIn("Let Passport use my computer", labels)
+        self.assertFalse([text for text in labels if "Claude" in text or "Harness" in text])
 
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class DshToggleTests(unittest.TestCase):
-    LABEL = "Use DeepSeek Harness for tasks"
-
-    def _run(self, find_dsh, play_extra=None):
-        fake = FakeBridge()
-        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
-        self.addCleanup(launcher.stop)
-        observed = {}
-        with _ConfigSandbox() as sandbox:
-
-            def play(icon, ui):
-                self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
-                find = lambda: icon.menu.find("Advanced").action.find(self.LABEL)
-                observed["visible"] = find().visible()
-                if play_extra is not None:
-                    play_extra(icon, find, sandbox, observed)
-
-            run_fake_tray(
-                passport.parse_tray_args(cli, []),
-                play,
-                bridge_cli=fake,
-                launcher=launcher,
-                find_claude=lambda: None,
-                find_dsh=find_dsh,
-            )
-        return observed
-
-    def test_dsh_item_hidden_when_runtime_absent(self):
-        observed = self._run(lambda: None)
-        self.assertFalse(observed["visible"])
-
-    def test_dsh_item_toggles_and_persists(self):
-        def extra(icon, find, sandbox, observed):
-            item = find()
-            observed["checked_initial"] = item.checked()
-            item.action(icon, item)
-            observed["checked_on"] = find().checked()
-            observed["saved_on"] = sandbox.read().get("task_engine")
-            item = find()
-            item.action(icon, item)
-            observed["checked_off"] = find().checked()
-            observed["saved_off"] = sandbox.read().get("task_engine")
-
-        observed = self._run(lambda: object(), extra)
-        self.assertTrue(observed["visible"])
-        self.assertFalse(observed["checked_initial"])
-        self.assertTrue(observed["checked_on"])
-        self.assertEqual(observed["saved_on"], "dsh")
-        self.assertFalse(observed["checked_off"])
-        self.assertEqual(observed["saved_off"], "builtin")

@@ -226,7 +226,7 @@ def play(scale: float, background: bool):
     )
     visuals.prepare()
     controller = TaskController(
-        root, scale, exe="x", cua_path="x", post=lambda work: work(),
+        root, scale, find_runtime=lambda: "x", post=lambda work: work(),
         load_consent=lambda: True, save_consent=lambda _: None,
         panel_factory=lambda r, s: TaskPanel(r, s, window_factory=film.factory, clock=clock),
         runner_factory=Runner, origin=visuals.wave_origin,

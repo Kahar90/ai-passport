@@ -1005,7 +1005,7 @@ def needs_setup() -> bool:
 
 
 ASK_CONFIG_KEYS = (
-    "ask", "ask_web", "computer_use", "doc_engine", "task_engine", "default_skills"
+    "ask", "ask_web", "computer_use", "default_skills"
 )
 
 
@@ -1101,38 +1101,6 @@ def save_computer_use(enabled: bool) -> None:
     _save_ask_flag("computer_use", enabled)
 
 
-def load_doc_engine() -> str:
-    try:
-        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
-    except Exception:
-        return "deepseek"
-    if not isinstance(data, dict):
-        return "deepseek"
-    return "claude" if data.get("doc_engine") == "claude" else "deepseek"
-
-
-def save_doc_engine(engine: str) -> None:
-    if engine not in ("deepseek", "claude"):
-        raise ValueError(f"invalid document engine: {engine!r}")
-    _save_config_key("doc_engine", engine)
-
-
-def load_task_engine() -> str:
-    try:
-        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
-    except Exception:
-        return "builtin"
-    if not isinstance(data, dict):
-        return "builtin"
-    return "dsh" if data.get("task_engine") == "dsh" else "builtin"
-
-
-def save_task_engine(engine: str) -> None:
-    if engine not in ("builtin", "dsh"):
-        raise ValueError(f"invalid task engine: {engine!r}")
-    _save_config_key("task_engine", engine)
-
-
 def _save_config_key(key: str, value: Any) -> None:
     path = Path(config.config_path())
     data: Optional[dict] = None
@@ -1218,6 +1186,7 @@ def build_task_workbench(
     import uuid
 
     from bridge import office_com, skills
+    from bridge.dsh_engine import dsh_workspace
     from bridge.task_cua import front_window, window_program
     from bridge.workbench import TaskWorkbench
 
@@ -1235,8 +1204,9 @@ def build_task_workbench(
     except Exception:
         active_doc = None
 
+    # DeepSeek Harness's sandbox allows writing only inside its workspace.
     work_dir = (
-        config.app_dir()
+        dsh_workspace()
         / "tasks"
         / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
     )
@@ -1489,16 +1459,13 @@ class AskHotkey:
         self._thread_id = None
 
 
-def _find_cua_driver() -> Optional[str]:
+def _task_runtime() -> Any:
     try:
-        from bridge.task_cua import find_cua_driver
+        from bridge.dsh_engine import find_dsh_runtime
 
-        found = find_cua_driver()
+        return find_dsh_runtime()
     except Exception:
         return None
-    if isinstance(found, str) and found.strip():
-        return found
-    return None
 
 
 def _task_event(name: str, number: int) -> None:
@@ -1575,28 +1542,18 @@ class AskPanelController:
             pass
 
     def _build_task_controller(self) -> Any:
-        from bridge import direct
-        from bridge.claude_engine import find_claude_exe
         from bridge.task_controller import TaskController
 
-        try:
-            exe = direct.find_minutes_exe(None)
-        except Exception:
-            exe = None
         return TaskController(
             self._root,
             self._scale,
-            exe=exe,
             post=self._schedule,
             load_consent=load_computer_use,
             save_consent=save_computer_use,
             on_event=self.task_event,
-            cua_path=_find_cua_driver() or "",
+            find_runtime=_task_runtime,
             origin=self.wave_origin,
             workbench_factory=build_task_workbench,
-            doc_engine=load_doc_engine,
-            task_engine=load_task_engine,
-            claude_exe=find_claude_exe,
         )
 
     def _ensure_task_controller(self) -> Any:
@@ -2137,16 +2094,10 @@ def run_tray(
     load_ask_web: Callable[[], bool] = load_ask_web,
     save_computer_use: Callable[[bool], None] = save_computer_use,
     load_computer_use: Callable[[], Optional[bool]] = load_computer_use,
-    save_doc_engine: Callable[[str], None] = save_doc_engine,
-    load_doc_engine: Callable[[], str] = load_doc_engine,
-    save_task_engine: Callable[[str], None] = save_task_engine,
-    load_task_engine: Callable[[], str] = load_task_engine,
     save_default_skill: Callable[[str, str], None] = save_default_skill,
     load_default_skills: Callable[[], Dict[str, str]] = load_default_skills,
     skills_root: Optional[Path] = None,
     pick_skill_archive: Optional[Callable[[], Optional[str]]] = None,
-    find_claude: Optional[Callable[[], Optional[str]]] = None,
-    find_dsh: Optional[Callable[[], Any]] = None,
     hotkey: Any = None,
     ask_controller: Any = None,
     panel_factory: Any = None,
@@ -2177,35 +2128,6 @@ def run_tray(
     consent = {"value": saved_consent}
     ask_holder: dict = {}
 
-    if find_claude is None:
-        from bridge.claude_engine import find_claude_exe as find_claude
-
-    def claude_finder() -> Optional[str]:
-        try:
-            found = find_claude()
-        except Exception:
-            return None
-        return found if isinstance(found, str) and found.strip() else None
-
-    if find_dsh is None:
-        from bridge.dsh_engine import find_dsh_runtime as find_dsh
-
-    def dsh_finder() -> bool:
-        try:
-            return find_dsh() is not None
-        except Exception:
-            return False
-
-    task_engine_state = {"value": "builtin"}
-    try:
-        task_engine_state["value"] = load_task_engine()
-    except Exception:
-        task_engine_state["value"] = "builtin"
-    doc_engine_state = {"value": "deepseek"}
-    try:
-        doc_engine_state["value"] = load_doc_engine()
-    except Exception:
-        doc_engine_state["value"] = "deepseek"
     default_skills_state: Dict[str, str] = {}
     try:
         default_skills_state.update(load_default_skills())
@@ -2217,27 +2139,18 @@ def run_tray(
         consent["value"] = value
 
     def build_task_controller() -> Any:
-        from bridge import direct
         from bridge.task_controller import TaskController
 
-        try:
-            exe = direct.find_minutes_exe(getattr(args, "minutes_exe", None))
-        except Exception:
-            exe = None
         return TaskController(
             ui_root,
             getattr(ui, "scale", None),
-            exe=exe,
             post=ask_holder["controller"]._schedule,
             load_consent=lambda: consent["value"],
             save_consent=save_live_consent,
             on_event=getattr(ask_holder["controller"], "task_event", _task_event),
-            cua_path=_find_cua_driver() or "",
+            find_runtime=_task_runtime,
             origin=getattr(ask_holder["controller"], "wave_origin", None),
             workbench_factory=build_task_workbench,
-            doc_engine=load_doc_engine,
-            task_engine=load_task_engine,
-            claude_exe=claude_finder,
         )
 
     if ask_controller is None:
@@ -2590,28 +2503,6 @@ def run_tray(
         default_skills_state[app] = skill_name
         rebuild_menu()
 
-    def toggle_doc_engine() -> None:
-        new_value = "deepseek" if doc_engine_state["value"] == "claude" else "claude"
-        try:
-            save_doc_engine(new_value)
-        except Exception as exc:
-            print(f"config_error {type(exc).__name__}", flush=True)
-            notify("Could not save the document engine setting.")
-            return
-        doc_engine_state["value"] = new_value
-        rebuild_menu()
-
-    def toggle_task_engine() -> None:
-        new_value = "builtin" if task_engine_state["value"] == "dsh" else "dsh"
-        try:
-            save_task_engine(new_value)
-        except Exception as exc:
-            print(f"config_error {type(exc).__name__}", flush=True)
-            notify("Could not save the task engine setting.")
-            return
-        task_engine_state["value"] = new_value
-        rebuild_menu()
-
     def _installed_skills() -> List[Any]:
         from bridge import skills
 
@@ -2702,13 +2593,7 @@ def run_tray(
                          visible=lambda _: launcher.mode == "direct"),
                     item("Let Passport use my computer", lambda *_: toggle_computer_use(),
                          checked=lambda _: consent["value"] is True,
-                         visible=lambda _: launcher.mode == "direct" and bool(_find_cua_driver())),
-                    item("Use Claude Code for documents", lambda *_: toggle_doc_engine(),
-                         checked=lambda _: doc_engine_state["value"] == "claude",
-                         visible=lambda _: launcher.mode == "direct" and bool(claude_finder())),
-                    item("Use DeepSeek Harness for tasks", lambda *_: toggle_task_engine(),
-                         checked=lambda _: task_engine_state["value"] == "dsh",
-                         visible=lambda _: launcher.mode == "direct" and dsh_finder()),
+                         visible=lambda _: launcher.mode == "direct" and _task_runtime() is not None),
                 ),
             ),
             item("Quit", on_quit),
