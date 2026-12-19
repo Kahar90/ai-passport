@@ -250,6 +250,27 @@ windows Passport works in, as screenshots and accessibility text. Audio
 never leaves the computer. Turn computer use off in the tray under
 **Advanced** with **Let Passport use my computer**.
 
+### Office work and diagrams with skills
+
+Passport can also work on open Excel workbooks, open PowerPoint decks, and
+draw.io diagrams by running fenced Python scripts with your Claude skills.
+
+Right-click the tray icon and open **Skills → Add skill…** to import a `.zip`
+or `.skill` archive into `%LOCALAPPDATA%\Passport\skills`. You can invoke a
+skill by name in your request or set a default skill per app under **Skills**
+(PowerPoint defaults to `huawei-customer-deck` when installed).
+
+Passport asks once per task before running scripts. Scripts are restricted to
+the active document, the task working folder, and your skills folder. Excel
+tasks save a backup copy before adding cleaned, pivot, or chart sheets.
+PowerPoint and draw.io tasks publish new files into your active document or
+File Explorer folder (never overwriting your open deck) and offer **Open** on
+the finished card.
+
+DeepSeek is the default engine. When Claude Code is installed, turn on
+**Advanced → Use Claude Code for documents** to run document tasks with Claude
+Code headless while keeping desktop and browser tasks on DeepSeek.
+
 ### Remember a spelling
 
 Select a correctly spelled word or short name (up to 60 characters) in
