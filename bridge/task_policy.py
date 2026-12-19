@@ -259,6 +259,15 @@ _BROWSER_NAMES_RE = re.compile(
 _EXPLICIT_SAVE_RE = re.compile(
     r"(?:\bsave\b|\bexport\b|\bsimpan\b)", re.IGNORECASE
 )
+_EXPLICIT_SAVE_NEGATED_RE = re.compile(
+    r"\b(?:not|never|without|don['’]?t|do\s+not|jangan|tanpa)\b"
+    r"(?:\s+\w+){0,3}?\s+(?:save|export|simpan)\b",
+    re.IGNORECASE,
+)
+_FILENAME_RE = re.compile(
+    r"\b[\w\-. ]+\.(?:pdf|docx?|xlsx?|pptx?|txt|md|csv|rtf|png|jpe?g|gif|mp[34]|html?)\b",
+    re.IGNORECASE,
+)
 _SINGLE_BROWSER_TAB_RE = re.compile(
     r"(?:\bone\s+(?:working\s+)?browser\s+tab\b|\bsingle\s+browser\s+tab\b"
     r"|\bsame\s+tab\b|\breuse\s+one\s+tab\b)",
@@ -272,7 +281,15 @@ _SAVE_LABEL_RE = re.compile(r"\bsave(?:\s+as)?\b", re.IGNORECASE)
 _MUTATION_NAV_KEYS = frozenset(
     {"up", "down", "left", "right", "pageup", "pagedown", "home", "end", "escape", "esc"}
 )
-_MUTATION_READ_SHORTCUTS = frozenset({frozenset({"ctrl", "c"})})
+_MUTATION_READ_SHORTCUTS = frozenset(
+    {
+        frozenset({"ctrl", "c"}),
+        frozenset({"ctrl", "a"}),
+        frozenset({"ctrl", "insert"}),
+        frozenset({"shift", "insert"}),
+        frozenset({"ctrl", "shift", "c"}),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -285,25 +302,42 @@ class GoalConstraints:
 
 
 def _forbid_launch(text: str) -> bool:
-    """A negated open that rules out launching anything, not just a named browser."""
+    """A negated open that rules out launching anything, not just a named browser.
+
+    "Don't open this in Edge" only rules out Edge (a browser choice), so it is not
+    a launch ban. "Don't open Chrome" bans launching, because the browser is the
+    thing being opened, not a target of the open.
+    """
     for match in _FORBID_LAUNCH_RE.finditer(text):
         tail = text[match.end(): match.end() + 40]
-        if _BROWSER_NAMES_RE.search(tail):
-            continue
+        browser = _BROWSER_NAMES_RE.search(tail)
+        if browser is not None:
+            between = tail[: browser.start()].lower()
+            if re.search(r"\b(?:in|on|with|via|to|into)\b", between):
+                continue
         return True
     return False
+
+
+def _explicit_save(text: str) -> bool:
+    """A save or export the goal actually asks for, not one it rules out."""
+    has_filename = _FILENAME_RE.search(text) is not None
+    for match in _EXPLICIT_SAVE_RE.finditer(text):
+        if _EXPLICIT_SAVE_NEGATED_RE.search(text[: match.end()]):
+            continue
+        return True
+    return has_filename
 
 
 def _parse_goal_constraints(goal: str) -> GoalConstraints:
     text = goal if isinstance(goal, str) else ""
     if not text.strip():
         return GoalConstraints()
-    explicit_save = bool(_EXPLICIT_SAVE_RE.search(text) or _DOCUMENT_RE.search(text))
     return GoalConstraints(
         forbid_save=bool(_FORBID_SAVE_RE.search(text)),
         forbid_modify=bool(_FORBID_MODIFY_RE.search(text)),
         forbid_launch=_forbid_launch(text),
-        explicit_save=explicit_save,
+        explicit_save=_explicit_save(text),
         single_browser_tab=bool(_SINGLE_BROWSER_TAB_RE.search(text)),
     )
 
@@ -704,12 +738,16 @@ class TaskPolicy:
         selected = self._selected_tab(window)
         if selected is None:
             return False
-        pre_existing = self._user_tabs.get(window, set())
-        if any(self._tab_title_matches(selected, known) for known in pre_existing):
-            return False
         noted = self._task_tabs.get(window, [])
         if noted and any(self._tab_title_matches(selected, known) for known in noted):
             return True
+        # Without a pre-task snapshot we cannot tell a task tab from a user tab by
+        # title alone, so fail closed and treat the tab as the user's.
+        if window not in self._user_tabs:
+            return False
+        pre_existing = self._user_tabs.get(window, set())
+        if any(self._tab_title_matches(selected, known) for known in pre_existing):
+            return False
         return selected not in pre_existing
 
     def _element_rows(self, element_token: Any) -> Optional[Tuple[List[Tuple[int, str]], int]]:
@@ -1138,7 +1176,11 @@ class TaskPolicy:
                 return Decision(kind="deny", arguments=args, reason=BROWSER_OPEN_REASON, label=label)
             if (
                 self._constraints.single_browser_tab
-                and url_entries
+                and any(
+                    _is_safe_web_url(url)
+                    for key in ("urls", "additional_arguments")
+                    for url in _as_list(args.get(key))
+                )
                 and any(
                     window in self._task_tab_opened
                     for window in self._users_browsers
@@ -1287,6 +1329,22 @@ class TaskPolicy:
         args = self._normalize_write_arguments(name, args)
         self._recent_writes.add((name, _canonical(args)))
 
+    def _launch_targets_users_browser(self, args: Dict[str, Any]) -> bool:
+        """Whether a url launch lands in the user's open browser rather than another program."""
+        path = args.get("path")
+        if isinstance(path, str) and path.strip():
+            if self._browser is not None and self._browser.path:
+                return path.strip().lower() == self._browser.path.strip().lower()
+            return False
+        name = args.get("name")
+        if isinstance(name, str) and name.strip():
+            picked = _browser_key(_app_stem(name))
+            if picked is None:
+                return False
+            return self._browser is not None and picked == self._browser.key
+        # The pure url-join form opens a tab in the browser already in front.
+        return True
+
     def _record_task_tab_launch(self, args: Dict[str, Any]) -> None:
         urls = [url for key in ("urls", "additional_arguments") for url in _as_list(args.get(key)) if _is_safe_web_url(url)]
         if not urls:
@@ -1294,8 +1352,12 @@ class TaskPolicy:
         extra = _as_list(args.get("additional_arguments"))
         if NEW_WINDOW in extra or any(map(_is_private_flag, extra)):
             return
-        for window in self._users_browsers:
-            self._task_tab_opened.add(window)
+        if not self._launch_targets_users_browser(args):
+            return
+        # With more than one candidate window we cannot tell which one got the tab,
+        # so fail closed and mark none.
+        if len(self._users_browsers) == 1:
+            self._task_tab_opened.add(next(iter(self._users_browsers)))
 
     def label(self, name: str, arguments: Any) -> str:
         args = arguments if isinstance(arguments, dict) else {}
