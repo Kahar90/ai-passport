@@ -13,6 +13,9 @@ from bridge.ask import AskImage, MAX_IMAGE_BYTES
 from bridge.snip import (
     MAX_AREA_BYTES,
     MAX_AREA_EDGE,
+    DIM_FACTOR,
+    _DIM_LUT,
+    SnipOverlay,
     clamp_rect,
     encode_area,
     normalize_drag,
@@ -134,6 +137,104 @@ class EncodeAreaTests(unittest.TestCase):
             encode_area(None)
         with self.assertRaises(ValueError):
             encode_area("not an image")
+
+
+class DimLutTests(unittest.TestCase):
+    def test_lut_matches_brightness_factor(self):
+        from PIL import ImageEnhance
+
+        source = Image.new("RGB", (256, 1))
+        source.putdata([(value, value, value) for value in range(256)])
+        expected = ImageEnhance.Brightness(source).enhance(DIM_FACTOR)
+        actual = source.point(_DIM_LUT)
+        self.assertEqual(actual.tobytes(), expected.tobytes())
+
+    def test_lut_is_flat_rgb_in_range(self):
+        self.assertEqual(len(_DIM_LUT), 768)
+        for value in _DIM_LUT:
+            self.assertGreaterEqual(value, 0)
+            self.assertLessEqual(value, 255)
+
+
+class _FakeCanvas:
+    def __init__(self):
+        self.coords_calls = []
+        self.configure_calls = []
+
+    def coords(self, item, *args):
+        self.coords_calls.append((item, args))
+
+    def itemconfigure(self, item, **kwargs):
+        self.configure_calls.append((item, kwargs))
+
+    def tag_raise(self, *args):
+        pass
+
+
+class _FakeFrame:
+    def __init__(self):
+        self.place_calls = []
+
+    def place(self, **kwargs):
+        self.place_calls.append(kwargs)
+
+    def place_forget(self):
+        self.place_calls.append({"forget": True})
+
+    def lift(self):
+        pass
+
+
+class UpdateSelectionTests(unittest.TestCase):
+    def _overlay(self):
+        overlay = SnipOverlay.__new__(SnipOverlay)
+        overlay._selection = (0, 0, 0, 0)
+        overlay._canvas = _FakeCanvas()
+        overlay._screenshot = Image.new("RGB", (200, 200), (10, 20, 30))
+        overlay._window = object()
+        overlay._screen_width = 200
+        overlay._screen_height = 200
+        overlay._highlight_frame = _FakeFrame()
+        overlay._highlight_canvas = _FakeCanvas()
+        overlay._selection_image_item = 1
+        overlay._selection_rect_item = 2
+        overlay._size_rect_item = None
+        overlay._size_text_item = None
+        overlay._label_font = None
+        overlay._selection_photo = None
+        return overlay
+
+    def test_drag_does_no_crop_or_photo_allocations(self):
+        overlay = self._overlay()
+        with patch.object(Image.Image, "crop") as crop, patch(
+            "bridge.snip.ImageTk.PhotoImage"
+        ) as photo:
+            for step in range(1, 20):
+                overlay._update_selection((5, 5, step * 4, step * 3))
+        crop.assert_not_called()
+        photo.assert_not_called()
+
+    def test_drag_updates_geometry_only(self):
+        overlay = self._overlay()
+        overlay._update_selection((10, 20, 30, 40))
+        self.assertEqual(
+            overlay._highlight_frame.place_calls[-1],
+            {"x": 10, "y": 20, "width": 30, "height": 40},
+        )
+        self.assertIn(
+            (1, (-10, -20)),
+            overlay._highlight_canvas.coords_calls,
+        )
+        self.assertIn(
+            (2, (0, 0, 30, 40)),
+            overlay._highlight_canvas.coords_calls,
+        )
+
+    def test_empty_selection_hides_frame(self):
+        overlay = self._overlay()
+        overlay._update_selection((10, 20, 30, 40))
+        overlay._update_selection((10, 20, 0, 0))
+        self.assertIn({"forget": True}, overlay._highlight_frame.place_calls)
 
 
 if __name__ == "__main__":
