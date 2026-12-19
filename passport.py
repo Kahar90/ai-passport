@@ -1667,6 +1667,17 @@ class AskPanelController:
     def attach_pipeline(self, pipeline: Any) -> None:
         with self._lock:
             self._pipeline = pipeline
+        factory = self._clipboard_factory
+        if callable(factory) and pipeline is not None:
+            try:
+                clipboard = factory()
+            except Exception:
+                clipboard = None
+            if clipboard is not None:
+                try:
+                    pipeline._clipboard = clipboard
+                except Exception:
+                    pass
         if self._root is not None:
             self._schedule(self._ensure_visuals)
             self._schedule(self.prepare_task)
