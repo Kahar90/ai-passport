@@ -75,7 +75,6 @@ a = Analysis(
     binaries=[],
     datas=[
         (str(ROOT / "assets" / "screens"), "assets/screens"),
-        (str(ROOT / "bridge" / "fence"), "bridge/fence"),
     ]
     + ([(str(ENGINE), ".")] if ENGINE.is_file() else []),
     hiddenimports=hiddenimports,

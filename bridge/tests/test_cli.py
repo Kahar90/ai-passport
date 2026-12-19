@@ -634,19 +634,17 @@ class RuntimeTests(unittest.TestCase):
                     close()
 
         base = {"--edit-selection", "--ask-selection", "screen-router"}
-        self.assertTrue(build(lambda exe, flag: flag in base | {"task-router", "task-step"}))
-        self.assertFalse(build(lambda exe, flag: flag in base | {"task-router"}))
-        self.assertFalse(build(lambda exe, flag: flag in base | {"task-step"}))
+        self.assertTrue(build(lambda exe, flag: flag in base | {"task-router"}))
         self.assertFalse(build(lambda exe, flag: flag in base))
         self.assertFalse(
             build(
                 lambda exe, flag: flag
-                in ("--edit-selection", "--ask-selection", "task-router", "task-step")
+                in ("--edit-selection", "--ask-selection", "task-router")
             )
         )
 
         def boom(exe, flag):
-            if flag in ("task-router", "task-step"):
+            if flag == "task-router":
                 raise RuntimeError("help failed")
             return flag in base
 

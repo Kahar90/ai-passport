@@ -611,9 +611,7 @@ def _build_direct_runtime(
         supported = False
         if companion_supported:
             try:
-                supported = bool(minutes_supports(exe, "task-router")) and bool(
-                    minutes_supports(exe, "task-step")
-                )
+                supported = bool(minutes_supports(exe, "task-router"))
             except Exception:
                 supported = False
         task_supported = supported
