@@ -241,6 +241,9 @@ class ScriptPythonTests(unittest.TestCase):
             self.assertEqual(Path(find_script_python()), bundled)
             (bare.parent / "Lib/site-packages/openpyxl").mkdir(parents=True)
             self.assertEqual(Path(find_script_python()), bare)
+            for pkg in ("openpyxl", "docx", "pptx"):
+                (bundled.parent / "Lib/site-packages" / pkg).mkdir(parents=True, exist_ok=True)
+            self.assertEqual(Path(find_script_python()), bundled)
 
 
 if __name__ == "__main__":

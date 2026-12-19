@@ -11,7 +11,13 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from bridge import dsh_profile as dp
-from bridge.dsh_engine import CREATE_NO_WINDOW, find_dsh_runtime
+from bridge.dsh_engine import (
+    ALLOW_ALWAYS,
+    ALLOW_FOR_SESSION,
+    CREATE_NO_WINDOW,
+    ElicitationServer,
+    find_dsh_runtime,
+)
 
 # Loads the plugin, plays one click on window 7, and prints how long the click was held back.
 HOST_JS = r"""
@@ -66,39 +72,19 @@ const helper = `process.once('message', m => {
 """
 
 
-# A loopback server that answers one /elicit request with the reply given on the command line.
-CONSENT_SERVER_JS = r"""
-const http = require('node:http')
-const reply = JSON.parse(process.argv[2])
-const server = http.createServer((req, res) => {
-  let body = ''
-  req.on('data', chunk => { body += chunk })
-  req.on('end', () => {
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify(reply))
-    server.close()
-  })
-})
-server.listen(0, '127.0.0.1', () => {
-  process.send ? process.send(server.address().port) : console.log(server.address().port)
-})
-"""
-
-# Loads consent.mjs, points it at the server, and asks one approval question.
+# Loads consent.mjs, points it at Passport's real ElicitationServer, and asks one approval question.
 CONSENT_HOST_JS = r"""
 import { pathToFileURL } from 'node:url'
-const [pluginPath, serverPath, reply] = process.argv.slice(2)
-const { spawn } = await import('node:child_process')
-const server = spawn(process.execPath, [serverPath, reply], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] })
-const port = await new Promise(done => server.once('message', done))
-process.env.PASSPORT_ELICIT_PORT = String(port)
-process.env.PASSPORT_ELICIT_NONCE = 'n0nce'
+const [pluginPath, port, nonce, labelsJson] = process.argv.slice(2)
+process.env.PASSPORT_ELICIT_PORT = port
+process.env.PASSPORT_ELICIT_NONCE = nonce
+const labels = JSON.parse(labelsJson)
 const plugin = await import(pathToFileURL(pluginPath).href)
 const on = {}
 plugin.apply({ on: (name, call) => { on[name] = call } })
 const request = { questions: [{
-  id: 'q1', question: 'Allow?', detail: 'Use the mouse',
-  options: [{ label: 'Allow' }, { label: 'Deny' }],
+  id: 'q1', question: 'Allow computer use to observe and control Calculator?', detail: 'Use the mouse',
+  options: labels.map(label => ({ label })),
   intent: { kind: 'approval', reject: 'Deny' },
 }] }
 try {
@@ -107,7 +93,6 @@ try {
 } catch (error) {
   console.log(JSON.stringify({ error: String(error) }))
 }
-server.kill()
 """
 
 
@@ -246,31 +231,54 @@ class ProfileTests(unittest.TestCase):
         (self.home / "profiles").write_text("in the way", encoding="utf-8")
         self.assertIsNone(dp.prepare_acp_profile(""))
 
-    def _consent(self, reply):
+    def _consent(self, decision, labels=None):
         node = shutil.which("node") or getattr(find_dsh_runtime(), "node", None)
         if not node:
             self.skipTest("node runtime unavailable")
         dp.prepare_acp_profile("")
         plugin = self.home / "profiles" / "passport-acp" / "consent.mjs"
-        server = self.home / "server.cjs"
-        server.write_text(CONSENT_SERVER_JS, encoding="utf-8")
         host = self.home / "consent-host.mjs"
         host.write_text(CONSENT_HOST_JS, encoding="utf-8")
-        done = subprocess.run(
-            [node, str(host), str(plugin), str(server), json.dumps(reply)],
-            capture_output=True, text=True, timeout=30,
-            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+        seen = []
+        denied = []
+        server = ElicitationServer(
+            ask=lambda message, offered: (seen.append((message, offered)), decision)[1],
+            on_denied=lambda: denied.append(True),
         )
+        server.start()
+        try:
+            done = subprocess.run(
+                [
+                    node,
+                    str(host),
+                    str(plugin),
+                    str(server.port),
+                    server.nonce,
+                    json.dumps(labels or [ALLOW_FOR_SESSION, ALLOW_ALWAYS, "Deny"]),
+                ],
+                capture_output=True, text=True, timeout=30,
+                creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        finally:
+            server.stop()
         self.assertEqual(done.returncode, 0, done.stderr)
-        return json.loads(done.stdout)
+        return json.loads(done.stdout), seen, denied
 
     def test_consent_accepts_the_users_choice(self):
-        result = self._consent({"action": "accept", "decision": "Allow"})
-        self.assertEqual(result["answer"], {"answers": [{"id": "q1", "selected": ["Allow"]}]})
+        result, seen, denied = self._consent(True)
+        self.assertEqual(
+            result["answer"],
+            {"answers": [{"id": "q1", "selected": [ALLOW_ALWAYS]}]},
+        )
+        self.assertEqual(len(seen), 1)
+        self.assertIn("Calculator", seen[0][0])
+        self.assertEqual(denied, [])
 
     def test_consent_declines_when_the_user_does_not_accept(self):
-        result = self._consent({"action": "cancel"})
+        result, seen, denied = self._consent(False)
         self.assertEqual(result["answer"], {"answers": [{"id": "q1", "selected": ["Deny"]}]})
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(denied, [True])
 
 
 if __name__ == "__main__":

@@ -2178,6 +2178,56 @@ class DshWarmHostTests(unittest.TestCase):
         self.assertFalse(process.killed)
         self.assertFalse(host.running)
 
+    def test_followup_reuses_active_warm_session_without_calling_session_resume(self):
+        state = {"initialized": 0, "sessions": 0, "configs": []}
+
+        def strict_script(process, message):
+            if message.get("method") == "session/resume":
+                sid = message.get("params", {}).get("sessionId")
+                if state["sessions"] >= 1 and sid == "sid-1" and len(popen.processes) == 1:
+                    process.push(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "error": {"code": -32602, "message": f"session is already active: {sid}"},
+                        }
+                    )
+                    return
+            self._warm_script(state)(process, message)
+
+        popen = FakePopen(strict_script)
+        host = de.DshWarmHost(idle_timeout=0, popen=popen)
+        self.addCleanup(host.close)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        first, updates1 = self._make_runner(host, workspace)
+        first.start()
+        first.join(timeout=4.0)
+        self.assertEqual(updates1[-1].state, "done")
+        self.assertEqual(first.session_id, "sid-1")
+
+        second, updates2 = self._make_runner(host, workspace, resume_session_id="sid-1")
+        second.start()
+        second.join(timeout=4.0)
+        self.assertEqual(updates2[-1].state, "done")
+        self.assertEqual(len(popen.processes), 1)
+        methods = [m.get("method") for m in popen.processes[0].requests if "method" in m]
+        self.assertNotIn("session/resume", methods)
+        self.assertEqual(methods.count("session/prompt"), 2)
+        ids = [m["id"] for m in popen.processes[0].requests if "id" in m]
+        self.assertEqual(ids, sorted(set(ids)))
+
+        # After closing the warm process, a fresh spawn must call session/resume again.
+        host.close()
+        third, updates3 = self._make_runner(host, workspace, resume_session_id="sid-1")
+        third.start()
+        third.join(timeout=4.0)
+        self.assertEqual(updates3[-1].state, "done")
+        self.assertEqual(len(popen.processes), 2)
+        methods2 = [m.get("method") for m in popen.processes[1].requests if "method" in m]
+        self.assertIn("session/resume", methods2)
+
 
 class TaskBriefTests(unittest.TestCase):
     def _workbench(self, **kwargs):

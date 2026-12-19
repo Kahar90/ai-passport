@@ -37,9 +37,23 @@ def _first_existing(paths: Sequence[Optional[str]]) -> Optional[str]:
     return None
 
 
+_OFFICE_PACKAGES = ("openpyxl", "docx", "pptx")
+
+
+def _office_package_count(python_exe: str) -> int:
+    root = Path(python_exe).parent
+    if root.name.lower() == "scripts":
+        root = root.parent
+    site = root / "Lib" / "site-packages"
+    return sum(1 for pkg in _OFFICE_PACKAGES if (site / pkg).is_dir())
+
+
 def find_script_python(preferred: Optional[str] = None) -> Optional[str]:
     """Return the interpreter that has the Office libraries for task scripts."""
-    candidates: List[Optional[str]] = [preferred, os.environ.get("PASSPORT_PYTHON")]
+    explicit = _first_existing([preferred, os.environ.get("PASSPORT_PYTHON")])
+    if explicit:
+        return os.path.normpath(explicit)
+    candidates: List[Optional[str]] = []
     localappdata = os.environ.get("LOCALAPPDATA")
     if localappdata:
         candidates.append(
@@ -48,7 +62,7 @@ def find_script_python(preferred: Optional[str] = None) -> Optional[str]:
     if not getattr(sys, "frozen", False):
         candidates.append(sys.executable)
     installed = shutil.which("python")
-    if installed and (Path(installed).parent / "Lib/site-packages/openpyxl").is_dir():
+    if installed and _office_package_count(installed) > 0:
         candidates.append(installed)
     if localappdata:
         # DeepSeek Harness brings a Python with the Office libraries.
@@ -59,8 +73,21 @@ def find_script_python(preferred: Optional[str] = None) -> Optional[str]:
                 "dependencies/python/python.exe",
             )
         )
-    found = _first_existing(candidates)
-    return os.path.normpath(found) if found else installed or shutil.which("py")
+    existing: List[str] = []
+    for path in candidates:
+        if not path:
+            continue
+        try:
+            if os.path.isfile(path):
+                existing.append(os.path.normpath(path))
+        except (OSError, ValueError):
+            continue
+    if existing:
+        best = max(existing, key=_office_package_count)
+        if _office_package_count(best) > 0:
+            return best
+        return existing[0]
+    return os.path.normpath(installed) if installed else shutil.which("py")
 
 
 def find_drawio_exe(preferred: Optional[str] = None) -> Optional[str]:

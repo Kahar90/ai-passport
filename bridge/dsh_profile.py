@@ -47,10 +47,12 @@ export function apply(ctx) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Passport-Nonce': nonce },
         body: JSON.stringify(body),
+        signal: request.signal,
       })
-      const content = await reply.json().catch(() => ({}))
-      if (reply.ok && content.action === 'accept' && labels.includes(content.decision)) {
-        answers.push({ id: q.id, selected: [content.decision] })
+      const result = await reply.json().catch(() => ({}))
+      const decision = result?.content?.decision
+      if (reply.ok && result.action === 'accept' && typeof decision === 'string' && labels.includes(decision)) {
+        answers.push({ id: q.id, selected: [decision] })
       } else if (q.intent?.kind === 'approval' && q.intent?.reject) {
         answers.push({ id: q.id, selected: [q.intent.reject] })
       } else {

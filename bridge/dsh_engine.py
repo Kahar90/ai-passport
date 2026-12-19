@@ -704,7 +704,16 @@ class DshWarmHost:
         self._active_runner: Optional["DshTaskRunner"] = None
         self._idle_timer: Optional[threading.Timer] = None
         self.use_account_model = False
+        self._active_sessions: set = set()
         self._next_id = 0
+
+    def has_session(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._active_sessions
+
+    def remember_session(self, session_id: str) -> None:
+        with self._lock:
+            self._active_sessions.add(session_id)
 
     @property
     def running(self) -> bool:
@@ -1012,6 +1021,7 @@ class DshWarmHost:
             self._runtime = None
             self._workspace = None
             self._profile = None
+            self._active_sessions.clear()
         if process is not None:
             self._close_process(process, kill=not graceful)
         if server is not None:
@@ -1375,6 +1385,8 @@ class DshTaskRunner:
                 return False
 
     def _next_request_id(self) -> int:
+        if self._warm and self._host is not None:
+            return self._host._next_request_id()
         with self._lock:
             self._next_id += 1
             return self._next_id
@@ -1660,6 +1672,17 @@ class DshTaskRunner:
         deadline: float,
         profile: Optional[str] = None,
     ) -> str:
+        if (
+            self._warm
+            and self._host is not None
+            and self._resume_session_id
+            and self._host.has_session(self._resume_session_id)
+        ):
+            session_id = self._resume_session_id
+            self._session_id = session_id
+            self._account_model = ""
+            self._notify_session(session_id)
+            return session_id
         params = self._session_params(workspace, relay_js, runtime, profile)
         resume = bool(self._resume_session_id)
         method = "session/resume" if resume else "session/new"
@@ -1673,6 +1696,8 @@ class DshTaskRunner:
         if not isinstance(session_id, str) or not session_id:
             raise _AbortRun("failed")
         self._session_id = session_id
+        if self._warm and self._host is not None:
+            self._host.remember_session(session_id)
         self._account_model = _account_model(result.get("configOptions"))
         self._apply_reasoning_effort(session_id, result.get("configOptions"))
         self._notify_session(session_id)
