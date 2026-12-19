@@ -57,6 +57,7 @@ def _submodules(package):
 hiddenimports = sorted(
     set(
         BASE_HIDDEN_IMPORTS
+        + [m for m in _submodules("bridge") if not m.startswith("bridge.tests")]
         + _submodules("av")
         + _submodules("bleak")
         + _submodules("winrt")

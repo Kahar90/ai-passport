@@ -126,7 +126,7 @@ Minutes:
 
 ### Fast local dictation
 
-Leave **Type directly** selected. With external power, Minutes 0.9.10 and
+Leave **Type directly** selected. With external power, Minutes 0.9.11 and
 the [supported Qwen and GPU settings](SETUP.md#2-install-minutes), the tray
 app starts processing ▲ audio during speech. It pastes once after release
 and keeps the worker ready for up to ten idle minutes. On battery, with
@@ -240,7 +240,7 @@ the task card. Click **Copy** to keep it. To get it in a document, name the
 app, for example "write the summary in Notepad". A task takes at most 40
 actions or 5 minutes. After that the card shows what Passport found so far.
 
-A task browses in a new window of your default browser, unless you name
+A task opens pages as new tabs in your default browser, unless you name
 another one, for example "open Edge and go to example.com". It never accepts
 terms or a company notice for you, and it never opens a blocked page through
 another site. It tells you which page it could not open.

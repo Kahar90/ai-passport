@@ -43,8 +43,8 @@ Python, use the browser flash in step 4.
 ```powershell
 $dir = Join-Path "$env:USERPROFILE\Downloads" ("ai-passport-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
-$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.4.0"
-$files = "Passport.exe", "Minutes_0.9.10_x64-setup.exe", "ai-passport-firmware.bin"
+$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.5.0"
+$files = "Passport.exe", "Minutes_0.9.11_x64-setup.exe", "ai-passport-firmware.bin"
 foreach ($file in ($files + "SHA256SUMS.txt")) {
 	Invoke-WebRequest "$base/$file" -OutFile "$dir\$file"
 }
@@ -64,11 +64,11 @@ Minutes turns speech into text on the computer. Its installer runs without
 questions when you pass `/S`:
 
 ```powershell
-$setup = Start-Process "$dir\Minutes_0.9.10_x64-setup.exe" -ArgumentList "/S" -Wait -PassThru
+$setup = Start-Process "$dir\Minutes_0.9.11_x64-setup.exe" -ArgumentList "/S" -Wait -PassThru
 if ($setup.ExitCode) { throw "Minutes setup failed" }
 $minutes = "$env:LOCALAPPDATA\Minutes\minutes.exe"
 $helpText = & $minutes --help | Out-String
-foreach ($flag in '--transcribe-file','--edit-selection','--ask-selection','--post-process','--add-custom-word') {
+foreach ($flag in '--transcribe-file','--edit-selection','--ask-selection','--task-step','--post-process','--add-custom-word') {
     if (!$helpText.Contains($flag)) { throw "Minutes is missing $flag" }
 }
 ```

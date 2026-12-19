@@ -24,20 +24,20 @@ download these three files:
 | File | What it is |
 |---|---|
 | `Passport.exe` | The Windows tray app |
-| `Minutes_0.9.10_x64-setup.exe` | Minutes, which turns speech into text on your computer |
+| `Minutes_0.9.11_x64-setup.exe` | Minutes, which turns speech into text on your computer |
 | `ai-passport-firmware.bin` | The Passport firmware |
 
 The apps are unsigned. Before opening them, compare the SHA-256 hashes
 with `SHA256SUMS.txt` from the same release. In PowerShell, run
-`Get-FileHash .\Passport.exe, .\Minutes_0.9.10_x64-setup.exe, .\ai-passport-firmware.bin`
+`Get-FileHash .\Passport.exe, .\Minutes_0.9.11_x64-setup.exe, .\ai-passport-firmware.bin`
 in the download folder. Stop if a hash differs.
 
 ## 2. Install Minutes
 
-1. Run `Minutes_0.9.10_x64-setup.exe` and use the default install location.
+1. Run `Minutes_0.9.11_x64-setup.exe` and use the default install location.
 2. Open **Minutes** from the Start menu.
 3. Choose **Qwen3-ASR 1.7B** (about 1.5 GB). Use **Show all** or open
-   **Models** if needed. Minutes 0.9.10 downloads the Q5_K_M file for this
+   **Models** if needed. Minutes 0.9.11 downloads the Q5_K_M file for this
    model. **Qwen3-ASR 0.6B** (Q8_0) is a smaller alternative.
 4. Leave hardware acceleration and the recognition language on **Auto**.
    Keep translation to English off. To select a GPU explicitly, turn on
