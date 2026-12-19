@@ -141,6 +141,11 @@ def _load_rgb(path: Union[str, Path]):
 
     image = Image.open(path)
     image.load()
+    if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+        rgba = image.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.split()[3])
+        return background
     return image.convert("RGB")
 
 
@@ -406,6 +411,13 @@ class TaskWorkbench:
             for name, description in skills:
                 lines.append("- %s: %s" % (name, description))
 
+        lines.append(
+            "Workbench tools: use read_skill, run_script (run skill scripts in-process "
+            "via sys.argv + runpy.run_path(script, run_name='__main__') using their "
+            "documented commands instead of inspecting their source code line by line), "
+            "and render (renders .pptx, .xlsx, and .drawio directly to images without "
+            "needing cairosvg or subprocesses)."
+        )
         lines.append(
             "Fence rule: Only access the target document, the working folder, and the "
             "skills folder. Never search Documents, Desktop, or Downloads for templates."

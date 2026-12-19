@@ -1115,24 +1115,35 @@ class TaskRunner:
                             }
                         )
                         continue
-                    if self._workbench is not None and call["name"] in WORKBENCH_TOOLS:
-                        tool_name = call["name"]
-                        call_id = call["id"]
-                        wb_arguments = _parse_tool_arguments(call["arguments"])
-                        if wb_arguments is None:
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call_id,
-                                    "content": "Arguments must be a JSON object.",
-                                }
-                            )
-                            continue
+                    over = None
+                    if self._clock() > deadline:
+                        over = TITLE_TIMEOUT
+                    elif used_calls >= self._max_steps:
+                        over = TITLE_TOO_MANY_STEPS
+                    if over is not None:
+                        if not self._wrap_up(messages, tools, tool_calls[index:], screenshot, over):
+                            return
+                        screenshot = None
+                        break
+                    used_calls += 1
+                    call_id = call["id"]
+                    tool_name = call["name"]
+                    arguments = _parse_tool_arguments(call["arguments"])
+                    if arguments is None:
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "content": "Arguments must be a JSON object.",
+                            }
+                        )
+                        continue
+                    if self._workbench is not None and tool_name in WORKBENCH_TOOLS:
                         if self._workbench.needs_script_consent(tool_name):
                             title, detail = self._workbench.consent_prompt()
                             approved, waited = self._ask_confirmation(
                                 title,
-                                self._workbench.label(tool_name, wb_arguments),
+                                self._workbench.label(tool_name, arguments),
                                 detail,
                             )
                             deadline += waited
@@ -1148,11 +1159,11 @@ class TaskRunner:
                                 )
                                 continue
                             self._workbench.grant_script_consent()
-                        action_label = self._workbench.label(tool_name, wb_arguments)
+                        action_label = self._workbench.label(tool_name, arguments)
                         if not self._begin_step(action_label):
                             return
                         try:
-                            result = self._workbench.execute(tool_name, wb_arguments)
+                            result = self._workbench.execute(tool_name, arguments)
                         except Exception as exc:
                             if self._stop_requested():
                                 return
@@ -1190,29 +1201,6 @@ class TaskRunner:
                                     }
                                 )
                             screenshot = {"role": "user", "content": parts}
-                        continue
-                    over = None
-                    if self._clock() > deadline:
-                        over = TITLE_TIMEOUT
-                    elif used_calls >= self._max_steps:
-                        over = TITLE_TOO_MANY_STEPS
-                    if over is not None:
-                        if not self._wrap_up(messages, tools, tool_calls[index:], screenshot, over):
-                            return
-                        screenshot = None
-                        break
-                    used_calls += 1
-                    call_id = call["id"]
-                    tool_name = call["name"]
-                    arguments = _parse_tool_arguments(call["arguments"])
-                    if arguments is None:
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": call_id,
-                                "content": "Arguments must be a JSON object.",
-                            }
-                        )
                         continue
                     decision = policy.check(tool_name, arguments)
                     action_label = policy.label(tool_name, arguments)
