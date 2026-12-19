@@ -35,6 +35,9 @@ def _isolated_config_load(path=None):
 
 def setUpModule():
     passport.config.load = _isolated_config_load
+    app_data = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    unittest.addModuleCleanup(app_data.cleanup)
+    unittest.enterModuleContext(patch.dict(os.environ, {"LOCALAPPDATA": app_data.name}))
 
 
 def tearDownModule():
