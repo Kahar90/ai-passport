@@ -9,6 +9,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from bridge.skills import (
     DEFAULT_APP_SKILLS,
+    MAX_ARCHIVE_BYTES,
+    MAX_ARCHIVE_FILES,
     SkillImportError,
     SkillInfo,
     import_skill_archive,
@@ -156,6 +158,28 @@ class ImportArchiveTests(TempDirMixin, unittest.TestCase):
         with self.assertRaises(SkillImportError):
             import_skill_archive(self.root / "nope.zip", self.root / "skills")
 
+    def test_too_many_files(self):
+        archive = self.root / "many.zip"
+        entries = {f"f{i}.txt": "x" for i in range(MAX_ARCHIVE_FILES)}
+        entries["SKILL.md"] = SKILL_MD
+        write_zip(archive, entries)
+        with self.assertRaises(SkillImportError):
+            import_skill_archive(archive, self.root / "skills")
+
+    def test_oversized_bytes(self):
+        archive = self.root / "huge.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("SKILL.md", SKILL_MD)
+            zf.writestr("big.bin", b"\0" * (MAX_ARCHIVE_BYTES + 1))
+        with self.assertRaises(SkillImportError):
+            import_skill_archive(archive, self.root / "skills")
+
+    def test_alternate_data_stream_rejected(self):
+        archive = self.root / "ads.zip"
+        write_zip(archive, {"SKILL.md": SKILL_MD, "SKILL.md:evil": "hidden"})
+        with self.assertRaises(SkillImportError):
+            import_skill_archive(archive, self.root / "skills")
+
 
 class ListSkillsTests(TempDirMixin, unittest.TestCase):
     def _make(self, name, desc):
@@ -212,6 +236,12 @@ class ReadSkillFileTests(TempDirMixin, unittest.TestCase):
     def test_missing_file(self):
         with self.assertRaises(FileNotFoundError):
             read_skill_file("demo", "nope.md", root=self.root / "skills")
+
+    def test_drive_letter_skill_name_rejected(self):
+        for name in ("C:", "D:", "c:/x", "..", "."):
+            with self.subTest(name=name):
+                with self.assertRaises(PermissionError):
+                    read_skill_file(name, root=self.root / "skills")
 
 
 class InferTargetAppTests(unittest.TestCase):

@@ -144,6 +144,8 @@ def _safe_member(name: str) -> bool:
         return False
     if re.match(r"^[A-Za-z]:", normalized):
         return False
+    if ":" in normalized:
+        return False
     parts = normalized.split("/")
     if ".." in parts:
         return False
@@ -237,12 +239,21 @@ def import_skill_archive(
                     shutil.copyfileobj(src, out)
 
             target = target_root / slug
-            if target.exists():
-                if target.is_dir() and not target.is_symlink():
-                    shutil.rmtree(target)
-                else:
-                    target.unlink()
-            os.replace(temp_dir, target)
+            old_dir: Optional[Path] = None
+            if target.exists() or target.is_symlink():
+                old_dir = Path(tempfile.mkdtemp(prefix="skill-old-", dir=str(target_root)))
+                os.replace(target, old_dir / "previous")
+            try:
+                os.replace(temp_dir, target)
+            except OSError:
+                if old_dir is not None:
+                    try:
+                        os.replace(old_dir / "previous", target)
+                    except OSError:
+                        pass
+                raise
+            if old_dir is not None:
+                shutil.rmtree(old_dir, ignore_errors=True)
         except (OSError, zipfile.BadZipFile) as exc:
             shutil.rmtree(temp_dir, ignore_errors=True)
             raise SkillImportError(f"cannot extract archive: {exc}") from exc
@@ -261,7 +272,11 @@ def read_skill_file(
     root: Optional[Path] = None,
     max_chars: int = MAX_SKILL_FILE_CHARS,
 ) -> str:
-    if not skill_name or "/" in skill_name or "\\" in skill_name or skill_name in (".", ".."):
+    if (
+        not isinstance(skill_name, str)
+        or not _SLUG_RE.fullmatch(skill_name)
+        or skill_name in (".", "..")
+    ):
         raise PermissionError("invalid skill name")
     skill_dir = (root or skills_dir()) / skill_name
     rel = rel_path or "SKILL.md"
