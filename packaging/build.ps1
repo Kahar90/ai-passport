@@ -1,3 +1,8 @@
+param(
+    # A Minutes install or unpacked build. Its program files ship inside Passport.exe.
+    [string]$Engine = (Join-Path $env:LOCALAPPDATA 'Minutes')
+)
+
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -23,6 +28,11 @@ if ($LASTEXITCODE -ne 0) {
 & $python -m pip install --disable-pip-version-check --quiet 'pyinstaller>=6,<7'
 if ($LASTEXITCODE -ne 0) {
     throw 'Failed to install PyInstaller into .venv'
+}
+
+& $python (Join-Path $PSScriptRoot 'engine_archive.py') $Engine (Join-Path $work 'engine.zip')
+if ($LASTEXITCODE -ne 0) {
+    throw 'Failed to pack the speech engine'
 }
 
 # PyInstaller logs to stderr; Stop would turn that log into an error once output is redirected.

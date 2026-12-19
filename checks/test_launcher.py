@@ -1801,6 +1801,24 @@ class SetupTests(unittest.TestCase):
             self.assertTrue(Path(workbench.work_dir).is_dir())
             self.assertIn(dsh_engine.dsh_workspace(), Path(workbench.work_dir).resolve().parents)
 
+    def test_dictation_settings_opens_the_engine_window(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        opened = []
+
+        def play(icon, ui):
+            item = icon.menu.find("Dictation settings\u2026")
+            item.action(icon, item)
+            self.assertTrue(wait_until(lambda: opened))
+
+        with patch("bridge.direct.find_minutes_exe", return_value="C:/E/minutes.exe"), \
+                patch.object(passport.engine, "open_settings", opened.append):
+            run_fake_tray(
+                passport.parse_tray_args(cli, []), play, bridge_cli=fake, launcher=launcher
+            )
+        self.assertEqual(opened, ["C:/E/minutes.exe"])
+
     def test_closing_setup_without_pairing_reconnects(self):
         fake = FakeBridge()
         launcher = passport.TrayLauncher(fake, stop_timeout=3.0)

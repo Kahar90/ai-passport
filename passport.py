@@ -17,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
-from bridge import cli, config, install, lifecycle, protocol, single_instance, vocabulary
+from bridge import cli, config, engine, install, lifecycle, protocol, single_instance, vocabulary
 
 if TYPE_CHECKING:
     from bridge.progress import DictationProgress
@@ -2576,6 +2576,8 @@ def run_tray(
             item("Try again", lambda *_: _in_thread(launcher.retry, "retry"),
                  visible=lambda _: launcher.needs_retry),
             item("Set up Passport\u2026", lambda *_: open_setup()),
+            item("Dictation settings\u2026",
+                 lambda *_: _in_thread(open_dictation_settings, "dictation-settings")),
             item("Skills", pystray_module.Menu(*skill_items)),
             item(
                 "Advanced",
@@ -2613,6 +2615,15 @@ def run_tray(
         outcome, term = vocabulary.remember_spelling(tracker, AnySelection(), exe)
         print(f"vocabulary {outcome.name}", flush=True)
         notify(vocabulary.message_for(outcome, term))
+
+    def open_dictation_settings() -> None:
+        from bridge import direct
+
+        try:
+            engine.open_settings(direct.find_minutes_exe(getattr(args, "minutes_exe", None)))
+        except Exception as exc:
+            print(f"engine_error {type(exc).__name__}", flush=True)
+            notify("Could not open the dictation settings. Install Passport again.")
 
     def on_quit(icon: Any, item: Any) -> None:
         ui.quit()
@@ -2672,6 +2683,10 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
     sys.stdout = sys.stderr = _TimestampedLog(log_path())
     # A start line without a matching exit line means the process was killed.
     print(f"tray_start {os.getpid()}", flush=True)
+    try:
+        print(f"engine {engine.unpack()}", flush=True)
+    except Exception as exc:
+        print(f"engine_error {type(exc).__name__}", flush=True)
     run = lifecycle.Lifecycle(lifecycle.state_path(log_path()))
     try:
         run.begin()

@@ -44,6 +44,7 @@ from .audio import (
     SAMPLE_RATE,
     write_wav,
 )
+from . import install
 from .config import app_dir
 from .protocol import STATUS_FAILED, TYPE_DONE, DictationStatus, status_packet
 from .screen import capture_window
@@ -391,12 +392,13 @@ def find_minutes_exe(
     if found:
         return found
 
-    # The installed app ships its own engine beside Passport.exe; it carries
-    # commands (such as --edit-selection) that the Minutes app may lack.
+    # The app ships its own engine and unpacks it beside the installed Passport.exe. A
+    # copy of Passport that runs from another folder uses that engine too.
     if getattr(sys, "frozen", False):
-        found = valid(Path(sys.executable).parent / "DictationEngine" / "minutes.exe")
-        if found:
-            return found
+        for folder in (Path(sys.executable).parent, install.install_dir(env_map)):
+            found = valid(folder / "DictationEngine" / "minutes.exe")
+            if found:
+                return found
 
     roots = []
     for key in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "ProgramFiles", "ProgramFiles(x86)"):

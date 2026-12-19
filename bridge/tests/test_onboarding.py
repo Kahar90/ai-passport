@@ -101,9 +101,10 @@ class PagesTests(unittest.TestCase):
     def test_every_step_has_a_heading_and_a_way_forward(self):
         for step in Step:
             for missing in (False, True):
-                page = page_for(SetupState(step=step, minutes_missing=missing, error="x"))
-                self.assertTrue(page.heading)
-                self.assertTrue(page.button or page.busy, step)
+                for flag in ("minutes_missing", "model_missing"):
+                    page = page_for(SetupState(step=step, error="x", **{flag: missing}))
+                    self.assertTrue(page.heading)
+                    self.assertTrue(page.button or page.busy, step)
 
     def test_find_step_shows_the_passport_buttons(self):
         page = page_for(SetupState(step=Step.FIND))
@@ -129,11 +130,15 @@ class Harness:
         self._scans = list(scans)
         self._outcome = outcome
         self._minutes = minutes
+        self.has_model = True
+        self.opened = []
         self.controller = SetupController(
             post=self.posted.put,
             on_change=self.states.append,
             on_paired=self._on_paired,
             find_minutes=self._find_minutes,
+            has_model=lambda: self.has_model,
+            open_engine=self.opened.append,
             scan=self._scan,
             pair=self._pair,
             load_config=lambda: saved,
@@ -197,6 +202,21 @@ class ControllerTests(unittest.TestCase):
         h._minutes = True
         h.controller.dispatch(CheckMinutesAgain())
         h.pump_until(Step.FIND)
+
+    def test_a_new_computer_gets_a_speech_model_before_pairing(self):
+        h = Harness(self)
+        h.has_model = False
+        h.controller.dispatch(SubmitName("PC"))
+        while not h.controller.state.model_missing:
+            h.posted.get(timeout=3.0)()
+        self.assertIn("speech model", page_for(h.controller.state).heading)
+        h.controller.choose_model()
+        while not h.opened:
+            h.posted.get(timeout=3.0)()
+        self.assertEqual(h.opened, ["minutes.exe"])
+        h.has_model = True
+        h.pump_until(Step.FIND, timeout=5.0)
+        self.assertFalse(h.controller.state.model_missing)
 
     def test_rejected_code_fails_and_try_again_pairs_again(self):
         h = Harness(self, scans=(ADDRESS, ADDRESS), outcome=PairOutcome.REJECTED)

@@ -27,8 +27,7 @@ You need a FoloToy AI Passport (ESP32-C3), a USB-C data cable, and a Windows
 
 You need Python 3.12,
 [ESP-IDF 5.5](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32c3/get-started/),
-and Minutes from the
-[latest release](https://github.com/Kahar90/ai-passport/releases/latest).
+and an installed or built copy of Minutes 0.9.11.
 
 ### 1. Flash the firmware
 
@@ -50,14 +49,16 @@ The Passport restarts and shows **Welcome**. It is now waiting for a computer.
 .\dist\Passport.exe
 ```
 
-`build.ps1` creates `.venv`, installs the requirements and builds
-`dist\Passport.exe`. To run from source instead, see
+`build.ps1` creates `.venv`, installs the requirements, packs the Minutes
+program files and builds `dist\Passport.exe`. It takes Minutes from
+`%LOCALAPPDATA%\Minutes`. To use another folder, pass
+`-Engine <folder>`. To run from source instead, see
 [Run from source](#run-from-source).
 
 ### 3. Follow the setup window
 
 The first start opens **Set up Passport**. It asks for a name for this
-computer, checks that Minutes is installed, and finds the Passport. When the
+computer, asks for a speech model if there is none yet, and finds the Passport. When the
 Passport shows a 6-digit code, type it in the window. At the end, try a first
 dictation in the box that the window shows.
 
@@ -122,12 +123,12 @@ Minutes:
 |---|---|---|
 | Extra driver | None | [VB-CABLE](https://vb-audio.com/Cable/) |
 | How Minutes gets audio | Local chunks while speaking on supported setups, otherwise a finished recording | A live virtual microphone |
-| Minutes settings | See [fast dictation](SETUP.md#2-install-minutes) | Microphone **CABLE Output**, push-to-talk shortcut **F8**, hold mode |
+| Minutes settings | See [fast dictation](SETUP.md#2-know-which-speech-model-you-want) | Microphone **CABLE Output**, push-to-talk shortcut **F8**, hold mode |
 
 ### Fast local dictation
 
 Leave **Type directly** selected. With external power, Minutes 0.9.11 and
-the [supported Qwen and GPU settings](SETUP.md#2-install-minutes), the tray
+the [supported Qwen and GPU settings](SETUP.md#2-know-which-speech-model-you-want), the tray
 app starts processing ▲ audio during speech. It pastes once after release
 and keeps the worker ready for up to ten idle minutes. On battery, with
 unsupported settings, or if the worker fails, Passport uses the complete
@@ -139,8 +140,8 @@ To disable this for one session, quit the tray app and run
 
 ### Polish dictation with AI
 
-In Minutes, enable post-processing and configure a provider, model and API
-key. Use a build of Minutes that supports `--post-process --json`. In
+Right-click the tray icon and choose **Dictation settings…**. In the Minutes
+window, enable post-processing and configure a provider, model and API key. In
 Passport, select **Advanced** and **Type directly**. Then right-click the
 tray icon and check **Polish dictation with AI**. It starts off and takes
 effect on the next dictation without reconnecting Bluetooth.
@@ -226,9 +227,10 @@ open links for the question. Audio never leaves the computer.
 
 ### Do things on your PC
 
-Install Cua Driver from https://cua.ai/cua-driver and keep Minutes set up
-with the Custom provider at `https://api.deepseek.com`. Passport can then
-carry out a task on your computer.
+Install the DeepSeek Harness desktop app, sign in to it or add your DeepSeek
+key there, and keep Minutes set up with the Custom provider at
+`https://api.deepseek.com`. Passport can then carry out a task on your
+computer.
 
 Hold ▼ and say what to do, for example "open Notepad and write a shopping
 list", or type it in the Ask panel. The first task asks for permission.
@@ -237,46 +239,33 @@ working while Passport carries on.
 
 When you ask for a comparison, a review or a report, the result appears on
 the task card. Click **Copy** to keep it. To get it in a document, name the
-app, for example "write the summary in Notepad". A task takes at most 40
-actions or 5 minutes. After that the card shows what Passport found so far.
+app, for example "write the summary in Notepad". Hold ▼ while a task runs to
+add to it or correct it. After 5 minutes of work the card shows what Passport
+found so far.
 
-A task opens pages as new tabs in your default browser, unless you name
-another one, for example "open Edge and go to example.com". It never accepts
-terms or a company notice for you, and it never opens a blocked page through
-another site. It tells you which page it could not open.
+DeepSeek Harness runs every task. It can read and change files and run
+commands on your computer, so Passport asks before each task, and again before
+the task uses each app. That access ends with the task. DeepSeek Harness is
+told not to send, buy, or delete anything you didn't ask for, but Passport
+does not block those clicks, so watch tasks that involve them.
 
-Passport asks before clicks like Send, Delete, or Buy. DeepSeek sees the
-windows Passport works in, as screenshots and accessibility text. Audio
-never leaves the computer. Turn computer use off in the tray under
+DeepSeek sees the windows a task works in, as screenshots and accessibility
+text. Audio never leaves the computer. Turn computer use off in the tray under
 **Advanced** with **Let Passport use my computer**.
 
 ### Office work and diagrams with skills
 
 Passport can also work on open Excel workbooks, open PowerPoint decks, and
-draw.io diagrams by running fenced Python scripts with your Claude skills.
+draw.io diagrams with scripts and your Claude skills.
 
 Right-click the tray icon and open **Skills → Add skill…** to import a `.zip`
 or `.skill` archive into `%LOCALAPPDATA%\Passport\skills`. You can invoke a
 skill by name in your request or set a default skill per app under **Skills**
 (PowerPoint defaults to `huawei-customer-deck` when installed).
 
-Passport asks once per task before running scripts. Scripts are restricted to
-the active document, the task working folder, and your skills folder. Excel
-tasks save a backup copy before adding cleaned, pivot, or chart sheets.
-PowerPoint and draw.io tasks publish new files into your active document or
-File Explorer folder (never overwriting your open deck) and offer **Open** on
-the finished card.
-
-DeepSeek is the default engine. When Claude Code is installed, turn on
-**Advanced → Use Claude Code for documents** to run document tasks with Claude
-Code headless while keeping desktop and browser tasks on DeepSeek.
-
-When the DeepSeek Harness desktop app is installed, you can turn on
-**Advanced → Use DeepSeek Harness for tasks**. This option is experimental and
-off by default. Desktop and browser tasks then run through DeepSeek Harness,
-which can read and change files and run shell commands, so Passport asks before
-each task and again for each app. Background tasks, document tasks, and requests
-that limit what may change (such as "don't save") stay on Passport's own engine.
+Passport saves a backup copy of an open workbook before an Excel task.
+PowerPoint and draw.io tasks put new files into your active document or File
+Explorer folder and offer **Open** on the finished card.
 
 ### Remember a spelling
 

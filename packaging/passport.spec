@@ -66,6 +66,9 @@ hiddenimports = sorted(
     )
 )
 
+# build.ps1 packs the speech engine here. Without it, Passport uses an installed Minutes.
+ENGINE = ROOT / "build" / "engine.zip"
+
 a = Analysis(
     [str(ROOT / "passport.py")],
     pathex=[str(ROOT)],
@@ -73,7 +76,8 @@ a = Analysis(
     datas=[
         (str(ROOT / "assets" / "screens"), "assets/screens"),
         (str(ROOT / "bridge" / "fence"), "bridge/fence"),
-    ],
+    ]
+    + ([(str(ENGINE), ".")] if ENGINE.is_file() else []),
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

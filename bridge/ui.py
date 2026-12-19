@@ -721,6 +721,15 @@ def page_for(state: SetupState) -> Page:
                 button="I installed it",
                 link=True,
             )
+        if state.model_missing:
+            return Page(
+                "Choose a speech model",
+                "Passport turns your speech into text on this computer, and needs a speech "
+                "model for that.\n\nSelect the button below. In the window that opens, choose "
+                "Qwen3-ASR 1.7B and wait for the download. Setup then continues by itself.",
+                button="Choose a model\u2026",
+                busy="Waiting for a speech model\u2026",
+            )
         return Page("One moment", "", busy="Looking for Minutes\u2026")
     if step is Step.FIND:
         return Page(
@@ -882,7 +891,10 @@ class SetupWindow:
         if step is Step.NAME:
             self._controller.dispatch(SubmitName(self.entry.get()))
         elif step is Step.MINUTES:
-            self._controller.dispatch(CheckMinutesAgain())
+            if self._controller.state.model_missing:
+                self._controller.choose_model()
+            else:
+                self._controller.dispatch(CheckMinutesAgain())
         elif step is Step.CODE:
             self._controller.dispatch(SubmitCode(self.entry.get().replace(" ", "")))
         elif step is Step.DONE:
