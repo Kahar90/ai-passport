@@ -138,6 +138,69 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(pipeline.busy)
             pipeline.close()
 
+    def test_fast_session_success_skips_decode_and_wav_write(self):
+        class FakeSession:
+            failure = 0
+            segment_count = 3
+
+            def is_cancelled(self):
+                return False
+
+            def cancel(self):
+                pass
+
+            def wait_result(self, timeout=None):
+                return "fast text"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            decoder = FakeDecoder()
+            transcriber = FakeTranscriber(text="file text")
+            paster = FakePaster()
+            pipeline, statuses = self.make(
+                temp_dir=tmp, decoder=decoder, transcriber=transcriber, paster=paster
+            )
+            self.assertTrue(
+                pipeline.submit([b"\x01", b"\x02"], 1, 7, lambda t: True, session=FakeSession())
+            )
+            self.assertTrue(pipeline.wait_idle(5.0))
+            self.assertEqual(paster.texts, ["fast text"])
+            self.assertEqual(decoder.decodes, 0)
+            self.assertEqual(transcriber.paths, [])
+            self.assertEqual(os.listdir(tmp), [])
+            self.assertIn(("fast_segments", 3), statuses)
+            pipeline.close()
+
+    def test_fast_session_fallback_decodes_and_writes_wav(self):
+        class FakeSession:
+            failure = 2
+            segment_count = 0
+
+            def is_cancelled(self):
+                return False
+
+            def cancel(self):
+                pass
+
+            def wait_result(self, timeout=None):
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            decoder = FakeDecoder()
+            transcriber = FakeTranscriber(text="file text")
+            paster = FakePaster()
+            pipeline, statuses = self.make(
+                temp_dir=tmp, decoder=decoder, transcriber=transcriber, paster=paster
+            )
+            self.assertTrue(
+                pipeline.submit([b"\x01"], 1, 7, lambda t: True, session=FakeSession())
+            )
+            self.assertTrue(pipeline.wait_idle(5.0))
+            self.assertEqual(paster.texts, ["file text"])
+            self.assertEqual(decoder.decodes, 1)
+            self.assertEqual(len(transcriber.paths), 1)
+            self.assertIn(("fast_fallback", 2), statuses)
+            pipeline.close()
+
     def test_focus_change_skips_paste(self):
         transcriber = FakeTranscriber()
         paster = FakePaster()

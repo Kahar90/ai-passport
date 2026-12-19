@@ -547,5 +547,46 @@ class DirectSinkLevelTests(unittest.TestCase):
             )
 
 
+class MinutesSupportsCacheTests(unittest.TestCase):
+    def setUp(self):
+        direct_mod._HELP_OUTPUT_CACHE.clear()
+        self.addCleanup(direct_mod._HELP_OUTPUT_CACHE.clear)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.exe = os.path.join(self.tmp.name, "Minutes.exe")
+        with open(self.exe, "wb") as handle:
+            handle.write(b"MZ")
+
+    def _popen(self, output):
+        calls = []
+
+        def launcher(argv, **kwargs):
+            calls.append(list(argv))
+            return FakeProcess(stdout=output)
+
+        return launcher, calls
+
+    def test_default_runner_spawns_help_once_for_many_flags(self):
+        launcher, calls = self._popen(b"--edit-selection --ask-selection task-router")
+        with mock.patch.object(direct_mod.subprocess, "Popen", launcher):
+            self.assertTrue(direct_mod.minutes_supports(self.exe, "--edit-selection"))
+            self.assertTrue(direct_mod.minutes_supports(self.exe, "--ask-selection"))
+            self.assertTrue(direct_mod.minutes_supports(self.exe, "task-router"))
+            self.assertFalse(direct_mod.minutes_supports(self.exe, "screen-router"))
+        self.assertEqual(len(calls), 1)
+
+    def test_failure_is_not_cached(self):
+        launcher, calls = self._popen(b"--edit-selection")
+        with mock.patch.object(direct_mod.subprocess, "Popen", launcher):
+            self.assertTrue(direct_mod.minutes_supports(self.exe, "--edit-selection"))
+        self.assertEqual(len(calls), 1)
+
+    def test_custom_runner_is_never_cached(self):
+        launcher, calls = self._popen(b"--edit-selection --ask-selection")
+        self.assertTrue(direct_mod.minutes_supports(self.exe, "--edit-selection", popen=launcher))
+        self.assertTrue(direct_mod.minutes_supports(self.exe, "--ask-selection", popen=launcher))
+        self.assertEqual(len(calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

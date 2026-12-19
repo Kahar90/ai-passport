@@ -4,9 +4,11 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from bridge import office_com, task_cua
 from bridge.office_com import (
     ActiveDocument,
     backup_excel_workbook,
@@ -166,6 +168,31 @@ class ActiveExplorerAndOutputDirTests(TempDirMixin, unittest.TestCase):
         self.assertEqual(folder.name, "Passport")
         self.assertTrue(folder.is_absolute())
         self.assertTrue(folder.parent.is_dir())
+
+
+class WindowProgramTests(unittest.TestCase):
+    def test_window_program_does_not_raise_name_error(self):
+        self.assertIsInstance(task_cua.window_program(0), str)
+
+
+class ProbePowershellTests(unittest.TestCase):
+    def test_skips_subprocess_without_office_window(self):
+        with mock.patch.object(office_com.os, "name", "nt"), \
+                mock.patch.object(office_com, "_office_window_present", return_value=False), \
+                mock.patch.object(office_com.subprocess, "run") as run:
+            self.assertIsNone(office_com._probe_powershell("excel"))
+            run.assert_not_called()
+
+    def test_uses_encoded_command_with_office_window(self):
+        completed = mock.Mock(returncode=1, stdout=b"")
+        with mock.patch.object(office_com.os, "name", "nt"), \
+                mock.patch.object(office_com, "_office_window_present", return_value=True), \
+                mock.patch.object(office_com.subprocess, "run", return_value=completed) as run:
+            office_com._probe_powershell("excel")
+            run.assert_called_once()
+            argv = run.call_args[0][0]
+            self.assertIn("-EncodedCommand", argv)
+            self.assertNotIn("-Command", argv)
 
 
 if __name__ == "__main__":

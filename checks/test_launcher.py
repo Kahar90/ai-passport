@@ -4226,5 +4226,26 @@ class ComputerUseTrayTests(unittest.TestCase):
         self.assertTrue(observed["active"])
 
 
+class LazyImportTests(unittest.TestCase):
+    def test_importing_passport_does_not_eagerly_import_heavy_modules(self):
+        import subprocess
+
+        script = (
+            "import sys, passport\n"
+            "print('numpy' in sys.modules)\n"
+            "print('bridge.direct' in sys.modules)\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        self.assertEqual(lines[-2:], ["False", "False"], result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
