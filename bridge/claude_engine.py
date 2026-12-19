@@ -328,10 +328,16 @@ class ClaudeDocumentRunner:
             event.set()
 
     def add_note(self, text: str) -> bool:
-        """Claude headless is a single run: a later note starts a follow-up task."""
+        """Claude headless is a single run: a later note starts a follow-up task.
+
+        Returning False tells TaskController to start a fresh follow-up run
+        instead of injecting the note mid-flight. This holds whether the run is
+        still going or already finished.
+        """
         return False
 
     def resume(self) -> None:
+        """No-op: a headless single run has nothing to resume."""
         return None
 
     def stop(self) -> None:
