@@ -526,20 +526,38 @@ class ClaudeDocumentRunner:
             steps = self._done_steps_locked()
         self._invoke_callback(TaskUpdate("working", label, steps))
 
-    def _resolve_output(self, result_text: str) -> Optional[TaskOutput]:
-        """Find the produced file the task should offer to open, if any."""
+    def _resolve_output(
+        self, result_text: str
+    ) -> Tuple[Optional[TaskOutput], Optional[str], Optional[str]]:
+        """Find and publish the produced file the task should offer to open, if any."""
+        source_path: Optional[str] = None
+        path: Optional[str] = None
+        publish = getattr(self._workbench, "publish_output", None)
         try:
-            path = self._workbench.best_output_file(result_text)
+            if callable(publish):
+                published = publish(result_text)
+                if isinstance(published, tuple) and len(published) == 2:
+                    source_path, path = published
+            else:
+                path = self._workbench.best_output_file(result_text)
+                source_path = path
         except Exception:
-            path = None
+            source_path, path = None, None
         if not isinstance(path, str) or not path:
-            return None
+            return None, None, None
         name = os.path.basename(path) or path
-        return TaskOutput("file", path, _label("Open", name, "file"))
+        return TaskOutput("file", path, _label("Open", name, "file")), source_path, path
 
     def _finish_done(self, result_text: str) -> None:
         title, detail = _split_result(result_text)
-        output = self._resolve_output(result_text)
+        output, source_path, published_path = self._resolve_output(result_text)
+        if isinstance(published_path, str) and published_path:
+            if isinstance(source_path, str) and source_path and source_path != published_path:
+                title = title.replace(source_path, published_path)
+                detail = detail.replace(source_path, published_path)
+            if published_path.lower() not in f"{title}\n{detail}".lower():
+                saved_line = f"Saved to {published_path}"
+                detail = f"{detail}\n{saved_line}".strip() if detail else saved_line
         with self._lock:
             if self._stopped or self._final_emitted:
                 return

@@ -9,7 +9,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from .direct import CREATE_NO_WINDOW
 
@@ -175,6 +175,135 @@ def backup_excel_workbook(
     return ExcelBackup(source=doc.path, backup_path=str(backup_path))
 
 
+def _explorer_windows_in_process() -> List[Tuple[int, str]]:
+    import pythoncom  # type: ignore
+    import win32com.client  # type: ignore
+
+    pythoncom.CoInitialize()
+    try:
+        shell = win32com.client.Dispatch("Shell.Application")
+        found: List[Tuple[int, str]] = []
+        for win in shell.Windows():
+            try:
+                hwnd = int(win.HWND)
+                path = str(win.Document.Folder.Self.Path)
+            except Exception:
+                continue
+            if hwnd and path and os.path.isdir(path):
+                found.append((hwnd, os.path.abspath(path)))
+        return found
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def _explorer_windows_powershell() -> List[Tuple[int, str]]:
+    if os.name != "nt":
+        return []
+    script = (
+        "$shell = New-Object -ComObject Shell.Application;"
+        "foreach ($w in $shell.Windows()) {"
+        "  try {"
+        "    $p = $w.Document.Folder.Self.Path;"
+        "    if ($p) { Write-Output ($w.HWND.ToString() + '|' + $p) }"
+        "  } catch {}"
+        "}"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            shell=False,
+            timeout=_PROBE_TIMEOUT,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    found: List[Tuple[int, str]] = []
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        if "|" not in line:
+            continue
+        raw_hwnd, raw_path = line.split("|", 1)
+        try:
+            hwnd = int(raw_hwnd.strip())
+        except ValueError:
+            continue
+        path = raw_path.strip()
+        if hwnd and path and os.path.isdir(path):
+            found.append((hwnd, os.path.abspath(path)))
+    return found
+
+
+def _probe_explorer_windows() -> List[Tuple[int, str]]:
+    try:
+        return _explorer_windows_in_process()
+    except ImportError:
+        return _explorer_windows_powershell()
+    except Exception:
+        return []
+
+
+def _pick_explorer_tab(paths: List[str], title: str) -> str:
+    if len(paths) == 1 or not title:
+        return paths[0]
+    cleaned = title.split(" - ", 1)[0].strip().lower()
+    for path in paths:
+        name = Path(path).name.strip().lower()
+        if name and (cleaned == name or title.lower().startswith(name)):
+            return path
+    return paths[-1]
+
+
+def discover_active_explorer_dir(
+    *,
+    shell_probe: Optional[Callable[[], List[Tuple[int, str]]]] = None,
+    top_windows_fn: Optional[Callable[[], Dict[int, Tuple[int, str]]]] = None,
+) -> Optional[str]:
+    """Return the folder of the topmost visible File Explorer window, if any."""
+    probe = shell_probe or _probe_explorer_windows
+    try:
+        entries = probe()
+    except Exception:
+        return None
+    by_hwnd: Dict[int, List[str]] = {}
+    for hwnd, path in entries:
+        if isinstance(path, str) and path and os.path.isdir(path):
+            by_hwnd.setdefault(int(hwnd), []).append(str(Path(path).resolve()))
+    if not by_hwnd:
+        return None
+    if top_windows_fn is None:
+        from .task_cua import top_windows as top_windows_fn
+    try:
+        visible = top_windows_fn()
+    except Exception:
+        visible = {}
+    for hwnd, (_pid, title) in visible.items():
+        if hwnd in by_hwnd:
+            return _pick_explorer_tab(by_hwnd[hwnd], title)
+    first_paths = next(iter(by_hwnd.values()))
+    return first_paths[-1]
+
+
+def resolve_output_dir(
+    active_doc: Optional[ActiveDocument] = None,
+    explorer_dir: Optional[str] = None,
+    fallback_dir: Optional[Union[str, Path]] = None,
+) -> Path:
+    """Choose the user-facing folder where a finished document or diagram is saved."""
+    if active_doc is not None and active_doc.path:
+        parent = Path(active_doc.path).parent
+        if parent.is_dir():
+            return parent
+    if isinstance(explorer_dir, str) and explorer_dir.strip() and os.path.isdir(explorer_dir):
+        return Path(explorer_dir).resolve()
+    if fallback_dir is not None:
+        return Path(fallback_dir)
+    return Path.home() / "Documents" / "Passport"
+
+
 __all__ = [
     "EXCEL_EXTENSIONS",
     "OFFICE_APPS",
@@ -183,4 +312,6 @@ __all__ = [
     "ExcelBackup",
     "backup_excel_workbook",
     "discover_active_document",
+    "discover_active_explorer_dir",
+    "resolve_output_dir",
 ]

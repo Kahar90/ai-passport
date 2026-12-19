@@ -449,5 +449,51 @@ class ContextAndToolDefTests(unittest.TestCase):
             self.assertIn("clean-data", context)
 
 
+class PublishOutputTests(unittest.TestCase):
+    def test_publish_copies_new_ppt_into_active_folder_without_overwriting_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active_dir = Path(tmp) / "active"
+            work = Path(tmp) / "work"
+            skills = Path(tmp) / "skills"
+            for d in (active_dir, work, skills):
+                d.mkdir()
+            orig = active_dir / "deck.pptx"
+            orig.write_bytes(b"ORIGINAL_DECK")
+            doc = FakeDoc(orig, app="powerpoint")
+            bench = TaskWorkbench(work_dir=work, skills_dir=skills, active_doc=doc)
+            # Fence must NOT grant write/list access to active_dir
+            env = bench.fence_env()
+            self.assertNotIn(str(active_dir), env["PASSPORT_FENCE_WRITE_ROOTS"])
+            self.assertNotIn(str(active_dir), env["PASSPORT_FENCE_READ_ROOTS"])
+            # Script writes same filename in work_dir -> published as non-colliding styled copy
+            built = work / "deck.pptx"
+            built.write_bytes(b"STYLED_DECK")
+            result = bench.publish_output(f"Saved {built}")
+            self.assertIsNotNone(result)
+            src, dst = result
+            self.assertEqual(Path(dst).parent.resolve(), active_dir.resolve())
+            self.assertNotEqual(Path(dst).resolve(), orig.resolve())
+            self.assertEqual(Path(dst).name, "deck - styled.pptx")
+            self.assertEqual(Path(dst).read_bytes(), b"STYLED_DECK")
+            self.assertEqual(orig.read_bytes(), b"ORIGINAL_DECK")
+
+    def test_publish_copies_drawio_into_output_dir_and_avoids_collisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active_dir = Path(tmp) / "active"
+            work = Path(tmp) / "work"
+            skills = Path(tmp) / "skills"
+            for d in (active_dir, work, skills):
+                d.mkdir()
+            (active_dir / "arch.drawio").write_text("existing", encoding="utf-8")
+            bench = TaskWorkbench(work_dir=work, skills_dir=skills, output_dir=active_dir)
+            built = work / "arch.drawio"
+            built.write_text("<mxfile/>", encoding="utf-8")
+            result = bench.publish_output(f"Saved {built}")
+            self.assertIsNotNone(result)
+            _src, dst = result
+            self.assertEqual(Path(dst).name, "arch (2).drawio")
+            self.assertEqual(Path(dst).read_text(encoding="utf-8"), "<mxfile/>")
+
+
 if __name__ == "__main__":
     unittest.main()

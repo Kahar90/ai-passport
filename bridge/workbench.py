@@ -254,6 +254,7 @@ class TaskWorkbench:
         active_doc: Any = None,
         excel_backup: Any = None,
         selected_skills: Any = None,
+        output_dir: Optional[Union[str, Path]] = None,
         python_exe: Optional[str] = None,
         drawio_exe: Optional[str] = None,
         script_timeout: float = SCRIPT_TIMEOUT_SECONDS,
@@ -265,6 +266,13 @@ class TaskWorkbench:
         self.active_doc = active_doc
         self.excel_backup = excel_backup
         self.selected_skills = selected_skills
+        if output_dir is not None:
+            self.output_dir: Optional[Path] = Path(output_dir)
+        elif active_doc is not None and getattr(active_doc, "path", ""):
+            parent = Path(getattr(active_doc, "path", "")).parent
+            self.output_dir = parent if parent.is_dir() else None
+        else:
+            self.output_dir = None
         self.python_exe = find_script_python(python_exe)
         self.drawio_exe = find_drawio_exe(drawio_exe)
         self.script_timeout = script_timeout
@@ -384,13 +392,23 @@ class TaskWorkbench:
                 if backup_path:
                     lines.append("Excel backup: %s" % backup_path)
                 lines.append(
-                    "Keep original sheets unchanged; add cleaned/pivot/chart sheets."
+                    "Keep original sheets unchanged; add cleaned/pivot/chart sheets. "
+                    "The workbook may be open and locked in Excel: update it via Excel COM "
+                    "(win32com.client.GetActiveObject('Excel.Application')) or save the "
+                    "updated workbook as a new .xlsx file in the working folder (Passport "
+                    "will automatically save it into the active folder)."
                 )
             elif self._is_powerpoint(doc):
                 lines.append(
                     "Never overwrite the original presentation; write a new styled .pptx "
-                    "file in the working folder."
+                    "file with a clear filename in the working folder (Passport will "
+                    "automatically save it into the active folder next to the original)."
                 )
+        if self.output_dir is not None:
+            lines.append(
+                "Destination folder after completion: %s (write into the working folder "
+                "only; Passport publishes the final file there for you)." % self.output_dir
+            )
 
         chosen = getattr(self.selected_skills, "primary", None)
         if chosen is None:
@@ -845,6 +863,66 @@ class TaskWorkbench:
             return False
 
     # -- output detection -------------------------------------------------
+
+    def publish_output(self, reply_text: str = "") -> Optional[Tuple[str, str]]:
+        """Copy a newly produced output from the isolated work_dir into output_dir.
+
+        Returns ``(source_path, published_path)``, or ``None`` if no output exists.
+        Fenced scripts never receive write access to ``output_dir``; only this host
+        step publishes the single finished file there without overwriting existing
+        files.
+        """
+        source = self.best_output_file(reply_text)
+        if not source:
+            return None
+        if self.output_dir is None:
+            return source, source
+        try:
+            src_path = Path(source).resolve()
+            work_root = self.work_dir.resolve()
+        except OSError:
+            return source, source
+        if not self._is_within(src_path, work_root):
+            return source, source
+        dest_dir = Path(self.output_dir)
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            target = self._unique_dest(dest_dir, src_path)
+            shutil.copy2(src_path, target)
+        except OSError:
+            return source, source
+        return source, str(target)
+
+    def _unique_dest(self, dest_dir: Path, src_path: Path) -> Path:
+        doc = self.active_doc
+        doc_path = getattr(doc, "path", "") if doc is not None else ""
+        doc_resolved: Optional[Path] = None
+        if doc_path:
+            try:
+                doc_resolved = Path(doc_path).resolve()
+            except OSError:
+                doc_resolved = None
+        stem = src_path.stem
+        suffix = src_path.suffix
+        candidate = dest_dir / f"{stem}{suffix}"
+        try:
+            same_as_active = (
+                doc_resolved is not None and candidate.resolve() == doc_resolved
+            )
+        except OSError:
+            same_as_active = False
+        if same_as_active:
+            tag = "styled" if self._is_powerpoint(doc) else "updated"
+            stem = f"{stem} - {tag}"
+            candidate = dest_dir / f"{stem}{suffix}"
+        if not candidate.exists():
+            return candidate
+        counter = 2
+        while True:
+            numbered = dest_dir / f"{stem} ({counter}){suffix}"
+            if not numbered.exists():
+                return numbered
+            counter += 1
 
     def best_output_file(self, reply_text: str = "") -> Optional[str]:
         doc = self.active_doc

@@ -702,11 +702,26 @@ class TaskRunner:
         """What the task made, and the reply with a guessed folder, such as
         C:\\Users\\YourName, put right."""
         if self._workbench is not None:
+            source_path: Optional[str] = None
+            wb_path: Optional[str] = None
+            publish = getattr(self._workbench, "publish_output", None)
             try:
-                wb_path = self._workbench.best_output_file(f"{title}\n{detail}")
+                if callable(publish):
+                    published = publish(f"{title}\n{detail}")
+                    if isinstance(published, tuple) and len(published) == 2:
+                        source_path, wb_path = published
+                else:
+                    wb_path = self._workbench.best_output_file(f"{title}\n{detail}")
+                    source_path = wb_path
             except Exception:
-                wb_path = None
+                source_path, wb_path = None, None
             if isinstance(wb_path, str) and wb_path:
+                if isinstance(source_path, str) and source_path and source_path != wb_path:
+                    title = title.replace(source_path, wb_path)
+                    detail = detail.replace(source_path, wb_path)
+                if wb_path.lower() not in f"{title}\n{detail}".lower():
+                    saved_line = f"Saved to {wb_path}"
+                    detail = f"{detail}\n{saved_line}".strip() if detail else saved_line
                 output = TaskOutput(
                     "file", wb_path, _label("Open", os.path.basename(wb_path), "file")
                 )

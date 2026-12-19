@@ -1243,12 +1243,24 @@ def build_task_workbench(
         defaults,
     )
 
+    explorer_dir: Optional[str] = None
+    if active_doc is None:
+        try:
+            explorer_dir = office_com.discover_active_explorer_dir()
+        except Exception:
+            explorer_dir = None
+    output_dir = office_com.resolve_output_dir(
+        active_doc=active_doc,
+        explorer_dir=explorer_dir,
+    )
+
     return TaskWorkbench(
         work_dir=work_dir,
         skills_dir=root,
         active_doc=active_doc,
         excel_backup=excel_backup,
         selected_skills=selection,
+        output_dir=output_dir,
     )
 
 
