@@ -130,6 +130,25 @@ class CopySelectionTests(unittest.TestCase):
         self.assertIsNone(app.adapter().capture().text)
         self.assertEqual(app.keys, [])
 
+    def test_capture_never_sends_ctrl_c_to_excel_worksheet_grid(self):
+        for target in (
+            cs._Target(100, 200, "XLMAIN", "EXCEL7"),
+            cs._Target(100, 200, "XLMAIN", ""),
+            cs._Target(100, 200, "XLMAIN", "NetUIHWND"),
+        ):
+            app = FakeApp()
+            app.target = target
+            self.assertIsNone(app.adapter().capture().text)
+            self.assertEqual(app.keys, [])
+
+    def test_capture_still_reads_text_selection_inside_excel_cell_or_formula_bar(self):
+        for focus_class in ("EXCEL6", "EXCEL<"):
+            app = FakeApp()
+            app.target = cs._Target(100, 200, "XLMAIN", focus_class)
+            snapshot = app.adapter().capture()
+            self.assertEqual(snapshot.text, "target")
+            self.assertEqual(app.keys, ["c"])
+
     def test_whole_line_copy_from_empty_selection_is_not_a_selection(self):
         app = FakeApp()
         app.copy_writes = {CF_TEXT: _enc("the whole line\r\n"), 4242: b"\x00"}

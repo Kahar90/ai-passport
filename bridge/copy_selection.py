@@ -35,8 +35,18 @@ _TERMINAL_CLASSES = frozenset(
         "VirtualConsoleClass",
     }
 )
-# Editors that copy the whole line when nothing is selected mark the clipboard.
-_LINE_COPY_FORMATS = ("MSDEVLineSelect", "VisualStudioEditorOperationsLineCutCopyClipboardTag")
+# Editors that copy the whole line when nothing is selected mark the clipboard,
+# and Excel marks copied worksheet cells with spreadsheet formats.
+_LINE_COPY_FORMATS = (
+    "MSDEVLineSelect",
+    "VisualStudioEditorOperationsLineCutCopyClipboardTag",
+    "Biff12",
+    "Biff8",
+    "XML Spreadsheet",
+)
+_EXCEL_WINDOW_CLASS = "XLMAIN"
+_EXCEL_TEXT_CLASSES = frozenset({"EXCEL6", "EXCEL<", "Edit", "RichEdit20W"})
+_SPREADSHEET_GRID_CLASSES = frozenset({"EXCEL7"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +66,7 @@ class _Target:
     foreground_hwnd: int
     focus_hwnd: int
     window_class: str
+    focus_class: str = ""
 
 
 class _GuiThreadInfo(ctypes.Structure):
@@ -83,7 +94,13 @@ def _focused_target() -> Optional[_Target]:
         return None
     name = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(wintypes.HWND(foreground), name, 256)
-    return _Target(foreground, int(info.hwndFocus or 0), name.value)
+    focus_hwnd = int(info.hwndFocus or 0)
+    focus_class = ""
+    if focus_hwnd:
+        focus_name = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(wintypes.HWND(focus_hwnd), focus_name, 256)
+        focus_class = focus_name.value
+    return _Target(foreground, focus_hwnd, name.value, focus_class)
 
 
 def _line_copy_format_ids() -> frozenset:
@@ -130,9 +147,22 @@ class CopySelection:
         except Exception:
             return False
 
+    @staticmethod
+    def _skip_copy(target: _Target) -> bool:
+        if target.window_class in _TERMINAL_CLASSES:
+            return True
+        if target.focus_class in _SPREADSHEET_GRID_CLASSES:
+            return True
+        if (
+            target.window_class == _EXCEL_WINDOW_CLASS
+            and target.focus_class not in _EXCEL_TEXT_CLASSES
+        ):
+            return True
+        return False
+
     def _capture(self) -> CopiedSelection:
         target = self._target()
-        if target is None or not target.focus_hwnd or target.window_class in _TERMINAL_CLASSES:
+        if target is None or not target.focus_hwnd or self._skip_copy(target):
             return CopiedSelection()
         clipboard = self._clipboard()
         copied = self._copy(clipboard)
