@@ -889,6 +889,23 @@ class DshRunnerTests(unittest.TestCase):
         self.assertEqual(updates[-1].title, "Bandung 2.5M, Surabaya 3.0M.")
         self.assertEqual(resets, [])
 
+    def test_a_file_finished_before_time_ran_out_is_still_offered(self):
+        root = Path(make_dir("passport-output-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        workbench = TaskWorkbench(
+            work_dir=root / "work", skills_dir=root / "skills", output_dir=root / "out"
+        )
+        (root / "work" / "plan.xlsx").write_bytes(b"x")
+        runner, popen, updates, workspace = self._make(
+            self._note_script({}), timeout=0.3, workbench=workbench
+        )
+        runner.start()
+        self.assertTrue(wait_state(updates, "confirm"))
+        runner.approve(True)
+        runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "partial")
+        self.assertEqual(Path(updates[-1].output.target), root / "out" / "plan.xlsx")
+
     def test_time_the_user_takes_to_answer_is_not_the_tasks_time(self):
         now = [100.0]
         runner, popen, updates, workspace = self._make(base_script(), clock=lambda: now[0])

@@ -396,6 +396,18 @@ class OutputFileTests(unittest.TestCase):
         found = bench.best_output_file("Done: %s" % real)
         self.assertEqual(found, str(real.resolve()))
 
+    def test_picks_the_new_file_when_the_reply_names_the_original_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = Path(tmp) / "sales.xlsx"
+            original.write_bytes(b"original")
+            bench = TaskWorkbench(
+                work_dir=self.work, skills_dir=self.skills, active_doc=FakeDoc(original, app="excel")
+            )
+            made = self.work / "sales_totals.xlsx"
+            made.write_bytes(b"new")
+            found = bench.best_output_file("I left %s alone and saved %s" % (original, made))
+            self.assertEqual(found, str(made.resolve()))
+
 
 class StopRuleTests(unittest.TestCase):
     def test_stop_rule_after_two_renders(self):

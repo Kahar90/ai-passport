@@ -45,13 +45,40 @@ class UnpackTests(unittest.TestCase):
         self.assertEqual(engine.unpack(archive(self.root / "a.zip", "one"), self.folder), "kept")
         self.assertEqual(self.exe(), b"custom")
 
+    def test_an_empty_folder_does_not_block_the_engine(self):
+        self.folder.mkdir(parents=True)
+        self.assertEqual(
+            engine.unpack(archive(self.root / "a.zip", "one"), self.folder), "unpacked"
+        )
+
+    def test_an_update_while_the_engine_runs_is_tidied_later(self):
+        engine.unpack(archive(self.root / "a.zip", "one"), self.folder)
+        newer = archive(self.root / "b.zip", "two", b"second")
+        with mock.patch.object(engine.shutil, "rmtree"):
+            self.assertEqual(engine.unpack(newer, self.folder), "unpacked")
+        self.assertEqual(len(list(self.folder.parent.iterdir())), 2)
+        self.assertEqual(engine.unpack(newer, self.folder), "current")
+        self.assertEqual([p.name for p in self.folder.parent.iterdir()], [engine.ENGINE_DIR])
+        self.assertEqual(self.exe(), b"second")
+
     def test_a_failed_update_leaves_the_working_engine(self):
         engine.unpack(archive(self.root / "a.zip", "one", b"first"), self.folder)
         newer = archive(self.root / "b.zip", "two", b"second")
-        with mock.patch.object(engine.os, "replace", side_effect=PermissionError):
-            with self.assertRaises(PermissionError):
-                engine.unpack(newer, self.folder)
-        self.assertEqual(self.exe(), b"first")
+        replace = engine.os.replace
+
+        def fail(which):
+            def move(source, target):
+                if Path(source).name == which:
+                    raise PermissionError(which)
+                replace(source, target)
+
+            return move
+
+        for which in (engine.ENGINE_DIR, engine.ENGINE_DIR + ".new"):
+            with mock.patch.object(engine.os, "replace", side_effect=fail(which)):
+                with self.assertRaises(PermissionError):
+                    engine.unpack(newer, self.folder)
+            self.assertEqual(self.exe(), b"first")
         self.assertEqual(engine.unpack(newer, self.folder), "unpacked")
         self.assertEqual(self.exe(), b"second")
 
@@ -82,10 +109,30 @@ class SettingsTests(unittest.TestCase):
                 path.write_text(json.dumps(content), encoding="utf-8")
                 self.assertEqual(engine.has_speech_model(path), expected)
 
-    def test_settings_window_quits_when_it_is_closed(self):
-        calls = []
-        engine.open_settings("C:/E/minutes.exe", popen=lambda argv, **kw: calls.append(argv))
-        self.assertEqual(calls, [["C:/E/minutes.exe", "--no-tray"]])
+    def test_settings_window_leaves_start_at_login_as_it_was(self):
+        class Registry:
+            def get_run(self, name):
+                return self.values.get(name)
+
+            def set_run(self, name, value):
+                self.values[name] = value
+
+            def clear_run(self, name):
+                return self.values.pop(name, None) is not None
+
+        for before in ({}, {"Minutes": "C:/Minutes/minutes.exe"}):
+            registry = Registry()
+            registry.values = dict(before)
+            calls = []
+
+            def popen(argv, **kwargs):
+                calls.append(argv)
+                registry.values["Minutes"] = argv[0]
+                return mock.Mock()
+
+            engine.open_settings("C:/E/minutes.exe", popen=popen, registry=registry)
+            self.assertEqual(calls, [["C:/E/minutes.exe", "--no-tray"]])
+            self.assertEqual(registry.values, before)
 
 
 if __name__ == "__main__":

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple, Union
@@ -271,11 +273,61 @@ def discover_active_document(
     return None
 
 
+_PS_UNSAVED_COPY_SCRIPT = r"""
+$excel = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')
+foreach ($book in $excel.Workbooks) {
+    if ($book.FullName -eq $env:PASSPORT_BOOK -and -not $book.Saved) {
+        $book.SaveCopyAs($env:PASSPORT_COPY)
+    }
+}
+"""
+
+
+def _copy_unsaved_workbook(source: str, target: Path) -> bool:
+    """Let Excel write a copy when the open workbook has edits that are not on disk yet."""
+    if os.name != "nt":
+        return False
+    env = dict(os.environ, PASSPORT_BOOK=str(source), PASSPORT_COPY=str(target))
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_UNSAVED_COPY_SCRIPT],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_PROBE_TIMEOUT,
+            creationflags=CREATE_NO_WINDOW,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return target.is_file() and target.stat().st_size > 0
+
+
+_LOST_PARTS = ("vbaproject", "slicer", "timeline", "ctrlprops", "activex", "diagrams/")
+_LOST_SHAPE = re.compile(rb"<(?:\w+:)?(?:sp|grpSp|cxnSp)\b")
+
+
+def needs_excel_to_edit(path: Union[str, Path]) -> bool:
+    """True when openpyxl would drop part of this workbook, such as shapes or macros."""
+    try:
+        with zipfile.ZipFile(path) as book:
+            for name in book.namelist():
+                part = name.lower()
+                if any(lost in part for lost in _LOST_PARTS):
+                    return True
+                if part.startswith("xl/drawings/drawing") and _LOST_SHAPE.search(book.read(name)):
+                    return True
+    except (OSError, zipfile.BadZipFile):
+        return True
+    return False
+
+
 def backup_excel_workbook(
     doc: ActiveDocument,
     work_dir: Union[str, Path],
     *,
     timestamp: Optional[str] = None,
+    copy_unsaved: Callable[[str, Path], bool] = _copy_unsaved_workbook,
 ) -> ExcelBackup:
     if doc.app != "excel":
         raise ValueError(f"not an Excel document: {doc.app}")
@@ -288,7 +340,8 @@ def backup_excel_workbook(
     backup_dir = Path(work_dir) / "backup"
     backup_dir.mkdir(parents=True, exist_ok=True)
     backup_path = backup_dir / f"{stem} - backup {ts}{ext}"
-    shutil.copy2(source, backup_path)
+    if not copy_unsaved(doc.path, backup_path):
+        shutil.copy2(source, backup_path)
     return ExcelBackup(source=doc.path, backup_path=str(backup_path))
 
 

@@ -1298,10 +1298,11 @@ class DshTaskRunner:
         detail: str = "",
         *,
         reset: bool = True,
+        output: Optional[TaskOutput] = None,
     ) -> None:
         if reset:
             self._notify_reset()
-        self._finish_terminal("partial", title, detail)
+        self._finish_terminal("partial", title, detail, output=output)
 
     def _finalize_result(self, stop_reason: Optional[str]) -> None:
         text = "".join(self._assistant_parts).strip()
@@ -1325,9 +1326,6 @@ class DshTaskRunner:
             )
             return
         title, detail = _split_result(text)
-        if self._out_of_time:
-            self._finish_partial(title or TITLE_DSH_TIMEOUT, detail, reset=False)
-            return
         output = None
         published = self._publish_output(text)
         if published is not None:
@@ -1337,6 +1335,11 @@ class DshTaskRunner:
             output = TaskOutput("file", path, _label("Open", os.path.basename(path), "file"))
         if output is not None and output.target.lower() not in f"{title}\n{detail}".lower():
             detail = f"{detail}\nSaved to {output.target}".strip()
+        if self._out_of_time:
+            self._finish_partial(
+                title or TITLE_DSH_TIMEOUT, detail, reset=False, output=output
+            )
+            return
         self._finish_terminal(
             "done", title or TITLE_DSH_DONE, detail, output=output
         )

@@ -32,6 +32,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from .office_com import needs_excel_to_edit
+
 WORKBENCH_TOOLS = ("run_script", "read_skill", "render")
 
 WORKBENCH_EXTENSIONS = frozenset(
@@ -393,11 +395,27 @@ class TaskWorkbench:
                     lines.append("Excel backup: %s" % backup_path)
                 lines.append(
                     "Keep original sheets unchanged; put changes on new sheets. "
-                    "The workbook may be open and locked in Excel: update it via Excel COM "
-                    "(win32com.client.GetActiveObject('Excel.Application')) or save the "
-                    "updated workbook as a new .xlsx file in the working folder (Passport "
-                    "will automatically save it into the active folder)."
+                    "The workbook may be open and locked in Excel, so start from the Excel "
+                    "backup, which has its latest content, and save the updated workbook as "
+                    "a new file in the working folder (Passport will automatically "
+                    "save it into the active folder)."
                 )
+                if needs_excel_to_edit(backup_path or path):
+                    lines.append(
+                        "This workbook has shapes, macros or other parts that openpyxl "
+                        "drops. Edit a copy of the backup in a new hidden Excel "
+                        "(win32com.client.DispatchEx('Excel.Application')), keep its file "
+                        "format, and quit that Excel. Starting it takes about a minute, so do "
+                        "the whole edit in one script. Add a sheet with "
+                        "book.Worksheets.Add(None, last_sheet); the After= keyword puts it "
+                        "first."
+                    )
+                else:
+                    lines.append(
+                        "Write it with openpyxl. Formulas get their results when the user "
+                        "opens the file, so do not start Excel: it takes a minute here and "
+                        "cannot see the open workbook."
+                    )
             elif self._is_powerpoint(doc):
                 lines.append(
                     "Never overwrite the original presentation; write a new styled .pptx "
@@ -944,6 +962,7 @@ class TaskWorkbench:
         except OSError:
             work_root = self.work_dir
 
+        original: Optional[str] = None
         for candidate in self._mentioned_paths(reply_text or ""):
             try:
                 resolved = Path(candidate)
@@ -963,7 +982,7 @@ class TaskWorkbench:
             if doc_path and self._is_excel(doc):
                 try:
                     if resolved == Path(doc_path).resolve():
-                        return str(resolved)
+                        original = str(resolved)
                 except OSError:
                     pass
 
@@ -990,6 +1009,8 @@ class TaskWorkbench:
                 newest = (mtime, entry)
         if newest is not None:
             return str(newest[1])
+        if original is not None:
+            return original
 
         if doc_path and self._is_excel(doc):
             try:

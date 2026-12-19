@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -11,6 +12,7 @@ from bridge.office_com import (
     backup_excel_workbook,
     discover_active_document,
     discover_active_explorer_dir,
+    needs_excel_to_edit,
     resolve_output_dir,
 )
 
@@ -112,6 +114,40 @@ class BackupTests(TempDirMixin, unittest.TestCase):
         self.assertEqual(backup.source, str(src))
         self.assertTrue(expected.is_file())
         self.assertEqual(expected.read_bytes(), b"hello bytes")
+
+    def test_workbooks_openpyxl_would_damage_are_edited_in_excel(self):
+        def book(name, parts):
+            path = self.root / name
+            with zipfile.ZipFile(path, "w") as out:
+                for part, body in parts.items():
+                    out.writestr(part, body)
+            return path
+
+        chart = b"<xdr:wsDr><xdr:graphicFrame/><xdr:spPr/></xdr:wsDr>"
+        shape = b"<xdr:wsDr><xdr:sp macro=''/></xdr:wsDr>"
+        cases = (
+            (book("plain.xlsx", {"xl/workbook.xml": b"<x/>"}), False),
+            (book("chart.xlsx", {"xl/drawings/drawing1.xml": chart}), False),
+            (book("shape.xlsx", {"xl/drawings/drawing1.xml": shape}), True),
+            (book("macro.xlsm", {"xl/vbaProject.bin": b"x"}), True),
+            (self.make_file("old.xls", b"not a zip"), True),
+        )
+        for path, expected in cases:
+            with self.subTest(path.name):
+                self.assertEqual(needs_excel_to_edit(path), expected)
+
+    def test_unsaved_edits_are_in_the_copy_and_the_file_stays_as_it_was(self):
+        src = self.make_file("report.xlsx", b"on disk")
+        doc = ActiveDocument(app="excel", path=str(src), name="report.xlsx")
+
+        def copy_unsaved(source, target):
+            self.assertEqual(source, str(src))
+            target.write_bytes(b"with edits")
+            return True
+
+        backup = backup_excel_workbook(doc, self.root / "work", copy_unsaved=copy_unsaved)
+        self.assertEqual(Path(backup.backup_path).read_bytes(), b"with edits")
+        self.assertEqual(src.read_bytes(), b"on disk")
 
     def test_rejects_non_excel(self):
         src = self.make_file("deck.pptx")

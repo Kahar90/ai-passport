@@ -23,7 +23,8 @@ def engine_files(folder: Path) -> List[str]:
         path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file()
     )
     chosen = [name for name in names if any(fnmatch(name, pattern) for pattern in PATTERNS)]
-    missing = [name for name in REQUIRED if name not in chosen]
+    found = {name.lower() for name in chosen}
+    missing = [name for name in REQUIRED if name.lower() not in found]
     if missing:
         raise SystemExit("Not a Minutes folder, missing: %s" % ", ".join(missing))
     return chosen
