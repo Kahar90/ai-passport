@@ -24,7 +24,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from bridge.dsh_profile import (
     APP_AS_NODE,
+    ELICIT_NONCE_ENV,
+    ELICIT_PORT_ENV,
     is_allowed,
+    prepare_acp_profile,
     prepare_app_as_node,
     prepare_profile,
     remember_allowed,
@@ -120,9 +123,14 @@ DSH_WRAP_UP_TEXT = (
     "then say what is left to do."
 )
 DSH_PROMPT_PREFIX = (
-    "Use the desktop MCP server's native computer-use tools first for browser and "
-    "desktop work. Get a reference of the current screen first; use one dedicated "
-    "working browser tab and respect preexisting tabs. "
+    "For public web information, docs, prices and APIs that do not need the user's "
+    "logged-in browser, use web_search and web_fetch first. Use the desktop MCP server's "
+    "native computer-use tools (cua_run_code) for desktop apps and logged-in browser pages. "
+    "Get a reference of the current screen first; use one dedicated working browser tab and "
+    "respect preexisting tabs. Batch related observations and actions into one cua_run_code "
+    "program instead of one small action per turn, and prefer getAccessibilityTree over "
+    "screenshots when text suffices. After an action, poll briefly (150-250 ms) for the UI "
+    "change instead of a multi-second fixed sleep. "
     "The user must allow each app you look at, so leave apps alone that the request does not "
     "need. Open a program with cua.getApp, which starts it when it is not running. Never open a "
     "program, a file or a page from the shell or a script: windows cannot start there, and the "
@@ -620,8 +628,11 @@ def _tool_label(update: Dict[str, Any]) -> str:
     )
     if described:
         return _sanitize_ui_text(described, MAX_STEP_CHARS)
-    if str(update.get("title")).endswith(("skill", "cua_get_api_reference")):
+    title = str(update.get("title") or "")
+    if title.endswith(("skill", "cua_get_api_reference")):
         return "Getting ready"
+    if "cua_run_code" in title or title.startswith("mcp__desktop__"):
+        return "Using the computer"
     kind = update.get("kind")
     if isinstance(kind, str):
         lowered = kind.strip().lower()
@@ -1243,20 +1254,27 @@ class DshTaskRunner:
         return str(Path(path).resolve())
 
     def _session_params(
-        self, workspace: str, relay_js: str, runtime: DshRuntime
+        self,
+        workspace: str,
+        relay_js: str,
+        runtime: DshRuntime,
+        profile: Optional[str] = None,
     ) -> Dict[str, Any]:
-        command, env = runtime.command(prepare_profile(runtime.animator))
-        params: Dict[str, Any] = {
-            "cwd": workspace,
-            "mcpServers": [
+        params: Dict[str, Any] = {"cwd": workspace}
+        if profile:
+            # Single-process ACP profile: the harness runs computer use in-process, so no
+            # relay and no MCP server. The elicitation server is reached through the child env.
+            params["mcpServers"] = []
+        else:
+            command, env = runtime.command(prepare_profile(runtime.animator))
+            params["mcpServers"] = [
                 {
                     "name": "desktop",
                     "command": runtime.node,
                     "args": ["-e", relay_js, *command],
                     "env": [{"name": name, "value": value} for name, value in env.items()],
                 }
-            ],
-        }
+            ]
         if self._resume_session_id:
             params["sessionId"] = self._resume_session_id
         return params
@@ -1267,8 +1285,9 @@ class DshTaskRunner:
         relay_js: str,
         runtime: DshRuntime,
         deadline: float,
+        profile: Optional[str] = None,
     ) -> str:
-        params = self._session_params(workspace, relay_js, runtime)
+        params = self._session_params(workspace, relay_js, runtime, profile)
         resume = bool(self._resume_session_id)
         method = "session/resume" if resume else "session/new"
         result = self._request_wait(method, params, deadline)
@@ -1282,8 +1301,57 @@ class DshTaskRunner:
             raise _AbortRun("failed")
         self._session_id = session_id
         self._account_model = _account_model(result.get("configOptions"))
+        self._apply_reasoning_effort(session_id, result.get("configOptions"))
         self._notify_session(session_id)
         return session_id
+
+    @staticmethod
+    def _reasoning_effort_option(config_options: Any) -> Optional[Dict[str, Any]]:
+        for option in config_options if isinstance(config_options, list) else []:
+            if _dict(option).get("id") == "reasoning_effort":
+                return _dict(option)
+        return None
+
+    def _set_reasoning_low(self, session_id: str, config_options: Any) -> bool:
+        """Ask for low reasoning effort when the model offers it. Never fatal."""
+        option = self._reasoning_effort_option(config_options)
+        if option is None:
+            return False
+        offered = option.get("options")
+        values: List[str] = []
+        for group in offered if isinstance(offered, list) else []:
+            if not isinstance(group, dict):
+                continue
+            for item in group.get("options") or []:
+                value = _dict(item).get("value")
+                if isinstance(value, str):
+                    values.append(value)
+            value = group.get("value")
+            if isinstance(value, str):
+                values.append(value)
+        if "low" not in values:
+            return False
+        if option.get("currentValue") == "low":
+            return False
+        try:
+            self._request_wait(
+                "session/set_config_option",
+                {"sessionId": session_id, "configId": "reasoning_effort", "value": "low"},
+                self._work_clock() + self._request_timeout,
+            )
+        except _AbortRun:
+            raise
+        except Exception:
+            return False
+        return True
+
+    def _apply_reasoning_effort(self, session_id: str, config_options: Any) -> None:
+        try:
+            self._set_reasoning_low(session_id, config_options)
+        except _AbortRun:
+            pass
+        except Exception:
+            pass
 
     def _send_prompt(self, session_id: str, text: str) -> int:
         with self._lock:
@@ -1318,12 +1386,13 @@ class DshTaskRunner:
         except _AbortRun as abort:
             if abort.reason != "signed out" or not self._account_model:
                 raise
-        self._request_wait(
+        result = self._request_wait(
             "session/set_config_option",
             {"sessionId": session_id, "configId": "model", "value": self._account_model},
             self._work_clock() + self._request_timeout,
         )
         self._account_model = ""
+        self._apply_reasoning_effort(session_id, result.get("configOptions"))
         return self._prompt(session_id, text)
 
     def _converse(self, session_id: str) -> Optional[str]:
@@ -1391,6 +1460,28 @@ class DshTaskRunner:
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "env": {**_sanitized_env(), **env},
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        popen = self._popen if callable(self._popen) else subprocess.Popen
+        return popen(cmd, **kwargs)
+
+    def _spawn_acp(
+        self, runtime: DshRuntime, workspace: str, profile: str, elicit_env: Dict[str, str]
+    ) -> Any:
+        """Spawn the single-process ACP profile with the elicitation server's address."""
+        cmd, env = runtime.command(profile)
+        child_env = {**_sanitized_env(), **env, **elicit_env}
+        kwargs: Dict[str, Any] = {
+            "cwd": workspace,
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "env": child_env,
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",
@@ -1591,8 +1682,20 @@ class DshTaskRunner:
             if self._stop_requested():
                 return
             deadline = self._work_clock() + self._timeout
+            profile = prepare_acp_profile(runtime.animator)
             try:
-                process = self._spawn(runtime, workspace)
+                if profile:
+                    process = self._spawn_acp(
+                        runtime,
+                        workspace,
+                        profile,
+                        {
+                            ELICIT_PORT_ENV: str(server.port or 0),
+                            ELICIT_NONCE_ENV: server.nonce,
+                        },
+                    )
+                else:
+                    process = self._spawn(runtime, workspace)
             except Exception:
                 self._finish_partial(TITLE_DSH_FAILED, DSH_FAILED_DETAIL)
                 return
@@ -1608,7 +1711,7 @@ class DshTaskRunner:
             try:
                 self._initialize(deadline)
                 session_id = self._open_session(
-                    workspace, relay_js, runtime, deadline
+                    workspace, relay_js, runtime, deadline, profile
                 )
                 stop_reason = self._converse(session_id)
             except _AbortRun as abort:

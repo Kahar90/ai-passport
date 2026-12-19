@@ -602,7 +602,7 @@ class DshRunnerTests(unittest.TestCase):
         argv, kwargs = popen.calls[0]
         self.assertEqual(
             argv,
-            [FAKE_RUNTIME.node, FAKE_RUNTIME.bin_path, "--profile", "acp"],
+            [FAKE_RUNTIME.node, FAKE_RUNTIME.bin_path, "--profile", "passport-acp"],
         )
         if os.name == "nt":
             self.assertTrue(kwargs.get("creationflags", 0) & 0x08000000)
@@ -612,6 +612,8 @@ class DshRunnerTests(unittest.TestCase):
         self.assertNotIn("DSH_CUA_CONSENT", env)
         self.assertNotIn("DSH_CUA_WORKSPACE", env)
         self.assertNotIn("DSH_PERMISSION_MODE", env)
+        self.assertIn(de.ELICIT_PORT_ENV, env)
+        self.assertIn(de.ELICIT_NONCE_ENV, env)
         self.assertEqual(
             os.path.normcase(os.path.realpath(kwargs["cwd"])),
             os.path.normcase(os.path.realpath(workspace)),
@@ -632,7 +634,50 @@ class DshRunnerTests(unittest.TestCase):
             os.path.normcase(os.path.realpath(params["cwd"])),
             os.path.normcase(os.path.realpath(workspace)),
         )
-        servers = params["mcpServers"]
+        self.assertEqual(params["mcpServers"], [])
+        prompt = next(m for m in process.requests if m.get("method") == "session/prompt")
+        prompt_text = prompt["params"]["prompt"][0]["text"]
+        self.assertTrue(prompt_text.startswith(de.DSH_PROMPT_PREFIX))
+        self.assertTrue(prompt_text.endswith("Open Notepad and type hello"))
+        self.assertIn("native computer-use", prompt_text)
+        self.assertIn("one dedicated working browser tab", prompt_text)
+        self.assertIn("preexisting tabs", prompt_text)
+        self.assertIn("do not switch to alternate tools", prompt_text.lower())
+        self.assertIn("setValue", prompt_text)
+        self.assertIn("web_search", prompt_text)
+        self.assertIn("web_fetch", prompt_text)
+        self.assertIn("cua_run_code", prompt_text)
+        self.assertIn("getAccessibilityTree", prompt_text)
+        self.assertIn("150-250 ms", prompt_text)
+        self.assertEqual(
+            prompt["params"]["prompt"],
+            [
+                {
+                    "type": "text",
+                    "text": de.task_brief("Open Notepad and type hello"),
+                }
+            ],
+        )
+        self.assertTrue(process.stdin.closed)
+
+    def test_legacy_mcp_fallback_when_acp_profile_is_unavailable(self):
+        script = base_script()
+        with mock.patch.object(de, "prepare_acp_profile", return_value=None):
+            runner, popen, updates, workspace = self._make(script)
+            runner.start()
+            runner.join(timeout=4.0)
+        self.assertTrue(any(u.state == "done" for u in updates))
+        argv, kwargs = popen.calls[0]
+        self.assertEqual(
+            argv,
+            [FAKE_RUNTIME.node, FAKE_RUNTIME.bin_path, "--profile", "acp"],
+        )
+        env = kwargs["env"]
+        self.assertNotIn(de.ELICIT_PORT_ENV, env)
+        self.assertNotIn(de.ELICIT_NONCE_ENV, env)
+        process = popen.processes[0]
+        new = next(m for m in process.requests if m.get("method") == "session/new")
+        servers = new["params"]["mcpServers"]
         self.assertEqual(len(servers), 1)
         desktop = servers[0]
         self.assertEqual(desktop["name"], "desktop")
@@ -644,25 +689,6 @@ class DshRunnerTests(unittest.TestCase):
             [FAKE_RUNTIME.node, FAKE_RUNTIME.bin_path, "--profile", "passport"],
         )
         self.assertIn("elicitation", desktop["args"][1])
-        prompt = next(m for m in process.requests if m.get("method") == "session/prompt")
-        prompt_text = prompt["params"]["prompt"][0]["text"]
-        self.assertTrue(prompt_text.startswith(de.DSH_PROMPT_PREFIX))
-        self.assertTrue(prompt_text.endswith("Open Notepad and type hello"))
-        self.assertIn("native computer-use", prompt_text)
-        self.assertIn("one dedicated working browser tab", prompt_text)
-        self.assertIn("preexisting tabs", prompt_text)
-        self.assertIn("do not switch to alternate tools", prompt_text.lower())
-        self.assertIn("setValue", prompt_text)
-        self.assertEqual(
-            prompt["params"]["prompt"],
-            [
-                {
-                    "type": "text",
-                    "text": de.task_brief("Open Notepad and type hello"),
-                }
-            ],
-        )
-        self.assertTrue(process.stdin.closed)
 
     def test_streams_sanitized_progress_and_never_emits_raw_tool_data(self):
         secret = "SECRET_RAW_TOOL_ARGUMENT_TOKEN"
@@ -832,6 +858,30 @@ class DshRunnerTests(unittest.TestCase):
         self.assertEqual(running[0].steps, ((labels[0], True), (labels[1], False)))
         self.assertNotIn("SECRET_CODE", repr(updates))
 
+    def test_tool_label_handles_cua_and_desktop_tools(self):
+        self.assertEqual(
+            de._tool_label({"title": "cua_run_code", "kind": "other"}),
+            "Using the computer",
+        )
+        self.assertEqual(
+            de._tool_label({"title": "mcp__desktop__cua_run_code", "kind": "other"}),
+            "Using the computer",
+        )
+        self.assertEqual(
+            de._tool_label({"title": "mcp__desktop__cua_get_api_reference", "kind": "other"}),
+            "Getting ready",
+        )
+        self.assertEqual(
+            de._tool_label(
+                {
+                    "title": "cua_run_code",
+                    "kind": "other",
+                    "rawInput": {"description": "Open a new Chrome tab"},
+                }
+            ),
+            "Open a new Chrome tab",
+        )
+
     def test_out_of_time_reports_what_was_found_and_keeps_the_session(self):
         seen = {}
         resets = []
@@ -940,6 +990,120 @@ class DshRunnerTests(unittest.TestCase):
         self.assertEqual(chosen, [])
         self.assertEqual(updates[-1].title, de.TITLE_DSH_SIGN_IN)
         self.assertEqual(updates[-1].detail, de.DSH_SIGN_IN_DETAIL)
+
+    def _reasoning_script(self, current="medium", offer_low=True, reject=False):
+        base = base_script(text="Done it.")
+        values = ["low", "medium", "high"] if offer_low else ["medium", "high"]
+        set_calls = []
+
+        def script(process, message):
+            method = message.get("method")
+            reply = {"jsonrpc": "2.0", "id": message.get("id")}
+            if method == "session/new":
+                options = [
+                    {
+                        "id": "reasoning_effort",
+                        "currentValue": current,
+                        "options": [{"value": v} for v in values],
+                    }
+                ]
+                process.push({**reply, "result": {"sessionId": "s", "configOptions": options}})
+            elif method == "session/set_config_option":
+                set_calls.append(dict(message["params"]))
+                if reject:
+                    process.push({**reply, "error": {"code": 1, "message": "unsupported"}})
+                else:
+                    process.push({**reply, "result": {}})
+            else:
+                base(process, message)
+
+        return script, set_calls
+
+    def test_reasoning_effort_is_set_to_low_when_offered(self):
+        script, set_calls = self._reasoning_script(current="medium", offer_low=True)
+        runner, popen, updates, workspace = self._make(script)
+        runner.start()
+        runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "done")
+        self.assertEqual(
+            set_calls,
+            [{"sessionId": "s", "configId": "reasoning_effort", "value": "low"}],
+        )
+
+    def test_reasoning_effort_already_low_is_not_reset(self):
+        script, set_calls = self._reasoning_script(current="low", offer_low=True)
+        runner, popen, updates, workspace = self._make(script)
+        runner.start()
+        runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "done")
+        self.assertEqual(set_calls, [])
+
+    def test_reasoning_effort_not_offered_is_not_set(self):
+        script, set_calls = self._reasoning_script(current="medium", offer_low=False)
+        runner, popen, updates, workspace = self._make(script)
+        runner.start()
+        runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "done")
+        self.assertEqual(set_calls, [])
+
+    def test_reasoning_effort_rejection_does_not_break_the_task(self):
+        script, set_calls = self._reasoning_script(current="medium", reject=True)
+        runner, popen, updates, workspace = self._make(script)
+        runner.start()
+        runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "done")
+        self.assertEqual(len(set_calls), 1)
+
+    def test_reasoning_effort_reapplied_after_signed_in_model_switch(self):
+        base = base_script(text="Done it.")
+        model = {"value": "[account, flash]", "name": "Flash"}
+        groups = [
+            {"group": "deepseek-official", "options": [{"value": "key"}]},
+            {"group": "deepseek-account", "options": [model]},
+        ]
+        set_calls = []
+
+        def script(process, message):
+            method = message.get("method")
+            reply = {"jsonrpc": "2.0", "id": message.get("id")}
+            if method == "session/new":
+                options = [
+                    {"id": "model", "options": groups},
+                    {
+                        "id": "reasoning_effort",
+                        "currentValue": "medium",
+                        "options": [{"value": "low"}, {"value": "medium"}],
+                    },
+                ]
+                process.push({**reply, "result": {"sessionId": "s", "configOptions": options}})
+            elif method == "session/set_config_option":
+                set_calls.append(dict(message["params"]))
+                if message["params"]["configId"] == "model":
+                    options = [
+                        {
+                            "id": "reasoning_effort",
+                            "currentValue": "medium",
+                            "options": [{"value": "low"}, {"value": "medium"}],
+                        }
+                    ]
+                    process.push({**reply, "result": {"configOptions": options}})
+                else:
+                    process.push({**reply, "result": {}})
+            elif method == "session/prompt" and not any(
+                c["configId"] == "model" for c in set_calls
+            ):
+                error = 'turn failed: no API key for provider route "deepseek-official"'
+                process.push({**reply, "error": {"code": -32603, "message": error}})
+            else:
+                base(process, message)
+
+        runner, popen, updates, workspace = self._make(script)
+        runner.start()
+        runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "done")
+        reasoning = [c for c in set_calls if c["configId"] == "reasoning_effort"]
+        self.assertEqual(len(reasoning), 2)
+        self.assertTrue(all(c["value"] == "low" for c in reasoning))
 
     def test_missing_stop_reason_is_partial(self):
         runner, popen, updates, workspace = self._make(
