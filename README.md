@@ -271,6 +271,13 @@ DeepSeek is the default engine. When Claude Code is installed, turn on
 **Advanced → Use Claude Code for documents** to run document tasks with Claude
 Code headless while keeping desktop and browser tasks on DeepSeek.
 
+When the DeepSeek Harness desktop app is installed, you can turn on
+**Advanced → Use DeepSeek Harness for tasks**. This option is experimental and
+off by default. Desktop and browser tasks then run through DeepSeek Harness,
+which can read and change files and run shell commands, so Passport asks before
+each task and again for each app. Background tasks, document tasks, and requests
+that limit what may change (such as "don't save") stay on Passport's own engine.
+
 ### Remember a spelling
 
 Select a correctly spelled word or short name (up to 60 characters) in

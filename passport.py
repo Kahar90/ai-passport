@@ -1004,7 +1004,9 @@ def needs_setup() -> bool:
         return True
 
 
-ASK_CONFIG_KEYS = ("ask", "ask_web", "computer_use", "doc_engine", "default_skills")
+ASK_CONFIG_KEYS = (
+    "ask", "ask_web", "computer_use", "doc_engine", "task_engine", "default_skills"
+)
 
 
 def _saved_ask_keys() -> Dict[str, Any]:
@@ -1112,6 +1114,26 @@ def load_doc_engine() -> str:
 def save_doc_engine(engine: str) -> None:
     if engine not in ("deepseek", "claude"):
         raise ValueError(f"invalid document engine: {engine!r}")
+    _save_config_key("doc_engine", engine)
+
+
+def load_task_engine() -> str:
+    try:
+        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
+    except Exception:
+        return "builtin"
+    if not isinstance(data, dict):
+        return "builtin"
+    return "dsh" if data.get("task_engine") == "dsh" else "builtin"
+
+
+def save_task_engine(engine: str) -> None:
+    if engine not in ("builtin", "dsh"):
+        raise ValueError(f"invalid task engine: {engine!r}")
+    _save_config_key("task_engine", engine)
+
+
+def _save_config_key(key: str, value: Any) -> None:
     path = Path(config.config_path())
     data: Optional[dict] = None
     try:
@@ -1127,7 +1149,7 @@ def save_doc_engine(engine: str) -> None:
             "polish": False,
             "edit": False,
         }
-    data["doc_engine"] = engine
+    data[key] = value
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + ".tmp")
     temp.write_text(json.dumps(data), encoding="utf-8")
@@ -1573,6 +1595,7 @@ class AskPanelController:
             origin=self.wave_origin,
             workbench_factory=build_task_workbench,
             doc_engine=load_doc_engine,
+            task_engine=load_task_engine,
             claude_exe=find_claude_exe,
         )
 
@@ -2116,11 +2139,14 @@ def run_tray(
     load_computer_use: Callable[[], Optional[bool]] = load_computer_use,
     save_doc_engine: Callable[[str], None] = save_doc_engine,
     load_doc_engine: Callable[[], str] = load_doc_engine,
+    save_task_engine: Callable[[str], None] = save_task_engine,
+    load_task_engine: Callable[[], str] = load_task_engine,
     save_default_skill: Callable[[str, str], None] = save_default_skill,
     load_default_skills: Callable[[], Dict[str, str]] = load_default_skills,
     skills_root: Optional[Path] = None,
     pick_skill_archive: Optional[Callable[[], Optional[str]]] = None,
     find_claude: Optional[Callable[[], Optional[str]]] = None,
+    find_dsh: Optional[Callable[[], Any]] = None,
     hotkey: Any = None,
     ask_controller: Any = None,
     panel_factory: Any = None,
@@ -2161,6 +2187,20 @@ def run_tray(
             return None
         return found if isinstance(found, str) and found.strip() else None
 
+    if find_dsh is None:
+        from bridge.dsh_engine import find_dsh_runtime as find_dsh
+
+    def dsh_finder() -> bool:
+        try:
+            return find_dsh() is not None
+        except Exception:
+            return False
+
+    task_engine_state = {"value": "builtin"}
+    try:
+        task_engine_state["value"] = load_task_engine()
+    except Exception:
+        task_engine_state["value"] = "builtin"
     doc_engine_state = {"value": "deepseek"}
     try:
         doc_engine_state["value"] = load_doc_engine()
@@ -2196,6 +2236,7 @@ def run_tray(
             origin=getattr(ask_holder["controller"], "wave_origin", None),
             workbench_factory=build_task_workbench,
             doc_engine=load_doc_engine,
+            task_engine=load_task_engine,
             claude_exe=claude_finder,
         )
 
@@ -2560,6 +2601,17 @@ def run_tray(
         doc_engine_state["value"] = new_value
         rebuild_menu()
 
+    def toggle_task_engine() -> None:
+        new_value = "builtin" if task_engine_state["value"] == "dsh" else "dsh"
+        try:
+            save_task_engine(new_value)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            notify("Could not save the task engine setting.")
+            return
+        task_engine_state["value"] = new_value
+        rebuild_menu()
+
     def _installed_skills() -> List[Any]:
         from bridge import skills
 
@@ -2654,6 +2706,9 @@ def run_tray(
                     item("Use Claude Code for documents", lambda *_: toggle_doc_engine(),
                          checked=lambda _: doc_engine_state["value"] == "claude",
                          visible=lambda _: launcher.mode == "direct" and bool(claude_finder())),
+                    item("Use DeepSeek Harness for tasks", lambda *_: toggle_task_engine(),
+                         checked=lambda _: task_engine_state["value"] == "dsh",
+                         visible=lambda _: launcher.mode == "direct" and dsh_finder()),
                 ),
             ),
             item("Quit", on_quit),

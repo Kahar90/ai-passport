@@ -274,6 +274,26 @@ class DocEnginePersistenceTests(unittest.TestCase):
                 passport.save_doc_engine("gpt")
             self.assertEqual(sandbox.read().get("doc_engine"), None)
 
+    def test_default_task_engine_is_builtin(self):
+        with _ConfigSandbox():
+            self.assertEqual(passport.load_task_engine(), "builtin")
+
+    def test_task_engine_round_trip_keeps_doc_engine(self):
+        with _ConfigSandbox() as sandbox:
+            passport.save_doc_engine("claude")
+            passport.save_task_engine("dsh")
+            self.assertEqual(passport.load_task_engine(), "dsh")
+            self.assertEqual(sandbox.read()["doc_engine"], "claude")
+            passport.save_task_engine("builtin")
+            self.assertEqual(passport.load_task_engine(), "builtin")
+
+    def test_invalid_task_engine_is_rejected(self):
+        with _ConfigSandbox() as sandbox:
+            sandbox.write({"name": "PC", "mode": "direct"})
+            with self.assertRaises(ValueError):
+                passport.save_task_engine("claude")
+            self.assertEqual(sandbox.read().get("task_engine"), None)
+
     def test_default_skills_default_powerpoint(self):
         with _ConfigSandbox():
             defaults = passport.load_default_skills()
@@ -595,3 +615,55 @@ class ClaudeToggleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DshToggleTests(unittest.TestCase):
+    LABEL = "Use DeepSeek Harness for tasks"
+
+    def _run(self, find_dsh, play_extra=None):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        observed = {}
+        with _ConfigSandbox() as sandbox:
+
+            def play(icon, ui):
+                self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+                find = lambda: icon.menu.find("Advanced").action.find(self.LABEL)
+                observed["visible"] = find().visible()
+                if play_extra is not None:
+                    play_extra(icon, find, sandbox, observed)
+
+            run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                find_claude=lambda: None,
+                find_dsh=find_dsh,
+            )
+        return observed
+
+    def test_dsh_item_hidden_when_runtime_absent(self):
+        observed = self._run(lambda: None)
+        self.assertFalse(observed["visible"])
+
+    def test_dsh_item_toggles_and_persists(self):
+        def extra(icon, find, sandbox, observed):
+            item = find()
+            observed["checked_initial"] = item.checked()
+            item.action(icon, item)
+            observed["checked_on"] = find().checked()
+            observed["saved_on"] = sandbox.read().get("task_engine")
+            item = find()
+            item.action(icon, item)
+            observed["checked_off"] = find().checked()
+            observed["saved_off"] = sandbox.read().get("task_engine")
+
+        observed = self._run(lambda: object(), extra)
+        self.assertTrue(observed["visible"])
+        self.assertFalse(observed["checked_initial"])
+        self.assertTrue(observed["checked_on"])
+        self.assertEqual(observed["saved_on"], "dsh")
+        self.assertFalse(observed["checked_off"])
+        self.assertEqual(observed["saved_off"], "builtin")

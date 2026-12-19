@@ -13,6 +13,11 @@ from .task_cua import CuaClient, find_cua_driver, show_window
 from .task_panel import TaskPanel, TaskPanelView
 from .task_session import MinutesTaskStepper, TaskOutput, TaskRunner, TaskUpdate
 from .claude_engine import ClaudeDocumentRunner, find_claude_exe, is_document_task
+from .dsh_engine import (
+    DshTaskRunner,
+    find_dsh_runtime,
+    has_safety_constraints,
+)
 
 CONTEXT_SECONDS = 60.0
 MAX_RESULT_CONTEXT = 800
@@ -123,6 +128,7 @@ class TaskController:
         opener: Callable[[TaskOutput], bool] = open_output,
         workbench_factory: Optional[Callable[[str], Any]] = None,
         doc_engine: Optional[Callable[[], str]] = None,
+        task_engine: Optional[Callable[[], str]] = None,
         claude_exe: Optional[Callable[[], Optional[str]]] = None,
         claude_runner_factory: Optional[Callable[..., Any]] = None,
         now: Optional[Callable[[], Any]] = None,
@@ -143,6 +149,7 @@ class TaskController:
         self._opener = opener
         self._workbench_factory = workbench_factory
         self._doc_engine = doc_engine
+        self._task_engine = task_engine
         self._claude_exe = claude_exe
         self._claude_runner_factory = claude_runner_factory
         self._now = now if callable(now) else datetime.datetime.now
@@ -152,8 +159,11 @@ class TaskController:
         self._panel_shown = False
         self._panel_state: Optional[str] = None
         self._runner: Any = None
+        self._cleared_runner: Any = None
+        self._terminal_runner: Any = None
         self._pending_goal: Optional[str] = None
         self._pending_background = False
+        self._pending_followup = False
         self._last_goal: Optional[str] = None
         self._last_started: Optional[float] = None
         self._last_background = False
@@ -163,6 +173,7 @@ class TaskController:
         self._turns: List[_TaskTurnRecord] = []
         self._current_turn: Optional[_TaskTurnRecord] = None
         self._chain_stopped = False
+        self._dsh_session_id: Optional[str] = None
 
     def available(self) -> bool:
         if _has_text(self._exe) and _has_text(self._cua_path):
@@ -357,9 +368,11 @@ class TaskController:
             if taken:
                 self._emit("task_note", 0)
                 return
-        self._start_on_thread(note, self._last_background)
+        self._start_on_thread(note, self._last_background, True)
 
-    def _start_on_thread(self, goal: str, background: bool) -> None:
+    def _start_on_thread(
+        self, goal: str, background: bool, followup: bool = False
+    ) -> None:
         if not self.available():
             return
         consent = self.consent()
@@ -368,6 +381,7 @@ class TaskController:
         if consent is None:
             self._pending_goal = goal
             self._pending_background = background
+            self._pending_followup = bool(followup)
             self._show_view(
                 TaskPanelView(
                     state="consent",
@@ -377,7 +391,7 @@ class TaskController:
                 )
             )
             return
-        self._run_task(goal, background)
+        self._run_task(goal, background, bool(followup))
 
     def _recent_turns(self) -> List[_TaskTurnRecord]:
         """Prior turns still inside the follow-up window, oldest first."""
@@ -468,15 +482,66 @@ class TaskController:
         )
         return f"{goal}\n\n{anchor}"
 
-    def _run_task(self, goal: str, background: bool) -> None:
+    def _uses_document_workbench(self, goal: str, workbench: Any) -> bool:
+        if workbench is None:
+            return False
+        if getattr(workbench, "active_doc", None) is not None:
+            return True
+        return is_document_task(
+            goal,
+            getattr(workbench, "active_doc", None),
+            getattr(workbench, "selected_skills", None),
+        )
+
+    def _dsh_selected(self) -> bool:
+        loader = self._task_engine
+        if not callable(loader):
+            return False
+        try:
+            return loader() == "dsh"
+        except Exception:
+            return False
+
+    def _resolve_dsh_runtime(self) -> Any:
+        try:
+            return find_dsh_runtime()
+        except Exception:
+            return None
+
+    def _remember_dsh_session(self, runner: Any, session_id: Any) -> None:
+        if not _has_text(session_id):
+            return
+        with self._lock:
+            if self._runner is runner:
+                self._dsh_session_id = str(session_id)
+
+    def _reset_dsh_session_for(self, runner: Any) -> None:
+        with self._lock:
+            if self._runner is runner:
+                self._dsh_session_id = None
+
+    def _reset_dsh_session(self) -> None:
+        with self._lock:
+            self._dsh_session_id = None
+
+    def _run_task(
+        self, goal: str, background: bool, followup: bool = False
+    ) -> None:
         if not self.available():
             return
         if self._chain_stopped:
             self._turns = []
             self._current_turn = None
+            self._dsh_session_id = None
+        # Stopping a run that is only closing down must not cost a follow-up its session.
+        dsh_session_id = self._dsh_session_id
         if self._runner is not None:
             self.stop()
-        run_goal = self._composed_goal(self._date_anchor(goal))
+        if not followup or not self._recent_turns():
+            dsh_session_id = None
+        self._dsh_session_id = dsh_session_id
+        base_goal = self._date_anchor(goal)
+        run_goal = self._composed_goal(base_goal)
         stepper = MinutesTaskStepper(self._exe)
         cua_path = self._cua_path
 
@@ -484,6 +549,7 @@ class TaskController:
             self._post(lambda: self._apply_update(runner_ref, update, goal, background))
 
         runner_ref: Any = None
+        used_dsh = False
         workbench: Any = None
         if callable(self._workbench_factory):
             try:
@@ -502,6 +568,7 @@ class TaskController:
                     getattr(workbench, "selected_skills", None),
                 )
             )
+            dsh_runtime = None
             if route_claude:
                 if self._claude_runner_factory is not None:
                     runner = self._claude_runner_factory(
@@ -527,26 +594,57 @@ class TaskController:
                     client_factory=lambda: CuaClient(cua_path),
                     on_update=on_update,
                 )
-            elif workbench is not None and _accepts_kwarg(TaskRunner, "workbench"):
-                runner = TaskRunner(
-                    run_goal,
-                    background=background,
-                    stepper=stepper,
-                    client_factory=lambda: CuaClient(cua_path),
-                    on_update=on_update,
-                    workbench=workbench,
-                )
             else:
-                runner = TaskRunner(
-                    run_goal,
-                    background=background,
-                    stepper=stepper,
-                    client_factory=lambda: CuaClient(cua_path),
-                    on_update=on_update,
-                )
+                if (
+                    not background
+                    and self._dsh_selected()
+                    and self._claude_runner_factory is None
+                    and not has_safety_constraints(goal)
+                    and not has_safety_constraints(base_goal)
+                    and not self._uses_document_workbench(goal, workbench)
+                ):
+                    dsh_runtime = self._resolve_dsh_runtime()
+                if dsh_runtime is not None:
+                    resume_id = self._dsh_session_id if followup else None
+                    if resume_id is None:
+                        self._reset_dsh_session()
+                    used_dsh = True
+                    runner = DshTaskRunner(
+                        run_goal if followup else base_goal,
+                        background=background,
+                        runtime=dsh_runtime,
+                        resume_session_id=resume_id,
+                        on_update=on_update,
+                        on_session=lambda session_id: self._remember_dsh_session(
+                            runner_ref, session_id
+                        ),
+                        on_session_reset=lambda: self._reset_dsh_session_for(
+                            runner_ref
+                        ),
+                    )
+                elif workbench is not None and _accepts_kwarg(
+                    TaskRunner, "workbench"
+                ):
+                    runner = TaskRunner(
+                        run_goal,
+                        background=background,
+                        stepper=stepper,
+                        client_factory=lambda: CuaClient(cua_path),
+                        on_update=on_update,
+                        workbench=workbench,
+                    )
+                else:
+                    runner = TaskRunner(
+                        run_goal,
+                        background=background,
+                        stepper=stepper,
+                        client_factory=lambda: CuaClient(cua_path),
+                        on_update=on_update,
+                    )
             if runner is None:
                 raise RuntimeError("no task runner")
         except Exception:
+            self._reset_dsh_session()
             self._emit("task_failed", 0)
             self._show_view(
                 TaskPanelView(
@@ -557,6 +655,8 @@ class TaskController:
                 )
             )
             return
+        if not used_dsh:
+            self._reset_dsh_session()
         runner_ref = runner
         with self._lock:
             self._runner = runner
@@ -575,6 +675,8 @@ class TaskController:
             with self._lock:
                 if self._runner is runner:
                     self._runner = None
+            if used_dsh:
+                self._reset_dsh_session_for(runner)
             self._emit("task_failed", 0)
             self._show_view(
                 TaskPanelView(
@@ -603,8 +705,14 @@ class TaskController:
     ) -> None:
         with self._lock:
             current = self._runner
-        if current is not None and current is not runner:
-            return
+            if current is not runner:
+                if (
+                    current is not None
+                    or runner is None
+                    or self._cleared_runner is not runner
+                    or self._terminal_runner is runner
+                ):
+                    return
         state = getattr(update, "state", None)
         title = getattr(update, "title", "")
         steps = getattr(update, "steps", ())
@@ -633,6 +741,10 @@ class TaskController:
             with self._lock:
                 if self._runner is runner:
                     self._runner = None
+                    self._cleared_runner = runner
+                self._terminal_runner = runner
+                if state in ("failed", "stopped"):
+                    self._dsh_session_id = None
             self._last_result = f"{title}\n{detail}".strip()
             self._last_ended = time.monotonic()
             output = getattr(update, "output", None)
@@ -670,9 +782,11 @@ class TaskController:
         with self._lock:
             if self._runner is runner:
                 self._runner = None
+                self._cleared_runner = runner
 
     def stop(self) -> None:
         runner = self._current_runner()
+        self._reset_dsh_session()
         if runner is None:
             return
         try:
@@ -686,11 +800,13 @@ class TaskController:
         if state == "consent":
             goal = self._pending_goal
             background = self._pending_background
+            followup = self._pending_followup
             self._pending_goal = None
             self._pending_background = False
+            self._pending_followup = False
             self._persist_consent(True)
             if goal is not None:
-                self._run_task(goal, background)
+                self._run_task(goal, background, followup)
             return
         if state == "confirm":
             runner = self._current_runner()
@@ -705,6 +821,7 @@ class TaskController:
             return
         self._pending_goal = None
         self._pending_background = False
+        self._pending_followup = False
         self._persist_consent(False)
         self._hide_panel()
 

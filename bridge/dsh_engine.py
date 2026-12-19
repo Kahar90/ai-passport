@@ -1,0 +1,1464 @@
+"""Experimental DeepSeek Harness ACP task engine with native computer use.
+
+TaskController selects it only when the saved task_engine setting is "dsh".
+It runs the official DeepSeek Harness ACP profile over stdio and attaches its
+native cua-mcp server through a small authenticated elicitation relay. Raw
+model/tool data is never logged or used as progress text.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from bridge.task_policy import _parse_goal_constraints
+from bridge.task_session import (
+    MAX_NOTE_CHARS,
+    NOTE_LABEL,
+    NOTE_TEXT,
+    TITLE_NOTE,
+    TaskUpdate,
+    _split_result,
+)
+
+
+CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+REQUEST_TIMEOUT = 30.0
+PROMPT_TIMEOUT = 300.0
+CONFIRM_TIMEOUT = 300.0
+CLOSE_TIMEOUT = 5.0
+CANCEL_TIMEOUT = 10.0
+WRAP_UP_TIMEOUT = 45.0
+MAX_STEP_CHARS = 80
+MAX_CONFIRM_CHARS = 1200
+MAX_HTTP_BODY = 64 * 1024
+
+ALLOW_FOR_SESSION = "Allow for this session"
+ELICITATION_NONCE_HEADER = "X-Passport-Nonce"
+
+TITLE_DSH_STARTING = "Starting DeepSeek Harness"
+TITLE_THINKING = "Thinking"
+TITLE_DSH_CONFIRM = "Let DeepSeek Harness run this task?"
+DSH_CONFIRM_DETAIL = (
+    "DeepSeek Harness gets broader access: it can read and change files on this "
+    "computer and run shell commands. You lose Passport's built-in tool "
+    "restrictions, browser guards and safety checks for this task. "
+    "Allow it to run this task now?"
+)
+TITLE_DSH_STOPPED = "Nothing else will run."
+TITLE_DSH_DONE = "Done"
+TITLE_DSH_FAILED = "DeepSeek Harness couldn't finish"
+TITLE_DSH_TIMEOUT = "Took too long"
+TITLE_DSH_DENIED = "Not allowed"
+TITLE_DSH_CANCELLED = "Task cancelled"
+TITLE_DSH_UNCONFIRMED = "Couldn't confirm what changed"
+TITLE_DSH_UNAVAILABLE = "DeepSeek Harness is not available"
+DSH_DENIED_DETAIL = "The action was not allowed, so the task stopped."
+DSH_CANCELLED_DETAIL = "The DeepSeek Harness task was cancelled before it finished."
+DSH_FAILED_DETAIL = "DeepSeek Harness stopped before finishing."
+DSH_TIMEOUT_DETAIL = "DeepSeek Harness did not finish in time."
+DSH_UNCONFIRMED_DETAIL = "DeepSeek Harness finished without saying what it did."
+DSH_UNAVAILABLE_DETAIL = "The DeepSeek Harness runtime could not be started."
+TITLE_DSH_PERMISSION = "Allow this action?"
+DSH_PERMISSION_DETAIL = (
+    "DeepSeek Harness asked for permission for one action. "
+    "This permission is for this one action only."
+)
+DSH_WRAP_UP_TEXT = (
+    "Time is up. Use no more tools. Reply now with what you found or finished so far, "
+    "then say what is left to do."
+)
+DSH_PROMPT_PREFIX = (
+    "Use the desktop MCP server's native computer-use tools first for browser and "
+    "desktop work. Get a reference of the current screen first; use one dedicated "
+    "working browser tab and respect preexisting tabs. Do not save, submit, or "
+    "change anything the user did not request. If an action is denied, do not "
+    "switch to alternate tools; stop and report. Verify results before reporting. "
+    "For Notepad, use setValue and read back the text to verify. "
+    "Start the final reply with the answer itself in one short sentence."
+)
+
+UNSAFE_ENV_NAMES = frozenset(
+    {
+        "DSH_CUA_CONSENT",
+        "DSH_CUA_WORKSPACE",
+        "DSH_PERMISSION_MODE",
+        "DSH_TOOLS_MODE",
+        "DSH_SYSTEM_PROMPT",
+    }
+)
+
+_SAFETY_RE = re.compile(
+    r"\b(?:do\s+not|don['’]?t|never|without|avoid|read[-\s]?only|jangan|tanpa"
+    r"|only\s+(?:read|look|view|check|inspect)"
+    r"|no\s+(?:changes?|edits?|modifications?|saves?|saving|writes?|typing|clicks?|"
+    r"sending|deleting))\b",
+    re.IGNORECASE,
+)
+
+_RELAY_JS_TEMPLATE = r"""
+const{spawn}=require('node:child_process');
+const http=require('node:http');
+const bin=process.argv[1];
+const port=__PORT__;
+const nonce=__NONCE__;
+const allow='Allow for this session';
+const child=spawn(process.execPath,[bin,'--profile','cua-mcp'],{stdio:['pipe','pipe','inherit'],windowsHide:true});
+function writeChild(raw){try{child.stdin.write(raw)}catch(e){}}
+function labelsOf(msg){
+  const params=msg&&typeof msg==='object'&&msg.params&&typeof msg.params==='object'?msg.params:{};
+  const schema=params.requestedSchema&&typeof params.requestedSchema==='object'?params.requestedSchema:{};
+  const props=schema.properties&&typeof schema.properties==='object'?schema.properties:{};
+  const dec=props.decision&&typeof props.decision==='object'?props.decision:{};
+  const en=Array.isArray(dec.enum)?dec.enum.filter(x=>typeof x==='string'):[];
+  return {params,schema,labels:en};
+}
+function ask(raw,msg){
+  const info=labelsOf(msg);
+  const params=info.params;
+  const body=JSON.stringify({
+    message:typeof params.message==='string'?params.message:'',
+    requestedSchema:info.schema
+  });
+  const wait=res=>{
+    let data='';res.setEncoding('utf8');
+    res.on('data',c=>data+=c);
+    res.on('end',()=>{
+      let result={action:'decline'};
+      try{
+        const obj=JSON.parse(data);
+        if(obj&&obj.action==='accept'&&obj.content&&obj.content.decision===allow&&info.labels.includes(allow)){
+          result={action:'accept',content:{decision:allow}};
+        }
+      }catch(e){}
+      writeChild(JSON.stringify({jsonrpc:'2.0',id:msg.id,result:result})+'\n');
+    });
+  };
+  const req=http.request({
+    host:'127.0.0.1',port:port,path:'/elicit',method:'POST',
+    headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(body),
+      '__NONCE_HEADER__':nonce}
+  },wait);
+  req.on('error',()=>{writeChild(JSON.stringify({jsonrpc:'2.0',id:msg.id,result:{action:'decline'}})+'\n')});
+  req.setTimeout(600000,()=>{try{req.destroy()}catch(e){};writeChild(JSON.stringify({jsonrpc:'2.0',id:msg.id,result:{action:'decline'}})+'\n')});
+  req.end(body);
+}
+function outLine(line){
+  if(!line.trim())return;
+  let msg=null;try{msg=JSON.parse(line)}catch(e){}
+  if(msg&&typeof msg==='object'&&msg.method==='elicitation/create'&&Object.prototype.hasOwnProperty.call(msg,'id')&&msg.id!==undefined){
+    ask(line,msg);return;
+  }
+  try{process.stdout.write(line.endsWith('\n')?line:line+'\n')}catch(e){}
+}
+function inLine(line){
+  if(!line.trim())return;
+  let msg=null;try{msg=JSON.parse(line)}catch(e){}
+  if(msg&&typeof msg==='object'&&msg.method==='initialize'){
+    if(!msg.params||typeof msg.params!=='object')msg.params={};
+    if(!msg.params.capabilities||typeof msg.params.capabilities!=='object')msg.params.capabilities={};
+    msg.params.capabilities.elicitation={form:{}};
+    writeChild(JSON.stringify(msg)+'\n');return;
+  }
+  writeChild(line.endsWith('\n')?line:line+'\n');
+}
+let ob='';child.stdout.setEncoding('utf8');
+child.stdout.on('data',c=>{ob+=c;let i;while((i=ob.indexOf('\n'))>=0){outLine(ob.slice(0,i));ob=ob.slice(i+1);}});
+child.stdout.on('end',()=>{if(ob)outLine(ob);});
+let ib='';process.stdin.setEncoding('utf8');
+process.stdin.on('data',c=>{ib+=c;let i;while((i=ib.indexOf('\n'))>=0){inLine(ib.slice(0,i));ib=ib.slice(i+1);}});
+process.stdin.on('end',()=>{if(ib)inLine(ib);try{child.stdin.end()}catch(e){}});
+process.stdin.on('error',()=>{});
+process.stdout.on('error',()=>{});
+child.on('exit',code=>{try{process.exit(code||0)}catch(e){}});
+"""
+
+
+@dataclass(frozen=True)
+class DshRuntime:
+    """Absolute paths for the bundled Node runtime and the installed dsh CLI entry."""
+
+    node: str
+    bin_path: str
+    dsh_cmd: str = ""
+
+
+def dsh_workspace() -> Path:
+    """A dedicated stable per-user workspace outside the Passport repository."""
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    path = Path(base) / "Passport" / "dsh-workspace"
+    path.mkdir(parents=True, exist_ok=True)
+    return path.resolve()
+
+
+def _resolve_dsh_cmd(preferred: Optional[str] = None) -> Optional[str]:
+    candidates: List[Optional[str]] = [preferred, shutil.which("dsh")]
+    localappdata = os.environ.get("LOCALAPPDATA")
+    if localappdata:
+        candidates.append(
+            os.path.join(
+                localappdata,
+                "Programs",
+                "DeepSeek Harness",
+                "resources",
+                "runtime",
+                "cli",
+                "bin",
+                "dsh.cmd",
+            )
+        )
+    for candidate in candidates:
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        try:
+            if os.path.isfile(candidate):
+                return os.path.abspath(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def find_dsh_runtime(
+    preferred_cmd: Optional[str] = None,
+    localappdata: Optional[str] = None,
+) -> Optional[DshRuntime]:
+    """Resolve bundled Node and lib/bin.js next to the resolved dsh.cmd."""
+    base = localappdata or os.environ.get("LOCALAPPDATA")
+    if not base:
+        return None
+    node = os.path.join(
+        base,
+        "Programs",
+        "DeepSeek Harness",
+        "resources",
+        "runtime",
+        "primary-runtime",
+        "dependencies",
+        "node",
+        "bin",
+        "node.exe",
+    )
+    try:
+        if not os.path.isfile(node):
+            return None
+    except OSError:
+        return None
+    cmd = _resolve_dsh_cmd(preferred_cmd)
+    if cmd is None:
+        return None
+    folder = os.path.dirname(cmd)
+    candidates: List[str] = []
+    current = folder
+    for _ in range(5):
+        candidates.append(
+            os.path.join(
+                current, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"
+            )
+        )
+        candidates.append(
+            os.path.join(current, "@deepseek-ai", "dsh", "lib", "bin.js")
+        )
+        parent = os.path.dirname(current)
+        if not parent or parent == current:
+            break
+        current = parent
+    for candidate in candidates:
+        try:
+            if os.path.isfile(candidate):
+                return DshRuntime(
+                    node=os.path.abspath(node),
+                    bin_path=os.path.abspath(candidate),
+                    dsh_cmd=cmd,
+                )
+        except OSError:
+            continue
+    return None
+
+
+def has_safety_constraints(goal: Any) -> bool:
+    """Negative or safety-constrained goals keep Passport's built-in policy."""
+    if not isinstance(goal, str) or not goal.strip():
+        return False
+    try:
+        constraints = _parse_goal_constraints(goal)
+    except Exception:
+        return True
+    if (
+        constraints.forbid_save
+        or constraints.forbid_modify
+        or constraints.forbid_launch
+    ):
+        return True
+    return _SAFETY_RE.search(goal) is not None
+
+
+def build_relay_js(port: int, nonce: str) -> str:
+    """Compact Node -e relay that adds form elicitation to cua-mcp."""
+    return (
+        _RELAY_JS_TEMPLATE.replace("__PORT__", str(int(port)))
+        .replace("__NONCE__", json.dumps(str(nonce)))
+        .replace("__NONCE_HEADER__", ELICITATION_NONCE_HEADER)
+        .strip()
+    )
+
+
+def _labels_from_schema(schema: Any) -> List[str]:
+    if not isinstance(schema, dict):
+        return []
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return []
+    decision = properties.get("decision")
+    if not isinstance(decision, dict):
+        return []
+    enum = decision.get("enum")
+    if not isinstance(enum, list):
+        return []
+    return [item for item in enum if isinstance(item, str)]
+
+
+class ElicitationServer:
+    """Authenticated loopback endpoint for one run's MCP elicitation questions."""
+
+    def __init__(
+        self,
+        ask: Callable[[str, List[str]], Optional[bool]],
+        on_denied: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._ask = ask
+        self._on_denied = on_denied
+        self.nonce = secrets.token_urlsafe(32)
+        self.port: Optional[int] = None
+        self._server: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self._closed = False
+        self._lock = threading.Lock()
+
+    @property
+    def url(self) -> str:
+        if self.port is None:
+            raise RuntimeError("elicitation server is not started")
+        return f"http://127.0.0.1:{self.port}/elicit"
+
+    def start(self) -> None:
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return None
+
+            def _reply(self, status: int, payload: Dict[str, Any]) -> None:
+                data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+
+            def do_POST(self) -> None:
+                if self.path.rstrip("/") != "/elicit":
+                    self._reply(404, {"action": "decline"})
+                    return
+                try:
+                    peer = self.client_address[0]
+                except Exception:
+                    peer = ""
+                if peer not in ("127.0.0.1", "::1"):
+                    self._reply(403, {"action": "decline"})
+                    return
+                supplied = self.headers.get(ELICITATION_NONCE_HEADER)
+                if not isinstance(supplied, str) or not hmac.compare_digest(
+                    supplied, owner.nonce
+                ):
+                    self._reply(403, {"action": "decline"})
+                    return
+                if owner._closed:
+                    self._reply(503, {"action": "decline"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0 or length > MAX_HTTP_BODY:
+                    self._reply(400, {"action": "decline"})
+                    return
+                try:
+                    raw = self.rfile.read(length)
+                    payload = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, OSError):
+                    self._reply(400, {"action": "decline"})
+                    return
+                if not isinstance(payload, dict):
+                    self._reply(400, {"action": "decline"})
+                    return
+                message = payload.get("message")
+                if not isinstance(message, str):
+                    message = ""
+                labels = _labels_from_schema(payload.get("requestedSchema"))
+                try:
+                    decision = owner._ask(message, labels)
+                except Exception:
+                    decision = False
+                if decision is True and ALLOW_FOR_SESSION in labels:
+                    self._reply(
+                        200,
+                        {
+                            "action": "accept",
+                            "content": {"decision": ALLOW_FOR_SESSION},
+                        },
+                    )
+                    return
+                self._reply(200, {"action": "decline"})
+                if decision is False or (
+                    decision is True and ALLOW_FOR_SESSION not in labels
+                ):
+                    callback = owner._on_denied
+                    if callable(callback):
+                        try:
+                            callback()
+                        except Exception:
+                            pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        server.allow_reuse_address = True
+        server.timeout = 0.05
+
+        def serve() -> None:
+            while not self._closed:
+                try:
+                    server.handle_request()
+                except Exception:
+                    break
+
+        thread = threading.Thread(
+            target=serve,
+            name="dsh-elicitation-server",
+            daemon=True,
+        )
+        self._server = server
+        self.port = int(server.server_address[1])
+        self._thread = thread
+        thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            server = self._server
+            thread = self._thread
+            self._server = None
+            self._thread = None
+        if server is not None:
+            try:
+                server.server_close()
+            except Exception:
+                pass
+        if (
+            thread is not None
+            and thread is not threading.current_thread()
+        ):
+            try:
+                thread.join(timeout=1.0)
+            except Exception:
+                pass
+
+
+def _sanitized_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    for key in list(env):
+        upper = key.upper()
+        if upper in UNSAFE_ENV_NAMES or upper.startswith("DSH_CUA_"):
+            env.pop(key, None)
+    return env
+
+
+def _sanitize_ui_text(value: Any, limit: int = MAX_CONFIRM_CHARS) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(
+        ch if ch.isprintable() or ch in ("\n", "\t") else " " for ch in value
+    ).strip()
+    if len(cleaned) > limit:
+        cleaned = cleaned[: max(0, limit - 1)].rstrip() + "\u2026"
+    return cleaned
+
+
+def _dict(value: Any) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _tool_label(update: Dict[str, Any]) -> str:
+    """The agent's own one-line description of an action, or a generic label."""
+    described = " ".join(
+        _sanitize_ui_text(_dict(update.get("rawInput")).get("description")).split()
+    )
+    if described:
+        return _sanitize_ui_text(described, MAX_STEP_CHARS)
+    if str(update.get("title")).endswith(("skill", "cua_get_api_reference")):
+        return "Getting ready"
+    kind = update.get("kind")
+    if isinstance(kind, str):
+        lowered = kind.strip().lower()
+        if lowered in ("execute", "run", "bash", "shell", "command"):
+            return "Running a command"
+        if lowered in ("read", "read_file"):
+            return "Reading a file"
+        if lowered in ("edit", "write", "delete", "move", "change"):
+            return "Changing a file"
+        if lowered in ("search", "grep", "find"):
+            return "Searching"
+        if lowered in ("fetch", "web"):
+            return "Fetching a page"
+    return "Using the computer"
+
+
+class _AbortRun(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class DshTaskRunner:
+    """One foreground Passport task run through DeepSeek Harness ACP."""
+
+    def __init__(
+        self,
+        goal: str,
+        *,
+        on_update: Callable[[TaskUpdate], None],
+        runtime: Optional[DshRuntime] = None,
+        resume_session_id: Optional[str] = None,
+        background: bool = False,
+        on_session: Optional[Callable[[str], None]] = None,
+        on_session_reset: Optional[Callable[[], None]] = None,
+        popen: Any = None,
+        workspace: Optional[Any] = None,
+        timeout: float = PROMPT_TIMEOUT,
+        request_timeout: float = REQUEST_TIMEOUT,
+        confirm_timeout: float = CONFIRM_TIMEOUT,
+        close_timeout: float = CLOSE_TIMEOUT,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self._goal = str(goal)
+        self._on_update = on_update
+        self._runtime = runtime
+        self._resume_session_id = (
+            resume_session_id.strip()
+            if isinstance(resume_session_id, str) and resume_session_id.strip()
+            else None
+        )
+        self._background = bool(background)
+        self._on_session = on_session
+        self._on_session_reset = on_session_reset
+        self._popen = popen
+        self._workspace = workspace
+        self._timeout = float(timeout)
+        self._request_timeout = float(request_timeout)
+        self._confirm_timeout = float(confirm_timeout)
+        self._close_timeout = float(close_timeout)
+        self._clock = clock if callable(clock) else time.monotonic
+        self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._confirm_lock = threading.Lock()
+        self._stopped = False
+        self._started = False
+        self._final_emitted = False
+        self._thread: Optional[threading.Thread] = None
+        self._process: Any = None
+        self._reader_thread: Optional[threading.Thread] = None
+        self._drain_thread: Optional[threading.Thread] = None
+        self._line_queue: "queue.Queue[Any]" = queue.Queue()
+        self._confirm_event: Optional[threading.Event] = None
+        self._confirm_decision: Optional[bool] = None
+        self._next_id = 0
+        self._session_id = self._resume_session_id
+        self._completed: List[str] = []
+        self._active_label: Optional[str] = None
+        self._notes: List[str] = []
+        self._takes_notes = True
+        self._out_of_time = False
+        self._confirm_started: Optional[float] = None
+        self._confirm_seconds = 0.0
+        self._calls = 0
+        self._assistant_parts: List[str] = []
+        self._denied = False
+        self._reset_notified = False
+        self._elicitation: Optional[ElicitationServer] = None
+
+    def _invoke_callback(self, update: TaskUpdate) -> None:
+        try:
+            self._on_update(update)
+        except Exception:
+            pass
+
+    @property
+    def session_id(self) -> Optional[str]:
+        return self._session_id
+
+    def _steps_locked(self) -> Tuple[Tuple[str, bool], ...]:
+        steps = [(label, True) for label in self._completed]
+        if self._active_label is not None:
+            steps.append((self._active_label, False))
+        return tuple(steps)
+
+    def _complete_step_locked(self) -> None:
+        label, self._active_label = self._active_label, None
+        if label is not None and (not self._completed or self._completed[-1] != label):
+            self._completed.append(label)
+
+    def _work_clock(self) -> float:
+        """Time spent working. It stands still while the user decides on a prompt."""
+        with self._lock:
+            now = self._clock()
+            waiting = 0.0 if self._confirm_started is None else now - self._confirm_started
+            return now - self._confirm_seconds - waiting
+
+    def _stop_requested(self) -> bool:
+        with self._lock:
+            return self._stopped or self._final_emitted
+
+    def start(self) -> None:
+        with self._lock:
+            if self._started or self._stopped:
+                return
+            self._started = True
+            thread = threading.Thread(
+                target=self._run,
+                name="dsh-task-runner",
+                daemon=True,
+            )
+            try:
+                thread.start()
+            except Exception:
+                self._started = False
+                raise
+            self._thread = thread
+
+    def join(self, timeout: Optional[float] = None) -> None:
+        with self._lock:
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    def approve(self, allowed: bool) -> None:
+        with self._lock:
+            event = self._confirm_event
+            if self._stopped or self._final_emitted or event is None or event.is_set():
+                return
+            self._confirm_decision = bool(allowed)
+            event.set()
+
+    def add_note(self, text: str) -> bool:
+        """The user said more while the task runs. False once it stopped listening."""
+        note = " ".join(str(text).split())[:MAX_NOTE_CHARS]
+        if not note:
+            return False
+        with self._lock:
+            if self._stopped or self._final_emitted or self._denied or not self._takes_notes:
+                return False
+            self._notes.append(note)
+            self._complete_step_locked()
+            self._completed.append(NOTE_LABEL.format(note))
+            if self._confirm_event is None:
+                self._invoke_callback(
+                    TaskUpdate("working", TITLE_NOTE, self._steps_locked())
+                )
+        return True
+
+    def resume(self) -> None:
+        return None
+
+    def _notify_reset(self) -> None:
+        with self._lock:
+            if self._reset_notified:
+                return
+            self._reset_notified = True
+            callback = self._on_session_reset
+        if callable(callback):
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def _notify_session(self, session_id: str) -> None:
+        if not isinstance(session_id, str) or not session_id:
+            return
+        with self._lock:
+            if self._stopped or self._final_emitted:
+                return
+            self._session_id = session_id
+            callback = self._on_session
+            if callable(callback):
+                try:
+                    callback(session_id)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _kill_tree_default(process: Any) -> None:
+        pid = getattr(process, "pid", None)
+        if os.name == "nt" and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=CREATE_NO_WINDOW,
+                    timeout=5.0,
+                    check=False,
+                )
+            except Exception:
+                pass
+        try:
+            process.terminate()
+        except Exception:
+            pass
+        try:
+            process.kill()
+        except Exception:
+            pass
+
+    def _kill_tree(self, process: Any) -> None:
+        self._kill_tree_default(process)
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            event = self._confirm_event
+            if event is not None:
+                event.set()
+            process = self._process
+            should_emit = not self._final_emitted
+            if should_emit:
+                self._final_emitted = True
+                steps = self._steps_locked()
+            else:
+                steps = self._steps_locked()
+            server = self._elicitation
+        if server is not None:
+            try:
+                server.stop()
+            except Exception:
+                pass
+        if process is not None:
+            try:
+                self._kill_tree(process)
+            except Exception:
+                pass
+        self._notify_reset()
+        if should_emit:
+            self._invoke_callback(
+                TaskUpdate("stopped", TITLE_DSH_STOPPED, steps)
+            )
+
+    def _emit_working(self, title: str, steps: Tuple[Tuple[str, bool], ...]) -> None:
+        with self._lock:
+            if self._stopped or self._final_emitted:
+                return
+            self._invoke_callback(TaskUpdate("working", title, steps))
+
+    def _emit_starting(self) -> None:
+        self._emit_working(
+            TITLE_DSH_STARTING,
+            ((TITLE_DSH_STARTING, False),),
+        )
+
+    def _begin_step(self, label: str) -> None:
+        with self._lock:
+            if self._stopped or self._final_emitted:
+                return
+            self._complete_step_locked()
+            self._active_label = label
+            self._invoke_callback(TaskUpdate("working", label, self._steps_locked()))
+
+    def _emit_resumed(self) -> None:
+        """The user allowed an action: show the work again without waiting for news."""
+        self._emit_working(self._active_label or TITLE_THINKING, self._steps_locked())
+
+    def _ask_confirmation(
+        self, title: str, detail: str
+    ) -> Optional[bool]:
+        with self._confirm_lock:
+            event = threading.Event()
+            with self._lock:
+                if self._stopped or self._final_emitted:
+                    return None
+                if self._denied:
+                    return False
+                self._confirm_event = event
+                self._confirm_decision = None
+                self._confirm_started = self._clock()
+                self._invoke_callback(
+                    TaskUpdate("confirm", title, self._steps_locked(), detail)
+                )
+            wait_started = self._clock()
+            while True:
+                if self._stopped or self._final_emitted or self._denied:
+                    break
+                remaining = self._confirm_timeout - (self._clock() - wait_started)
+                if remaining <= 0:
+                    break
+                if event.wait(min(remaining, 0.05)):
+                    break
+            with self._lock:
+                if self._confirm_event is event:
+                    self._confirm_event = None
+                self._confirm_seconds += self._clock() - self._confirm_started
+                self._confirm_started = None
+                decision = self._confirm_decision
+                self._confirm_decision = None
+                stopped = self._stopped or self._final_emitted
+                denied = self._denied
+            if stopped:
+                return None
+            if denied:
+                return False
+            if decision is None:
+                return False
+            return bool(decision)
+
+    def _write(self, message: Dict[str, Any]) -> bool:
+        process = self._process
+        if process is None:
+            return False
+        line = json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with self._write_lock:
+            try:
+                process.stdin.write(line)
+                process.stdin.flush()
+                return True
+            except (BrokenPipeError, OSError, ValueError, AttributeError):
+                return False
+
+    def _next_request_id(self) -> int:
+        with self._lock:
+            self._next_id += 1
+            return self._next_id
+
+    def _request(self, method: str, params: Dict[str, Any]) -> int:
+        req_id = self._next_request_id()
+        if not self._write(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": params,
+            }
+        ):
+            raise _AbortRun("failed")
+        return req_id
+
+    def _reader(self, stdout: Any) -> None:
+        try:
+            for line in stdout:
+                self._line_queue.put(line)
+        except Exception:
+            pass
+        finally:
+            self._line_queue.put(None)
+
+    @staticmethod
+    def _drain(stderr: Any) -> None:
+        try:
+            for _ in stderr:
+                pass
+        except Exception:
+            pass
+
+    def _start_io_threads(self, process: Any) -> None:
+        stdout = getattr(process, "stdout", None)
+        stderr = getattr(process, "stderr", None)
+        if stdout is not None:
+            thread = threading.Thread(
+                target=self._reader,
+                args=(stdout,),
+                name="dsh-stdout-reader",
+                daemon=True,
+            )
+            thread.start()
+            self._reader_thread = thread
+        if stderr is not None:
+            thread = threading.Thread(
+                target=self._drain,
+                args=(stderr,),
+                name="dsh-stderr-drain",
+                daemon=True,
+            )
+            thread.start()
+            self._drain_thread = thread
+
+    def _handle_permission(self, message: Dict[str, Any]) -> None:
+        params = _dict(message.get("params"))
+        options = params.get("options")
+        allow_id: Optional[str] = None
+        if isinstance(options, list):
+            for option in options:
+                if not isinstance(option, dict):
+                    continue
+                option_id = option.get("optionId")
+                if not isinstance(option_id, str) or not option_id:
+                    continue
+                kind = option.get("kind")
+                if kind == "allow_once" or (
+                    kind is None
+                    and option_id.strip().lower() in ("allow-once", "allow_once")
+                ):
+                    allow_id = option_id
+                    break
+        decision = self._ask_confirmation(
+            TITLE_DSH_PERMISSION, DSH_PERMISSION_DETAIL
+        )
+        if decision is None:
+            if self._stopped or self._final_emitted:
+                raise _AbortRun("stopped")
+            with self._lock:
+                if self._denied:
+                    raise _AbortRun("denied")
+            raise _AbortRun("stopped")
+        if decision is True and allow_id is not None:
+            self._write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message.get("id"),
+                    "result": {
+                        "outcome": {
+                            "outcome": "selected",
+                            "optionId": allow_id,
+                        }
+                    },
+                }
+            )
+            self._emit_resumed()
+            return
+        self._write(
+            {
+                "jsonrpc": "2.0",
+                "id": message.get("id"),
+                "result": {"outcome": {"outcome": "cancelled"}},
+            }
+        )
+        with self._lock:
+            if self._stopped or self._final_emitted:
+                raise _AbortRun("stopped")
+            self._denied = True
+        raise _AbortRun("denied")
+
+    def _handle_agent_request(
+        self, message: Dict[str, Any]
+    ) -> None:
+        method = message.get("method")
+        if method == "session/request_permission":
+            self._handle_permission(message)
+            return
+        self._write(
+            {
+                "jsonrpc": "2.0",
+                "id": message.get("id"),
+                "error": {"code": -32601, "message": "Method not found"},
+            }
+        )
+
+    def _handle_update(self, params: Any) -> None:
+        if not isinstance(params, dict):
+            return
+        session_id = params.get("sessionId")
+        if (
+            isinstance(session_id, str)
+            and self._session_id
+            and session_id != self._session_id
+        ):
+            return
+        update = params.get("update")
+        if not isinstance(update, dict):
+            return
+        kind = update.get("sessionUpdate")
+        if kind == "agent_message_chunk":
+            content = update.get("content")
+            if isinstance(content, dict):
+                text = content.get("text")
+                if isinstance(text, str):
+                    with self._lock:
+                        self._assistant_parts.append(text)
+            elif isinstance(content, str):
+                with self._lock:
+                    self._assistant_parts.append(content)
+        elif kind == "agent_thought_chunk":
+            with self._lock:
+                started = bool(self._completed) or self._active_label is not None
+            if not started:
+                self._emit_working(TITLE_THINKING, ())
+        elif kind == "tool_call":
+            with self._lock:
+                self._calls += 1
+                # Only what is said after the last action is the answer.
+                self._assistant_parts = []
+            self._begin_step(_tool_label(update))
+        elif kind == "tool_call_update" and update.get("status") in ("completed", "failed"):
+            with self._lock:
+                self._complete_step_locked()
+
+    def _cancel_turn(self) -> None:
+        self._write(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": self._session_id},
+            }
+        )
+
+    def _wait_response(
+        self, req_id: int, deadline: float, *, yields_to_notes: bool = False
+    ) -> Dict[str, Any]:
+        while True:
+            with self._lock:
+                if self._stopped:
+                    raise _AbortRun("stopped")
+                if self._denied:
+                    raise _AbortRun("denied")
+                interrupt = (
+                    yields_to_notes and bool(self._notes) and self._confirm_event is None
+                )
+            if interrupt:
+                yields_to_notes = False
+                self._cancel_turn()
+                deadline = max(deadline, self._work_clock() + CANCEL_TIMEOUT)
+            remaining = deadline - self._work_clock()
+            if remaining <= 0:
+                raise _AbortRun("timeout")
+            try:
+                line = self._line_queue.get(timeout=min(remaining, 0.05))
+            except queue.Empty:
+                continue
+            if line is None:
+                with self._lock:
+                    if self._stopped:
+                        raise _AbortRun("stopped")
+                    if self._denied:
+                        raise _AbortRun("denied")
+                raise _AbortRun("failed")
+            if isinstance(line, bytes):
+                line = line.decode("utf-8", "replace")
+            if not isinstance(line, str):
+                continue
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                message = json.loads(stripped)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(message, dict):
+                continue
+            if "method" in message:
+                if message.get("method") == "session/update":
+                    self._handle_update(message.get("params"))
+                    continue
+                if "id" in message:
+                    self._handle_agent_request(message)
+                continue
+            if message.get("id") != req_id:
+                continue
+            if "error" in message:
+                raise _AbortRun("failed")
+            result = message.get("result")
+            return result if isinstance(result, dict) else {}
+
+    def _request_wait(
+        self, method: str, params: Dict[str, Any], deadline: float
+    ) -> Dict[str, Any]:
+        req_id = self._request(method, params)
+        limit = min(deadline, self._work_clock() + self._request_timeout)
+        return self._wait_response(req_id, limit)
+
+    def _initialize(self, deadline: float) -> None:
+        self._request_wait(
+            "initialize",
+            {"protocolVersion": 1, "clientCapabilities": {}},
+            deadline,
+        )
+
+    def _workspace_path(self) -> str:
+        if self._workspace is None:
+            path = dsh_workspace()
+        else:
+            path = Path(self._workspace)
+            path.mkdir(parents=True, exist_ok=True)
+        return str(Path(path).resolve())
+
+    def _session_params(
+        self, workspace: str, relay_js: str, runtime: DshRuntime
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "cwd": workspace,
+            "mcpServers": [
+                {
+                    "name": "desktop",
+                    "command": runtime.node,
+                    "args": [
+                        "-e",
+                        relay_js,
+                        runtime.bin_path,
+                    ],
+                    "env": [],
+                }
+            ],
+        }
+        if self._resume_session_id:
+            params["sessionId"] = self._resume_session_id
+        return params
+
+    def _open_session(
+        self,
+        workspace: str,
+        relay_js: str,
+        runtime: DshRuntime,
+        deadline: float,
+    ) -> str:
+        params = self._session_params(workspace, relay_js, runtime)
+        resume = bool(self._resume_session_id)
+        method = "session/resume" if resume else "session/new"
+        result = self._request_wait(method, params, deadline)
+        session_id = result.get("sessionId")
+        if not isinstance(session_id, str) or not session_id:
+            if resume:
+                session_id = self._resume_session_id
+            else:
+                session_id = None
+        if not isinstance(session_id, str) or not session_id:
+            raise _AbortRun("failed")
+        self._session_id = session_id
+        self._notify_session(session_id)
+        return session_id
+
+    def _send_prompt(self, session_id: str, text: str) -> int:
+        with self._lock:
+            self._assistant_parts = []
+        return self._request(
+            "session/prompt",
+            {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]},
+        )
+
+    def _prompt(self, session_id: str, text: str) -> Optional[str]:
+        self._out_of_time = False
+        req_id = self._send_prompt(session_id, text)
+        try:
+            result = self._wait_response(
+                req_id, self._work_clock() + self._timeout, yields_to_notes=True
+            )
+        except _AbortRun as abort:
+            if abort.reason != "timeout":
+                raise
+            self._out_of_time = True
+            self._cancel_turn()
+            self._wait_response(req_id, self._work_clock() + CANCEL_TIMEOUT)
+            req_id = self._send_prompt(session_id, DSH_WRAP_UP_TEXT)
+            result = self._wait_response(req_id, self._work_clock() + WRAP_UP_TIMEOUT)
+        stop_reason = result.get("stopReason")
+        return stop_reason if isinstance(stop_reason, str) else None
+
+    def _converse(self, session_id: str) -> Optional[str]:
+        """Run the goal, then a further turn for whatever the user added meanwhile."""
+        text = f"{DSH_PROMPT_PREFIX}\n\n{self._goal}"
+        while True:
+            with self._lock:
+                notes, self._notes = self._notes, []
+            if notes:
+                text = f"{text}\n\n{NOTE_TEXT.format(' '.join(notes))}".strip()
+            stop_reason = self._prompt(session_id, text)
+            with self._lock:
+                if not self._notes:
+                    self._takes_notes = False
+                    return stop_reason
+            text = ""
+
+    def _spawn(
+        self, runtime: DshRuntime, workspace: str
+    ) -> Any:
+        cmd = [
+            runtime.node,
+            runtime.bin_path,
+            "--profile",
+            "acp",
+        ]
+        kwargs: Dict[str, Any] = {
+            "cwd": workspace,
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "env": _sanitized_env(),
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        popen = self._popen if callable(self._popen) else subprocess.Popen
+        return popen(cmd, **kwargs)
+
+    def _close_process(self, process: Any, *, kill: bool) -> bool:
+        if process is None:
+            return True
+        if kill:
+            try:
+                self._kill_tree(process)
+            except Exception:
+                pass
+            return False
+        stdin = getattr(process, "stdin", None)
+        if stdin is not None:
+            try:
+                stdin.close()
+            except Exception:
+                pass
+        try:
+            process.wait(timeout=self._close_timeout)
+            return True
+        except Exception:
+            try:
+                self._kill_tree(process)
+            except Exception:
+                pass
+            return False
+
+    def _finish_terminal(
+        self,
+        state: str,
+        title: str,
+        detail: str = "",
+        *,
+        output: Any = None,
+    ) -> None:
+        with self._lock:
+            if self._stopped or self._final_emitted:
+                return
+            self._final_emitted = True
+            self._complete_step_locked()
+            steps = self._steps_locked()
+            calls = int(self._calls)
+            self._invoke_callback(
+                TaskUpdate(state, title, steps, detail, calls, 0, output)
+            )
+
+    def _finish_partial(
+        self,
+        title: str,
+        detail: str = "",
+        *,
+        reset: bool = True,
+    ) -> None:
+        if reset:
+            self._notify_reset()
+        self._finish_terminal("partial", title, detail)
+
+    def _finalize_result(self, stop_reason: Optional[str]) -> None:
+        text = "".join(self._assistant_parts).strip()
+        if stop_reason is None:
+            self._finish_partial(
+                TITLE_DSH_UNCONFIRMED, DSH_UNCONFIRMED_DETAIL, reset=False
+            )
+            return
+        if stop_reason in ("cancelled", "canceled"):
+            self._finish_partial(TITLE_DSH_CANCELLED, DSH_CANCELLED_DETAIL)
+            return
+        if stop_reason == "refusal":
+            self._finish_partial(TITLE_DSH_DENIED, DSH_DENIED_DETAIL)
+            return
+        if stop_reason != "end_turn":
+            self._finish_partial(TITLE_DSH_FAILED, DSH_FAILED_DETAIL)
+            return
+        if not text or re.fullmatch(r"done[\s.!?]*", text.lower()):
+            self._finish_partial(
+                TITLE_DSH_UNCONFIRMED, DSH_UNCONFIRMED_DETAIL, reset=False
+            )
+            return
+        title, detail = _split_result(text)
+        if self._out_of_time:
+            self._finish_partial(title or TITLE_DSH_TIMEOUT, detail, reset=False)
+            return
+        self._finish_terminal(
+            "done", title or TITLE_DSH_DONE, detail
+        )
+
+    def _elicitation_question(
+        self, message: str, labels: List[str]
+    ) -> Optional[bool]:
+        text = _sanitize_ui_text(message)
+        if not text:
+            text = "DeepSeek Harness's desktop tool asked to control an app."
+        lines = text.splitlines()
+        title = (lines[0].strip() if lines else text)[:140]
+        rest = "\n".join(lines[1:]).strip()
+        note = "This access ends when the task ends."
+        detail = f"{rest}\n\n{note}".strip() if rest else note
+        decision = self._ask_confirmation(
+            title or "Allow computer use?", detail
+        )
+        if decision is True:
+            self._emit_resumed()
+        return decision
+
+    def _on_elicitation_denied(self) -> None:
+        with self._lock:
+            if self._stopped or self._final_emitted:
+                return
+            self._denied = True
+            process = self._process
+            session_id = self._session_id
+        if session_id:
+            try:
+                self._cancel_turn()
+            except Exception:
+                pass
+        if process is not None:
+            try:
+                self._kill_tree(process)
+            except Exception:
+                pass
+
+    def _start_elicitation(self) -> ElicitationServer:
+        server = ElicitationServer(
+            ask=self._elicitation_question,
+            on_denied=self._on_elicitation_denied,
+        )
+        server.start()
+        with self._lock:
+            self._elicitation = server
+        return server
+
+    def _run(self) -> None:
+        process: Any = None
+        reason: Optional[str] = None
+        stop_reason: Optional[str] = None
+        try:
+            decision = self._ask_confirmation(
+                TITLE_DSH_CONFIRM, DSH_CONFIRM_DETAIL
+            )
+            if decision is None:
+                return
+            if decision is False:
+                self._finish_partial(TITLE_DSH_DENIED, DSH_DENIED_DETAIL)
+                return
+            if self._stop_requested():
+                return
+            runtime = self._runtime or find_dsh_runtime()
+            if runtime is None:
+                self._finish_partial(
+                    TITLE_DSH_UNAVAILABLE, DSH_UNAVAILABLE_DETAIL
+                )
+                return
+            workspace = self._workspace_path()
+            self._emit_starting()
+            try:
+                server = self._start_elicitation()
+                relay_js = build_relay_js(server.port or 0, server.nonce)
+            except Exception:
+                self._finish_partial(TITLE_DSH_UNAVAILABLE, DSH_UNAVAILABLE_DETAIL)
+                return
+            if self._stop_requested():
+                return
+            deadline = self._work_clock() + self._timeout
+            try:
+                process = self._spawn(runtime, workspace)
+            except Exception:
+                self._finish_partial(TITLE_DSH_FAILED, DSH_FAILED_DETAIL)
+                return
+            with self._lock:
+                if self._stopped:
+                    try:
+                        self._kill_tree(process)
+                    except Exception:
+                        pass
+                    return
+                self._process = process
+            self._start_io_threads(process)
+            try:
+                self._initialize(deadline)
+                session_id = self._open_session(
+                    workspace, relay_js, runtime, deadline
+                )
+                stop_reason = self._converse(session_id)
+            except _AbortRun as abort:
+                reason = abort.reason
+        except Exception:
+            if not self._stop_requested():
+                reason = "failed"
+        finally:
+            with self._lock:
+                self._takes_notes = False
+                own_process = self._process
+            stop_requested = self._stop_requested()
+            if reason == "stopped" or stop_requested:
+                if own_process is not None and not self._stopped:
+                    try:
+                        self._kill_tree(own_process)
+                    except Exception:
+                        pass
+            else:
+                if reason is None:
+                    closed = self._close_process(own_process, kill=False)
+                    returncode = getattr(own_process, "returncode", 0)
+                    if not closed or (
+                        isinstance(returncode, int)
+                        and not isinstance(returncode, bool)
+                        and returncode != 0
+                    ):
+                        if not closed:
+                            self._finish_partial(
+                                TITLE_DSH_TIMEOUT, DSH_TIMEOUT_DETAIL
+                            )
+                        else:
+                            self._finish_partial(
+                                TITLE_DSH_FAILED, DSH_FAILED_DETAIL
+                            )
+                    else:
+                        self._finalize_result(stop_reason)
+                elif reason == "denied":
+                    self._close_process(own_process, kill=True)
+                    self._finish_partial(TITLE_DSH_DENIED, DSH_DENIED_DETAIL)
+                elif reason == "timeout":
+                    self._close_process(own_process, kill=True)
+                    self._finish_partial(TITLE_DSH_TIMEOUT, DSH_TIMEOUT_DETAIL)
+                elif reason == "cancelled":
+                    self._close_process(own_process, kill=True)
+                    self._finish_partial(
+                        TITLE_DSH_CANCELLED, DSH_CANCELLED_DETAIL
+                    )
+                else:
+                    self._close_process(own_process, kill=True)
+                    if not self._stop_requested():
+                        self._finish_partial(
+                            TITLE_DSH_FAILED, DSH_FAILED_DETAIL
+                        )
+            with self._lock:
+                if self._process is own_process:
+                    self._process = None
+            with self._lock:
+                server = self._elicitation
+                self._elicitation = None
+            if server is not None:
+                try:
+                    server.stop()
+                except Exception:
+                    pass
