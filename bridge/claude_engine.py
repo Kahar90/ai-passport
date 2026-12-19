@@ -488,6 +488,24 @@ class ClaudeDocumentRunner:
             )
         )
 
+    def _complete(
+        self,
+        result_text: Optional[str],
+        error_text: Optional[str],
+        returncode: Optional[int],
+    ) -> None:
+        """Resolve the finished run into a done or failed update."""
+        if error_text is not None:
+            self._finish_failed(error_text[:200])
+            return
+        if returncode not in (0, None):
+            self._finish_failed()
+            return
+        if result_text is None:
+            self._finish_failed()
+            return
+        self._finish_done(result_text)
+
     def _finish_failed(self, detail: str = "") -> None:
         with self._lock:
             if self._stopped or self._final_emitted:
@@ -590,16 +608,7 @@ class ClaudeDocumentRunner:
                 self._kill_process(process)
                 self._finish_timeout()
                 return
-            if error_text is not None:
-                self._finish_failed(error_text[:200])
-                return
-            if returncode not in (0, None):
-                self._finish_failed()
-                return
-            if result_text is None:
-                self._finish_failed()
-                return
-            self._finish_done(result_text)
+            self._complete(result_text, error_text, returncode)
         except Exception as exc:
             if not self._stop_requested():
                 self._finish_failed(str(exc)[:200])
