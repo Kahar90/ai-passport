@@ -10,11 +10,57 @@ import json
 import os
 import shutil
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 PROFILE_NAME = "passport"
 # The profile that ships with DeepSeek Harness. It works, but forgets and draws nothing.
 STOCK_PROFILE = "cua-mcp"
+
+# A single-process ACP profile: one DeepSeek Harness process runs the in-process Windows CUA
+# instead of spawning a second process and relay_js on every task.
+ACP_PROFILE_NAME = "passport-acp"
+ELICIT_PORT_ENV = "PASSPORT_ELICIT_PORT"
+ELICIT_NONCE_ENV = "PASSPORT_ELICIT_NONCE"
+
+# Answers DeepSeek Harness's questions through Passport's own loopback server, so the user sees
+# the same permission prompts and remembered grants as before.
+_CONSENT_JS = r"""
+export const name = 'passport-consent'
+
+export function apply(ctx) {
+  ctx.on('user-questions/request', async (request, next) => {
+    const port = process.env.PASSPORT_ELICIT_PORT
+    const nonce = process.env.PASSPORT_ELICIT_NONCE
+    if (!port || !nonce) return next()
+    const answers = []
+    for (const q of request.questions ?? []) {
+      const labels = (q.options ?? []).map(o => o.label).filter(x => typeof x === 'string')
+      const message = q.detail ? q.question + '\n\n' + q.detail : q.question
+      const body = {
+        message,
+        requestedSchema: {
+          type: 'object',
+          properties: { decision: { type: 'string', enum: labels } },
+        },
+      }
+      const reply = await fetch('http://127.0.0.1:' + port + '/elicit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Passport-Nonce': nonce },
+        body: JSON.stringify(body),
+      })
+      const content = await reply.json().catch(() => ({}))
+      if (reply.ok && content.action === 'accept' && labels.includes(content.decision)) {
+        answers.push({ id: q.id, selected: [content.decision] })
+      } else if (q.intent?.kind === 'approval' && q.intent?.reject) {
+        answers.push({ id: q.id, selected: [q.intent.reject] })
+      } else {
+        throw new Error('the user did not answer')
+      }
+    }
+    return { answers }
+  })
+}
+"""
 
 # DeepSeek Harness draws with a program that only its desktop app includes. This plugin runs
 # that program from Passport's profile. Whatever goes wrong with it, the task goes on.
@@ -205,6 +251,57 @@ def prepare_profile(animator: str = "") -> str:
     except OSError:
         return STOCK_PROFILE
     return PROFILE_NAME
+
+
+def acp_profile_dir() -> Path:
+    return profile_dir().parent / ACP_PROFILE_NAME
+
+
+def prepare_acp_profile(animator: str = "") -> Optional[str]:
+    """Write the single-process ACP profile and return its name, or None on OSError."""
+    folder = acp_profile_dir()
+    try:
+        _storage_dir().mkdir(parents=True, exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        consent = folder / "consent.mjs"
+        _write(consent, _CONSENT_JS.lstrip())
+        patch = [
+            "- id: storage-json",
+            "  config:",
+            f"    root: {json.dumps(str(_storage_dir()))}",
+            "- insert:",
+            "    - id: passport-computer-use",
+            "      name: '@deepseek-ai/dsh-computer-use'",
+            "    - id: passport-cua-windows",
+            "      name: '@deepseek-ai/dsh-cua-windows'",
+            "      disabled: !!js process.platform !== 'win32'",
+            "      config:",
+            "        agentPreset: ptc",
+            "    - id: passport-consent",
+            f"      name: {json.dumps(str(consent))}",
+        ]
+        if animator:
+            glow = folder / "glow.mjs"
+            _write(glow, _GLOW_JS.replace("__ANIMATOR__", json.dumps(animator)).lstrip())
+            patch += [
+                "    - id: passport-glow",
+                f"      name: {json.dumps(str(glow))}",
+            ]
+        manifest = {
+            "name": f"dsh-profile-{ACP_PROFILE_NAME}",
+            "private": True,
+            "dependencies": {},
+            "dsh": {
+                "profile": {
+                    "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-acp-app"]
+                }
+            },
+        }
+        _write(folder / "package.json", json.dumps(manifest, indent=2) + "\n")
+        _write(folder / "cordis.patch.yml", "\n".join(patch) + "\n")
+    except OSError:
+        return None
+    return ACP_PROFILE_NAME
 
 
 def _questions() -> List[str]:

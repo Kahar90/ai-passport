@@ -66,6 +66,51 @@ const helper = `process.once('message', m => {
 """
 
 
+# A loopback server that answers one /elicit request with the reply given on the command line.
+CONSENT_SERVER_JS = r"""
+const http = require('node:http')
+const reply = JSON.parse(process.argv[2])
+const server = http.createServer((req, res) => {
+  let body = ''
+  req.on('data', chunk => { body += chunk })
+  req.on('end', () => {
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify(reply))
+    server.close()
+  })
+})
+server.listen(0, '127.0.0.1', () => {
+  process.send ? process.send(server.address().port) : console.log(server.address().port)
+})
+"""
+
+# Loads consent.mjs, points it at the server, and asks one approval question.
+CONSENT_HOST_JS = r"""
+import { pathToFileURL } from 'node:url'
+const [pluginPath, serverPath, reply] = process.argv.slice(2)
+const { spawn } = await import('node:child_process')
+const server = spawn(process.execPath, [serverPath, reply], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] })
+const port = await new Promise(done => server.once('message', done))
+process.env.PASSPORT_ELICIT_PORT = String(port)
+process.env.PASSPORT_ELICIT_NONCE = 'n0nce'
+const plugin = await import(pathToFileURL(pluginPath).href)
+const on = {}
+plugin.apply({ on: (name, call) => { on[name] = call } })
+const request = { questions: [{
+  id: 'q1', question: 'Allow?', detail: 'Use the mouse',
+  options: [{ label: 'Allow' }, { label: 'Deny' }],
+  intent: { kind: 'approval', reject: 'Deny' },
+}] }
+try {
+  const answer = await on['user-questions/request'](request, () => ({ answers: 'next' }))
+  console.log(JSON.stringify({ answer }))
+} catch (error) {
+  console.log(JSON.stringify({ error: String(error) }))
+}
+server.kill()
+"""
+
+
 class ProfileTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp(prefix="dsh-home-"))
@@ -163,6 +208,69 @@ class ProfileTests(unittest.TestCase):
 
     def test_a_missing_animator_never_holds_back_a_click(self):
         self.assertLess(self._click(), 1500)
+
+    def test_acp_profile_is_a_single_process_with_the_glow(self):
+        self.assertEqual(dp.prepare_acp_profile(r"C:\App\dsh-cua-animator.exe"), dp.ACP_PROFILE_NAME)
+        folder = self.home / "profiles" / "passport-acp"
+        manifest = json.loads((folder / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            manifest["dsh"]["profile"]["bundles"],
+            ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-acp-app"],
+        )
+        patch = (folder / "cordis.patch.yml").read_text(encoding="utf-8")
+        self.assertIn("passport-computer-use", patch)
+        self.assertIn("passport-cua-windows", patch)
+        self.assertIn("process.platform !== 'win32'", patch)
+        self.assertIn("agentPreset: ptc", patch)
+        self.assertIn(json.dumps(str(folder / "consent.mjs")), patch)
+        self.assertIn(json.dumps(str(folder / "glow.mjs")), patch)
+        self.assertIn(
+            json.dumps(r"C:\App\dsh-cua-animator.exe"),
+            (folder / "glow.mjs").read_text(encoding="utf-8"),
+        )
+        self.assertIn("passport-consent", (folder / "consent.mjs").read_text(encoding="utf-8"))
+
+    def test_acp_profile_without_the_animator_has_no_glow(self):
+        self.assertEqual(dp.prepare_acp_profile(""), dp.ACP_PROFILE_NAME)
+        folder = self.home / "profiles" / "passport-acp"
+        self.assertNotIn("glow", (folder / "cordis.patch.yml").read_text(encoding="utf-8"))
+        self.assertFalse((folder / "glow.mjs").exists())
+
+    def test_acp_profile_shares_the_storage_root(self):
+        dp.prepare_acp_profile("")
+        folder = self.home / "profiles" / "passport-acp"
+        patch = (folder / "cordis.patch.yml").read_text(encoding="utf-8")
+        self.assertIn(json.dumps(str(self.folder / "storages")), patch)
+
+    def test_an_acp_folder_that_cannot_be_written_returns_none(self):
+        (self.home / "profiles").write_text("in the way", encoding="utf-8")
+        self.assertIsNone(dp.prepare_acp_profile(""))
+
+    def _consent(self, reply):
+        node = shutil.which("node") or getattr(find_dsh_runtime(), "node", None)
+        if not node:
+            self.skipTest("node runtime unavailable")
+        dp.prepare_acp_profile("")
+        plugin = self.home / "profiles" / "passport-acp" / "consent.mjs"
+        server = self.home / "server.cjs"
+        server.write_text(CONSENT_SERVER_JS, encoding="utf-8")
+        host = self.home / "consent-host.mjs"
+        host.write_text(CONSENT_HOST_JS, encoding="utf-8")
+        done = subprocess.run(
+            [node, str(host), str(plugin), str(server), json.dumps(reply)],
+            capture_output=True, text=True, timeout=30,
+            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_consent_accepts_the_users_choice(self):
+        result = self._consent({"action": "accept", "decision": "Allow"})
+        self.assertEqual(result["answer"], {"answers": [{"id": "q1", "selected": ["Allow"]}]})
+
+    def test_consent_declines_when_the_user_does_not_accept(self):
+        result = self._consent({"action": "cancel"})
+        self.assertEqual(result["answer"], {"answers": [{"id": "q1", "selected": ["Deny"]}]})
 
 
 if __name__ == "__main__":
