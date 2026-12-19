@@ -106,14 +106,13 @@ def s16le_to_f32le(pcm: bytes) -> bytes:
     data = bytes(pcm)
     if len(data) % 2:
         raise ValueError("PCM must be 16-bit aligned")
-    samples = array("h")
-    samples.frombytes(data)
-    if sys.byteorder != "little":
-        samples.byteswap()
-    floats = array("f", (sample / 32768.0 for sample in samples))
-    if sys.byteorder != "little":
-        floats.byteswap()
-    return floats.tobytes()
+    if not data:
+        return b""
+    import numpy as np
+
+    samples = np.frombuffer(data, dtype="<i2").astype(np.float32)
+    samples /= np.float32(32768.0)
+    return samples.astype("<f4").tobytes()
 
 
 def run_options(vocabulary: Iterable[str] = ()) -> dict:

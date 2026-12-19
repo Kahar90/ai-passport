@@ -877,26 +877,29 @@ class EditError(DirectError):
     """A voice edit could not be produced safely; selection stays unchanged."""
 
 
-def minutes_supports(
+_HELP_OUTPUT_CACHE: Dict[tuple, str] = {}
+_HELP_OUTPUT_CACHE_LOCK = threading.Lock()
+
+
+def _help_cache_key(exe: str) -> Optional[tuple]:
+    try:
+        stat = os.stat(exe)
+    except OSError:
+        return None
+    return (
+        os.path.normcase(os.path.abspath(exe)),
+        stat.st_mtime_ns,
+        stat.st_size,
+    )
+
+
+def _run_minutes_help(
     exe: str,
-    flag: str,
-    *,
-    timeout: float = HELP_TIMEOUT,
-    popen: Optional[Callable[..., Any]] = None,
-) -> bool:
-    """Return True only when ``Minutes.exe --help`` advertises ``flag``.
+    timeout: float,
+    popen: Optional[Callable[..., Any]],
+) -> Optional[str]:
+    """Run ``Minutes.exe --help`` once and return its stdout, or None on failure."""
 
-    Bounded and fail-closed: launch errors, timeouts, oversized output and
-    non-zero exits all return False.
-    """
-
-    if not isinstance(exe, str) or not exe.strip():
-        return False
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        return False
-    timeout = float(timeout)
-    if not (0.0 < timeout <= 30.0):
-        return False
     argv = [exe, "--help"]
     kwargs: Dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
@@ -910,7 +913,7 @@ def minutes_supports(
     try:
         process = launcher(argv, **kwargs)
     except Exception:
-        return False
+        return None
     stdout = getattr(process, "stdout", None)
     buffer = bytearray()
     overflow = [False]
@@ -927,20 +930,58 @@ def minutes_supports(
             threads.append(reader)
         except Exception:
             _kill_process(process)
-            return False
+            return None
     try:
         returncode = process.wait(timeout=timeout)
     except Exception:
         _kill_process(process)
         _join_readers(threads)
-        return False
+        return None
     _join_readers(threads)
     if overflow[0] or returncode != 0:
-        return False
+        return None
     try:
-        output = bytes(buffer).decode("utf-8", errors="replace")
+        return bytes(buffer).decode("utf-8", errors="replace")
     except Exception:
+        return None
+
+
+def minutes_supports(
+    exe: str,
+    flag: str,
+    *,
+    timeout: float = HELP_TIMEOUT,
+    popen: Optional[Callable[..., Any]] = None,
+) -> bool:
+    """Return True only when ``Minutes.exe --help`` advertises ``flag``.
+
+    Bounded and fail-closed: launch errors, timeouts, oversized output and
+    non-zero exits all return False. With the default runner the help output is
+    cached per executable version so probing several flags spawns it once.
+    """
+
+    if not isinstance(exe, str) or not exe.strip():
         return False
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return False
+    timeout = float(timeout)
+    if not (0.0 < timeout <= 30.0):
+        return False
+    if popen is not None:
+        output = _run_minutes_help(exe, timeout, popen)
+        return output is not None and flag in output
+    key = _help_cache_key(exe)
+    if key is not None:
+        with _HELP_OUTPUT_CACHE_LOCK:
+            cached = _HELP_OUTPUT_CACHE.get(key)
+        if cached is not None:
+            return flag in cached
+    output = _run_minutes_help(exe, timeout, None)
+    if output is None:
+        return False
+    if key is not None:
+        with _HELP_OUTPUT_CACHE_LOCK:
+            _HELP_OUTPUT_CACHE[key] = output
     return flag in output
 
 
@@ -2771,45 +2812,8 @@ class DirectPipeline:
                 emit("cancelled", 0)
                 return
             focus_ok = expected_hwnd != 0 and self._focus.current() == expected_hwnd
-            pcm = bytearray()
-            decode_failed = False
-            try:
-                self._decoder.reset()
-                for frame in frames:
-                    chunk = self._decoder.decode(frame)
-                    if len(pcm) + len(chunk) > MAX_PCM_BYTES:
-                        raise AudioError("decoded audio too large")
-                    pcm.extend(chunk)
-            except AudioError:
-                decode_failed = True
-            if not focus_ok or decode_failed or not pcm:
-                if validator is not None and not validator(token):
-                    emit("cancelled", 0)
-                    return
-                create_temp_wav(bytes(pcm))
-                if not focus_ok:
-                    emit("focus_changed", 0)
-                elif decode_failed:
-                    emit("decode_error", 0)
-                else:
-                    emit("empty_audio", 0)
-                return
-            if not create_temp_wav(bytes(pcm)):
-                emit("temp_error", 0)
-                return
-            if validator is not None and not validator(token):
-                emit("cancelled", 0)
-                return
-            if expected_hwnd == 0 or self._focus.current() != expected_hwnd:
-                emit("focus_changed", 0)
-                return
-            progress_job = self._progress_begin()
-            if validator is not None and not validator(token):
-                emit("cancelled", 0)
-                return
-            emit("transcribing", 0)
             text: Any = None
-            if session is not None:
+            if session is not None and focus_ok:
                 if session_cancelled():
                     emit("cancelled", 0)
                     return
@@ -2834,6 +2838,44 @@ class DirectPipeline:
                     emit("fast_fallback", getattr(session, "failure", 0))
                 else:
                     emit("fast_segments", session.segment_count)
+            if text is None:
+                pcm = bytearray()
+                decode_failed = False
+                try:
+                    self._decoder.reset()
+                    for frame in frames:
+                        chunk = self._decoder.decode(frame)
+                        if len(pcm) + len(chunk) > MAX_PCM_BYTES:
+                            raise AudioError("decoded audio too large")
+                        pcm.extend(chunk)
+                except AudioError:
+                    decode_failed = True
+                if not focus_ok or decode_failed or not pcm:
+                    if validator is not None and not validator(token):
+                        emit("cancelled", 0)
+                        return
+                    create_temp_wav(bytes(pcm))
+                    if not focus_ok:
+                        emit("focus_changed", 0)
+                    elif decode_failed:
+                        emit("decode_error", 0)
+                    else:
+                        emit("empty_audio", 0)
+                    return
+                if not create_temp_wav(bytes(pcm)):
+                    emit("temp_error", 0)
+                    return
+                if validator is not None and not validator(token):
+                    emit("cancelled", 0)
+                    return
+                if expected_hwnd == 0 or self._focus.current() != expected_hwnd:
+                    emit("focus_changed", 0)
+                    return
+            progress_job = self._progress_begin()
+            if validator is not None and not validator(token):
+                emit("cancelled", 0)
+                return
+            emit("transcribing", 0)
             if text is None:
                 try:
                     text = self._transcriber.transcribe(temp_path)

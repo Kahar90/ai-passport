@@ -181,6 +181,17 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(len(converted), 12)
         self.assertEqual(struct.unpack("<fff", converted), (0.5, -0.5, 0.0))
 
+    def test_s16_to_f32_matches_reference_for_boundaries_and_empty(self):
+        self.assertEqual(s16le_to_f32le(b""), b"")
+        values = [0, 1, -1, 32767, -32768, 16384, -16384, 12345]
+        source = struct.pack("<" + "h" * len(values), *values)
+        expected = struct.pack("<" + "f" * len(values), *(v / 32768.0 for v in values))
+        self.assertEqual(s16le_to_f32le(source), expected)
+
+    def test_s16_to_f32_rejects_odd_length(self):
+        with self.assertRaises(ValueError):
+            s16le_to_f32le(b"\x00\x01\x02")
+
     def test_run_options_exact_shape_and_vocabulary(self):
         options = run_options(["KPro", "Kahar"])
         self.assertEqual(

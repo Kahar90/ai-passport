@@ -221,24 +221,14 @@ class AudioProcessor:
             raise AudioError("PCM too large")
         if not pcm:
             return b""
-        samples = array("h")
-        samples.frombytes(pcm)
-        if struct.pack("=H", 1) != b"\x01\x00":
-            samples.byteswap()
-        gain = self._gain
-        ceiling = self._ceiling
-        floor = self._floor
-        out = array("h", [0]) * len(samples)
-        for i, sample in enumerate(samples):
-            value = int(round(sample * gain))
-            if value > ceiling:
-                value = ceiling
-            elif value < floor:
-                value = floor
-            out[i] = value
-        if struct.pack("=H", 1) != b"\x01\x00":
-            out.byteswap()
-        return out.tobytes()
+        if self._gain == 1.0:
+            return pcm
+        import numpy as np
+
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
+        scaled = np.round(samples * self._gain)
+        np.clip(scaled, self._floor, self._ceiling, out=scaled)
+        return scaled.astype("<i2").tobytes()
 
 
 def validate_pcm(pcm: bytes) -> bytes:
