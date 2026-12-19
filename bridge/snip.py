@@ -398,7 +398,7 @@ class SnipOverlay:
         )
         self._highlight_frame = highlight
         self._highlight_canvas = highlight_canvas
-        self._size_rect_item = canvas.create_rectangle(
+        self._size_rect_item = highlight_canvas.create_rectangle(
             0,
             0,
             1,
@@ -407,8 +407,9 @@ class SnipOverlay:
             outline=CARD_BORDER,
             width=1,
             state="hidden",
+            tags=("size",),
         )
-        self._size_text_item = canvas.create_text(
+        self._size_text_item = highlight_canvas.create_text(
             0,
             0,
             anchor="nw",
@@ -416,8 +417,9 @@ class SnipOverlay:
             font=self._label_font,
             fill=TITLE_TEXT,
             state="hidden",
+            tags=("size",),
         )
-        self._create_hint(canvas, top)
+        self._create_hint(highlight_canvas, top)
         canvas.bind("<ButtonPress-1>", self._on_press)
         canvas.bind("<B1-Motion>", self._on_drag)
         canvas.bind("<ButtonRelease-1>", self._on_release)
@@ -653,7 +655,7 @@ class SnipOverlay:
         return "break"
 
     def _hide_selection(self) -> None:
-        canvas = self._canvas
+        canvas = self._highlight_canvas
         frame = self._highlight_frame
         if frame is not None:
             try:
@@ -706,15 +708,16 @@ class SnipOverlay:
                 height,
             )
         self._update_size_label(rect)
-        try:
-            canvas.tag_raise("hint")
-        except tk.TclError:
-            pass
+        for tag in ("size", "hint"):
+            try:
+                highlight_canvas.tag_raise(tag)
+            except tk.TclError:
+                pass
 
     def _update_size_label(
         self, rect: Tuple[int, int, int, int]
     ) -> None:
-        canvas = self._canvas
+        canvas = self._highlight_canvas
         font = self._label_font
         if canvas is None or font is None:
             return

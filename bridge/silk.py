@@ -146,12 +146,15 @@ def _glow_layer(width: int, height: int, supersample: int) -> Image.Image:
         alpha = np.where(inside, np.round(peak * (1.0 - dist)), 0.0)
         alpha = np.clip(alpha, 0.0, 255.0)
         src_a = alpha / 255.0
+        dst_a = layer[:, :, 3] / 255.0
+        out_a = src_a + dst_a * (1.0 - src_a)
+        safe = np.where(out_a > 0.0, out_a, 1.0)
         for channel in range(3):
             layer[:, :, channel] = (
                 rgb[channel] * src_a
-                + layer[:, :, channel] * (1.0 - src_a)
-            )
-        layer[:, :, 3] = alpha + layer[:, :, 3] * (1.0 - src_a)
+                + layer[:, :, channel] * dst_a * (1.0 - src_a)
+            ) / safe
+        layer[:, :, 3] = out_a * 255.0
     return Image.fromarray(np.clip(layer, 0, 255).astype(np.uint8), "RGBA")
 
 
@@ -243,12 +246,15 @@ def _splat_strokes(
         idx = idx[keep]
         a = a[keep]
         region = flat_buffer[idx]
-        inv = 1.0 - a
+        dst_a = region[:, 3] / 255.0
+        out_a = a + dst_a * (1.0 - a)
+        safe = np.where(out_a > 0.0, out_a, 1.0)
         for channel in range(3):
             region[:, channel] = (
-                colors[k, channel] * a + region[:, channel] * inv
-            )
-        region[:, 3] = a * 255.0 + region[:, 3] * inv
+                colors[k, channel] * a
+                + region[:, channel] * dst_a * (1.0 - a)
+            ) / safe
+        region[:, 3] = out_a * 255.0
         flat_buffer[idx] = region
 
 
@@ -410,11 +416,12 @@ class SilkVoice:
     def picture(self, width: int, height: int) -> Image.Image:
         """The wave now. Frames are shared for 1/30 s, which the eye cannot tell."""
         if reduced_motion():
-            cached = self._frames.get((width, height))
+            key = (width, height, "static")
+            cached = self._frames.get(key)
             if cached is not None:
                 return cached[1]
             image = silk_image(width, height, *FIXED_FRAME)
-            self._frames[(width, height)] = (self._clock(), image)
+            self._frames[key] = (self._clock(), image)
             return image
         now = self._clock()
         made, image = self._frames.get((width, height), (-1.0, None))
