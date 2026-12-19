@@ -1005,7 +1005,7 @@ def needs_setup() -> bool:
 
 
 ASK_CONFIG_KEYS = (
-    "ask", "ask_web", "computer_use", "default_skills"
+    "ask", "ask_web", "computer_use", "task_access", "default_skills"
 )
 
 
@@ -1062,8 +1062,12 @@ def load_computer_use() -> Optional[bool]:
         return None
     if not isinstance(data, dict):
         return None
-    value = data.get("computer_use")
-    return value if isinstance(value, bool) else None
+    value = data.get("task_access")
+    if isinstance(value, bool):
+        return value
+    # Before 0.8.0 the saved yes covered clicks only, and each task asked about files and
+    # commands. That yes is asked for once more. A no stays a no.
+    return False if data.get("computer_use") is False else None
 
 
 def _save_ask_flag(key: str, enabled: bool) -> None:
@@ -1098,7 +1102,7 @@ def save_ask_web(enabled: bool) -> None:
 
 
 def save_computer_use(enabled: bool) -> None:
-    _save_ask_flag("computer_use", enabled)
+    _save_ask_flag("task_access", enabled)
 
 
 def _save_config_key(key: str, value: Any) -> None:
@@ -2439,6 +2443,17 @@ def run_tray(
             return
         consent["value"] = enabled
 
+    def forget_allowed_apps() -> None:
+        from bridge.dsh_profile import forget_permissions
+
+        try:
+            forget_permissions()
+        except OSError as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            notify("Could not forget the allowed apps. Stop the task and try again.")
+            return
+        notify("Passport will ask again before it uses each app.")
+
     def rebuild_menu() -> None:
         icon = icon_ref.get("icon")
         if icon is None:
@@ -2595,6 +2610,8 @@ def run_tray(
                          visible=lambda _: launcher.mode == "direct"),
                     item("Let Passport use my computer", lambda *_: toggle_computer_use(),
                          checked=lambda _: consent["value"] is True,
+                         visible=lambda _: launcher.mode == "direct" and _task_runtime() is not None),
+                    item("Forget allowed apps", lambda *_: forget_allowed_apps(),
                          visible=lambda _: launcher.mode == "direct" and _task_runtime() is not None),
                 ),
             ),

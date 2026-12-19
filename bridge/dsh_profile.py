@@ -1,0 +1,187 @@
+"""Passport's own DeepSeek Harness profile: remembered permissions and the on-screen glow.
+
+A profile of its own keeps what the user allowed for Passport out of the profiles that the
+user, or another program, runs DeepSeek Harness with.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+from typing import List
+
+PROFILE_NAME = "passport"
+# The profile that ships with DeepSeek Harness. It works, but forgets and draws nothing.
+STOCK_PROFILE = "cua-mcp"
+
+# DeepSeek Harness draws with a program that only its desktop app includes. This plugin runs
+# that program from Passport's profile. Whatever goes wrong with it, the task goes on.
+_GLOW_JS = r"""
+import { spawn } from 'node:child_process'
+import { dirname } from 'node:path'
+
+const animator = __ANIMATOR__
+const answerMs = 3000
+const idleMs = 15000
+const maxStarts = 3
+
+export const name = 'passport-glow'
+
+export function apply(ctx) {
+  let child, idle, sequence = 0, starts = 0
+  const owners = new Set(), waiting = new Map()
+
+  function start() {
+    if (++starts > maxStarts) throw new Error('the animator keeps stopping')
+    const started = spawn(animator, [], {
+      cwd: dirname(animator), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+    })
+    const gone = () => {
+      if (child !== started) return
+      child = undefined
+      for (const done of waiting.values()) done()
+      waiting.clear()
+    }
+    started.on('error', gone).on('exit', gone)
+    started.stdin.on('error', gone)
+    let rest = ''
+    started.stdout.setEncoding('utf8').on('data', chunk => {
+      const lines = (rest + chunk).split('\n')
+      rest = lines.pop()
+      for (const line of lines) {
+        try {
+          const { id } = JSON.parse(line)
+          waiting.get(id)?.()
+          waiting.delete(id)
+        } catch {}
+      }
+    })
+    return started
+  }
+
+  function send(message) {
+    return new Promise(done => {
+      try {
+        child ??= start()
+        const id = ++sequence
+        waiting.set(id, done)
+        setTimeout(() => { if (waiting.delete(id)) done() }, answerMs).unref()
+        child.stdin.write(JSON.stringify({ id, ...message }) + '\n')
+      } catch { done() }
+    })
+  }
+
+  function draw(owner, message) {
+    owners.add(owner)
+    clearTimeout(idle)
+    idle = setTimeout(() => {
+      for (const owner of owners) if (child) send({ method: 'clear', owner })
+      owners.clear()
+    }, idleMs)
+    idle.unref()
+    return send({ owner, ...message })
+  }
+
+  ctx.on('cua/operation-prepare', ({ sessionId, windowId, input }) => {
+    if (input?.type !== 'pointer' || windowId === undefined) return
+    const pointer = { x: input.x, y: input.y, gesture: input.gesture }
+    return draw(sessionId, { method: 'point', window: windowId, pointer, timeoutMs: answerMs })
+  })
+  ctx.on('cua/operation-submit', ({ sessionId, target, finished }) => {
+    Promise.resolve(finished).then(result => {
+      const window = target?.windowId ?? result?.windowId
+      if (window !== undefined) return draw(sessionId, { method: 'settle', window })
+    }).catch(() => {})
+  })
+  ctx.effect(() => () => {
+    clearTimeout(idle)
+    child?.kill()
+  }, 'passport-glow')
+}
+"""
+
+
+def profile_dir() -> Path:
+    home = (os.environ.get("DSH_HOME") or "").strip()
+    root = Path(os.path.expanduser(home)) if home else Path.home() / ".dsh"
+    return root / "profiles" / PROFILE_NAME
+
+
+def _storage_dir() -> Path:
+    return profile_dir() / "storages"
+
+
+def _questions_file() -> Path:
+    return _storage_dir() / "passport_questions.json"
+
+
+def _write(path: Path, text: str) -> None:
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return
+    except (OSError, UnicodeDecodeError):
+        pass
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def prepare_profile(animator: str = "") -> str:
+    """Write Passport's profile and return the name of the profile to run."""
+    folder = profile_dir()
+    patch = [
+        "- id: storage-json",
+        "  config:",
+        f"    root: {json.dumps(str(_storage_dir()))}",
+    ]
+    try:
+        _storage_dir().mkdir(parents=True, exist_ok=True)
+        if animator:
+            glow = folder / "glow.mjs"
+            _write(glow, _GLOW_JS.replace("__ANIMATOR__", json.dumps(animator)).lstrip())
+            patch += [
+                "- insert:",
+                "    - id: passport-glow",
+                f"      name: {json.dumps(str(glow))}",
+            ]
+        manifest = {
+            "name": f"dsh-profile-{PROFILE_NAME}",
+            "private": True,
+            "dependencies": {},
+            "dsh": {"profile": {"bundles": ["@deepseek-ai/dsh-cua-mcp"]}},
+        }
+        _write(folder / "package.json", json.dumps(manifest, indent=2) + "\n")
+        _write(folder / "cordis.patch.yml", "\n".join(patch) + "\n")
+    except OSError:
+        return STOCK_PROFILE
+    return PROFILE_NAME
+
+
+def _questions() -> List[str]:
+    try:
+        saved = json.loads(_questions_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [item for item in saved if isinstance(item, str)] if isinstance(saved, list) else []
+
+
+def is_allowed(question: str) -> bool:
+    """Whether the user already allowed something DeepSeek Harness cannot remember itself."""
+    return question in _questions()
+
+
+def remember_allowed(question: str) -> None:
+    saved = _questions()
+    if question in saved:
+        return
+    try:
+        _storage_dir().mkdir(parents=True, exist_ok=True)
+        _write(_questions_file(), json.dumps(saved + [question], ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def forget_permissions() -> None:
+    """Ask again for every app. Raises OSError when the saved answers cannot be removed."""
+    if _storage_dir().exists():
+        shutil.rmtree(_storage_dir())

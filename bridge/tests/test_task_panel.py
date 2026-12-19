@@ -210,6 +210,20 @@ class TaskPanelRenderTests(unittest.TestCase):
         self.assertEqual(plain.size, background.size)
         self.assertEqual(plain_hits, background_hits)
 
+    def test_a_request_for_help_always_says_how_to_carry_on(self):
+        def lines(detail):
+            view = _view("waiting", title="Sign in to the shop.", detail=detail)
+            return [e.key[1] for e in _picture(view).elements if e.key[0] == "detail"]
+
+        self.assertIn("Continue", " ".join(lines("")))
+        both = " ".join(lines("The page wants a code from your phone."))
+        self.assertIn("a code from your phone", both)
+        self.assertIn("Continue", both)
+
+    def test_the_first_question_says_what_a_task_can_do(self):
+        for words in ("click and type", "change your files", "run commands", "stop a task anytime"):
+            self.assertIn(words, CONSENT_DETAIL)
+
     def test_consent_uses_default_detail(self):
         default, _ = render_panel(
             TaskPanelView(state="consent", title="Use your computer?")

@@ -243,11 +243,22 @@ app, for example "write the summary in Notepad". Hold ▼ while a task runs to
 add to it or correct it. After 5 minutes of work the card shows what Passport
 found so far.
 
+While a task works in an app, a glow surrounds the window and a second pointer
+shows each click. Your own pointer usually stays where it is. The glow does not appear
+in screenshots.
+
+When something blocks a task that is yours to handle, such as a sign-in, a
+CAPTCHA or a company notice, the card says **Waiting for you**. Clear it, then
+click **Continue**, or hold ▼ and say what to do instead. The task waits up to
+30 minutes.
+
 DeepSeek Harness runs every task. It can read and change files and run
-commands on your computer, so Passport asks before each task, and again before
-the task uses each app. That access ends with the task. DeepSeek Harness is
-told not to send, buy, or delete anything you didn't ask for, but Passport
-does not block those clicks, so watch tasks that involve them.
+commands on your computer. Passport asks for your permission once, and then
+once for each app. It remembers both, so later tasks start right away. To be
+asked about every app again, choose **Forget allowed apps** in the tray under
+**Advanced**. DeepSeek Harness is told not to send, buy, or delete anything
+you didn't ask for, but Passport does not block those clicks, so watch tasks
+that involve them.
 
 DeepSeek sees the windows a task works in, as screenshots and accessibility
 text. Audio never leaves the computer. Turn computer use off in the tray under

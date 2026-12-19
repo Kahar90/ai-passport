@@ -3530,7 +3530,7 @@ class ComputerUseConfigTests(unittest.TestCase):
                 passport.save_computer_use(True)
                 self.assertIs(passport.load_computer_use(), True)
                 data = json.loads(target.read_text(encoding="utf-8"))
-                self.assertIs(data["computer_use"], True)
+                self.assertIs(data["task_access"], True)
                 self.assertEqual(data["mode"], "direct")
                 self.assertIs(data["polish"], False)
                 self.assertIs(data["edit"], False)
@@ -3546,23 +3546,23 @@ class ComputerUseConfigTests(unittest.TestCase):
                 passport.save_mode("cable")
                 data = json.loads(target.read_text(encoding="utf-8"))
                 self.assertEqual(data["mode"], "cable")
-                self.assertIs(data["computer_use"], False)
+                self.assertIs(data["task_access"], False)
                 passport.save_polish(True)
                 data = json.loads(target.read_text(encoding="utf-8"))
-                self.assertIs(data["computer_use"], False)
+                self.assertIs(data["task_access"], False)
                 passport.save_edit(True)
                 data = json.loads(target.read_text(encoding="utf-8"))
-                self.assertIs(data["computer_use"], False)
+                self.assertIs(data["task_access"], False)
                 passport.save_ask(True)
                 passport.save_ask_web(True)
                 data = json.loads(target.read_text(encoding="utf-8"))
-                self.assertIs(data["computer_use"], False)
+                self.assertIs(data["task_access"], False)
                 self.assertIs(data["ask"], True)
                 passport.save_computer_use(True)
                 self.assertIs(passport.load_computer_use(), True)
                 data = json.loads(target.read_text(encoding="utf-8"))
                 self.assertIs(data["ask_web"], True)
-                self.assertIs(data["computer_use"], True)
+                self.assertIs(data["task_access"], True)
 
     def test_computer_use_ignores_missing_or_invalid_values(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3572,12 +3572,23 @@ class ComputerUseConfigTests(unittest.TestCase):
                     "{broken",
                     "[]",
                     "{}",
-                    '{"computer_use": "yes"}',
-                    '{"computer_use": 1}',
-                    '{"computer_use": null}',
+                    '{"task_access": "yes"}',
+                    '{"task_access": 1}',
+                    '{"task_access": null}',
                 ):
                     target.write_text(text, encoding="utf-8")
                     self.assertIsNone(passport.load_computer_use(), text)
+
+    def test_a_yes_from_before_tasks_could_change_files_is_asked_for_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.json"
+            with patch.object(passport.config, "config_path", return_value=target):
+                target.write_text('{"computer_use": true}', encoding="utf-8")
+                self.assertIsNone(passport.load_computer_use())
+                passport.save_computer_use(True)
+                self.assertIs(passport.load_computer_use(), True)
+                target.write_text('{"computer_use": false}', encoding="utf-8")
+                self.assertIs(passport.load_computer_use(), False)
 
 
 class ComputerUseControllerTests(unittest.TestCase):
@@ -3767,6 +3778,24 @@ class ComputerUseTrayTests(unittest.TestCase):
         self.assertEqual(observed["saved_on"], [True])
         self.assertFalse(observed["checked_off"])
         self.assertEqual(observed["saved_off"], [True, False])
+
+    def test_allowed_apps_can_be_forgotten_from_the_tray(self):
+        fake, launcher = self._launcher()
+        seen = []
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            item = icon.menu.find("Advanced").action.find("Forget allowed apps")
+            self.assertTrue(item.visible())
+            item.action(icon, item)
+
+        with patch("bridge.dsh_engine.find_dsh_runtime", return_value="runtime"), patch(
+            "bridge.dsh_profile.forget_permissions", side_effect=lambda: seen.append(True)
+        ):
+            run_fake_tray(
+                passport.parse_tray_args(cli, []), play, bridge_cli=fake, launcher=launcher
+            )
+        self.assertEqual(seen, [True])
 
     def test_computer_use_item_hidden_without_runtime_or_in_cable_mode(self):
         observed = {}

@@ -155,9 +155,11 @@ with your DeepSeek account, and finish step 5 first.
 Hold ▼ and say what to do, or type it in the Ask panel. The first task asks
 for permission. Press ▲ or click **Stop** to end a task. Say "in the
 background" to keep working while Passport carries on. A report or comparison
-appears on the task card, where **Copy** keeps it. Passport asks before each
-task, and again before the task uses each app. A task can also read and change
-files and run commands. DeepSeek sees the windows a task works in, as
+appears on the task card, where **Copy** keeps it. A task can also read and
+change files and run commands. Passport asks for permission once, then once for
+each app, and remembers it. **Forget allowed apps** in the tray under
+**Advanced** resets the apps. If the card says **Waiting for you**, clear what
+it describes and click **Continue**. DeepSeek sees the windows a task works in, as
 screenshots and accessibility text; audio never leaves the computer.
 You can turn computer use off in the tray under **Advanced** with **Let
 Passport use my computer**.

@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from bridge.dsh_profile import is_allowed, prepare_profile, remember_allowed
 from bridge.task_session import (
     MAX_NOTE_CHARS,
     NOTE_LABEL,
@@ -46,21 +47,18 @@ APP_CONFIRM_TIMEOUT = 50.0
 CLOSE_TIMEOUT = 5.0
 CANCEL_TIMEOUT = 10.0
 WRAP_UP_TIMEOUT = 45.0
+HELP_TIMEOUT = 1800.0
 MAX_STEP_CHARS = 80
 MAX_CONFIRM_CHARS = 1200
 MAX_HTTP_BODY = 64 * 1024
 
 ALLOW_FOR_SESSION = "Allow for this session"
+ALLOW_ALWAYS = "Always allow"
 ELICITATION_NONCE_HEADER = "X-Passport-Nonce"
 
 TITLE_DSH_STARTING = "Starting DeepSeek Harness"
 TITLE_THINKING = "Thinking"
-TITLE_DSH_CONFIRM = "Let DeepSeek Harness run this task?"
-DSH_CONFIRM_DETAIL = (
-    "It can read and change files on this computer and run commands. "
-    "It asks before it uses each app, but not before each click. "
-    "You can stop it anytime."
-)
+TITLE_CARRYING_ON = "Carrying on"
 TITLE_DSH_STOPPED = "Nothing else will run."
 TITLE_DSH_DONE = "Done"
 TITLE_DSH_FAILED = "DeepSeek Harness couldn't finish"
@@ -81,6 +79,28 @@ DSH_PERMISSION_DETAIL = (
     "DeepSeek Harness asked for permission for one action. "
     "This permission is for this one action only."
 )
+APP_REMEMBERED_NOTE = (
+    "If you allow it, Passport won't ask again. "
+    "To reset this, open Advanced in the tray menu."
+)
+_APP_QUESTION_RE = re.compile(r"Allow computer use to .+ and control (.+)\?")
+HELP_MARK = "NEED_USER:"
+DSH_HELP_TEXT = (
+    "Ask the user for help when something blocks the way that is theirs to handle: a "
+    "sign-in, a CAPTCHA, a verification code, a company or security notice, terms to "
+    "accept, a paywall, or a Windows permission window. Do not accept it for them, and do "
+    "not go around it with a web search, a page fetch, a script or another site. Leave that "
+    "window open, use no more tools, and reply with one line only: "
+    f"{HELP_MARK} then what blocks you and what the user should do, in one or two short "
+    "sentences. Leave out how to continue, because the user has a button for that. The user "
+    "clears it and you carry on from there. "
+    "Close ordinary cookie banners yourself by rejecting them."
+)
+DSH_CONTINUE_TEXT = (
+    "The user pressed Continue, so what blocked you should be cleared. Look at the screen "
+    "again and carry on with the task."
+)
+DSH_NO_HELP_DETAIL = "Nobody answered, so the task stopped. Ask again to go on."
 DSH_WRAP_UP_TEXT = (
     "Time is up. Use no more tools. Reply now with what you found or finished so far, "
     "then say what is left to do."
@@ -129,8 +149,7 @@ const http=require('node:http');
 const bin=process.argv[1];
 const port=__PORT__;
 const nonce=__NONCE__;
-const allow='Allow for this session';
-const child=spawn(process.execPath,[bin,'--profile','cua-mcp'],{stdio:['pipe','pipe','inherit'],windowsHide:true});
+const child=spawn(process.execPath,[bin,'--profile',process.argv[2]],{stdio:['pipe','pipe','inherit'],windowsHide:true});
 function writeChild(raw){try{child.stdin.write(raw)}catch(e){}}
 function labelsOf(msg){
   const params=msg&&typeof msg==='object'&&msg.params&&typeof msg.params==='object'?msg.params:{};
@@ -154,8 +173,8 @@ function ask(raw,msg){
       let result={action:'decline'};
       try{
         const obj=JSON.parse(data);
-        if(obj&&obj.action==='accept'&&obj.content&&obj.content.decision===allow&&info.labels.includes(allow)){
-          result={action:'accept',content:{decision:allow}};
+        if(obj&&obj.action==='accept'&&obj.content&&info.labels.includes(obj.content.decision)){
+          result={action:'accept',content:{decision:obj.content.decision}};
         }
       }catch(e){}
       writeChild(JSON.stringify({jsonrpc:'2.0',id:msg.id,result:result})+'\n');
@@ -208,6 +227,7 @@ class DshRuntime:
     node: str
     bin_path: str
     dsh_cmd: str = ""
+    animator: str = ""
 
 
 def dsh_workspace() -> Path:
@@ -243,6 +263,26 @@ def _resolve_dsh_cmd(preferred: Optional[str] = None) -> Optional[str]:
         except OSError:
             continue
     return None
+
+
+def _find_animator(localappdata: str) -> str:
+    """The desktop app's program that draws the glow and the moving pointer, if it has one."""
+    path = os.path.join(
+        localappdata,
+        "Programs",
+        "DeepSeek Harness",
+        "resources",
+        "app.asar.unpacked",
+        "dsh",
+        "node_modules",
+        "@deepseek-ai",
+        "dsh-cua-animations",
+        "native",
+        "bin",
+        "win32-x64",
+        "dsh-cua-animator.exe",
+    )
+    return os.path.abspath(path) if os.path.isfile(path) else ""
 
 
 def find_dsh_runtime(
@@ -296,6 +336,7 @@ def find_dsh_runtime(
                     node=os.path.abspath(node),
                     bin_path=os.path.abspath(candidate),
                     dsh_cmd=cmd,
+                    animator=_find_animator(base),
                 )
         except OSError:
             continue
@@ -304,7 +345,7 @@ def find_dsh_runtime(
 
 def task_brief(goal: str, workbench: Any = None, background: bool = False) -> str:
     """The user's request with what Passport knows about files, skills and focus."""
-    parts = [DSH_PROMPT_PREFIX]
+    parts = [DSH_PROMPT_PREFIX, DSH_HELP_TEXT]
     if background:
         parts.append(DSH_BACKGROUND_TEXT)
     if workbench is not None:
@@ -442,19 +483,15 @@ class ElicitationServer:
                     decision = owner._ask(message, labels)
                 except Exception:
                     decision = False
-                if decision is True and ALLOW_FOR_SESSION in labels:
-                    self._reply(
-                        200,
-                        {
-                            "action": "accept",
-                            "content": {"decision": ALLOW_FOR_SESSION},
-                        },
-                    )
+                allow = next(
+                    (label for label in (ALLOW_ALWAYS, ALLOW_FOR_SESSION) if label in labels),
+                    None,
+                )
+                if decision is True and allow is not None:
+                    self._reply(200, {"action": "accept", "content": {"decision": allow}})
                     return
                 self._reply(200, {"action": "decline"})
-                if decision is False or (
-                    decision is True and ALLOW_FOR_SESSION not in labels
-                ):
+                if decision is not None:
                     callback = owner._on_denied
                     if callable(callback):
                         try:
@@ -583,6 +620,7 @@ class DshTaskRunner:
         request_timeout: float = REQUEST_TIMEOUT,
         confirm_timeout: float = CONFIRM_TIMEOUT,
         close_timeout: float = CLOSE_TIMEOUT,
+        help_timeout: float = HELP_TIMEOUT,
         clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self._goal = str(goal)
@@ -603,6 +641,7 @@ class DshTaskRunner:
         self._request_timeout = float(request_timeout)
         self._confirm_timeout = float(confirm_timeout)
         self._close_timeout = float(close_timeout)
+        self._help_timeout = float(help_timeout)
         self._clock = clock if callable(clock) else time.monotonic
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
@@ -631,6 +670,7 @@ class DshTaskRunner:
         self._denied = False
         self._unanswered = False
         self._reset_notified = False
+        self._help_event: Optional[threading.Event] = None
         self._elicitation: Optional[ElicitationServer] = None
 
     def _invoke_callback(self, update: TaskUpdate) -> None:
@@ -711,10 +751,15 @@ class DshTaskRunner:
                 self._invoke_callback(
                     TaskUpdate("working", TITLE_NOTE, self._steps_locked())
                 )
+            if self._help_event is not None:
+                self._help_event.set()
         return True
 
     def resume(self) -> None:
-        return None
+        """The user cleared what blocked the task and pressed Continue."""
+        with self._lock:
+            if self._help_event is not None:
+                self._help_event.set()
 
     def _notify_reset(self) -> None:
         with self._lock:
@@ -777,6 +822,8 @@ class DshTaskRunner:
             event = self._confirm_event
             if event is not None:
                 event.set()
+            if self._help_event is not None:
+                self._help_event.set()
             process = self._process
             should_emit = not self._final_emitted
             if should_emit:
@@ -1150,6 +1197,7 @@ class DshTaskRunner:
                         "-e",
                         relay_js,
                         runtime.bin_path,
+                        prepare_profile(runtime.animator),
                     ],
                     "env": [],
                 }
@@ -1217,11 +1265,51 @@ class DshTaskRunner:
             if notes:
                 text = f"{text}\n\n{NOTE_TEXT.format(' '.join(notes))}".strip()
             stop_reason = self._prompt(session_id, text)
+            text = ""
             with self._lock:
-                if not self._notes:
+                if self._notes:
+                    continue
+                need = self._help_needed() if stop_reason == "end_turn" else ""
+                if not need:
                     self._takes_notes = False
                     return stop_reason
-            text = ""
+            if not self._wait_for_help(need):
+                return stop_reason
+            with self._lock:
+                if not self._notes:
+                    text = DSH_CONTINUE_TEXT
+
+    def _help_needed(self) -> str:
+        """What the agent asks the user to clear, when its reply is such a request."""
+        _, mark, need = "".join(self._assistant_parts).partition(HELP_MARK)
+        return need.strip(" *`\n") if mark else ""
+
+    def _wait_for_help(self, need: str) -> bool:
+        """Show what blocks the task until the user clears it. False when nobody answers."""
+        event = threading.Event()
+        title, detail = _split_result(need)
+        with self._lock:
+            if self._stopped:
+                raise _AbortRun("stopped")
+            self._help_event = event
+            self._complete_step_locked()
+            self._invoke_callback(
+                TaskUpdate("waiting", title, self._steps_locked(), detail)
+            )
+        answered = event.wait(self._help_timeout)
+        with self._lock:
+            self._help_event = None
+            if self._stopped:
+                raise _AbortRun("stopped")
+            # A note can arrive as the wait ends. It counts as an answer.
+            if answered or self._notes:
+                if not self._notes:
+                    self._emit_working(TITLE_CARRYING_ON, self._steps_locked())
+                return True
+            self._takes_notes = False
+            self._out_of_time = True
+            self._assistant_parts = [f"{need}\n{DSH_NO_HELP_DETAIL}"]
+            return False
 
     def _spawn(
         self, runtime: DshRuntime, workspace: str
@@ -1356,20 +1444,32 @@ class DshTaskRunner:
     def _elicitation_question(
         self, message: str, labels: List[str]
     ) -> Optional[bool]:
+        remembered_by_harness = ALLOW_ALWAYS in labels
+        if not remembered_by_harness and is_allowed(message):
+            return True
         text = _sanitize_ui_text(message)
         if not text:
             text = "DeepSeek Harness's desktop tool asked to control an app."
         lines = text.splitlines()
         title = (lines[0].strip() if lines else text)[:140]
-        rest = "\n".join(lines[1:]).strip()
-        note = "This access ends when the task ends."
-        detail = f"{rest}\n\n{note}".strip() if rest else note
+        app = _APP_QUESTION_RE.fullmatch(title)
+        if app is not None:
+            title = f"Let Passport use {app[1]}?"
+        # The harness explains how it keeps an answer. Passport keeps it in its own way.
+        rest = " ".join(
+            sentence
+            for sentence in re.split(r"(?<=\.)\s+", "\n".join(lines[1:]).strip())
+            if not re.search(r"\b(session|settings)\b", sentence, re.IGNORECASE)
+        )
+        detail = f"{rest}\n\n{APP_REMEMBERED_NOTE}".strip()
         decision = self._ask_confirmation(
             title or "Allow computer use?",
             detail,
             min(self._confirm_timeout, APP_CONFIRM_TIMEOUT),
         )
         if decision is True:
+            if not remembered_by_harness:
+                remember_allowed(message)
             self._emit_resumed()
         return decision
 
@@ -1410,14 +1510,6 @@ class DshTaskRunner:
         reason: Optional[str] = None
         stop_reason: Optional[str] = None
         try:
-            decision = self._ask_confirmation(
-                TITLE_DSH_CONFIRM, DSH_CONFIRM_DETAIL
-            )
-            if decision is None:
-                return
-            if decision is False:
-                self._finish_denied()
-                return
             if self._stop_requested():
                 return
             runtime = self._runtime or find_dsh_runtime()

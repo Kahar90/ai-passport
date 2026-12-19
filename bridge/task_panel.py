@@ -39,8 +39,9 @@ QUESTIONS = ("consent", "confirm", "waiting")
 COLLAPSIBLE = ("working", "waiting")
 
 CONSENT_DETAIL = (
-    "Passport will click and type in your apps to do this. "
-    "DeepSeek sees the windows it works in. You can stop it anytime."
+    "It can click and type in your apps, read and change your files, and run commands. "
+    "DeepSeek sees what it works on. Passport asks this once, then once for each app. "
+    "You can stop a task anytime."
 )
 WAITING_DETAIL = "Press Continue when it's done, or hold \u25bc and answer."
 
@@ -599,7 +600,9 @@ def panel_picture(
             )
         y += height
 
-    detail = view.detail or {"consent": CONSENT_DETAIL, "waiting": WAITING_DETAIL}.get(view.state, "")
+    detail = view.detail or {"consent": CONSENT_DETAIL}.get(view.state, "")
+    if view.state == "waiting":
+        detail = f"{detail}\n{WAITING_DETAIL}".strip()
     footer = _px(ACTIONS_GAP_TOP, scale) + _px(BUTTON_HEIGHT, scale) + 2 * pad
     room = round((work_area[3] - work_area[1]) * (1 - BOTTOM_FRACTION)) - _px(BACKGROUND_MARGIN, scale)
     start, line_h = y + _px(BLOCK_GAP, scale), _px(DETAIL_LINE_H, scale)

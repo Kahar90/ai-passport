@@ -18,8 +18,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from bridge import dsh_engine as de
 from bridge import task_controller as tc
+from bridge.dsh_profile import forget_permissions, is_allowed
 from bridge.task_session import TaskUpdate
 from bridge.workbench import TaskWorkbench
+
+
+def setUpModule():
+    """The runner writes Passport's profile, so keep it out of the real one."""
+    home = tempfile.mkdtemp(prefix="dsh-home-")
+    unittest.addModuleCleanup(shutil.rmtree, home, ignore_errors=True)
+    patch = mock.patch.dict(os.environ, {"DSH_HOME": home})
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
 
 
 class FakeStdin:
@@ -270,10 +280,9 @@ class RuntimeResolutionTests(unittest.TestCase):
 
 
 class RelayAndElicitationTests(unittest.TestCase):
-    def test_relay_js_is_compact_stdio_relay_for_cua_mcp(self):
+    def test_relay_js_is_a_compact_stdio_relay(self):
         js = de.build_relay_js(43210, "nonce-value")
         self.assertIn("--profile", js)
-        self.assertIn("cua-mcp", js)
         self.assertIn("43210", js)
         self.assertIn("nonce-value", js)
         self.assertIn("127.0.0.1", js)
@@ -360,7 +369,7 @@ process.stdin.on('data',c=>{
                 )
             relay_js = de.build_relay_js(server.server_address[1], nonce)
             proc = subprocess.Popen(
-                [node, "-e", relay_js, child],
+                [node, "-e", relay_js, child, "passport"],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -416,12 +425,11 @@ process.stdin.on('data',c=>{
             server.server_close()
         js = relay_js
         self.assertIn("form", js)
-        self.assertIn("Allow for this session", js)
         self.assertIn("decline", js)
         self.assertNotIn("DSH_CUA_CONSENT", js)
         self.assertNotIn("Always allow", js)
 
-    def test_elicitation_server_authenticates_and_accepts_only_session_allow(self):
+    def test_elicitation_server_authenticates_and_lets_the_harness_remember(self):
         seen = []
         denied = []
         server = de.ElicitationServer(
@@ -470,7 +478,7 @@ process.stdin.on('data',c=>{
                 result = json.loads(response.read().decode("utf-8"))
             self.assertEqual(
                 result,
-                {"action": "accept", "content": {"decision": "Allow for this session"}},
+                {"action": "accept", "content": {"decision": "Always allow"}},
             )
             self.assertEqual(seen[0][0], "Allow computer use to control Notepad?")
             self.assertIn("Allow for this session", seen[0][1])
@@ -493,7 +501,7 @@ process.stdin.on('data',c=>{
                         "properties": {
                             "decision": {
                                 "type": "string",
-                                "enum": ["Allow once", "Always allow", "Deny"],
+                                "enum": ["Allow once", "Deny"],
                             }
                         },
                     },
@@ -550,45 +558,6 @@ class DshRunnerTests(unittest.TestCase):
         )
         return runner, popen, updates, workspace
 
-    def test_requires_existing_confirmation_with_full_disclosure_before_spawn(self):
-        runner, popen, updates, workspace = self._make(base_script())
-        runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        confirm = next(u for u in updates if u.state == "confirm")
-        disclosure = f"{confirm.title}\n{confirm.detail}".lower()
-        self.assertIn("file", disclosure)
-        self.assertIn("run commands", disclosure)
-        self.assertIn("not before each click", disclosure)
-        self.assertEqual(popen.calls, [])
-        runner.approve(True)
-        runner.join(timeout=4.0)
-        self.assertEqual(len(popen.calls), 1)
-        self.assertTrue(any(u.state == "done" for u in updates))
-
-    def test_denial_before_spawn_emits_honest_partial_and_no_process(self):
-        runner, popen, updates, workspace = self._make(base_script())
-        runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(False)
-        runner.join(timeout=4.0)
-        self.assertEqual(popen.calls, [])
-        final = updates[-1]
-        self.assertEqual(final.state, "partial")
-        self.assertFalse(any(u.state == "done" for u in updates))
-
-    def test_stop_while_blocked_at_initial_confirm_is_bounded_and_stale_safe(self):
-        runner, popen, updates, workspace = self._make(base_script())
-        runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.stop()
-        runner.join(timeout=2.0)
-        self.assertFalse(runner._thread.is_alive())
-        self.assertEqual([u.state for u in updates].count("stopped"), 1)
-        self.assertEqual(popen.calls, [])
-        runner.approve(True)
-        self.assertEqual(popen.calls, [])
-        self.assertEqual([u.state for u in updates].count("stopped"), 1)
-
     def test_spawn_protocol_shape_workspace_and_sanitized_env(self):
         script = base_script()
         saved = {
@@ -601,8 +570,6 @@ class DshRunnerTests(unittest.TestCase):
         try:
             runner, popen, updates, workspace = self._make(script)
             runner.start()
-            self.assertTrue(wait_state(updates, "confirm"))
-            runner.approve(True)
             runner.join(timeout=4.0)
         finally:
             for key, value in saved.items():
@@ -650,10 +617,10 @@ class DshRunnerTests(unittest.TestCase):
         self.assertEqual(desktop["name"], "desktop")
         self.assertEqual(desktop["command"], os.path.abspath(FAKE_RUNTIME.node))
         self.assertEqual(desktop["env"], [])
-        self.assertEqual(len(desktop["args"]), 3)
+        self.assertEqual(len(desktop["args"]), 4)
+        self.assertEqual(desktop["args"][3], "passport")
         self.assertEqual(desktop["args"][0], "-e")
         self.assertEqual(desktop["args"][2], os.path.abspath(FAKE_RUNTIME.bin_path))
-        self.assertIn("cua-mcp", desktop["args"][1])
         self.assertIn("elicitation", desktop["args"][1])
         prompt = next(m for m in process.requests if m.get("method") == "session/prompt")
         prompt_text = prompt["params"]["prompt"][0]["text"]
@@ -688,8 +655,6 @@ class DshRunnerTests(unittest.TestCase):
             base_script(text="List saved.", update_extra=update)
         )
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=4.0)
         self.assertTrue(any(u.state == "done" for u in updates))
         for update in updates:
@@ -707,8 +672,6 @@ class DshRunnerTests(unittest.TestCase):
                     base_script(text=text)
                 )
                 runner.start()
-                self.assertTrue(wait_state(updates, "confirm"))
-                runner.approve(True)
                 runner.join(timeout=4.0)
                 self.assertEqual(updates[-1].state, "partial")
                 self.assertFalse(any(u.state == "done" for u in updates))
@@ -765,8 +728,6 @@ class DshRunnerTests(unittest.TestCase):
         }
         runner, popen, updates, workspace = self._make(self._note_script(seen, chunks=[chunk]))
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         self.assertTrue(wait_for(lambda: seen["state"]["prompts"]))
         self.assertTrue(runner.add_note("Also tell me about Surabaya"))
         runner.join(timeout=4.0)
@@ -793,31 +754,8 @@ class DshRunnerTests(unittest.TestCase):
         kill = runner._kill_tree
         runner._kill_tree = lambda process: (taken.append(runner.add_note("Hi")), kill(process))
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=4.0)
         self.assertEqual(taken, [False])
-
-    def test_note_before_the_first_prompt_joins_the_goal(self):
-        sent = []
-        inner = base_script(text="Typed it.")
-
-        def script(process, message):
-            if message.get("method") == "session/prompt":
-                sent.append(message["params"]["prompt"][0]["text"])
-            inner(process, message)
-
-        runner, popen, updates, workspace = self._make(script)
-        runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        self.assertTrue(runner.add_note("Use a new tab"))
-        self.assertEqual(updates[-1].state, "confirm")
-        runner.approve(True)
-        runner.join(timeout=4.0)
-        self.assertEqual(len(sent), 1)
-        self.assertIn("Open Notepad and type hello", sent[0])
-        self.assertIn("Use a new tab", sent[0])
-        self.assertEqual(updates[-1].state, "done")
 
     def test_steps_show_described_actions_and_result_is_the_last_message(self):
         def call(description):
@@ -859,8 +797,6 @@ class DshRunnerTests(unittest.TestCase):
 
         runner, popen, updates, workspace = self._make(script)
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=4.0)
         self.assertEqual(updates[-1].state, "done")
         self.assertEqual(updates[-1].title, "Found two rackets.")
@@ -881,8 +817,6 @@ class DshRunnerTests(unittest.TestCase):
             self._note_script(seen), timeout=0.3, on_session_reset=lambda: resets.append(True)
         )
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=4.0)
         self.assertTrue(seen["state"]["cancelled"])
         self.assertEqual(updates[-1].state, "partial")
@@ -900,8 +834,6 @@ class DshRunnerTests(unittest.TestCase):
             self._note_script({}), timeout=0.3, workbench=workbench
         )
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=4.0)
         self.assertEqual(updates[-1].state, "partial")
         self.assertEqual(Path(updates[-1].output.target), root / "out" / "plan.xlsx")
@@ -937,8 +869,6 @@ class DshRunnerTests(unittest.TestCase):
             base_script(text=f"Built the plan.\nFile: {made}"), workbench=workbench
         )
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=4.0)
         final = updates[-1]
         self.assertEqual(final.state, "done")
@@ -952,8 +882,6 @@ class DshRunnerTests(unittest.TestCase):
             base_script(text="Opened Notepad.", stop_reason=None)
         )
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=4.0)
         self.assertEqual(updates[-1].state, "partial")
         self.assertFalse(any(u.state == "done" for u in updates))
@@ -967,8 +895,6 @@ class DshRunnerTests(unittest.TestCase):
                     on_session_reset=lambda: updates_reset.append(True),
                 )
                 runner.start()
-                self.assertTrue(wait_state(updates, "confirm"))
-                runner.approve(True)
                 runner.join(timeout=4.0)
                 self.assertEqual(updates[-1].state, "partial")
                 self.assertFalse(any(u.state == "done" for u in updates))
@@ -988,8 +914,6 @@ class DshRunnerTests(unittest.TestCase):
 
         runner, popen, updates, workspace = self._make(error_script)
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=4.0)
         self.assertEqual(updates[-1].state, "partial")
         self.assertNotIn("SECRET_RAW_ERROR", updates[-1].title)
@@ -1012,8 +936,6 @@ class DshRunnerTests(unittest.TestCase):
             close_timeout=0.2,
         )
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=4.0)
         self.assertEqual(updates[-1].state, "partial")
         self.assertFalse(any(u.state == "done" for u in updates))
@@ -1023,8 +945,6 @@ class DshRunnerTests(unittest.TestCase):
 
         runner, popen, updates, workspace = self._make(silent_script, timeout=0.15)
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=3.0)
         self.assertTrue(wait_state(updates, "partial", timeout=1.0))
         self.assertEqual(updates[-1].state, "partial")
@@ -1080,13 +1000,11 @@ class DshRunnerTests(unittest.TestCase):
         runner, popen, updates, workspace = self._make(script)
         runner._kill_tree = lambda process: (killed.append(process), process.kill())
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         self.assertTrue(
-            wait_for(lambda: sum(u.state == "confirm" for u in list(updates)) >= 2)
+            wait_for(lambda: any(u.state == "confirm" for u in list(updates)))
         )
         confirms = [u for u in updates if u.state == "confirm"]
-        self.assertEqual(len(confirms), 2)
+        self.assertEqual(len(confirms), 1)
         runner.stop()
         runner.join(timeout=2.0)
         self.assertFalse(runner._thread.is_alive())
@@ -1187,14 +1105,12 @@ class DshRunnerTests(unittest.TestCase):
 
         runner, popen, updates, workspace = self._make(script)
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         self.assertTrue(
-            wait_for(lambda: sum(u.state == "confirm" for u in list(updates)) >= 2)
+            wait_for(lambda: any(u.state == "confirm" for u in list(updates)))
         )
         runner.approve(True)
         self.assertTrue(
-            wait_for(lambda: sum(u.state == "confirm" for u in list(updates)) >= 3)
+            wait_for(lambda: sum(u.state == "confirm" for u in list(updates)) >= 2)
         )
         runner.approve(True)
         runner.join(timeout=4.0)
@@ -1249,10 +1165,8 @@ class DshRunnerTests(unittest.TestCase):
 
         runner, popen, updates, workspace = self._make(script)
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         self.assertTrue(
-            wait_for(lambda: sum(u.state == "confirm" for u in list(updates)) >= 2)
+            wait_for(lambda: any(u.state == "confirm" for u in list(updates)))
         )
         runner.approve(True)
         runner.join(timeout=4.0)
@@ -1274,8 +1188,6 @@ class DshRunnerTests(unittest.TestCase):
             on_session_reset=lambda: reset.append(True),
         )
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=4.0)
         process = popen.processes[0]
         methods = [m.get("method") for m in process.requests if "method" in m]
@@ -1315,8 +1227,6 @@ class DshRunnerTests(unittest.TestCase):
             fail_script, on_session_reset=lambda: updates_reset.append(True)
         )
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=4.0)
         self.assertEqual(updates[-1].state, "partial")
         self.assertEqual(updates_reset, [True])
@@ -1338,8 +1248,6 @@ class DshRunnerTests(unittest.TestCase):
         with mock.patch.object(de, "APP_CONFIRM_TIMEOUT", 0.2):
             runner, popen, updates, workspace = self._make(script, confirm_timeout=30.0)
             runner.start()
-            self.assertTrue(wait_state(updates, "confirm"))
-            runner.approve(True)
             self.assertTrue(prompted.wait(timeout=3.0))
             server = runner._elicitation
             self.assertIs(server._ask("Allow computer use to read Notepad?", []), False)
@@ -1371,8 +1279,6 @@ class DshRunnerTests(unittest.TestCase):
 
         runner, popen, updates, workspace = self._make(script)
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         self.assertTrue(prompted.wait(timeout=3.0))
         server = runner._elicitation
         self.assertIsNotNone(server)
@@ -1408,7 +1314,7 @@ class DshRunnerTests(unittest.TestCase):
         thread = threading.Thread(target=post, daemon=True)
         thread.start()
         self.assertTrue(
-            wait_for(lambda: sum(u.state == "confirm" for u in list(updates)) >= 2)
+            wait_for(lambda: any(u.state == "confirm" for u in list(updates)))
         )
         confirms = [u for u in updates if u.state == "confirm"]
         self.assertIn("Notepad", f"{confirms[-1].title}\n{confirms[-1].detail}")
@@ -1416,7 +1322,7 @@ class DshRunnerTests(unittest.TestCase):
         thread.join(timeout=3.0)
         self.assertEqual(
             result_holder["result"],
-            {"action": "accept", "content": {"decision": "Allow for this session"}},
+            {"action": "accept", "content": {"decision": "Always allow"}},
         )
         process = popen.processes[0]
         process.push(
@@ -1464,8 +1370,6 @@ class DshRunnerTests(unittest.TestCase):
 
         runner2, popen2, updates2, workspace2 = self._make(script2)
         runner2.start()
-        self.assertTrue(wait_state(updates2, "confirm"))
-        runner2.approve(True)
         self.assertTrue(prompted2.wait(timeout=3.0))
         server2 = runner2._elicitation
         result_holder2 = {}
@@ -1486,7 +1390,7 @@ class DshRunnerTests(unittest.TestCase):
         thread2 = threading.Thread(target=post2, daemon=True)
         thread2.start()
         self.assertTrue(
-            wait_for(lambda: sum(u.state == "confirm" for u in list(updates2)) >= 2)
+            wait_for(lambda: any(u.state == "confirm" for u in list(updates2)))
         )
         runner2.approve(False)
         thread2.join(timeout=3.0)
@@ -1497,11 +1401,130 @@ class DshRunnerTests(unittest.TestCase):
         process2 = popen2.processes[0]
         self.assertTrue(process2.killed or process2.terminated)
 
+    def _help_script(self, replies, sent):
+        """Answer each prompt with the next reply and keep what was asked."""
+
+        def script(process, message):
+            if message.get("method") == "session/prompt":
+                sent.append(message["params"]["prompt"][0]["text"])
+            base_script(text=replies[min(len(sent), len(replies)) - 1])(process, message)
+
+        return script
+
+    BLOCKED = "NEED_USER: Chrome shows a company notice. Read it and choose in Chrome."
+
+    def test_a_blocked_task_asks_for_help_and_carries_on_after_continue(self):
+        sent = []
+        runner, popen, updates, workspace = self._make(
+            self._help_script([self.BLOCKED, "The price is $2."], sent), timeout=1.0
+        )
+        runner.start()
+        self.assertTrue(wait_state(updates, "waiting"))
+        self.assertEqual(
+            updates[-1].title, "Chrome shows a company notice. Read it and choose in Chrome."
+        )
+        # The user may take longer than a turn is allowed to.
+        time.sleep(1.2)
+        self.assertEqual(updates[-1].state, "waiting")
+        self.assertEqual(len(sent), 1)
+        runner.resume()
+        runner.join(timeout=4.0)
+        self.assertEqual(sent[1], de.DSH_CONTINUE_TEXT)
+        self.assertEqual((updates[-1].state, updates[-1].title), ("done", "The price is $2."))
+        self.assertEqual(len(popen.processes), 1)
+
+    def test_a_spoken_answer_also_clears_a_blocked_task(self):
+        sent = []
+        runner, popen, updates, workspace = self._make(
+            self._help_script([self.BLOCKED, self.BLOCKED, "Used the other site."], sent)
+        )
+        runner.start()
+        self.assertTrue(wait_state(updates, "waiting"))
+        self.assertTrue(runner.add_note("Skip it and use the other site"))
+        self.assertTrue(wait_for(lambda: len(sent) == 2))
+        self.assertIn("Skip it and use the other site", sent[1])
+        self.assertNotIn(de.DSH_CONTINUE_TEXT, sent[1])
+        # Still blocked, so it asks again.
+        self.assertTrue(
+            wait_for(lambda: [u.state for u in list(updates)].count("waiting") == 2)
+        )
+        runner.resume()
+        runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].title, "Used the other site.")
+
+    def test_stop_ends_a_task_that_waits_for_help(self):
+        runner, popen, updates, workspace = self._make(self._help_script([self.BLOCKED], []))
+        runner.start()
+        self.assertTrue(wait_state(updates, "waiting"))
+        runner.stop()
+        runner.join(timeout=2.0)
+        self.assertFalse(runner._thread.is_alive())
+        self.assertEqual(updates[-1].state, "stopped")
+        self.assertTrue(popen.processes[0].killed)
+
+    def test_help_that_never_comes_ends_the_task_as_not_finished(self):
+        resets = []
+        runner, popen, updates, workspace = self._make(
+            self._help_script([self.BLOCKED], []),
+            help_timeout=0.1,
+            on_session_reset=lambda: resets.append(True),
+        )
+        runner.start()
+        runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "partial")
+        self.assertIn("company notice", updates[-1].title)
+        self.assertEqual(updates[-1].detail, de.DSH_NO_HELP_DETAIL)
+        self.assertEqual(resets, [])
+
+    def test_the_app_question_is_short_and_says_that_it_is_remembered(self):
+        runner, popen, updates, workspace = self._make(base_script())
+        asking = threading.Thread(
+            target=runner._elicitation_question,
+            args=(
+                "Allow computer use to launch if needed, read, capture, and control Google "
+                "Chrome?\n\nOnce allowed, the agent can view and operate this app. You can "
+                "manage app permissions anytime in plugin settings.",
+                ["Allow for this session", "Deny", "Always allow", "Always deny"],
+            ),
+        )
+        asking.start()
+        self.assertTrue(wait_state(updates, "confirm"))
+        self.assertEqual(updates[-1].title, "Let Passport use Google Chrome?")
+        self.assertEqual(
+            updates[-1].detail,
+            "Once allowed, the agent can view and operate this app.\n\n" + de.APP_REMEMBERED_NOTE,
+        )
+        runner.approve(True)
+        asking.join(timeout=3.0)
+
+    def test_an_answer_the_harness_forgets_is_remembered_by_passport(self):
+        question = (
+            "Allow the agent to directly control your keyboard and mouse?\n\n"
+            "It may interrupt what you are doing. This permission applies only to this session."
+        )
+        labels = ["Allow for this session", "Deny"]
+        self.addCleanup(forget_permissions)
+        for expected in (1, 0):
+            runner, popen, updates, workspace = self._make(base_script())
+            answers = []
+            asking = threading.Thread(
+                target=lambda: answers.append(runner._elicitation_question(question, labels))
+            )
+            asking.start()
+            if expected:
+                self.assertTrue(wait_state(updates, "confirm"))
+                self.assertIn("may interrupt", updates[-1].detail)
+                self.assertNotIn("only to this session", updates[-1].detail)
+                runner.approve(True)
+            asking.join(timeout=3.0)
+            self.assertEqual(answers, [True])
+            self.assertEqual([u.state for u in updates].count("confirm"), expected)
+        forget_permissions()
+        self.assertFalse(is_allowed(question))
+
     def test_no_consent_files_written(self):
         runner, popen, updates, workspace = self._make(base_script())
         runner.start()
-        self.assertTrue(wait_state(updates, "confirm"))
-        runner.approve(True)
         runner.join(timeout=4.0)
         self.assertTrue(any(u.state == "done" for u in updates))
         for root in (workspace, os.getcwd()):
