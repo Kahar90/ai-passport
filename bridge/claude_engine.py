@@ -391,6 +391,19 @@ class ClaudeDocumentRunner:
             return None
         return bool(decision)
 
+    def _add_dirs(self) -> list:
+        """Directories Claude may read with --add-dir.
+
+        Only the skills folder. The named target document is reached through the
+        fenced environment (PASSPORT_FENCE_FILES / PASSPORT_FENCE_READ_FILES) and
+        the prompt, so its parent directory is never handed to --add-dir.
+        """
+        dirs = []
+        skills_dir = getattr(self._workbench, "skills_dir", None)
+        if skills_dir:
+            dirs.append(str(skills_dir))
+        return dirs
+
     def _build_command(self) -> list:
         prompt = build_claude_prompt(self._goal, self._workbench)
         cmd = [
@@ -403,11 +416,10 @@ class ClaudeDocumentRunner:
             "--no-session-persistence",
             "--permission-mode",
             "bypassPermissions",
-            "--add-dir",
-            str(self._workbench.skills_dir),
-            "--max-turns",
-            str(self._max_turns),
         ]
+        for add_dir in self._add_dirs():
+            cmd.extend(["--add-dir", add_dir])
+        cmd.extend(["--max-turns", str(self._max_turns)])
         return cmd
 
     def _build_env(self) -> dict:
