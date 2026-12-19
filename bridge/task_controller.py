@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, List, Optional
 
 from .orb import _primary_work_area
-from .dsh_engine import DshTaskRunner, find_dsh_runtime
+from .dsh_engine import DshTaskRunner, DshWarmHost, find_dsh_runtime
 from .task_cua import show_window
 from .task_panel import TaskPanel, TaskPanelView
 from .task_session import TaskOutput, TaskUpdate
@@ -116,6 +116,10 @@ class TaskController:
         self._on_event = on_event
         self._panel_factory = panel_factory
         self._runner_factory = runner_factory or DshTaskRunner
+        self._uses_default_runner = runner_factory is None
+        self._warm_host: Optional[DshWarmHost] = (
+            DshWarmHost() if self._uses_default_runner else None
+        )
         self._find_runtime = find_runtime
         self._origin = origin
         self._opener = opener
@@ -455,7 +459,7 @@ class TaskController:
         # Stopping a run that is only closing down must not cost a follow-up its session.
         resume_id = self._session_id
         if self._runner is not None:
-            self.stop()
+            self._stop_runner()
         if not followup or not self._recent_turns():
             resume_id = None
         self._session_id = resume_id
@@ -472,8 +476,7 @@ class TaskController:
             except Exception:
                 workbench = None
         try:
-            runner = self._runner_factory(
-                run_goal,
+            runner_kwargs = dict(
                 background=background,
                 workbench=workbench,
                 runtime=runtime,
@@ -484,6 +487,9 @@ class TaskController:
                 ),
                 on_session_reset=lambda: self._reset_session_for(runner_ref),
             )
+            if self._uses_default_runner and self._warm_host is not None:
+                runner_kwargs["host"] = self._warm_host
+            runner = self._runner_factory(run_goal, **runner_kwargs)
             if runner is None:
                 raise RuntimeError("no task runner")
         except Exception:
@@ -624,7 +630,7 @@ class TaskController:
                 self._runner = None
                 self._cleared_runner = runner
 
-    def stop(self) -> None:
+    def _stop_runner(self) -> None:
         runner = self._current_runner()
         self._reset_session()
         if runner is None:
@@ -634,6 +640,25 @@ class TaskController:
         except Exception:
             pass
         self._clear_current(runner)
+
+    def stop(self) -> None:
+        """An explicit stop: stop the run and drop the warm process."""
+        self._stop_runner()
+        self._close_warm_host()
+
+    def _close_warm_host(self) -> None:
+        host = self._warm_host
+        if host is None:
+            return
+        try:
+            host.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        """Controller teardown: stop any run and drop the warm process."""
+        self._stop_runner()
+        self._close_warm_host()
 
     def _on_allow(self) -> None:
         state = self._panel_state

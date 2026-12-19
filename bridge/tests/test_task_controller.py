@@ -802,5 +802,99 @@ class TaskControllerContinuityTests(unittest.TestCase):
         self.assertLessEqual(len(controller._turns), tc.MAX_TURN_HISTORY)
 
 
+class TaskControllerWarmHostTests(unittest.TestCase):
+    def test_default_runner_owns_a_warm_host(self):
+        controller = tc.TaskController(
+            None,
+            1.0,
+            post=lambda work: work(),
+            load_consent=lambda: True,
+            save_consent=lambda value: None,
+        )
+        self.assertIsInstance(controller._warm_host, tc.DshWarmHost)
+        self.assertTrue(controller._uses_default_runner)
+
+    def test_custom_runner_factory_gets_no_warm_host(self):
+        harness = ControllerHarness(consent=True)
+        controller = harness.build()
+        self.assertIsNone(controller._warm_host)
+        self.assertFalse(controller._uses_default_runner)
+        controller.start("Open Notepad", False)
+        self.assertEqual(len(harness.runners), 1)
+        self.assertNotIn("host", harness.runners[0].__dict__.get("kwargs", {}))
+
+    def test_default_runner_receives_the_warm_host(self):
+        captured = {}
+
+        def factory(goal, **kwargs):
+            captured.update(kwargs)
+            return FakeRunner(goal, **kwargs)
+
+        controller = tc.TaskController(
+            None,
+            1.0,
+            post=lambda work: work(),
+            load_consent=lambda: True,
+            save_consent=lambda value: None,
+            panel_factory=lambda root, scale: None,
+            runner_factory=factory,
+            find_runtime=lambda: "runtime",
+        )
+        controller._uses_default_runner = True
+        controller._warm_host = tc.DshWarmHost()
+        controller.start("Open Notepad", False)
+        self.assertIs(captured.get("host"), controller._warm_host)
+
+    def test_explicit_stop_closes_the_warm_host(self):
+        controller = tc.TaskController(
+            None,
+            1.0,
+            post=lambda work: work(),
+            load_consent=lambda: True,
+            save_consent=lambda value: None,
+            panel_factory=lambda root, scale: None,
+            runner_factory=FakeRunner,
+            find_runtime=lambda: "runtime",
+        )
+        host = mock.Mock()
+        controller._warm_host = host
+        controller.start("Open Notepad", False)
+        controller.stop()
+        host.close.assert_called_once()
+
+    def test_teardown_closes_the_warm_host(self):
+        controller = tc.TaskController(
+            None,
+            1.0,
+            post=lambda work: work(),
+            load_consent=lambda: True,
+            save_consent=lambda value: None,
+            panel_factory=lambda root, scale: None,
+            runner_factory=FakeRunner,
+            find_runtime=lambda: "runtime",
+        )
+        host = mock.Mock()
+        controller._warm_host = host
+        controller.close()
+        host.close.assert_called_once()
+
+    def test_internal_restart_does_not_close_the_warm_host(self):
+        controller = tc.TaskController(
+            None,
+            1.0,
+            post=lambda work: work(),
+            load_consent=lambda: True,
+            save_consent=lambda value: None,
+            panel_factory=lambda root, scale: None,
+            runner_factory=FakeRunner,
+            find_runtime=lambda: "runtime",
+        )
+        host = mock.Mock()
+        controller._warm_host = host
+        controller.start("Open Notepad", False)
+        controller.start("Open Calculator", False)
+        host.close.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

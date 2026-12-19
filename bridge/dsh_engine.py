@@ -24,7 +24,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from bridge.dsh_profile import (
     APP_AS_NODE,
+    ELICIT_NONCE_ENV,
+    ELICIT_PORT_ENV,
     is_allowed,
+    prepare_acp_profile,
     prepare_app_as_node,
     prepare_profile,
     remember_allowed,
@@ -120,9 +123,14 @@ DSH_WRAP_UP_TEXT = (
     "then say what is left to do."
 )
 DSH_PROMPT_PREFIX = (
-    "Use the desktop MCP server's native computer-use tools first for browser and "
-    "desktop work. Get a reference of the current screen first; use one dedicated "
-    "working browser tab and respect preexisting tabs. "
+    "For public web information, docs, prices and APIs that do not need the user's "
+    "logged-in browser, use web_search and web_fetch first. Use the desktop MCP server's "
+    "native computer-use tools (cua_run_code) for desktop apps and logged-in browser pages. "
+    "Get a reference of the current screen first; use one dedicated working browser tab and "
+    "respect preexisting tabs. Batch related observations and actions into one cua_run_code "
+    "program instead of one small action per turn, and prefer getAccessibilityTree over "
+    "screenshots when text suffices. After an action, poll briefly (150-250 ms) for the UI "
+    "change instead of a multi-second fixed sleep. "
     "The user must allow each app you look at, so leave apps alone that the request does not "
     "need. Open a program with cua.getApp, which starts it when it is not running. Never open a "
     "program, a file or a page from the shell or a script: windows cannot start there, and the "
@@ -620,8 +628,11 @@ def _tool_label(update: Dict[str, Any]) -> str:
     )
     if described:
         return _sanitize_ui_text(described, MAX_STEP_CHARS)
-    if str(update.get("title")).endswith(("skill", "cua_get_api_reference")):
+    title = str(update.get("title") or "")
+    if title.endswith(("skill", "cua_get_api_reference")):
         return "Getting ready"
+    if "cua_run_code" in title or title.startswith("mcp__desktop__"):
+        return "Using the computer"
     kind = update.get("kind")
     if isinstance(kind, str):
         lowered = kind.strip().lower()
@@ -656,6 +667,372 @@ class _AbortRun(Exception):
         self.reason = reason
 
 
+class DshWarmHost:
+    """One live initialized ACP subprocess reused across tasks and follow-ups.
+
+    The host owns the process, its reader/drain threads, its elicitation server and the
+    runtime/workspace key. A runner borrows the process for one turn and gives it back on a
+    clean end_turn; any other ending kills and discards it. An idle timer closes the process
+    when it is left unused.
+    """
+
+    def __init__(
+        self,
+        *,
+        idle_timeout: float = 300.0,
+        close_timeout: float = CLOSE_TIMEOUT,
+        request_timeout: float = REQUEST_TIMEOUT,
+        clock: Optional[Callable[[], float]] = None,
+        popen: Any = None,
+    ) -> None:
+        self._idle_timeout = float(idle_timeout)
+        self._close_timeout = float(close_timeout)
+        self._request_timeout = float(request_timeout)
+        self._clock = clock if callable(clock) else time.monotonic
+        self._popen = popen
+        self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._process: Any = None
+        self._reader_thread: Optional[threading.Thread] = None
+        self._drain_thread: Optional[threading.Thread] = None
+        self._line_queue: "queue.Queue[Any]" = queue.Queue()
+        self._elicitation: Optional[ElicitationServer] = None
+        self._runtime: Optional[DshRuntime] = None
+        self._workspace: Optional[str] = None
+        self._profile: Optional[str] = None
+        self._initialized = False
+        self._active_runner: Optional["DshTaskRunner"] = None
+        self._idle_timer: Optional[threading.Timer] = None
+        self.use_account_model = False
+        self._next_id = 0
+
+    @property
+    def running(self) -> bool:
+        with self._lock:
+            return self._process is not None and self._initialized
+
+    def _matches(self, runtime: DshRuntime, workspace: str) -> bool:
+        with self._lock:
+            return (
+                self._process is not None
+                and self._initialized
+                and self._runtime == runtime
+                and self._workspace == workspace
+            )
+
+    def _cancel_idle(self) -> None:
+        with self._lock:
+            timer = self._idle_timer
+            self._idle_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _arm_idle(self) -> None:
+        self._cancel_idle()
+        if self._idle_timeout <= 0:
+            return
+        timer = threading.Timer(self._idle_timeout, self._on_idle)
+        timer.daemon = True
+        with self._lock:
+            self._idle_timer = timer
+        try:
+            timer.start()
+        except Exception:
+            pass
+
+    def _on_idle(self) -> None:
+        with self._lock:
+            busy = self._active_runner is not None
+            self._idle_timer = None
+        if busy:
+            return
+        self.close()
+
+    def _next_request_id(self) -> int:
+        with self._lock:
+            self._next_id += 1
+            return self._next_id
+
+    def _write(self, message: Dict[str, Any]) -> bool:
+        process = self._process
+        if process is None:
+            return False
+        line = json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with self._write_lock:
+            try:
+                process.stdin.write(line)
+                process.stdin.flush()
+                return True
+            except (BrokenPipeError, OSError, ValueError, AttributeError):
+                return False
+
+    def _reader(self, stdout: Any) -> None:
+        try:
+            for line in stdout:
+                self._line_queue.put(line)
+        except Exception:
+            pass
+        finally:
+            self._line_queue.put(None)
+
+    @staticmethod
+    def _drain(stderr: Any) -> None:
+        try:
+            for _ in stderr:
+                pass
+        except Exception:
+            pass
+
+    def _start_io_threads(self, process: Any) -> None:
+        stdout = getattr(process, "stdout", None)
+        stderr = getattr(process, "stderr", None)
+        if stdout is not None:
+            thread = threading.Thread(
+                target=self._reader,
+                args=(stdout,),
+                name="dsh-warm-stdout-reader",
+                daemon=True,
+            )
+            thread.start()
+            self._reader_thread = thread
+        if stderr is not None:
+            thread = threading.Thread(
+                target=self._drain,
+                args=(stderr,),
+                name="dsh-warm-stderr-drain",
+                daemon=True,
+            )
+            thread.start()
+            self._drain_thread = thread
+
+    def _kill_tree(self, process: Any) -> None:
+        DshTaskRunner._kill_tree_default(process)
+
+    def _close_process(self, process: Any, *, kill: bool) -> bool:
+        if process is None:
+            return True
+        if kill:
+            try:
+                self._kill_tree(process)
+            except Exception:
+                pass
+            return False
+        stdin = getattr(process, "stdin", None)
+        if stdin is not None:
+            try:
+                stdin.close()
+            except Exception:
+                pass
+        try:
+            process.wait(timeout=self._close_timeout)
+            return True
+        except Exception:
+            try:
+                self._kill_tree(process)
+            except Exception:
+                pass
+            return False
+
+    def _ask(self, message: str, labels: List[str]) -> Optional[bool]:
+        with self._lock:
+            runner = self._active_runner
+        if runner is None:
+            return None
+        return runner._elicitation_question(message, labels)
+
+    def _on_denied(self) -> None:
+        with self._lock:
+            runner = self._active_runner
+        if runner is None:
+            return
+        try:
+            runner._on_elicitation_denied()
+        except Exception:
+            pass
+
+    def _start_elicitation(self) -> ElicitationServer:
+        server = ElicitationServer(ask=self._ask, on_denied=self._on_denied)
+        server.start()
+        with self._lock:
+            self._elicitation = server
+        return server
+
+    def _initialize(self, deadline: float) -> None:
+        req_id = self._next_request_id()
+        if not self._write(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "initialize",
+                "params": {"protocolVersion": 1, "clientCapabilities": {}},
+            }
+        ):
+            raise _AbortRun("failed")
+        limit = self._clock() + self._request_timeout
+        while True:
+            remaining = limit - self._clock()
+            if remaining <= 0:
+                raise _AbortRun("failed")
+            try:
+                line = self._line_queue.get(timeout=min(remaining, 0.05))
+            except queue.Empty:
+                continue
+            if line is None:
+                raise _AbortRun("failed")
+            if isinstance(line, bytes):
+                line = line.decode("utf-8", "replace")
+            if not isinstance(line, str) or not line.strip():
+                continue
+            try:
+                message = json.loads(line.strip())
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(message, dict):
+                continue
+            if "method" in message:
+                continue
+            if message.get("id") != req_id:
+                continue
+            if "error" in message:
+                raise _AbortRun("failed")
+            return
+
+    def _spawn(self, runtime: DshRuntime, workspace: str, profile: str, server: ElicitationServer) -> Any:
+        cmd, env = runtime.command(profile)
+        child_env = {
+            **_sanitized_env(),
+            **env,
+            ELICIT_PORT_ENV: str(server.port or 0),
+            ELICIT_NONCE_ENV: server.nonce,
+        }
+        kwargs: Dict[str, Any] = {
+            "cwd": workspace,
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "env": child_env,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        popen = self._popen if callable(self._popen) else subprocess.Popen
+        return popen(cmd, **kwargs)
+
+    def acquire(
+        self,
+        runtime: DshRuntime,
+        workspace: str,
+        profile: str,
+        runner: "DshTaskRunner",
+        deadline: float,
+    ) -> Tuple[Any, "queue.Queue[Any]", ElicitationServer]:
+        """Return a live initialized process for this runtime/workspace, spawning if needed."""
+        self._cancel_idle()
+        with self._lock:
+            process = self._process
+            alive = True
+            if process is not None:
+                try:
+                    alive = process.poll() is None
+                except Exception:
+                    alive = False
+            reuse = (
+                process is not None
+                and alive
+                and self._initialized
+                and self._runtime == runtime
+                and self._workspace == workspace
+                and self._elicitation is not None
+            )
+        if reuse:
+            with self._lock:
+                line_queue = self._line_queue
+                server = self._elicitation
+                self._active_runner = runner
+            # Drop any lines left over from the previous turn so they cannot seed this one.
+            while True:
+                try:
+                    line_queue.get_nowait()
+                except queue.Empty:
+                    break
+            return process, line_queue, server
+        self._discard()
+        server = self._start_elicitation()
+        process = self._spawn(runtime, workspace, profile, server)
+        with self._lock:
+            self._process = process
+            self._line_queue = queue.Queue()
+            self._elicitation = server
+            self._runtime = runtime
+            self._workspace = workspace
+            self._profile = profile
+            self._initialized = False
+            self._active_runner = runner
+        self._start_io_threads(process)
+        self._initialize(deadline)
+        with self._lock:
+            self._initialized = True
+            line_queue = self._line_queue
+        return process, line_queue, server
+
+    def release(self, runner: "DshTaskRunner") -> None:
+        """The turn ended cleanly: keep the process for the next turn."""
+        with self._lock:
+            if self._active_runner is runner:
+                self._active_runner = None
+        self._arm_idle()
+
+    def discard(self, runner: "DshTaskRunner") -> None:
+        """The turn ended badly: kill and drop the process, but only if it is still this
+        runner's turn. A stopped runner's late finally-side discard must not kill a process
+        that a newer runner has already acquired."""
+        with self._lock:
+            if self._active_runner is not runner:
+                return
+            self._active_runner = None
+        self._discard()
+
+    def _discard(self, *, graceful: bool = False) -> None:
+        with self._lock:
+            process = self._process
+            server = self._elicitation
+            reader = self._reader_thread
+            drain = self._drain_thread
+            self._process = None
+            self._elicitation = None
+            self._reader_thread = None
+            self._drain_thread = None
+            self._initialized = False
+            self._runtime = None
+            self._workspace = None
+            self._profile = None
+        if process is not None:
+            self._close_process(process, kill=not graceful)
+        if server is not None:
+            try:
+                server.stop()
+            except Exception:
+                pass
+        for thread in (reader, drain):
+            if thread is not None and thread is not threading.current_thread():
+                try:
+                    thread.join(timeout=1.0)
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        self._cancel_idle()
+        with self._lock:
+            self._active_runner = None
+        self._discard(graceful=True)
+
+
 class DshTaskRunner:
     """One foreground Passport task run through DeepSeek Harness ACP."""
 
@@ -678,6 +1055,7 @@ class DshTaskRunner:
         close_timeout: float = CLOSE_TIMEOUT,
         help_timeout: float = HELP_TIMEOUT,
         clock: Optional[Callable[[], float]] = None,
+        host: Optional["DshWarmHost"] = None,
     ) -> None:
         self._goal = str(goal)
         self._on_update = on_update
@@ -729,6 +1107,9 @@ class DshTaskRunner:
         self._reset_notified = False
         self._help_event: Optional[threading.Event] = None
         self._elicitation: Optional[ElicitationServer] = None
+        self._host = host if (host is not None and popen is None) else None
+        self._warm = False
+        self._warm_clean = False
 
     def _invoke_callback(self, update: TaskUpdate) -> None:
         try:
@@ -889,16 +1270,23 @@ class DshTaskRunner:
             else:
                 steps = self._steps_locked()
             server = self._elicitation
-        if server is not None:
+            warm_host = self._host if self._warm else None
+        if warm_host is not None:
             try:
-                server.stop()
+                warm_host.discard(self)
             except Exception:
                 pass
-        if process is not None:
-            try:
-                self._kill_tree(process)
-            except Exception:
-                pass
+        else:
+            if server is not None:
+                try:
+                    server.stop()
+                except Exception:
+                    pass
+            if process is not None:
+                try:
+                    self._kill_tree(process)
+                except Exception:
+                    pass
         self._notify_reset()
         if should_emit:
             self._invoke_callback(
@@ -1118,11 +1506,7 @@ class DshTaskRunner:
         if not isinstance(params, dict):
             return
         session_id = params.get("sessionId")
-        if (
-            isinstance(session_id, str)
-            and self._session_id
-            and session_id != self._session_id
-        ):
+        if isinstance(session_id, str) and session_id != self._session_id:
             return
         update = params.get("update")
         if not isinstance(update, dict):
@@ -1243,20 +1627,27 @@ class DshTaskRunner:
         return str(Path(path).resolve())
 
     def _session_params(
-        self, workspace: str, relay_js: str, runtime: DshRuntime
+        self,
+        workspace: str,
+        relay_js: str,
+        runtime: DshRuntime,
+        profile: Optional[str] = None,
     ) -> Dict[str, Any]:
-        command, env = runtime.command(prepare_profile(runtime.animator))
-        params: Dict[str, Any] = {
-            "cwd": workspace,
-            "mcpServers": [
+        params: Dict[str, Any] = {"cwd": workspace}
+        if profile:
+            # Single-process ACP profile: the harness runs computer use in-process, so no
+            # relay and no MCP server. The elicitation server is reached through the child env.
+            params["mcpServers"] = []
+        else:
+            command, env = runtime.command(prepare_profile(runtime.animator))
+            params["mcpServers"] = [
                 {
                     "name": "desktop",
                     "command": runtime.node,
                     "args": ["-e", relay_js, *command],
                     "env": [{"name": name, "value": value} for name, value in env.items()],
                 }
-            ],
-        }
+            ]
         if self._resume_session_id:
             params["sessionId"] = self._resume_session_id
         return params
@@ -1267,8 +1658,9 @@ class DshTaskRunner:
         relay_js: str,
         runtime: DshRuntime,
         deadline: float,
+        profile: Optional[str] = None,
     ) -> str:
-        params = self._session_params(workspace, relay_js, runtime)
+        params = self._session_params(workspace, relay_js, runtime, profile)
         resume = bool(self._resume_session_id)
         method = "session/resume" if resume else "session/new"
         result = self._request_wait(method, params, deadline)
@@ -1282,8 +1674,57 @@ class DshTaskRunner:
             raise _AbortRun("failed")
         self._session_id = session_id
         self._account_model = _account_model(result.get("configOptions"))
+        self._apply_reasoning_effort(session_id, result.get("configOptions"))
         self._notify_session(session_id)
         return session_id
+
+    @staticmethod
+    def _reasoning_effort_option(config_options: Any) -> Optional[Dict[str, Any]]:
+        for option in config_options if isinstance(config_options, list) else []:
+            if _dict(option).get("id") == "reasoning_effort":
+                return _dict(option)
+        return None
+
+    def _set_reasoning_low(self, session_id: str, config_options: Any) -> bool:
+        """Ask for low reasoning effort when the model offers it. Never fatal."""
+        option = self._reasoning_effort_option(config_options)
+        if option is None:
+            return False
+        offered = option.get("options")
+        values: List[str] = []
+        for group in offered if isinstance(offered, list) else []:
+            if not isinstance(group, dict):
+                continue
+            for item in group.get("options") or []:
+                value = _dict(item).get("value")
+                if isinstance(value, str):
+                    values.append(value)
+            value = group.get("value")
+            if isinstance(value, str):
+                values.append(value)
+        if "low" not in values:
+            return False
+        if option.get("currentValue") == "low":
+            return False
+        try:
+            self._request_wait(
+                "session/set_config_option",
+                {"sessionId": session_id, "configId": "reasoning_effort", "value": "low"},
+                self._work_clock() + self._request_timeout,
+            )
+        except _AbortRun:
+            raise
+        except Exception:
+            return False
+        return True
+
+    def _apply_reasoning_effort(self, session_id: str, config_options: Any) -> None:
+        try:
+            self._set_reasoning_low(session_id, config_options)
+        except _AbortRun:
+            pass
+        except Exception:
+            pass
 
     def _send_prompt(self, session_id: str, text: str) -> int:
         with self._lock:
@@ -1313,17 +1754,34 @@ class DshTaskRunner:
 
     def _prompt_signed_in(self, session_id: str, text: str) -> Optional[str]:
         """Prompt with the API key, or with the account that the user signed in to."""
+        if self._warm and self._host is not None and self._host.use_account_model:
+            if self._account_model:
+                result = self._request_wait(
+                    "session/set_config_option",
+                    {
+                        "sessionId": session_id,
+                        "configId": "model",
+                        "value": self._account_model,
+                    },
+                    self._work_clock() + self._request_timeout,
+                )
+                self._account_model = ""
+                self._apply_reasoning_effort(session_id, result.get("configOptions"))
+            return self._prompt(session_id, text)
         try:
             return self._prompt(session_id, text)
         except _AbortRun as abort:
             if abort.reason != "signed out" or not self._account_model:
                 raise
-        self._request_wait(
+        result = self._request_wait(
             "session/set_config_option",
             {"sessionId": session_id, "configId": "model", "value": self._account_model},
             self._work_clock() + self._request_timeout,
         )
         self._account_model = ""
+        self._apply_reasoning_effort(session_id, result.get("configOptions"))
+        if self._warm and self._host is not None:
+            self._host.use_account_model = True
         return self._prompt(session_id, text)
 
     def _converse(self, session_id: str) -> Optional[str]:
@@ -1391,6 +1849,28 @@ class DshTaskRunner:
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "env": {**_sanitized_env(), **env},
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        popen = self._popen if callable(self._popen) else subprocess.Popen
+        return popen(cmd, **kwargs)
+
+    def _spawn_acp(
+        self, runtime: DshRuntime, workspace: str, profile: str, elicit_env: Dict[str, str]
+    ) -> Any:
+        """Spawn the single-process ACP profile with the elicitation server's address."""
+        cmd, env = runtime.command(profile)
+        child_env = {**_sanitized_env(), **env, **elicit_env}
+        kwargs: Dict[str, Any] = {
+            "cwd": workspace,
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "env": child_env,
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",
@@ -1568,6 +2048,9 @@ class DshTaskRunner:
         return server
 
     def _run(self) -> None:
+        if self._host is not None:
+            self._run_warm()
+            return
         process: Any = None
         reason: Optional[str] = None
         stop_reason: Optional[str] = None
@@ -1591,8 +2074,20 @@ class DshTaskRunner:
             if self._stop_requested():
                 return
             deadline = self._work_clock() + self._timeout
+            profile = prepare_acp_profile(runtime.animator)
             try:
-                process = self._spawn(runtime, workspace)
+                if profile:
+                    process = self._spawn_acp(
+                        runtime,
+                        workspace,
+                        profile,
+                        {
+                            ELICIT_PORT_ENV: str(server.port or 0),
+                            ELICIT_NONCE_ENV: server.nonce,
+                        },
+                    )
+                else:
+                    process = self._spawn(runtime, workspace)
             except Exception:
                 self._finish_partial(TITLE_DSH_FAILED, DSH_FAILED_DETAIL)
                 return
@@ -1608,7 +2103,7 @@ class DshTaskRunner:
             try:
                 self._initialize(deadline)
                 session_id = self._open_session(
-                    workspace, relay_js, runtime, deadline
+                    workspace, relay_js, runtime, deadline, profile
                 )
                 stop_reason = self._converse(session_id)
             except _AbortRun as abort:
@@ -1677,3 +2172,87 @@ class DshTaskRunner:
                     server.stop()
                 except Exception:
                     pass
+
+    def _run_warm(self) -> None:
+        """Run one turn on the shared warm host, keeping or dropping the process by outcome."""
+        host = self._host
+        reason: Optional[str] = None
+        stop_reason: Optional[str] = None
+        acquired = False
+        clean = False
+        try:
+            if self._stop_requested():
+                return
+            runtime = self._runtime or find_dsh_runtime()
+            if runtime is None:
+                self._finish_partial(TITLE_DSH_UNAVAILABLE, DSH_UNAVAILABLE_DETAIL)
+                return
+            workspace = self._workspace_path()
+            self._emit_starting()
+            deadline = self._work_clock() + self._timeout
+            profile = prepare_acp_profile(runtime.animator)
+            if not profile:
+                # No single-process profile: fall back to a per-run process.
+                self._host = None
+                self._run()
+                return
+            try:
+                process, line_queue, server = host.acquire(
+                    runtime, workspace, profile, self, deadline
+                )
+            except _AbortRun as abort:
+                reason = abort.reason
+                host.discard(self)
+                return
+            except Exception:
+                self._finish_partial(TITLE_DSH_FAILED, DSH_FAILED_DETAIL)
+                host.discard(self)
+                return
+            acquired = True
+            self._warm = True
+            with self._lock:
+                if self._stopped:
+                    host.discard(self)
+                    return
+                self._process = process
+                self._line_queue = line_queue
+                self._elicitation = server
+            try:
+                session_id = self._open_session(
+                    workspace, "", runtime, deadline, profile
+                )
+                stop_reason = self._converse(session_id)
+            except _AbortRun as abort:
+                reason = abort.reason
+        except Exception:
+            if not self._stop_requested():
+                reason = "failed"
+        finally:
+            with self._lock:
+                self._takes_notes = False
+                self._process = None
+                self._line_queue = queue.Queue()
+                self._elicitation = None
+            stop_requested = self._stop_requested()
+            if acquired:
+                if reason is None and not stop_requested:
+                    clean = True
+                    host.release(self)
+                else:
+                    host.discard(self)
+            if reason == "stopped" or stop_requested:
+                pass
+            elif reason is None:
+                self._finalize_result(stop_reason)
+            elif reason == "denied":
+                self._finish_denied()
+            elif reason == "timeout":
+                self._finish_partial(TITLE_DSH_TIMEOUT, DSH_TIMEOUT_DETAIL)
+            elif reason == "signed out":
+                self._finish_partial(TITLE_DSH_SIGN_IN, DSH_SIGN_IN_DETAIL)
+            elif reason == "cancelled":
+                self._finish_partial(TITLE_DSH_CANCELLED, DSH_CANCELLED_DETAIL)
+            else:
+                if not self._stop_requested():
+                    self._finish_partial(TITLE_DSH_FAILED, DSH_FAILED_DETAIL)
+            self._warm_clean = clean
