@@ -12,7 +12,7 @@ explain a step to the user. For development work in this repository, see the
 
 - Run every command in PowerShell on the user's computer.
 - Never ask the user to paste an API key into the chat. The user types the
-  key into Minutes.
+  key into the **Dictation settings…** window.
 - Before you flash a Passport that has already been used, tell the user that
   flashing erases its paired computers. Flash only after they agree.
 - The user types the computer name and the pairing code in the **Set up
@@ -43,8 +43,8 @@ Python, use the browser flash in step 4.
 ```powershell
 $dir = Join-Path "$env:USERPROFILE\Downloads" ("ai-passport-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
-$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.6.0"
-$files = "Passport.exe", "Minutes_0.9.11_x64-setup.exe", "ai-passport-firmware.bin"
+$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.7.0"
+$files = "Passport.exe", "ai-passport-firmware.bin"
 foreach ($file in ($files + "SHA256SUMS.txt")) {
 	Invoke-WebRequest "$base/$file" -OutFile "$dir\$file"
 }
@@ -56,30 +56,19 @@ foreach ($file in $files) {
 }
 ```
 
-Continue when all three files print `ok`.
+Continue when both files print `ok`.
 
-## 3. Install Minutes
+## 3. Know about the speech model
 
-Minutes turns speech into text on the computer. Its installer runs without
-questions when you pass `/S`:
+Passport.exe includes Minutes, which turns speech into text on the computer.
+There is nothing to install in this step. If the computer has no speech
+model yet, the setup window in step 5 asks for one. Tell the user to choose
+**Qwen3-ASR 1.7B** (about 1.5 GB), or **Qwen3-ASR 0.6B** on a computer with
+little memory, using **Show all** or **Models** if necessary. They leave
+hardware acceleration on **Auto**, the language automatic and translation off.
 
-```powershell
-$setup = Start-Process "$dir\Minutes_0.9.11_x64-setup.exe" -ArgumentList "/S" -Wait -PassThru
-if ($setup.ExitCode) { throw "Minutes setup failed" }
-$minutes = "$env:LOCALAPPDATA\Minutes\minutes.exe"
-$helpText = & $minutes --help | Out-String
-foreach ($flag in '--transcribe-file','--edit-selection','--ask-selection','--task-step','--post-process','--add-custom-word') {
-    if (!$helpText.Contains($flag)) { throw "Minutes is missing $flag" }
-}
-```
-
-Ask the user to finish onboarding in **Minutes**. Choose **Qwen3-ASR 1.7B**
-(Q5_K_M in this release) or **Qwen3-ASR 0.6B** (Q8_0), using **Show all**
-or **Models** if necessary. Leave hardware acceleration on **Auto** or
-enable **Settings → Advanced → Experimental Features** and choose the first
-Vulkan GPU by name in **Hardware Acceleration**. Leave language automatic and translation
-off. Wait for the download and user confirmation. Do not print the settings
-store, which can contain secrets. Standard dictation works without Vulkan.
+Do not print the Minutes settings store, which can contain secrets. Standard
+dictation works without Vulkan.
 
 ## 4. Flash the Passport
 
@@ -144,18 +133,21 @@ Start-Process "$dir\Passport.exe"
 The **Set up Passport** window opens. Tell the user to do these steps in it:
 
 1. Type a name for this computer, up to 20 characters.
-2. Wait for the window to find the Passport. The Passport then shows a 6-digit
+2. If the window asks for a speech model, select **Choose a model…**, pick one
+   in the Minutes window and wait for the download. Setup continues by itself.
+3. Wait for the window to find the Passport. The Passport then shows a 6-digit
    code.
-3. Type the code in the window.
-4. Hold ▲ on the Passport, say a sentence, and let go. The words appear in the
+4. Type the code in the window.
+5. Hold ▲ on the Passport, say a sentence, and let go. The words appear in the
    window's test box.
 
 During pairing, the state line shows the code as `code=` with 6 digits. Read
 it to the user if the Passport screen is hard to see.
 
-If the window shows **Install Minutes first**, go back to step 3. If no words
-appear at the end of the window, Minutes has no speech model yet. Ask the user
-to finish the model download in Minutes.
+If the window shows **Install Minutes first**, the download is not a release
+build. Go back to step 2. If no words appear at the end, ask the user to
+right-click the Passport tray icon, choose **Dictation settings…** and check
+under **Models** that a model is downloaded.
 
 ## 6. Confirm the install
 
@@ -167,7 +159,8 @@ if (Test-Path "$dir\passport_state.py") { & $python "$dir\passport_state.py" $po
 
 The install is done when these three things are true:
 
-- The installed `Passport.exe` exists.
+- The installed `Passport.exe` exists, and so does
+  `DictationEngine\minutes.exe` in the same folder.
 - The log ends with `event connected`, or a later dictation event such as
   `event pasted`.
 - The state line shows `screen=READY`, `radio=3`, and `hosts=1`. For a
@@ -198,7 +191,7 @@ Do this step only when the user asks for AI polishing or editing by voice.
 Both features need a DeepSeek API key.
 
 Explain that Custom Words may be sent with each AI request. Ask the user
-to enable **Settings → Advanced → Experimental Features**, turn on
+to right-click the Passport tray icon, choose **Dictation settings…**, enable **Settings → Advanced → Experimental Features**, turn on
 **Post Processing** and open the **Post Process** sidebar tab in Minutes.
 
 | Setting | Value |
