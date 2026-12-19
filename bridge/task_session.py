@@ -1,14 +1,16 @@
 import base64
+import hashlib
 import io
 import json
 import os
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from bridge.direct import EditError, _MinutesJsonProcess
+from bridge.direct import EditError, WindowsClipboard, _MinutesJsonProcess
 from bridge.task_cua import front_window, top_windows, window_program, window_title
 from bridge.task_policy import (
     WRITE_TOOLS,
@@ -99,6 +101,153 @@ NOTE_SKIP_TEXT = "Not run: the user added an instruction. Read it below, then pl
 ANSWER_TEXT = "The user answered: \"{}\". Look at the window again before you act."
 CONTINUE_TEXT = "The user pressed Continue. Look at the window again before you act."
 TITLE_DONE = "Done"
+TITLE_NO_PROGRESS = "Stopped: the edits were not taking effect"
+TITLE_UNCONFIRMED = "Couldn't confirm the task finished"
+COPY_TO_CLIPBOARD = "copy_to_clipboard"
+COPY_TO_CLIPBOARD_TOOL = {
+    "type": "function",
+    "function": {
+        "name": COPY_TO_CLIPBOARD,
+        "description": (
+            "Put text on the clipboard without opening, focusing or editing any "
+            "application. Use it when the goal is only to copy something to the "
+            "clipboard. Pass the exact text to copy."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "The exact text to place on the clipboard.",
+                }
+            },
+            "required": ["text"],
+        },
+    },
+}
+LOOP_NOTE_TEXT = (
+    "Passport note: your edits are not taking effect. The window state did not "
+    "change after your last writes. Change your approach instead of repeating the "
+    "same action, or reply with what is done and what is not."
+)
+VERIFY_NOTE_TEXT = (
+    "Passport note: before you finish, say what actually changed and what you "
+    "verified. If the goal is not complete, say so and what is left; if it is "
+    "complete, say what you confirmed."
+)
+NO_PROGRESS_NOTE_AT = 2
+NO_PROGRESS_HALT_AT = 3
+ERROR_HALT_AT = 5
+_VOLATILE_STATE_RE = re.compile(
+    r"\b(?:snapshot_id|ui_tree_revision)=[^\s]+"
+)
+_INCOMPLETE_HINTS = (
+    "ran out of actions",
+    "run out of actions",
+    "action limit",
+    "out of actions",
+    "not quite right",
+    "before i could",
+    "couldn't finish",
+    "could not finish",
+    "did not finish",
+    "didn't finish",
+    "incomplete",
+    "unable to finish",
+    "couldn't complete",
+    "could not complete",
+)
+
+
+def _state_fingerprint(text: Any) -> str:
+    """A hash of a window state with volatile header tokens removed, so identical
+    UI state hashes identically."""
+    if not isinstance(text, str):
+        return ""
+    normalized = _VOLATILE_STATE_RE.sub("", text)
+    normalized = "\n".join(line.rstrip() for line in normalized.splitlines())
+    return hashlib.sha256(normalized.encode("utf-8", "replace")).hexdigest()
+
+
+def _is_bare_done(content: Any) -> bool:
+    """Empty content or a bare "Done" with no period, which claims nothing."""
+    if content is None:
+        return True
+    text = str(content).strip()
+    return text == "" or text.lower() == "done"
+
+
+def _admits_incomplete(content: Any) -> bool:
+    if not isinstance(content, str):
+        return False
+    lowered = content.lower()
+    return any(hint in lowered for hint in _INCOMPLETE_HINTS)
+
+
+class _LoopGuard:
+    """Detects edit loops across observations so the run stops instead of burning
+    its whole budget repeating writes that change nothing."""
+
+    def __init__(self) -> None:
+        # window_id to the set of state fingerprints seen for it.
+        self._seen: Dict[Any, Set[str]] = {}
+        # window_id to the last fingerprint observed for it.
+        self._last: Dict[Any, str] = {}
+        # window_id to the last mutating write signature awaiting an observation.
+        self._pending_write: Dict[Any, str] = {}
+        # write signatures already repeated across observations, per window.
+        self._write_history: Dict[Any, List[str]] = {}
+        self.no_progress = 0
+        self.errors = 0
+        self.warnings = 0
+
+    def reset(self) -> None:
+        self._seen.clear()
+        self._last.clear()
+        self._pending_write.clear()
+        self._write_history.clear()
+        self.no_progress = 0
+        self.errors = 0
+        self.warnings = 0
+
+    def note_error(self) -> None:
+        self.errors += 1
+
+    def note_success(self) -> None:
+        self.errors = 0
+
+    def observe(self, window_id: Any, text: Any) -> bool:
+        """Record a get_window_state result. Returns True when a no-progress write
+        cycle was just detected."""
+        fingerprint = _state_fingerprint(text)
+        if not fingerprint:
+            return False
+        seen = self._seen.setdefault(window_id, set())
+        last = self._last.get(window_id)
+        pending = self._pending_write.pop(window_id, None)
+        progressed = False
+        if pending is not None:
+            history = self._write_history.setdefault(window_id, [])
+            repeated = pending in history
+            unchanged = last is not None and fingerprint == last
+            oscillating = fingerprint in seen
+            if unchanged or oscillating or repeated:
+                self.no_progress += 1
+                progressed = False
+            else:
+                self.no_progress = 0
+                progressed = True
+            history.append(pending)
+            if len(history) > 8:
+                del history[:-8]
+        seen.add(fingerprint)
+        self._last[window_id] = fingerprint
+        return pending is not None and not progressed
+
+    def note_write(self, window_id: Any, signature: str) -> None:
+        if window_id is None:
+            return
+        self._pending_write[window_id] = signature
 
 
 def _encode_payload(
@@ -505,6 +654,8 @@ class TaskRunner:
         max_seconds: float = MAX_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         workbench: Optional[Any] = None,
+        clipboard: Optional[Any] = None,
+        on_trace: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self._goal = goal
         self._background = bool(background)
@@ -515,6 +666,14 @@ class TaskRunner:
         self._max_seconds = float(max_seconds)
         self._clock = clock
         self._workbench = workbench
+        self._clipboard = clipboard
+        self._on_trace = on_trace
+        self._loop = _LoopGuard()
+        self._focus_failures = 0
+        self._tool_names: List[str] = []
+        self._run_id = uuid.uuid4().hex
+        self._stop_reason = ""
+        self._trace_emitted = False
         self._lock = threading.RLock()
         self._stopped = False
         self._started = False
@@ -617,6 +776,7 @@ class TaskRunner:
             if self._stopped or self._final_emitted:
                 return False
             self._notes.append(note)
+            self._loop.reset()
             self._completed.append(NOTE_LABEL.format(note))
             if self._reply_event is not None:
                 self._reply_event.set()
@@ -692,11 +852,13 @@ class TaskRunner:
             self._close_quietly(sync_client)
         if should_emit:
             with self._lock:
+                self._stop_reason = "stopped"
                 self._invoke_callback(
                     TaskUpdate(
                         "stopped", TITLE_STOPPED, steps, "", self._calls, self._launches
                     )
                 )
+            self._emit_trace()
 
     def _output(self, title: str, detail: str) -> Tuple[Optional[TaskOutput], str, str]:
         """What the task made, and the reply with a guessed folder, such as
@@ -755,11 +917,42 @@ class TaskRunner:
                 # The user spoke while this reply was written. The task goes on.
                 return False
             self._final_emitted = True
+            self._stop_reason = state
             steps = self._active_steps_locked()
             self._invoke_callback(
                 TaskUpdate(state, title, steps, detail, self._calls, self._launches, output)
             )
-            return True
+        self._emit_trace()
+        return True
+
+    def _emit_trace(self) -> None:
+        """One privacy-safe diagnostic dict on final completion. Tool names and
+        counts only: never raw text, titles, typed characters, clipboard data or
+        screenshots."""
+        with self._lock:
+            if self._trace_emitted:
+                return
+            self._trace_emitted = True
+            report = {
+                "run_id": self._run_id,
+                "state": self._stop_reason or "stopped",
+                "stop_reason": self._stop_reason or "stopped",
+                "calls": int(self._calls),
+                "launches": int(self._launches),
+                "tools": sorted({str(name) for name in self._tool_names}),
+                "target_windows": sorted(
+                    int(window) for window in self._windows if isinstance(window, int)
+                ),
+                "focus_failures": int(self._focus_failures),
+                "loop_warnings": int(self._loop.warnings),
+                "no_progress_count": int(self._loop.no_progress),
+            }
+            on_trace = self._on_trace
+        if callable(on_trace):
+            try:
+                on_trace(report)
+            except Exception:
+                pass
 
     def _fail(self, title: str, error: Any = None) -> None:
         detail = ""
@@ -872,6 +1065,15 @@ class TaskRunner:
         for window in fresh:
             if self._policy is not None:
                 self._policy.release(window)
+        if launched and retitled and self._policy is not None:
+            note_tab = getattr(self._policy, "note_task_tab", None)
+            if callable(note_tab):
+                for window, _pid, title in retitled:
+                    if _may_be_browser(window_program(window)):
+                        try:
+                            note_tab(window, title)
+                        except Exception:
+                            pass
         landed = [
             (window, pid, title)
             for window, (pid, title) in fresh.items()
@@ -913,22 +1115,79 @@ class TaskRunner:
             return None
         return client
 
-    def _keys_in_front(self, client: Any, window: int, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def _keys_in_front(
+        self, client: Any, window: int, arguments: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
         """Type and press keys as a keyboard does, in front of the user. Sent behind an
         app's back, typing gets lost (Word, Notepad) and Ctrl+S arrives as a plain s.
-        Browsers keep their own routing."""
+        Browsers keep their own routing.
+
+        Returns the arguments to send and, when focusing the target window failed, a
+        tool error message. When focus fails the keyboard tool must not be dispatched
+        blindly into the wrong window."""
         if _may_be_browser(window_program(window)):
-            return arguments
+            return arguments, None
         pid = self._known.get(window, (arguments.get("pid"), ""))[0]
         if not isinstance(pid, int):
-            return arguments
+            return arguments, None
         if front_window() != {"pid": pid, "window_id": window}:
             try:
-                if client.call("bring_to_front", {"pid": pid, "window_id": window}).is_error:
-                    return arguments
+                failed = client.call(
+                    "bring_to_front", {"pid": pid, "window_id": window}
+                ).is_error
             except Exception:
-                return arguments
-        return {**arguments, "delivery_mode": "foreground"}
+                failed = True
+            if failed:
+                with self._lock:
+                    self._focus_failures += 1
+                return arguments, (
+                    "Could not focus the target window, so the keyboard action was "
+                    "not sent. Check the window is open and try again, or call "
+                    "get_window_state first."
+                )
+        return {**arguments, "delivery_mode": "foreground"}, None
+
+    def _track_loop(
+        self,
+        tool_name: str,
+        window_id: Any,
+        arguments: Dict[str, Any],
+        result: Any,
+    ) -> str:
+        """Feed one tool result to the loop guard.
+
+        Returns "" for nothing, "note" to warn the model once that its edits are
+        not taking effect, or "halt" to stop further writes and wrap up as partial.
+        Read-only calls with no writes and no errors never trigger anything."""
+        is_error = bool(getattr(result, "is_error", False))
+        tracked = isinstance(window_id, int) and not isinstance(window_id, bool)
+        if not tracked:
+            return ""
+        if tool_name == "get_window_state" and not is_error:
+            text = getattr(result, "text", "")
+            self._loop.observe(window_id, text)
+        elif tool_name in WRITE_TOOLS and tool_name != "launch_app" and not is_error:
+            signature = self._write_signature(tool_name, window_id, arguments)
+            self._loop.note_write(window_id, signature)
+        if self._loop.no_progress >= NO_PROGRESS_HALT_AT:
+            return "halt"
+        if self._loop.errors >= ERROR_HALT_AT:
+            return "halt"
+        if self._loop.no_progress >= NO_PROGRESS_NOTE_AT and self._loop.warnings == 0:
+            self._loop.warnings += 1
+            return "note"
+        return ""
+
+    @staticmethod
+    def _write_signature(
+        tool_name: str, window_id: Any, arguments: Dict[str, Any]
+    ) -> str:
+        """A stable signature of a mutating write, ignoring volatile fields."""
+        parts = [str(tool_name), str(window_id)]
+        for key in ("text", "value", "keys", "key", "element_token", "x", "y", "name"):
+            if key in arguments:
+                parts.append(f"{key}={arguments.get(key)!r}")
+        return "|".join(parts)
 
     def _keep_in_front(self, client: Any, window: Dict[str, int], launch: bool) -> None:
         """The task's window can take the focus, and the user's typing with it. Give it back.
@@ -980,7 +1239,10 @@ class TaskRunner:
             if self._finish_final("partial", result, detail):
                 return False
         elif not self._has_notes():
-            self._fail(title)
+            if title == TITLE_NO_PROGRESS:
+                self._finish_final("partial", title, "")
+            else:
+                self._fail(title)
             return False
         return not self._stop_requested()
 
@@ -1027,6 +1289,8 @@ class TaskRunner:
             )
             self._policy = policy
             tool_defs = policy.tool_defs(raw_tools) + [ASK_USER_TOOL]
+            if self._clipboard is not None or WindowsClipboard is not None:
+                tool_defs = tool_defs + [COPY_TO_CLIPBOARD_TOOL]
             if self._workbench is not None:
                 tool_defs = tool_defs + list(self._workbench.tool_defs())
             tools = sorted(
@@ -1043,6 +1307,7 @@ class TaskRunner:
                 )
             used_calls = 0
             warn_at = self._max_steps // 5
+            verify_prompted = False
             while True:
                 if self._stop_requested():
                     return
@@ -1074,6 +1339,9 @@ class TaskRunner:
                 except Exception as exc:
                     if self._stop_requested():
                         return
+                    if verify_prompted and self._calls > 0:
+                        self._finish_final("partial", TITLE_UNCONFIRMED, "")
+                        return
                     self._fail(TITLE_STEPPER_ERROR, exc)
                     return
                 if self._stop_requested():
@@ -1081,6 +1349,9 @@ class TaskRunner:
                 try:
                     content, tool_calls = _validate_reply(reply)
                 except ValueError as exc:
+                    if verify_prompted and self._calls > 0:
+                        self._finish_final("partial", TITLE_UNCONFIRMED, "")
+                        return
                     self._fail(TITLE_STEPPER_ERROR, exc)
                     return
                 assistant: Dict[str, Any] = {"role": "assistant"}
@@ -1100,6 +1371,29 @@ class TaskRunner:
                     ]
                 messages.append(assistant)
                 if not tool_calls:
+                    if self._calls > 0 and _is_bare_done(content):
+                        if not verify_prompted:
+                            verify_prompted = True
+                            messages.append(
+                                {"role": "user", "content": VERIFY_NOTE_TEXT}
+                            )
+                            continue
+                        if self._finish_final(
+                            "partial", TITLE_UNCONFIRMED, ""
+                        ):
+                            return
+                        continue
+                    if (
+                        self._calls > 0
+                        and used_calls >= self._max_steps
+                        and _admits_incomplete(content)
+                    ):
+                        title, detail = _split_result(content or "")
+                        if self._finish_final(
+                            "partial", title or TITLE_UNCONFIRMED, detail
+                        ):
+                            return
+                        continue
                     title, detail = _split_result(content or "")
                     if self._finish_final("done", title or TITLE_DONE, detail):
                         return
@@ -1150,6 +1444,56 @@ class TaskRunner:
                                 "role": "tool",
                                 "tool_call_id": call_id,
                                 "content": "Arguments must be a JSON object.",
+                            }
+                        )
+                        continue
+                    if tool_name == COPY_TO_CLIPBOARD:
+                        text = arguments.get("text")
+                        if not isinstance(text, str) or not text:
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call_id,
+                                    "content": "Pass the text to copy in the text parameter.",
+                                }
+                            )
+                            continue
+                        clipboard = self._clipboard
+                        if clipboard is None:
+                            try:
+                                clipboard = WindowsClipboard()
+                            except Exception:
+                                clipboard = None
+                        if clipboard is None:
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call_id,
+                                    "content": "The clipboard is not available on this computer.",
+                                }
+                            )
+                            continue
+                        try:
+                            clipboard.set_text(text)
+                        except Exception:
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call_id,
+                                    "content": "Copying to the clipboard failed.",
+                                }
+                            )
+                            continue
+                        self._calls += 1
+                        self._tool_names.append(COPY_TO_CLIPBOARD)
+                        self._loop.note_success()
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "content": (
+                                    f"Copied {len(text)} characters to the clipboard."
+                                ),
                             }
                         )
                         continue
@@ -1257,8 +1601,18 @@ class TaskRunner:
                         if tool_name == "get_window_state":
                             self._seen_window = window_id
                         elif tool_name in WRITE_TOOLS and tool_name != "launch_app":
-                            # An element_token alone is from the window last looked at.
-                            window_id = self._seen_window if window_id is None else window_id
+                            # An element_token binds to its own snapshot window; only
+                            # fall back to the last seen window when still unknown.
+                            if window_id is None:
+                                resolve = getattr(
+                                    policy, "action_window", None
+                                )
+                                if not callable(resolve):
+                                    resolve = getattr(policy, "_action_window", None)
+                                if callable(resolve):
+                                    window_id = resolve(decision.arguments)
+                            if window_id is None:
+                                window_id = self._seen_window
                             if isinstance(window_id, int):
                                 self._windows.add(window_id)
                         keep = None
@@ -1269,8 +1623,24 @@ class TaskRunner:
                                 self._user_window = front
                             keep = self._user_window
                         arguments = decision.arguments
+                        focus_error: Optional[str] = None
                         if tool_name in KEYBOARD_TOOLS and not self._background and isinstance(window_id, int):
-                            arguments = self._keys_in_front(client, window_id, arguments)
+                            arguments, focus_error = self._keys_in_front(
+                                client, window_id, arguments
+                            )
+                        if focus_error is not None:
+                            self._calls += 1
+                            self._tool_names.append(tool_name)
+                            self._loop.note_error()
+                            self._complete_step(action_label)
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call_id,
+                                    "content": focus_error,
+                                }
+                            )
+                            continue
                         result = client.call(tool_name, arguments)
                         if keep is not None:
                             self._keep_in_front(client, keep, tool_name == "launch_app")
@@ -1280,6 +1650,18 @@ class TaskRunner:
                             and FOREGROUND_HINT in result.text
                             and not self._stop_requested()
                         ):
+                            if isinstance(window_id, int) and not _may_be_browser(
+                                window_program(window_id)
+                            ):
+                                pid = self._known.get(window_id, (None, ""))[0]
+                                if isinstance(pid, int):
+                                    try:
+                                        client.call(
+                                            "bring_to_front",
+                                            {"pid": pid, "window_id": window_id},
+                                        )
+                                    except Exception:
+                                        pass
                             result = client.call(
                                 tool_name,
                                 {**decision.arguments, "delivery_mode": "foreground"},
@@ -1293,6 +1675,11 @@ class TaskRunner:
                         return
                     self._calls += 1
                     self._launches += tool_name == "launch_app"
+                    self._tool_names.append(tool_name)
+                    if result.is_error:
+                        self._loop.note_error()
+                    else:
+                        self._loop.note_success()
                     if tool_name in CHANGING_TOOLS and isinstance(window_id, int) and not result.is_error:
                         if window_id in self._written:
                             self._written.remove(window_id)
@@ -1309,6 +1696,9 @@ class TaskRunner:
                     text = result.text if isinstance(result.text, str) else ""
                     if tool_name == "get_window_state" and not result.is_error:
                         text = _compact_tree(text)
+                    loop_halt = self._track_loop(
+                        tool_name, window_id, decision.arguments, result
+                    )
                     opened = self._new_windows(tool_name == "launch_app" and not result.is_error)
                     if self._landed is not None and not self._background and not self._stop_requested():
                         # The user asked for this app: show it, not just open it behind their work.
@@ -1324,6 +1714,19 @@ class TaskRunner:
                             "content": note + text[:MAX_TOOL_TEXT_CHARS] + opened,
                         }
                     )
+                    if loop_halt == "halt":
+                        if screenshot is not None:
+                            _remove_older_screenshots(messages)
+                            messages.append(screenshot)
+                            screenshot = None
+                        if not self._wrap_up(
+                            messages, tools, tool_calls[index + 1:], None, TITLE_NO_PROGRESS
+                        ):
+                            return
+                        screenshot = None
+                        break
+                    if loop_halt == "note":
+                        messages.append({"role": "user", "content": LOOP_NOTE_TEXT})
                     raw_image = result.image
                     if (
                         isinstance(raw_image, (tuple, list))
