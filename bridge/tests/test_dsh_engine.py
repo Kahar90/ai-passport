@@ -1054,6 +1054,41 @@ class DshRunnerTests(unittest.TestCase):
         self.assertEqual(updates[-1].state, "done")
         self.assertEqual(len(set_calls), 1)
 
+    def test_malformed_config_options_never_break_the_task(self):
+        for config_options in (
+            None,
+            [],
+            "garbage",
+            [{"id": "reasoning_effort"}],
+            [{"id": "reasoning_effort", "options": "not-a-list"}],
+            [{"id": "reasoning_effort", "currentValue": "low", "options": [{"value": "low"}]}],
+        ):
+            with self.subTest(config_options=config_options):
+                base = base_script(text="Done it.")
+
+                def script(process, message, config_options=config_options):
+                    method = message.get("method")
+                    reply = {"jsonrpc": "2.0", "id": message.get("id")}
+                    if method == "session/new":
+                        process.push(
+                            {
+                                **reply,
+                                "result": {
+                                    "sessionId": "s",
+                                    "configOptions": config_options,
+                                },
+                            }
+                        )
+                    elif method == "session/set_config_option":
+                        process.push({**reply, "result": {}})
+                    else:
+                        base(process, message)
+
+                runner, popen, updates, workspace = self._make(script)
+                runner.start()
+                runner.join(timeout=4.0)
+                self.assertEqual(updates[-1].state, "done")
+
     def test_reasoning_effort_reapplied_after_signed_in_model_switch(self):
         base = base_script(text="Done it.")
         model = {"value": "[account, flash]", "name": "Flash"}
@@ -1762,6 +1797,277 @@ class DshRunnerTests(unittest.TestCase):
             except OSError:
                 pass
             self.assertNotIn("consent.json", names)
+
+
+class DshWarmHostTests(unittest.TestCase):
+    def _warm_script(self, state):
+        base = base_script(text="Done it.")
+
+        def script(process, message):
+            method = message.get("method")
+            reply = {"jsonrpc": "2.0", "id": message.get("id")}
+            if method == "initialize":
+                state["initialized"] += 1
+                process.push({**reply, "result": {"protocolVersion": 1}})
+            elif method == "session/new":
+                state["sessions"] += 1
+                process.push({**reply, "result": {"sessionId": "sid-%d" % state["sessions"]}})
+            elif method == "session/resume":
+                process.push({**reply, "result": {"sessionId": message["params"]["sessionId"]}})
+            elif method == "session/set_config_option":
+                state["configs"].append(dict(message["params"]))
+                process.push({**reply, "result": {}})
+            elif method == "session/prompt":
+                if state.get("fail_prompt"):
+                    process.push({**reply, "error": {"code": 1, "message": "boom"}})
+                else:
+                    base(process, message)
+            else:
+                base(process, message)
+
+        return script
+
+    def _make_runner(self, host, workspace, **kwargs):
+        updates = []
+        runner = de.DshTaskRunner(
+            kwargs.pop("goal", "Open Notepad and type hello"),
+            runtime=FAKE_RUNTIME,
+            workspace=workspace,
+            on_update=updates.append,
+            host=host,
+            timeout=kwargs.pop("timeout", 3.0),
+            request_timeout=kwargs.pop("request_timeout", 2.0),
+            confirm_timeout=kwargs.pop("confirm_timeout", 3.0),
+            close_timeout=kwargs.pop("close_timeout", 0.2),
+            **kwargs,
+        )
+        return runner, updates
+
+    def test_two_runs_spawn_and_initialize_once_and_reuse(self):
+        state = {"initialized": 0, "sessions": 0, "configs": []}
+        popen = FakePopen(self._warm_script(state))
+        host = de.DshWarmHost(idle_timeout=0, popen=popen)
+        self.addCleanup(host.close)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        first, updates1 = self._make_runner(host, workspace)
+        first.start()
+        first.join(timeout=4.0)
+        self.assertEqual(updates1[-1].state, "done")
+
+        second, updates2 = self._make_runner(host, workspace)
+        second.start()
+        second.join(timeout=4.0)
+        self.assertEqual(updates2[-1].state, "done")
+
+        self.assertEqual(len(popen.processes), 1)
+        self.assertEqual(state["initialized"], 1)
+        self.assertEqual(state["sessions"], 2)
+        self.assertFalse(popen.processes[0].stdin.closed)
+
+    def test_second_run_skips_failed_signed_in_prompt(self):
+        state = {"initialized": 0, "sessions": 0, "configs": [], "fail_prompt": True}
+        model = {"value": "[account, flash]", "name": "Flash"}
+        groups = [
+            {"group": "deepseek-official", "options": [{"value": "key"}]},
+            {"group": "deepseek-account", "options": [model]},
+        ]
+        base = base_script(text="Done it.")
+        prompt_calls = {"n": 0}
+
+        def script(process, message):
+            method = message.get("method")
+            reply = {"jsonrpc": "2.0", "id": message.get("id")}
+            if method == "initialize":
+                state["initialized"] += 1
+                process.push({**reply, "result": {"protocolVersion": 1}})
+            elif method == "session/new":
+                state["sessions"] += 1
+                options = [{"id": "model", "options": groups}]
+                process.push(
+                    {**reply, "result": {"sessionId": "sid-%d" % state["sessions"], "configOptions": options}}
+                )
+            elif method == "session/set_config_option":
+                state["configs"].append(dict(message["params"]))
+                process.push({**reply, "result": {}})
+            elif method == "session/prompt":
+                prompt_calls["n"] += 1
+                if prompt_calls["n"] == 1:
+                    error = 'turn failed: no API key for provider route "deepseek-official"'
+                    process.push({**reply, "error": {"code": -32603, "message": error}})
+                else:
+                    base(process, message)
+            else:
+                base(process, message)
+
+        popen = FakePopen(script)
+        host = de.DshWarmHost(idle_timeout=0, popen=popen)
+        self.addCleanup(host.close)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        first, updates1 = self._make_runner(host, workspace)
+        first.start()
+        first.join(timeout=4.0)
+        self.assertEqual(updates1[-1].state, "done")
+        self.assertTrue(host.use_account_model)
+
+        prompts_before = prompt_calls["n"]
+        second, updates2 = self._make_runner(host, workspace)
+        second.start()
+        second.join(timeout=4.0)
+        self.assertEqual(updates2[-1].state, "done")
+        # The second run switches the model before its first prompt, so no failing round-trip.
+        self.assertEqual(prompt_calls["n"], prompts_before + 1)
+        model_sets = [c for c in state["configs"] if c["configId"] == "model"]
+        self.assertEqual(len(model_sets), 2)
+        self.assertEqual(len(popen.processes), 1)
+
+    def test_stop_kills_and_resets_the_warm_process(self):
+        state = {"initialized": 0, "sessions": 0, "configs": []}
+
+        def script(process, message):
+            method = message.get("method")
+            reply = {"jsonrpc": "2.0", "id": message.get("id")}
+            if method == "initialize":
+                state["initialized"] += 1
+                process.push({**reply, "result": {"protocolVersion": 1}})
+            elif method == "session/new":
+                state["sessions"] += 1
+                process.push({**reply, "result": {"sessionId": "sid-%d" % state["sessions"]}})
+            elif method == "session/prompt":
+                pass
+            else:
+                base_script()(process, message)
+
+        popen = FakePopen(script)
+        host = de.DshWarmHost(idle_timeout=0, popen=popen)
+        self.addCleanup(host.close)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        runner, updates = self._make_runner(host, workspace, timeout=0.3)
+        runner.start()
+        self.assertTrue(wait_for(lambda: state["sessions"] == 1, timeout=2.0))
+        runner.stop()
+        runner.join(timeout=2.0)
+        self.assertFalse(host.running)
+        self.assertTrue(popen.processes[0].killed or popen.processes[0].terminated)
+
+    def test_failure_kills_and_resets_the_warm_process(self):
+        state = {"initialized": 0, "sessions": 0, "configs": [], "fail_prompt": True}
+        popen = FakePopen(self._warm_script(state))
+        host = de.DshWarmHost(idle_timeout=0, popen=popen)
+        self.addCleanup(host.close)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        runner, updates = self._make_runner(host, workspace)
+        runner.start()
+        runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "partial")
+        self.assertFalse(host.running)
+        self.assertTrue(popen.processes[0].killed or popen.processes[0].terminated)
+
+    def test_denial_kills_and_resets_the_warm_process(self):
+        state = {"initialized": 0, "sessions": 0, "configs": []}
+        permission = {"id": None}
+
+        def script(process, message):
+            method = message.get("method")
+            reply = {"jsonrpc": "2.0", "id": message.get("id")}
+            if method == "initialize":
+                state["initialized"] += 1
+                process.push({**reply, "result": {"protocolVersion": 1}})
+            elif method == "session/new":
+                state["sessions"] += 1
+                process.push({**reply, "result": {"sessionId": "sid-%d" % state["sessions"]}})
+            elif method == "session/prompt":
+                permission["id"] = 7001
+                process.push(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7001,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sid-1",
+                            "options": [
+                                {"optionId": "allow-once", "kind": "allow_once"},
+                                {"optionId": "reject", "kind": "reject_once"},
+                            ],
+                        },
+                    }
+                )
+            else:
+                base_script()(process, message)
+
+        popen = FakePopen(script)
+        host = de.DshWarmHost(idle_timeout=0, popen=popen)
+        self.addCleanup(host.close)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        runner, updates = self._make_runner(host, workspace, confirm_timeout=0.2)
+        runner.start()
+        self.assertTrue(wait_state(updates, "confirm", timeout=2.0))
+        runner.approve(False)
+        runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "partial")
+        self.assertFalse(host.running)
+
+    def test_idle_timer_closes_the_process(self):
+        state = {"initialized": 0, "sessions": 0, "configs": []}
+        popen = FakePopen(self._warm_script(state))
+        host = de.DshWarmHost(idle_timeout=0.2, popen=popen)
+        self.addCleanup(host.close)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        runner, updates = self._make_runner(host, workspace)
+        runner.start()
+        runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "done")
+        self.assertTrue(host.running)
+        self.assertTrue(wait_for(lambda: not host.running, timeout=2.0))
+
+    def test_runtime_change_respawns_the_warm_process(self):
+        state = {"initialized": 0, "sessions": 0, "configs": []}
+        popen = FakePopen(self._warm_script(state))
+        host = de.DshWarmHost(idle_timeout=0, popen=popen)
+        self.addCleanup(host.close)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        first, updates1 = self._make_runner(host, workspace)
+        first.start()
+        first.join(timeout=4.0)
+        self.assertEqual(updates1[-1].state, "done")
+
+        other = de.DshRuntime(node=r"C:\other\node.exe", bin_path=r"C:\other\bin.js")
+        second, updates2 = self._make_runner(host, workspace)
+        second._runtime = other
+        second.start()
+        second.join(timeout=4.0)
+        self.assertEqual(updates2[-1].state, "done")
+        self.assertEqual(len(popen.processes), 2)
+
+    def test_no_runtime_is_partial_and_leaves_no_process(self):
+        state = {"initialized": 0, "sessions": 0, "configs": []}
+        popen = FakePopen(self._warm_script(state))
+        host = de.DshWarmHost(idle_timeout=0, popen=popen)
+        self.addCleanup(host.close)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        runner, updates = self._make_runner(host, workspace)
+        runner._runtime = None
+        with mock.patch.object(de, "find_dsh_runtime", return_value=None):
+            runner.start()
+            runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "partial")
+        self.assertEqual(popen.processes, [])
+        self.assertFalse(host.running)
 
 
 class TaskBriefTests(unittest.TestCase):
