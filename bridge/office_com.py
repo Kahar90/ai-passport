@@ -29,7 +29,67 @@ _EXTENSIONS = {
     "excel": EXCEL_EXTENSIONS,
     "powerpoint": POWERPOINT_EXTENSIONS,
 }
-_PROBE_TIMEOUT = 4.0
+_PROBE_TIMEOUT = 8.0
+_OBJID_NATIVEOM = 0xFFFFFFF0
+
+_PS_EXCEL_SCRIPT = r"""
+$ErrorActionPreference='Stop'
+try {
+    $o = [Runtime.InteropServices.Marshal]::GetActiveObject('Excel.Application')
+    if ($o.ActiveWorkbook -and $o.ActiveWorkbook.FullName) {
+        Write-Output $o.ActiveWorkbook.FullName
+        exit 0
+    }
+    if ($o.ActiveProtectedViewWindow) {
+        $pv = $o.ActiveProtectedViewWindow
+        if ($pv.SourcePath -and $pv.SourceName) {
+            Write-Output (Join-Path $pv.SourcePath $pv.SourceName)
+            exit 0
+        }
+    }
+} catch {}
+try {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class PassportExcelRot {
+    private delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string cls, string title);
+    [DllImport("user32.dll")]
+    private static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lParam);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder sb, int max);
+    [DllImport("oleacc.dll")]
+    private static extern int AccessibleObjectFromWindow(
+        IntPtr hwnd, uint id, ref Guid iid,
+        [MarshalAs(UnmanagedType.IDispatch)] out object obj
+    );
+    public static object GetWindowObject() {
+        IntPtr xl = FindWindow("XLMAIN", null);
+        if (xl == IntPtr.Zero) return null;
+        IntPtr child = IntPtr.Zero;
+        EnumChildWindows(xl, (h, l) => {
+            var sb = new StringBuilder(64);
+            GetClassName(h, sb, 64);
+            if (sb.ToString() == "EXCEL7") { child = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        if (child == IntPtr.Zero) return null;
+        Guid iid = new Guid("00020400-0000-0000-C000-000000000046");
+        object obj;
+        int hr = AccessibleObjectFromWindow(child, 0xFFFFFFF0u, ref iid, out obj);
+        return hr == 0 ? obj : null;
+    }
+}
+"@
+    $win = [PassportExcelRot]::GetWindowObject()
+    if ($win -ne $null -and $win.Parent -ne $null -and $win.Parent.FullName) {
+        Write-Output $win.Parent.FullName
+    }
+} catch {}
+"""
 
 
 @dataclass(frozen=True)
@@ -46,6 +106,47 @@ class ExcelBackup:
     backup_path: str
 
 
+def _probe_excel_from_window(pythoncom, win32com_client) -> Optional[str]:
+    """Bypass Excel's ROT registration delay (KB238610) via AccessibleObjectFromWindow."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    oleacc = ctypes.oledll.oleacc
+    xlmain = user32.FindWindowW("XLMAIN", None)
+    if not xlmain:
+        return None
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, _):
+        buf = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, buf, 64)
+        if buf.value == "EXCEL7":
+            found.append(int(hwnd))
+            return False
+        return True
+
+    user32.EnumChildWindows(xlmain, _cb, 0)
+    if not found:
+        return None
+    ptr = ctypes.c_void_p()
+    hr = oleacc.AccessibleObjectFromWindow(
+        found[0], _OBJID_NATIVEOM, bytes(pythoncom.IID_IDispatch), ctypes.byref(ptr)
+    )
+    if hr != 0 or not ptr.value:
+        return None
+    disp = pythoncom.ObjectFromAddress(ptr.value, pythoncom.IID_IDispatch)
+    win = win32com_client.Dispatch(disp)
+    try:
+        full_name = win.Parent.FullName
+    except Exception:
+        return None
+    return full_name if isinstance(full_name, str) and full_name else None
+
+
 def _probe_in_process(app: str) -> Optional[str]:
     prog_id = _PROG_IDS[app]
     attr = _ACTIVE_ATTRS[app]
@@ -57,14 +158,27 @@ def _probe_in_process(app: str) -> Optional[str]:
         try:
             obj = win32com.client.GetActiveObject(prog_id)
         except Exception:
-            return None
-        try:
-            active = getattr(obj, attr)
-            full_name = active.FullName
-        except Exception:
-            return None
-        if isinstance(full_name, str) and full_name:
-            return full_name
+            obj = None
+        if obj is not None:
+            try:
+                active = getattr(obj, attr)
+                full_name = active.FullName
+                if isinstance(full_name, str) and full_name:
+                    return full_name
+            except Exception:
+                pass
+            if app == "excel":
+                try:
+                    pv = obj.ActiveProtectedViewWindow
+                    if pv and pv.SourcePath and pv.SourceName:
+                        return os.path.join(str(pv.SourcePath), str(pv.SourceName))
+                except Exception:
+                    pass
+        if app == "excel":
+            try:
+                return _probe_excel_from_window(pythoncom, win32com.client)
+            except Exception:
+                return None
         return None
     finally:
         pythoncom.CoUninitialize()
@@ -73,13 +187,16 @@ def _probe_in_process(app: str) -> Optional[str]:
 def _probe_powershell(app: str) -> Optional[str]:
     if os.name != "nt":
         return None
-    prog_id = _PROG_IDS[app]
-    attr = _ACTIVE_ATTRS[app]
-    script = (
-        "$ErrorActionPreference='Stop';"
-        f"$o=[Runtime.InteropServices.Marshal]::GetActiveObject('{prog_id}');"
-        f"$o.{attr}.FullName"
-    )
+    if app == "excel":
+        script = _PS_EXCEL_SCRIPT
+    else:
+        prog_id = _PROG_IDS[app]
+        attr = _ACTIVE_ATTRS[app]
+        script = (
+            "$ErrorActionPreference='Stop';"
+            f"$o=[Runtime.InteropServices.Marshal]::GetActiveObject('{prog_id}');"
+            f"$o.{attr}.FullName"
+        )
     kwargs = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,

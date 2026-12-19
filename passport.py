@@ -1253,6 +1253,10 @@ def build_task_workbench(
         active_doc=active_doc,
         explorer_dir=explorer_dir,
     )
+    print(
+        f"workbench doc={active_doc.app if active_doc else 'none'} skills={len(installed)}",
+        flush=True,
+    )
 
     return TaskWorkbench(
         work_dir=work_dir,

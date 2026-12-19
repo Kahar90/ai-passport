@@ -516,6 +516,11 @@ class TaskWorkbench:
                 continue
             env[name] = value
         env["PYTHONIOENCODING"] = "utf-8"
+        if self.python_exe:
+            py_dir = os.path.dirname(self.python_exe)
+            if py_dir:
+                existing_path = env.get("PATH", "")
+                env["PATH"] = py_dir + (os.pathsep + existing_path if existing_path else "")
         fence = str(fence_dir(self.work_dir))
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = fence + (os.pathsep + existing if existing else "")

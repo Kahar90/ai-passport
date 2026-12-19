@@ -169,20 +169,33 @@ def build_claude_prompt(goal: str, workbench: Any) -> str:
         context = workbench.context_message(goal)
     except Exception:
         context = ""
-    rules = (
-        "Rules for this task:\n"
+    rule_lines = [
+        "Rules for this task:",
         "- Work strictly inside the task working folder, the named target "
         "document (if any), and the skills folder passed with --add-dir. Never "
-        "search Documents, Desktop, or Downloads for templates or other files.\n"
-        "- For Excel: a backup was already saved; keep the original sheets "
-        "unchanged and add new cleaned, pivot, or chart sheets.\n"
-        "- For PowerPoint: write a new styled .pptx in the working folder; never "
-        "overwrite the user's open deck.\n"
-        "- Visually inspect the rendered output once, fix real defects, verify "
-        "once, then stop instead of over-polishing.\n"
-        "- Reply with a concise plain-text summary (no markdown tables) and "
-        "include the full path to the output file."
+        "search Documents, Desktop, or Downloads for templates or other files.",
+    ]
+    if getattr(workbench, "excel_backup", None) is not None:
+        rule_lines.append(
+            "- For Excel: a backup was already saved; keep the original sheets "
+            "unchanged and add new cleaned, pivot, or chart sheets."
+        )
+    else:
+        rule_lines.append(
+            "- For Excel: keep the original sheets unchanged and add new "
+            "cleaned, pivot, or chart sheets."
+        )
+    rule_lines.extend(
+        [
+            "- For PowerPoint: write a new styled .pptx in the working folder; never "
+            "overwrite the user's open deck.",
+            "- Visually inspect the rendered output once, fix real defects, verify "
+            "once, then stop instead of over-polishing.",
+            "- Reply with a concise plain-text summary (no markdown tables) and "
+            "include the full path to the output file.",
+        ]
     )
+    rules = "\n".join(rule_lines)
     parts = [goal.strip()]
     if context:
         parts.append(str(context).strip())
