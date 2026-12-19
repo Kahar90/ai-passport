@@ -457,17 +457,20 @@ class ClaudeDocumentRunner:
             steps = self._done_steps_locked()
         self._invoke_callback(TaskUpdate("working", label, steps))
 
-    def _finish_done(self, result_text: str) -> None:
-        title, detail = _split_result(result_text)
-        output = None
+    def _resolve_output(self, result_text: str) -> Optional[TaskOutput]:
+        """Find the produced file the task should offer to open, if any."""
         try:
             path = self._workbench.best_output_file(result_text)
         except Exception:
             path = None
-        if isinstance(path, str) and path:
-            output = TaskOutput(
-                "file", path, _label("Open", os.path.basename(path), "file")
-            )
+        if not isinstance(path, str) or not path:
+            return None
+        name = os.path.basename(path) or path
+        return TaskOutput("file", path, _label("Open", name, "file"))
+
+    def _finish_done(self, result_text: str) -> None:
+        title, detail = _split_result(result_text)
+        output = self._resolve_output(result_text)
         with self._lock:
             if self._stopped or self._final_emitted:
                 return
