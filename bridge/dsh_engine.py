@@ -935,8 +935,16 @@ class DshWarmHost:
         """Return a live initialized process for this runtime/workspace, spawning if needed."""
         self._cancel_idle()
         with self._lock:
+            process = self._process
+            alive = True
+            if process is not None:
+                try:
+                    alive = process.poll() is None
+                except Exception:
+                    alive = False
             reuse = (
-                self._process is not None
+                process is not None
+                and alive
                 and self._initialized
                 and self._runtime == runtime
                 and self._workspace == workspace
@@ -944,10 +952,15 @@ class DshWarmHost:
             )
         if reuse:
             with self._lock:
-                process = self._process
                 line_queue = self._line_queue
                 server = self._elicitation
                 self._active_runner = runner
+            # Drop any lines left over from the previous turn so they cannot seed this one.
+            while True:
+                try:
+                    line_queue.get_nowait()
+                except queue.Empty:
+                    break
             return process, line_queue, server
         self._discard()
         server = self._start_elicitation()
@@ -976,13 +989,16 @@ class DshWarmHost:
         self._arm_idle()
 
     def discard(self, runner: "DshTaskRunner") -> None:
-        """The turn ended badly: kill and drop the process."""
+        """The turn ended badly: kill and drop the process, but only if it is still this
+        runner's turn. A stopped runner's late finally-side discard must not kill a process
+        that a newer runner has already acquired."""
         with self._lock:
-            if self._active_runner is runner:
-                self._active_runner = None
+            if self._active_runner is not runner:
+                return
+            self._active_runner = None
         self._discard()
 
-    def _discard(self) -> None:
+    def _discard(self, *, graceful: bool = False) -> None:
         with self._lock:
             process = self._process
             server = self._elicitation
@@ -997,7 +1013,7 @@ class DshWarmHost:
             self._workspace = None
             self._profile = None
         if process is not None:
-            self._close_process(process, kill=True)
+            self._close_process(process, kill=not graceful)
         if server is not None:
             try:
                 server.stop()
@@ -1014,7 +1030,7 @@ class DshWarmHost:
         self._cancel_idle()
         with self._lock:
             self._active_runner = None
-        self._discard()
+        self._discard(graceful=True)
 
 
 class DshTaskRunner:
@@ -1490,11 +1506,7 @@ class DshTaskRunner:
         if not isinstance(params, dict):
             return
         session_id = params.get("sessionId")
-        if (
-            isinstance(session_id, str)
-            and self._session_id
-            and session_id != self._session_id
-        ):
+        if isinstance(session_id, str) and session_id != self._session_id:
             return
         update = params.get("update")
         if not isinstance(update, dict):

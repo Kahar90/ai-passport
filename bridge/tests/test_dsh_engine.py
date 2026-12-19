@@ -99,6 +99,16 @@ class FakeProcess:
     def wait(self, timeout=None):
         return self.returncode
 
+    def poll(self):
+        if self.terminated or self.killed or self._closed_for_read:
+            return self.returncode
+        return None
+
+    def mark_exited(self, returncode=0):
+        self._closed_for_read = True
+        self.returncode = returncode
+        self.push_raw(None)
+
     def terminate(self):
         self.terminated = True
         self.returncode = 1
@@ -2067,6 +2077,105 @@ class DshWarmHostTests(unittest.TestCase):
             runner.join(timeout=4.0)
         self.assertEqual(updates[-1].state, "partial")
         self.assertEqual(popen.processes, [])
+        self.assertFalse(host.running)
+
+    def test_late_discard_from_stopped_runner_does_not_kill_next_process(self):
+        state = {"initialized": 0, "sessions": 0, "configs": []}
+        popen = FakePopen(self._warm_script(state))
+        host = de.DshWarmHost(idle_timeout=0, popen=popen)
+        self.addCleanup(host.close)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        first, updates1 = self._make_runner(host, workspace)
+        first.start()
+        first.join(timeout=4.0)
+        self.assertEqual(updates1[-1].state, "done")
+
+        second, updates2 = self._make_runner(host, workspace)
+        second.start()
+        second.join(timeout=4.0)
+        self.assertEqual(updates2[-1].state, "done")
+        self.assertEqual(len(popen.processes), 1)
+
+        # The first runner is long finished; its late discard must not touch the live process.
+        host.discard(first)
+        self.assertTrue(host.running)
+        self.assertFalse(popen.processes[0].killed)
+
+    def test_crashed_idle_process_is_respawned_not_reused(self):
+        state = {"initialized": 0, "sessions": 0, "configs": []}
+        popen = FakePopen(self._warm_script(state))
+        host = de.DshWarmHost(idle_timeout=0, popen=popen)
+        self.addCleanup(host.close)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        first, updates1 = self._make_runner(host, workspace)
+        first.start()
+        first.join(timeout=4.0)
+        self.assertEqual(updates1[-1].state, "done")
+        self.assertTrue(host.running)
+
+        # The warm process dies while idle.
+        popen.processes[0].mark_exited(returncode=1)
+
+        second, updates2 = self._make_runner(host, workspace)
+        second.start()
+        second.join(timeout=4.0)
+        self.assertEqual(updates2[-1].state, "done")
+        self.assertEqual(len(popen.processes), 2)
+
+    def test_stale_session_updates_do_not_seed_the_next_task(self):
+        state = {"initialized": 0, "sessions": 0, "configs": []}
+        popen = FakePopen(self._warm_script(state))
+        host = de.DshWarmHost(idle_timeout=0, popen=popen)
+        self.addCleanup(host.close)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        first, updates1 = self._make_runner(host, workspace)
+        first.start()
+        first.join(timeout=4.0)
+        self.assertEqual(updates1[-1].state, "done")
+
+        # A stale update from the previous session is left in the shared queue.
+        popen.processes[0].push(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sid-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "STALE_TEXT"},
+                    },
+                },
+            }
+        )
+
+        second, updates2 = self._make_runner(host, workspace)
+        second.start()
+        second.join(timeout=4.0)
+        self.assertEqual(updates2[-1].state, "done")
+        self.assertEqual(updates2[-1].title, "Done it.")
+        self.assertNotIn("STALE_TEXT", repr(updates2))
+
+    def test_close_uses_graceful_stdin_close_not_kill(self):
+        state = {"initialized": 0, "sessions": 0, "configs": []}
+        popen = FakePopen(self._warm_script(state))
+        host = de.DshWarmHost(idle_timeout=0, popen=popen)
+        workspace = make_dir("passport-warm-")
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+
+        runner, updates = self._make_runner(host, workspace)
+        runner.start()
+        runner.join(timeout=4.0)
+        self.assertEqual(updates[-1].state, "done")
+        process = popen.processes[0]
+        host.close()
+        self.assertTrue(process.stdin.closed)
+        self.assertFalse(process.killed)
         self.assertFalse(host.running)
 
 
