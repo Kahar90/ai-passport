@@ -186,8 +186,38 @@ def _probe_in_process(app: str) -> Optional[str]:
         pythoncom.CoUninitialize()
 
 
+_WINDOW_CLASSES = {
+    "powerpoint": "PPTFrameClass",
+    "excel": "XLMAIN",
+}
+
+
+def _office_window_present(app: str) -> bool:
+    """True when an Office window of this app exists, so COM has something to talk to."""
+    if os.name != "nt":
+        return False
+    class_name = _WINDOW_CLASSES.get(app)
+    if not class_name:
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.user32.FindWindowW(class_name, None))
+    except (AttributeError, OSError):
+        return False
+
+
+def _encoded_powershell(script: str) -> str:
+    """Encode a PowerShell script so -EncodedCommand parses it without quote corruption."""
+    import base64
+
+    return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+
+
 def _probe_powershell(app: str) -> Optional[str]:
     if os.name != "nt":
+        return None
+    if not _office_window_present(app):
         return None
     if app == "excel":
         script = _PS_EXCEL_SCRIPT
@@ -209,7 +239,8 @@ def _probe_powershell(app: str) -> Optional[str]:
     }
     try:
         result = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+             _encoded_powershell(script)],
             **kwargs,
         )
     except (OSError, subprocess.SubprocessError):
@@ -287,10 +318,13 @@ def _copy_unsaved_workbook(source: str, target: Path) -> bool:
     """Let Excel write a copy when the open workbook has edits that are not on disk yet."""
     if os.name != "nt":
         return False
+    if not _office_window_present("excel"):
+        return False
     env = dict(os.environ, PASSPORT_BOOK=str(source), PASSPORT_COPY=str(target))
     try:
         subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_UNSAVED_COPY_SCRIPT],
+            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+             _encoded_powershell(_PS_UNSAVED_COPY_SCRIPT)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

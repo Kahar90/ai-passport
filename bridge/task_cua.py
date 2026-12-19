@@ -1,5 +1,6 @@
 """Reads and raises windows on the desktop."""
 
+import os
 from typing import Any, Dict, Optional, Tuple
 
 
