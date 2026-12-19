@@ -1435,7 +1435,7 @@ _COPY_NUMBER_WORDS = (
     "digit",
 )
 
-_NUMBER_TOKEN = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+_NUMBER_TOKEN = re.compile(r"-?\d(?:[\d,]*\d)?(?:\.\d+)?")
 
 _NEGATION_CLAUSE = re.compile(
     r"(?:don't|do not|dont|without|no need to|never)\b[^.!?]*", re.I
@@ -1477,7 +1477,7 @@ def resolve_direct_copy(
     effective = _strip_negations(lowered)
     if any(word in effective for word in _COPY_TRANSFORM_WORDS):
         return None
-    if not any(word in lowered for word in _COPY_REQUEST_WORDS):
+    if not any(word in effective for word in _COPY_REQUEST_WORDS):
         return None
     latest = turns[-1]
     answer = plain_answer(latest.answer)
@@ -2469,7 +2469,9 @@ class DirectPipeline:
                     copy_result = AskResult(
                         "answer", f"Copied {copy_value} to your clipboard."
                     )
-                    next_conversation = conversation.after(instruction, copy_result)
+                    next_conversation = conversation.after(
+                        instruction, copy_result, typed=typed_text is not None
+                    )
                     self._remember_conversation(
                         next_conversation, copy_result, job_epoch
                     )

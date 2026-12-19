@@ -414,6 +414,8 @@ class TaskController:
             composed += f"\nRecent request, for context: {latest.goal}"
         if not _is_bare_result(latest.result):
             composed += f"\nIt ended with: {latest.result[:MAX_RESULT_CONTEXT]}"
+        if root.target and root.target != latest.target:
+            composed += f"\nTarget output: {root.target}"
         if latest.target:
             composed += f"\nTarget output: {latest.target}"
         return composed
@@ -474,7 +476,7 @@ class TaskController:
             self._current_turn = None
         if self._runner is not None:
             self.stop()
-        run_goal = self._date_anchor(self._composed_goal(goal))
+        run_goal = self._composed_goal(self._date_anchor(goal))
         stepper = MinutesTaskStepper(self._exe)
         cua_path = self._cua_path
 

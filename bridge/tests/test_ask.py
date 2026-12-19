@@ -2074,6 +2074,26 @@ class ResolveDirectCopyTests(unittest.TestCase):
             "120,000",
         )
 
+    def test_number_request_does_not_keep_trailing_comma(self):
+        conversation = _conversation_with("It is 120,000, which is correct.")
+        self.assertEqual(
+            resolve_direct_copy("copy just the number", conversation),
+            "120,000",
+        )
+
+    def test_negated_copy_with_transform_does_not_copy(self):
+        conversation = _conversation_with("Fifteen percent of 800,000 is 120,000.")
+        self.assertIsNone(
+            resolve_direct_copy("translate it, don't copy it", conversation)
+        )
+
+    def test_negated_transform_with_copy_still_copies(self):
+        conversation = _conversation_with("Fifteen percent of 800,000 is 120,000.")
+        self.assertEqual(
+            resolve_direct_copy("copy it, don't translate it", conversation),
+            "Fifteen percent of 800,000 is 120,000.",
+        )
+
     def test_transform_request_returns_none(self):
         conversation = _conversation_with("Fifteen percent of 800,000 is 120,000.")
         self.assertIsNone(

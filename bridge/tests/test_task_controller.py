@@ -705,6 +705,23 @@ class TaskControllerContinuityTests(unittest.TestCase):
         self.assertIn(r"C:\Users\Demo\Documents\schedule.txt", harness.runners[1].goal)
         self.assertIn("Target output:", harness.runners[1].goal)
 
+    def test_root_turn_target_is_kept_across_two_followups(self):
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(harness)
+        controller.start("Put tennis and dinner in a new Notepad tab.", False)
+        harness.runners[0].on_update(
+            TaskUpdate(
+                "done",
+                "Put both events in Notepad.",
+                (),
+                output=TaskOutput("file", r"C:\Users\Demo\Documents\schedule.txt", "Open file"),
+            )
+        )
+        controller.add_note("Move dinner 45 minutes earlier in the same note.")
+        harness.runners[1].on_update(TaskUpdate("done", "Done", ()))
+        controller.add_note("Also add lunch to the same note.")
+        self.assertIn(r"C:\Users\Demo\Documents\schedule.txt", harness.runners[2].goal)
+
     def test_explicit_stop_isolates_next_task(self):
         harness = ControllerHarness(consent=True)
         controller = self._controller(harness)
@@ -761,6 +778,33 @@ class TaskControllerContinuityTests(unittest.TestCase):
         controller = self._controller(harness, now=lambda: 1 / 0)
         controller.start("Find me a game tomorrow.", False)
         self.assertEqual(harness.runners[0].goal, "Find me a game tomorrow.")
+
+    def test_prior_context_year_does_not_suppress_anchor(self):
+        import datetime
+
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(
+            harness, now=lambda: datetime.datetime(2026, 12, 19, 17, 8, 34)
+        )
+        controller.start("Find a venue for 1500 rupees.", False)
+        harness.runners[0].on_update(TaskUpdate("done", "Found one.", ()))
+        controller.add_note("Book it for tomorrow.")
+        goal = harness.runners[1].goal
+        self.assertIn("December 20, 2026", goal)
+        self.assertIn("Sunday", goal)
+
+    def test_prior_context_today_does_not_anchor_plain_goal(self):
+        import datetime
+
+        harness = ControllerHarness(consent=True)
+        controller = self._controller(
+            harness, now=lambda: datetime.datetime(2026, 12, 19, 17, 8, 34)
+        )
+        controller.start("Check the schedule for today.", False)
+        harness.runners[0].on_update(TaskUpdate("done", "Checked.", ()))
+        controller.add_note("Open Calculator.")
+        goal = harness.runners[1].goal
+        self.assertNotIn("Local date:", goal)
 
     def test_failed_start_does_not_seed_turn_history(self):
         harness = ControllerHarness(consent=True)
