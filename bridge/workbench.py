@@ -132,10 +132,16 @@ class TaskWorkbench:
                 )
                 if backup_path:
                     lines.append("Excel backup: %s" % backup_path)
+                    source = (
+                        "The workbook may be open and locked in Excel, so start from the Excel "
+                        "backup, which has its latest content, "
+                    )
+                else:
+                    # Naming a backup that does not exist sends the agent searching the disk.
+                    source = "Start from a copy of the active document, "
                 lines.append(
                     "Keep original sheets unchanged; put changes on new sheets. "
-                    "The workbook may be open and locked in Excel, so start from the Excel "
-                    "backup, which has its latest content, and save the updated workbook as "
+                    + source + "and save the updated workbook as "
                     "a new file in the working folder (Passport will automatically "
                     "save it into the active folder)."
                 )

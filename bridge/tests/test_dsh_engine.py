@@ -1565,6 +1565,13 @@ class TaskBriefTests(unittest.TestCase):
         self.assertNotIn("read_skill", brief)
         self.assertNotIn("run_script", brief)
 
+    def test_a_workbook_without_a_backup_does_not_send_the_agent_looking_for_one(self):
+        doc = SimpleNamespace(app="excel", path=r"C:\Files\sales.xlsx", name="sales.xlsx")
+        brief = de.task_brief("Add a total", self._workbench(active_doc=doc))
+        self.assertIn(doc.path, brief)
+        self.assertNotIn("Excel backup", brief)
+        self.assertIn("Start from a copy of the active document", brief)
+
     def test_only_a_background_task_is_told_to_leave_the_focus_alone(self):
         self.assertIn(de.DSH_BACKGROUND_TEXT, de.task_brief("x", background=True))
         self.assertNotIn(de.DSH_BACKGROUND_TEXT, de.task_brief("x"))
