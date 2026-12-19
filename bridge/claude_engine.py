@@ -350,9 +350,12 @@ class ClaudeDocumentRunner:
         if process is not None:
             self._kill_process(process)
         if should_emit:
-            self._invoke_callback(
-                TaskUpdate("stopped", TITLE_CLAUDE_STOPPED, steps)
-            )
+            self._emit_stopped(steps)
+
+    def _emit_stopped(self, steps: Tuple[Tuple[str, bool], ...]) -> None:
+        self._invoke_callback(
+            TaskUpdate("stopped", TITLE_CLAUDE_STOPPED, steps)
+        )
 
     @staticmethod
     def _kill_process(process: Any) -> None:
@@ -548,9 +551,7 @@ class ClaudeDocumentRunner:
                         return
                     self._final_emitted = True
                     steps = self._done_steps_locked()
-                self._invoke_callback(
-                    TaskUpdate("stopped", TITLE_CLAUDE_STOPPED, steps)
-                )
+                self._emit_stopped(steps)
                 return
             try:
                 self._workbench.grant_script_consent()
