@@ -181,7 +181,7 @@ def _strand_static(width: int, height: int, supersample: int):
         col_end = col_start
     x_cols = np.arange(col_start, col_end, dtype=np.float32)
     u_cols = np.clip((x_cols / fx - 15.0) / 150.0, 0.0, 1.0).astype(np.float32)
-    env_cols = (np.sin(np.pi * u_cols) ** 1.7).astype(np.float32)
+    env_cols = np.maximum(np.sin(np.pi * u_cols), 0.0).astype(np.float32) ** 1.7
     return (
         fx,
         fy,

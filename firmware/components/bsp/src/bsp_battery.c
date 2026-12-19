@@ -77,14 +77,15 @@ static int cw_enter_active(void) {
 // 同时检查 UPDATE_FLAG 和 80 字节内容，避免只凭标志误用旧电芯参数。
 static int cw_profile_matches(bool *matches) {
     uint8_t val = 0;
+    uint8_t buf[CW_PROFILE_SIZE];
     *matches = false;
 
     if (cw_read(CW_REG_SOC_ALERT, &val, 1) != 0) return -1;
     if ((val & CW_UPDATE_FLAG) == 0) return 0;
 
+    if (cw_read(CW_REG_PROFILE, buf, sizeof(buf)) != 0) return -1;
     for (size_t i = 0; i < CW_PROFILE_SIZE; i++) {
-        if (cw_read((uint8_t)(CW_REG_PROFILE + i), &val, 1) != 0) return -1;
-        if (val != s_battery_profile[i]) return 0;
+        if (buf[i] != s_battery_profile[i]) return 0;
     }
 
     *matches = true;
@@ -119,24 +120,21 @@ static int cw_update_profile(void) {
 
 // 首次计算期间 SOC 可能暂时大于 100；冷启动（深睡唤醒/久置断电后）SOC 与电压
 // 可能同时读到 0——供电中的板上 0 mV 物理不可能，低于 2500 mV 也带不动 3.3V
-// 供电链路，一律视为尚未就绪，在等待窗口内继续轮询。
+// 供电链路，一律视为尚未就绪。这里只做一次即时非阻塞检查，不等待：USB 深睡
+// 唤醒时若芯片还在重算，软降级返回，主循环每 1000 ms 的轮询会自愈。
 #define CW_MV_MIN_PLAUSIBLE 2500
 
-static int cw_wait_soc_ready(void) {
-    for (int retry = 0; retry < 50; retry++) {
-        uint8_t soc = 0;
-        vTaskDelay(pdMS_TO_TICKS(100));
-        if (cw_read(CW_REG_SOC_H, &soc, 1) == 0 && soc <= 100 &&
-            bsp_battery_mv() >= CW_MV_MIN_PLAUSIBLE) return 0;
-    }
-    return -1;
+static bool cw_soc_ready_now(void) {
+    uint8_t soc = 0;
+    if (cw_read(CW_REG_SOC_H, &soc, 1) != 0) return false;
+    return soc <= 100 && bsp_battery_mv() >= CW_MV_MIN_PLAUSIBLE;
 }
 
 esp_err_t bsp_battery_init(void) {
     if (s_ready) return ESP_OK;
 
     // 一次性探测(总线/句柄/VERSION/profile)只在无句柄时执行;软降级后的
-    // 重试直接进入 profile 校验与就绪等待。
+    // 重试直接进入 profile 校验与即时就绪检查。
     esp_err_t e = ESP_OK;
     if (!s_dev) {
     e = bsp_i2c_init();
@@ -188,12 +186,12 @@ esp_err_t bsp_battery_init(void) {
         ESP_LOGI(TAG, "万锂新能源 500mAh profile2 XIL40X 20261020 已匹配");
     }
 
-    if (cw_wait_soc_ready() != 0) {
+    if (!cw_soc_ready_now()) {
         // 软降级:句柄保留、s_ready 仍为假。soc()/mv() 照常读芯片当前值
         // (插着 USB 唤醒时重算可能整段超时、读数被充电路径带偏是已知现象,
-        // 应用层的周期刷新会在电量计追上来后自愈);重试 init 只重跑等待。
-        ESP_LOGE(TAG, "等待首次 SOC 计算超时(软降级,运行期读数继续可用)");
-        return ESP_ERR_TIMEOUT;
+        // 应用层每 1000 ms 的周期刷新会在电量计追上来后自愈);重试 init 只重跑本检查。
+        ESP_LOGW(TAG, "首次 SOC 尚未就绪(软降级,运行期读数继续可用)");
+        return ESP_OK;
     }
     s_ready = true;
 
