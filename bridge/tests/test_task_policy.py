@@ -1257,5 +1257,343 @@ class UsersBrowserWindowTests(unittest.TestCase):
         )
 
 
+class GoalConstraintTests(unittest.TestCase):
+    """Explicit negative goal constraints, unsolicited saves, and the action_window helper."""
+
+    def test_forbid_save_denies_save_actions(self):
+        policy = TaskPolicy(False, goal="Add a line to the note. Don't save anything.")
+        policy.observe(
+            'window_id=10 pid=100 snapshot_id=n1\n'
+            '- Window "Note - Notepad"\n'
+            '  - [1] MenuItem "Save" [actions=[invoke]]\n'
+            '  - [2] MenuItem "Save as" [actions=[invoke]]\n'
+        )
+        for name, args in (
+            ("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "s"]}),
+            ("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "shift", "s"]}),
+            ("press_key", {"pid": 100, "window_id": 10, "key": "s", "modifiers": ["ctrl"]}),
+            ("press_key", {"pid": 100, "window_id": 10, "key": "F12"}),
+            ("click", {"element_token": "n1:1"}),
+            ("click", {"element_token": "n1:2"}),
+            ("click", {"pid": 100, "window_id": 10, "x": 5, "y": 5, "target_text": "Save"}),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(policy.check(name, args).kind, "deny")
+
+    def test_forbid_modify_denies_mutations_but_allows_navigation(self):
+        policy = TaskPolicy(False, goal="Tell me what the note says, read only.")
+        self.assertEqual(
+            policy.check("get_window_state", {"pid": 100, "window_id": 10}).kind, "allow"
+        )
+        for name, args in (
+            ("type_text", {"pid": 100, "window_id": 10, "text": "x"}),
+            ("set_value", {"pid": 100, "window_id": 10, "value": "x"}),
+            ("press_key", {"pid": 100, "window_id": 10, "key": "BackSpace"}),
+            ("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "v"]}),
+        ):
+            with self.subTest(denied=name, args=args):
+                self.assertEqual(policy.check(name, args).kind, "deny")
+        for name, args in (
+            ("press_key", {"pid": 100, "window_id": 10, "key": "Down"}),
+            ("press_key", {"pid": 100, "window_id": 10, "key": "Escape"}),
+            ("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "c"]}),
+        ):
+            with self.subTest(allowed=name, args=args):
+                self.assertEqual(policy.check(name, args).kind, "allow")
+
+    def test_forbid_launch_denies_launch_app(self):
+        policy = TaskPolicy(False, goal="Copy the answer. Don't open any applications.")
+        self.assertEqual(policy.check("launch_app", {"name": "Notepad"}).kind, "deny")
+
+    def test_unsolicited_save_confirms_but_explicit_save_allows(self):
+        edit_only = TaskPolicy(False, goal="Put the draft on the same note.")
+        edit_only.observe(
+            'window_id=10 pid=100 snapshot_id=n2\n'
+            '- Window "Schedule - Notepad"\n'
+            '  - [1] MenuItem "Save" [actions=[invoke]]\n'
+        )
+        self.assertEqual(
+            edit_only.check("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "s"]}).kind,
+            "confirm",
+        )
+        self.assertEqual(edit_only.check("click", {"element_token": "n2:1"}).kind, "confirm")
+
+        explicit = TaskPolicy(False, goal="Save the note as Tennis-split-19Dec.txt.")
+        explicit.observe(
+            'window_id=10 pid=100 snapshot_id=n3\n'
+            '- Window "Split - Notepad"\n'
+            '  - [1] MenuItem "Save" [actions=[invoke]]\n'
+        )
+        self.assertEqual(
+            explicit.check("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "s"]}).kind,
+            "allow",
+        )
+
+    def test_empty_goal_does_not_confirm_save(self):
+        policy = TaskPolicy(False, goal="")
+        policy.observe(
+            'window_id=10 pid=100 snapshot_id=n4\n'
+            '- Window "Note - Notepad"\n'
+            '  - [1] MenuItem "Save" [actions=[invoke]]\n'
+        )
+        self.assertNotEqual(
+            policy.check("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "s"]}).kind,
+            "confirm",
+        )
+
+    def test_action_window_is_public(self):
+        policy = TaskPolicy(False)
+        policy.observe(
+            'window_id=10 pid=100 snapshot_id=n5\n'
+            '- Window "Note - Notepad"\n'
+            '  - [1] MenuItem "Save" [actions=[invoke]]\n'
+        )
+        self.assertEqual(policy.action_window({"window_id": 10}), 10)
+        self.assertEqual(policy.action_window({"element_token": "n5:1"}), 10)
+        self.assertIsNone(policy.action_window({}))
+        self.assertIsNone(policy.action_window("not a dict"))
+
+
+TASK_BROWSER_USER_TREE = (
+    "window_id=500 pid=40 elements=16 snapshot_id=b1 ui_tree_revision=1\n"
+    '- Window "Inbox - Google Chrome"\n'
+    '  - Pane "Google Chrome"\n'
+    '      - [73] Button "Close" [actions=[invoke]]\n'
+    '        - [70] Button "Back" [actions=[invoke]]\n'
+    '        - [71] Button "Reload" [actions=[invoke]]\n'
+    '          - [5] Edit "Address and search bar" [value="mail.example.com" actions=[set_value]]\n'
+    '        - [10] Document "Inbox" [value="https://mail.example.com" actions=[set_value,scroll]]\n'
+    '            - [51] Edit "Search" [actions=[set_value]]\n'
+    '                - [91] TabItem "Inbox" [selected=true actions=[select]]\n'
+    '                - [92] TabItem "Draft" [selected=false actions=[select]]\n'
+    '          - [93] Button "New tab" [actions=[invoke]]'
+)
+
+TASK_BROWSER_TASK_TREE = (
+    "window_id=500 pid=40 elements=16 snapshot_id=b2 ui_tree_revision=2\n"
+    '- Window "HEAD Speed Pro Search - Google Chrome"\n'
+    '  - Pane "Google Chrome"\n'
+    '      - [73] Button "Close" [actions=[invoke]]\n'
+    '        - [70] Button "Back" [actions=[invoke]]\n'
+    '        - [71] Button "Reload" [actions=[invoke]]\n'
+    '          - [5] Edit "Address and search bar" [value="example.com/search" actions=[set_value]]\n'
+    '        - [10] Document "HEAD Speed Pro Search" [value="https://example.com/search" actions=[set_value,scroll]]\n'
+    '            - [51] Hyperlink "Used HEAD Speed Pro Listing 1" [actions=[invoke]]\n'
+    '                - [91] TabItem "Inbox" [selected=false actions=[select]]\n'
+    '                - [92] TabItem "Draft" [selected=false actions=[select]]\n'
+    '                - [95] TabItem "HEAD Speed Pro Search" [selected=true actions=[select]]\n'
+    '          - [93] Button "New tab" [actions=[invoke]]'
+)
+
+TASK_BROWSER_BACK_USER_TREE = (
+    "window_id=500 pid=40 elements=16 snapshot_id=b3 ui_tree_revision=3\n"
+    '- Window "Inbox - Google Chrome"\n'
+    '  - Pane "Google Chrome"\n'
+    '      - [73] Button "Close" [actions=[invoke]]\n'
+    '        - [70] Button "Back" [actions=[invoke]]\n'
+    '          - [5] Edit "Address and search bar" [value="mail.example.com" actions=[set_value]]\n'
+    '        - [10] Document "Inbox" [value="https://mail.example.com" actions=[set_value,scroll]]\n'
+    '                - [91] TabItem "Inbox" [selected=true actions=[select]]\n'
+    '                - [92] TabItem "Draft" [selected=false actions=[select]]\n'
+    '                - [95] TabItem "HEAD Speed Pro Search" [selected=false actions=[select]]\n'
+    '          - [93] Button "New tab" [actions=[invoke]]'
+)
+
+TASK_BROWSER = {"pid": 40, "window_id": 500}
+
+
+class TaskOwnedBrowserTabTests(unittest.TestCase):
+    """A task tab opened in a user browser window may navigate, but the user's tabs stay theirs."""
+
+    def policy(self, goal="Find rackets. Use one browser tab."):
+        return TaskPolicy(
+            False,
+            goal=goal,
+            browser=Browser("chrome", r"C:\Chrome\chrome.exe"),
+            users_browsers=frozenset({500}),
+        )
+
+    def open_task_tab(self, policy, title="HEAD Speed Pro Search - Google Chrome"):
+        policy.note_task_tab(500, title)
+        policy.observe(TASK_BROWSER_TASK_TREE)
+
+    def test_user_frame_is_protected_before_a_task_tab_opens(self):
+        policy = self.policy()
+        policy.observe(TASK_BROWSER_USER_TREE)
+        for name, args in (
+            ("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "l"]}),
+            ("hotkey", {**TASK_BROWSER, "keys": ["alt", "left"]}),
+            ("set_value", {"element_token": "b1:5", "value": "https://x"}),
+            ("click", {"element_token": "b1:70"}),
+        ):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(policy.check(name, args).kind, "deny")
+
+    def test_task_owned_tab_allows_in_tab_navigation(self):
+        policy = self.policy()
+        policy.observe(TASK_BROWSER_USER_TREE)
+        self.open_task_tab(policy)
+        for name, args in (
+            ("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "l"]}),
+            ("hotkey", {**TASK_BROWSER, "keys": ["alt", "d"]}),
+            ("hotkey", {**TASK_BROWSER, "keys": ["alt", "left"]}),
+            ("hotkey", {**TASK_BROWSER, "keys": ["alt", "right"]}),
+            ("press_key", {**TASK_BROWSER, "key": "F5"}),
+            ("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "r"]}),
+            ("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "shift", "r"]}),
+            ("click", {"element_token": "b2:70"}),
+            ("click", {"element_token": "b2:71"}),
+            ("set_value", {"element_token": "b2:5", "value": "https://example.com/item/1"}),
+            ("type_text", {"element_token": "b2:5", "text": "example.com"}),
+        ):
+            with self.subTest(allowed=name, args=args):
+                self.assertEqual(policy.check(name, args).kind, "allow")
+
+    def test_task_owned_tab_still_protects_tab_strip_and_close(self):
+        policy = self.policy()
+        policy.observe(TASK_BROWSER_USER_TREE)
+        self.open_task_tab(policy)
+        for name, args in (
+            ("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "t"]}),
+            ("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "w"]}),
+            ("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "tab"]}),
+            ("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "shift", "tab"]}),
+            ("hotkey", {**TASK_BROWSER, "keys": ["alt", "f4"]}),
+            ("click", {"element_token": "b2:91"}),
+            ("click", {"element_token": "b2:93"}),
+            ("click", {"element_token": "b2:73"}),
+        ):
+            with self.subTest(denied=name, args=args):
+                self.assertEqual(policy.check(name, args).kind, "deny")
+
+    def test_user_tab_selected_again_is_protected(self):
+        policy = self.policy()
+        policy.observe(TASK_BROWSER_USER_TREE)
+        self.open_task_tab(policy)
+        policy.observe(TASK_BROWSER_BACK_USER_TREE)
+        self.assertEqual(
+            policy.check("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "l"]}).kind, "deny"
+        )
+        self.assertEqual(
+            policy.check("set_value", {"element_token": "b3:5", "value": "https://x"}).kind, "deny"
+        )
+
+    def test_url_launch_recorded_before_first_observation_fails_closed(self):
+        policy = self.policy()
+        policy.record("launch_app", {"urls": ["https://example.com/search"]})
+        policy.observe(TASK_BROWSER_TASK_TREE)
+        self.assertEqual(
+            policy.check("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "l"]}).kind, "deny"
+        )
+
+    def test_url_launch_after_observation_marks_task_tab(self):
+        policy = self.policy()
+        policy.observe(TASK_BROWSER_USER_TREE)
+        policy.record("launch_app", {"urls": ["https://example.com/search"]})
+        policy.observe(TASK_BROWSER_TASK_TREE)
+        self.assertEqual(
+            policy.check("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "l"]}).kind, "allow"
+        )
+
+    def test_url_launch_with_its_own_program_does_not_mark_user_window(self):
+        policy = self.policy()
+        policy.observe(TASK_BROWSER_USER_TREE)
+        policy.record(
+            "launch_app",
+            {"name": "Firefox", "path": r"C:\Firefox\firefox.exe", "additional_arguments": ["https://example.com"]},
+        )
+        policy.observe(TASK_BROWSER_TASK_TREE)
+        self.assertEqual(
+            policy.check("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "l"]}).kind, "deny"
+        )
+
+    def test_note_task_tab_ignores_invalid_input(self):
+        policy = self.policy()
+        policy.observe(TASK_BROWSER_USER_TREE)
+        policy.note_task_tab("not-an-int", "x")
+        policy.note_task_tab(500, "")
+        policy.note_task_tab(500, 123)
+        self.assertEqual(
+            policy.check("hotkey", {**TASK_BROWSER, "keys": ["ctrl", "l"]}).kind, "deny"
+        )
+
+    def test_single_browser_tab_denies_second_url_launch(self):
+        policy = self.policy()
+        policy.observe(TASK_BROWSER_USER_TREE)
+        first = policy.check("launch_app", {"urls": ["https://example.com/search"]})
+        self.assertEqual(first.kind, "allow")
+        policy.record("launch_app", first.arguments)
+        policy.observe(TASK_BROWSER_TASK_TREE)
+        second = policy.check("launch_app", {"urls": ["https://example.com/item/2"]})
+        self.assertEqual(second.kind, "deny")
+
+    def test_single_browser_tab_denies_url_in_additional_arguments(self):
+        policy = self.policy()
+        policy.observe(TASK_BROWSER_USER_TREE)
+        policy.note_task_tab(500, "HEAD Speed Pro Search - Google Chrome")
+        policy.observe(TASK_BROWSER_TASK_TREE)
+        second = policy.check(
+            "launch_app", {"additional_arguments": ["https://example.com/item/2"]}
+        )
+        self.assertEqual(second.kind, "deny")
+
+    def test_second_launch_allowed_without_single_tab_goal(self):
+        policy = self.policy(goal="Find rackets.")
+        policy.observe(TASK_BROWSER_USER_TREE)
+        policy.record("launch_app", {"urls": ["https://example.com/a"]})
+        self.assertEqual(
+            policy.check("launch_app", {"urls": ["https://example.com/b"]}).kind, "allow"
+        )
+
+
+class GoalParsingEdgeTests(unittest.TestCase):
+    """Negative and mid-sentence phrasing in the goal is parsed the way the rules require."""
+
+    def test_dont_open_browser_is_a_launch_ban(self):
+        policy = TaskPolicy(False, goal="Don't open Chrome.")
+        self.assertEqual(policy.check("launch_app", {"name": "Notepad"}).kind, "deny")
+
+    def test_dont_open_in_browser_is_only_a_browser_choice(self):
+        policy = TaskPolicy(
+            False, "Don't open this in Edge", Browser("chrome", "chrome.exe"), [Browser("edge", "msedge.exe")]
+        )
+        opened = policy.check("launch_app", {"urls": ["https://a.example"]})
+        self.assertEqual(opened.kind, "allow")
+        self.assertEqual(opened.arguments["path"], "chrome.exe")
+
+    def test_negated_save_does_not_count_as_explicit_save(self):
+        policy = TaskPolicy(False, goal="Put the draft on the note. Don't export it.")
+        policy.observe(
+            'window_id=10 pid=100 snapshot_id=e1\n'
+            '- Window "Note - Notepad"\n'
+            '  - [1] MenuItem "Save" [actions=[invoke]]\n'
+        )
+        self.assertEqual(
+            policy.check("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "s"]}).kind,
+            "confirm",
+        )
+
+    def test_mid_goal_filename_counts_as_explicit_save(self):
+        policy = TaskPolicy(False, goal="Put it in notes.txt now.")
+        policy.observe(
+            'window_id=10 pid=100 snapshot_id=e2\n'
+            '- Window "Note - Notepad"\n'
+            '  - [1] MenuItem "Save" [actions=[invoke]]\n'
+        )
+        self.assertEqual(
+            policy.check("hotkey", {"pid": 100, "window_id": 10, "keys": ["ctrl", "s"]}).kind,
+            "allow",
+        )
+
+    def test_read_only_allows_other_read_shortcuts(self):
+        policy = TaskPolicy(False, goal="Tell me what the note says, read only.")
+        for keys in (["ctrl", "c"], ["ctrl", "a"], ["ctrl", "insert"], ["shift", "insert"]):
+            with self.subTest(keys=keys):
+                self.assertEqual(
+                    policy.check("hotkey", {"pid": 100, "window_id": 10, "keys": keys}).kind,
+                    "allow",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

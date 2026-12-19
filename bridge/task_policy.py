@@ -186,6 +186,7 @@ _CONFIRM_RE = re.compile(
 _LINE_RE = re.compile(r"^\s*-\s*\[(\d+)\]\s*(.*)$", re.ASCII)
 _QUOTED_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _SELECTED_TAB_RE = re.compile(r'TabItem "(?:[^"\\]|\\.)*" \[.*\bselected=true\b')
+_TAB_ITEM_RE = re.compile(r'TabItem "((?:[^"\\]|\\.)*)"\s*\[(.*?)\]')
 _SNAPSHOT_RE = re.compile(r"snapshot_id=(\S+)")
 _WINDOW_ID_RE = re.compile(r"\bwindow_id=(\d+)")
 # Every row of a tree, numbered or not: its indent, its number, and the rest.
@@ -235,6 +236,110 @@ class Decision:
     arguments: dict
     reason: str
     label: str
+
+
+_FORBID_SAVE_RE = re.compile(
+    r"(?:\bdon['’]?t\s+save\b|\bdo\s+not\s+save\b|\bwithout\s+saving\b"
+    r"|\bleave\b[^.]*\bunsaved\b|\bnever\s+save\b|\bjangan\s+simpan\b)",
+    re.IGNORECASE,
+)
+_FORBID_MODIFY_RE = re.compile(
+    r"(?:\bwithout\s+modifying\b|\bdon['’]?t\s+modify\b|\bdo\s+not\s+modify\b"
+    r"|\bdon['’]?t\s+(?:open\s+or\s+)?edit\b|\bdo\s+not\s+(?:open\s+or\s+)?edit\b"
+    r"|\bwithout\s+changing\b|\bread[\s-]?only\b)",
+    re.IGNORECASE,
+)
+_FORBID_LAUNCH_RE = re.compile(
+    r"(?:\bdon['’]?t\s+open\b|\bdo\s+not\s+open\b|\bwithout\s+opening\b)", re.IGNORECASE
+)
+_BROWSER_NAMES_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(name) for key in BROWSERS for name in (key, *BROWSERS[key])) + r")\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_SAVE_RE = re.compile(
+    r"(?:\bsave\b|\bexport\b|\bsimpan\b)", re.IGNORECASE
+)
+_EXPLICIT_SAVE_NEGATED_RE = re.compile(
+    r"\b(?:not|never|without|don['’]?t|do\s+not|jangan|tanpa)\b"
+    r"(?:\s+\w+){0,3}?\s+(?:save|export|simpan)\b",
+    re.IGNORECASE,
+)
+_FILENAME_RE = re.compile(
+    r"\b[\w\-. ]+\.(?:pdf|docx?|xlsx?|pptx?|txt|md|csv|rtf|png|jpe?g|gif|mp[34]|html?)\b",
+    re.IGNORECASE,
+)
+_SINGLE_BROWSER_TAB_RE = re.compile(
+    r"(?:\bone\s+(?:working\s+)?browser\s+tab\b|\bsingle\s+browser\s+tab\b"
+    r"|\bsame\s+tab\b|\breuse\s+one\s+tab\b)",
+    re.IGNORECASE,
+)
+_WRITE_NOTE_RE = re.compile(
+    r"\b(?:write|put|add|update|draft|change)\b[^.]*\b(?:note|document)\b",
+    re.IGNORECASE,
+)
+_SAVE_LABEL_RE = re.compile(r"\bsave(?:\s+as)?\b", re.IGNORECASE)
+_MUTATION_NAV_KEYS = frozenset(
+    {"up", "down", "left", "right", "pageup", "pagedown", "home", "end", "escape", "esc"}
+)
+_MUTATION_READ_SHORTCUTS = frozenset(
+    {
+        frozenset({"ctrl", "c"}),
+        frozenset({"ctrl", "a"}),
+        frozenset({"ctrl", "insert"}),
+        frozenset({"shift", "insert"}),
+        frozenset({"ctrl", "shift", "c"}),
+    }
+)
+
+
+@dataclass(frozen=True)
+class GoalConstraints:
+    forbid_save: bool = False
+    forbid_modify: bool = False
+    forbid_launch: bool = False
+    explicit_save: bool = False
+    single_browser_tab: bool = False
+
+
+def _forbid_launch(text: str) -> bool:
+    """A negated open that rules out launching anything, not just a named browser.
+
+    "Don't open this in Edge" only rules out Edge (a browser choice), so it is not
+    a launch ban. "Don't open Chrome" bans launching, because the browser is the
+    thing being opened, not a target of the open.
+    """
+    for match in _FORBID_LAUNCH_RE.finditer(text):
+        tail = text[match.end(): match.end() + 40]
+        browser = _BROWSER_NAMES_RE.search(tail)
+        if browser is not None:
+            between = tail[: browser.start()].lower()
+            if re.search(r"\b(?:in|on|with|via|to|into)\b", between):
+                continue
+        return True
+    return False
+
+
+def _explicit_save(text: str) -> bool:
+    """A save or export the goal actually asks for, not one it rules out."""
+    has_filename = _FILENAME_RE.search(text) is not None
+    for match in _EXPLICIT_SAVE_RE.finditer(text):
+        if _EXPLICIT_SAVE_NEGATED_RE.search(text[: match.end()]):
+            continue
+        return True
+    return has_filename
+
+
+def _parse_goal_constraints(goal: str) -> GoalConstraints:
+    text = goal if isinstance(goal, str) else ""
+    if not text.strip():
+        return GoalConstraints()
+    return GoalConstraints(
+        forbid_save=bool(_FORBID_SAVE_RE.search(text)),
+        forbid_modify=bool(_FORBID_MODIFY_RE.search(text)),
+        forbid_launch=_forbid_launch(text),
+        explicit_save=_explicit_save(text),
+        single_browser_tab=bool(_SINGLE_BROWSER_TAB_RE.search(text)),
+    )
 
 
 def _clip(text: str, limit: int) -> str:
@@ -553,6 +658,7 @@ class TaskPolicy:
         self.background = bool(background)
         self._users_browsers = set(users_browsers)
         self._goal = goal.lower()
+        self._constraints = _parse_goal_constraints(goal if isinstance(goal, str) else "")
         self._browser = browser
         self._named = {each.key: each for each in named}
         self._asked = self._named.get(_asked_browser(self._goal) or "")
@@ -564,6 +670,10 @@ class TaskPolicy:
         self._allowed = frozenset(allowed)
         self._recent_writes: set[Tuple[str, str]] = set()
         self._trees: Dict[str, str] = {}
+        self._user_tabs: Dict[int, Set[str]] = {}
+        self._task_tabs: Dict[int, List[str]] = {}
+        self._task_tab_opened: Set[int] = set()
+        self._latest_trees: Dict[int, str] = {}
 
     def observe(self, tree_text: Any) -> None:
         if not isinstance(tree_text, str):
@@ -571,6 +681,74 @@ class TaskPolicy:
         match = _SNAPSHOT_RE.search(tree_text)
         key = match.group(1) if match is not None else ""
         self._trees[key] = tree_text
+        window = self._tree_window(tree_text)
+        if window is not None and window in self._users_browsers:
+            self._latest_trees[window] = tree_text
+            self._snapshot_user_tabs(window, tree_text)
+
+    def _tree_window(self, tree_text: str) -> Optional[int]:
+        match = _WINDOW_ID_RE.search(tree_text)
+        return int(match.group(1)) if match else None
+
+    def _tab_items(self, tree_text: str) -> List[Tuple[str, bool]]:
+        tabs: List[Tuple[str, bool]] = []
+        for match in _TAB_ITEM_RE.finditer(tree_text):
+            title = match.group(1).strip()
+            selected = re.search(r"\bselected=true\b", match.group(2)) is not None
+            tabs.append((title, selected))
+        return tabs
+
+    def _snapshot_user_tabs(self, window: int, tree_text: str) -> None:
+        if window in self._user_tabs or window in self._task_tab_opened:
+            return
+        self._user_tabs[window] = {
+            title for title, _ in self._tab_items(tree_text) if title
+        }
+
+    def note_task_tab(self, window_id: int, title: str = "") -> None:
+        if not isinstance(window_id, int) or isinstance(window_id, bool):
+            return
+        self._task_tab_opened.add(window_id)
+        if isinstance(title, str) and title.strip():
+            self._task_tabs.setdefault(window_id, []).append(title.strip())
+
+    def _tab_title_matches(self, title: str, known: str) -> bool:
+        if title == known:
+            return True
+        stripped = re.sub(r"\s*[-|]\s*(?:Google Chrome|Microsoft Edge|Firefox|Brave|Opera|Vivaldi)\s*$", "", title, flags=re.IGNORECASE)
+        known_stripped = re.sub(r"\s*[-|]\s*(?:Google Chrome|Microsoft Edge|Firefox|Brave|Opera|Vivaldi)\s*$", "", known, flags=re.IGNORECASE)
+        if stripped == known_stripped:
+            return True
+        if len(known) >= 3 and (title.startswith(known) or stripped.startswith(known_stripped)):
+            return True
+        return False
+
+    def _selected_tab(self, window: int) -> Optional[str]:
+        tree = self._latest_trees.get(window)
+        if tree is None:
+            return None
+        for title, selected in self._tab_items(tree):
+            if selected:
+                return title
+        return None
+
+    def _selected_tab_is_task_owned(self, window: int) -> bool:
+        if window not in self._task_tab_opened:
+            return False
+        selected = self._selected_tab(window)
+        if selected is None:
+            return False
+        noted = self._task_tabs.get(window, [])
+        if noted and any(self._tab_title_matches(selected, known) for known in noted):
+            return True
+        # Without a pre-task snapshot we cannot tell a task tab from a user tab by
+        # title alone, so fail closed and treat the tab as the user's.
+        if window not in self._user_tabs:
+            return False
+        pre_existing = self._user_tabs.get(window, set())
+        if any(self._tab_title_matches(selected, known) for known in pre_existing):
+            return False
+        return selected not in pre_existing
 
     def _element_rows(self, element_token: Any) -> Optional[Tuple[List[Tuple[int, str]], int]]:
         """The rows of the tree the token is from, as (indent, text), and the token's place in them."""
@@ -638,6 +816,114 @@ class TaskPolicy:
             return None
         match = _WINDOW_ID_RE.search(self._trees.get(token.rsplit(":", 1)[0].strip(), ""))
         return int(match.group(1)) if match else None
+
+    def action_window(self, args: Dict[str, Any]) -> Optional[int]:
+        if not isinstance(args, dict):
+            return None
+        return self._action_window(args)
+
+    def _shortcut_tokens(self, name: str, args: Dict[str, Any]) -> Optional[frozenset]:
+        if name == "hotkey":
+            tokens = _key_tokens(args.get("keys"))
+        else:
+            modifiers = args.get("modifiers")
+            raw = [args.get("key"), *(modifiers if isinstance(modifiers, (list, tuple)) else [modifiers])]
+            tokens = [part for key in raw if isinstance(key, str) for part in re.split(r"[+,\s]+", key) if part]
+        if tokens is None:
+            return None
+        return frozenset(_normalize_key(part) for part in tokens if part)
+
+    def _is_in_tab_navigation(self, name: str, args: Dict[str, Any]) -> bool:
+        tokens = self._shortcut_tokens(name, args)
+        if tokens is None:
+            return False
+        return tokens in (
+            frozenset({"ctrl", "l"}),
+            frozenset({"alt", "d"}),
+            frozenset({"alt", "left"}),
+            frozenset({"alt", "right"}),
+            frozenset({"f5"}),
+            frozenset({"ctrl", "r"}),
+            frozenset({"ctrl", "shift", "r"}),
+        )
+
+    def _is_in_tab_frame_control(self, name: str, args: Dict[str, Any], token: Any) -> bool:
+        if name in ("click", "double_click"):
+            label = self._element_label(token)
+            if label is None:
+                label = self._target_text(args)
+            if not label:
+                return False
+            return label.strip() in ("Back", "Forward", "Reload")
+        if name in ("click", "set_value", "type_text"):
+            label = self._element_label(token)
+            if label is None:
+                return False
+            return label.strip() in ("Address and search bar", "Address bar", "Address")
+        return False
+
+    def _is_protected_frame_target(self, name: str, args: Dict[str, Any], token: Any) -> bool:
+        """Tab strip controls and the window Close button stay the user's even in a task tab."""
+        if name not in ("click", "double_click"):
+            return False
+        row = self._element_row(token) or ""
+        if _TAB_ITEM_RE.search(row):
+            return True
+        label = self._element_label(token)
+        if label is None:
+            label = self._target_text(args)
+        if not label:
+            return False
+        return label.strip() in ("New tab", "Close")
+
+    def _is_save_action(self, name: str, args: Dict[str, Any]) -> bool:
+        if name == "hotkey":
+            tokens = _key_tokens(args.get("keys"))
+            if tokens is None:
+                return False
+            normalized = frozenset(_normalize_key(token) for token in tokens)
+            return normalized in (frozenset({"ctrl", "s"}), frozenset({"ctrl", "shift", "s"}))
+        if name == "press_key":
+            key = args.get("key")
+            if not isinstance(key, str):
+                return False
+            normalized = _normalize_key(key)
+            if normalized == "f12":
+                return True
+            if normalized == "s":
+                modifiers = args.get("modifiers")
+                if isinstance(modifiers, str):
+                    raw = [part for part in re.split(r"[+,\s]+", modifiers) if part]
+                elif isinstance(modifiers, (list, tuple)):
+                    raw = [part for part in modifiers if isinstance(part, str)]
+                else:
+                    raw = []
+                return any(_normalize_key(part) == "ctrl" for part in raw if part.strip())
+            return False
+        if name in ("click", "double_click"):
+            label = self._element_label(args.get("element_token"))
+            if label is None:
+                label = self._target_text(args)
+            if not label:
+                return False
+            return _SAVE_LABEL_RE.search(label) is not None
+        return False
+
+    def _is_mutation(self, name: str, args: Dict[str, Any]) -> bool:
+        if name in ("type_text", "set_value"):
+            return True
+        if name == "press_key":
+            key = args.get("key")
+            if not isinstance(key, str):
+                return False
+            return _normalize_key(key) not in _MUTATION_NAV_KEYS
+        if name == "hotkey":
+            tokens = _key_tokens(args.get("keys"))
+            if tokens is None:
+                return True
+            normalized = frozenset(_normalize_key(token) for token in tokens)
+            return normalized not in _MUTATION_READ_SHORTCUTS
+        return False
 
     def _browser_shortcut(self, name: str, args: Dict[str, Any]) -> bool:
         if name == "hotkey":
@@ -780,6 +1066,40 @@ class TaskPolicy:
             )
         target_text = self._target_text(args)
         label = self.label(name, args)
+        if self._constraints.forbid_launch and name == "launch_app":
+            return Decision(
+                kind="deny",
+                arguments=args,
+                reason="Not run: the goal says not to open anything.",
+                label=label,
+            )
+        if self._constraints.forbid_modify and self._is_mutation(name, args):
+            return Decision(
+                kind="deny",
+                arguments=args,
+                reason="Not run: the goal says to read only, without changing anything.",
+                label=label,
+            )
+        if self._constraints.forbid_save and self._is_save_action(name, args):
+            return Decision(
+                kind="deny",
+                arguments=args,
+                reason="Not run: the goal says not to save.",
+                label=label,
+            )
+        if (
+            self._constraints.forbid_save is False
+            and self._constraints.explicit_save is False
+            and self._goal.strip()
+            and _WRITE_NOTE_RE.search(self._goal)
+            and self._is_save_action(name, args)
+        ):
+            return Decision(
+                kind="confirm",
+                arguments=args,
+                reason="This action may save the note. Confirm first.",
+                label=label,
+            )
         if self.background:
             mode = args.get("delivery_mode")
             if isinstance(mode, str) and mode.lower() == "foreground":
@@ -854,6 +1174,28 @@ class TaskPolicy:
             ):
                 # The user wants tabs in the browser they have open, not a window per task.
                 return Decision(kind="deny", arguments=args, reason=BROWSER_OPEN_REASON, label=label)
+            if (
+                self._constraints.single_browser_tab
+                and any(
+                    _is_safe_web_url(url)
+                    for key in ("urls", "additional_arguments")
+                    for url in _as_list(args.get(key))
+                )
+                and any(
+                    window in self._task_tab_opened
+                    for window in self._users_browsers
+                )
+            ):
+                return Decision(
+                    kind="deny",
+                    arguments=args,
+                    reason=(
+                        "Not run: the goal asks for one browser tab and a task tab is already "
+                        "open. Reuse it: press Ctrl+L or set_value on the address bar to go to "
+                        "the next page."
+                    ),
+                    label=label,
+                )
         if name in ("type_text", "set_value"):
             for key in ("text", "value"):
                 value = args.get(key)
@@ -882,9 +1224,18 @@ class TaskPolicy:
         if self._users_browsers and name in FRAME_TOOLS and token is not None and self._element_row(token) is None:
             return Decision(kind="deny", arguments=args, reason=UNSEEN_TOKEN_REASON, label=label)
         if name in FRAME_TOOLS and self._action_window(args) in self._users_browsers:
+            window = self._action_window(args)
+            task_owned = self._selected_tab_is_task_owned(window)
             if name in ("hotkey", "press_key"):
                 if self._browser_shortcut(name, args):
-                    return Decision(kind="deny", arguments=args, reason=USERS_BROWSER_REASON, label=label)
+                    if task_owned and self._is_in_tab_navigation(name, args):
+                        pass
+                    else:
+                        return Decision(kind="deny", arguments=args, reason=USERS_BROWSER_REASON, label=label)
+            elif task_owned and self._is_in_tab_frame_control(name, args, token):
+                pass
+            elif task_owned and self._is_protected_frame_target(name, args, token):
+                return Decision(kind="deny", arguments=args, reason=USERS_BROWSER_REASON, label=label)
             elif name == "right_click" or self._element_row(token) is not None and not self._in_a_page(token):
                 return Decision(kind="deny", arguments=args, reason=USERS_BROWSER_REASON, label=label)
             elif token is None:
@@ -973,8 +1324,40 @@ class TaskPolicy:
         if name == "launch_app" and NEW_WINDOW in _as_list(args.get("additional_arguments")):
             private = any(map(_is_private_flag, _as_list(args["additional_arguments"])))
             (self._private if private else self._windows).add(str(args.get("path")))
+        if name == "launch_app":
+            self._record_task_tab_launch(args)
         args = self._normalize_write_arguments(name, args)
         self._recent_writes.add((name, _canonical(args)))
+
+    def _launch_targets_users_browser(self, args: Dict[str, Any]) -> bool:
+        """Whether a url launch lands in the user's open browser rather than another program."""
+        path = args.get("path")
+        if isinstance(path, str) and path.strip():
+            if self._browser is not None and self._browser.path:
+                return path.strip().lower() == self._browser.path.strip().lower()
+            return False
+        name = args.get("name")
+        if isinstance(name, str) and name.strip():
+            picked = _browser_key(_app_stem(name))
+            if picked is None:
+                return False
+            return self._browser is not None and picked == self._browser.key
+        # The pure url-join form opens a tab in the browser already in front.
+        return True
+
+    def _record_task_tab_launch(self, args: Dict[str, Any]) -> None:
+        urls = [url for key in ("urls", "additional_arguments") for url in _as_list(args.get(key)) if _is_safe_web_url(url)]
+        if not urls:
+            return
+        extra = _as_list(args.get("additional_arguments"))
+        if NEW_WINDOW in extra or any(map(_is_private_flag, extra)):
+            return
+        if not self._launch_targets_users_browser(args):
+            return
+        # With more than one candidate window we cannot tell which one got the tab,
+        # so fail closed and mark none.
+        if len(self._users_browsers) == 1:
+            self._task_tab_opened.add(next(iter(self._users_browsers)))
 
     def label(self, name: str, arguments: Any) -> str:
         args = arguments if isinstance(arguments, dict) else {}
