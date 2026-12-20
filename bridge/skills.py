@@ -6,8 +6,9 @@ import os
 import re
 import shutil
 import stat
-import tempfile
+import subprocess
 import time
+import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -169,6 +170,37 @@ def _replace_with_retry(src: Path, dst: Path, retries: int = 5) -> None:
             time.sleep(0.05 * (2 ** attempt))
 
 
+def _new_folder(root: Path, prefix: str) -> Path:
+    """A folder with the permissions of ``root``. ``mkdtemp`` would lock tasks out of it."""
+    folder = root / (prefix + uuid.uuid4().hex)
+    folder.mkdir()
+    return folder
+
+
+def share_with_tasks(root: Path) -> None:
+    """Give each skill the permissions of the skills folder.
+
+    Skills imported by earlier versions are closed to the sandbox that tasks run in, so
+    their scripts and icon libraries can't be used. This runs until it has worked once.
+    """
+    done = root / ".shared"
+    if os.name != "nt" or not root.is_dir() or done.exists():
+        return
+    try:
+        fixed = subprocess.run(
+            ["icacls", str(root / "*"), "/reset", "/T", "/L", "/C", "/Q"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=0x08000000,  # CREATE_NO_WINDOW
+            timeout=60,
+        )
+        if fixed.returncode == 0:
+            done.touch()
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def import_skill_archive(
     archive_path: Union[str, Path], root: Optional[Path] = None
 ) -> SkillInfo:
@@ -234,7 +266,7 @@ def import_skill_archive(
         else:
             slug = sanitize_skill_name(path.stem)
 
-        temp_dir = Path(tempfile.mkdtemp(prefix="skill-import-", dir=str(target_root)))
+        temp_dir = _new_folder(target_root, "skill-import-")
         try:
             for info in infos:
                 member = info.filename.replace("\\", "/")
@@ -254,7 +286,7 @@ def import_skill_archive(
             target = target_root / slug
             old_dir: Optional[Path] = None
             if target.exists() or target.is_symlink():
-                old_dir = Path(tempfile.mkdtemp(prefix="skill-old-", dir=str(target_root)))
+                old_dir = _new_folder(target_root, "skill-old-")
                 _replace_with_retry(target, old_dir / "previous")
             try:
                 _replace_with_retry(temp_dir, target)

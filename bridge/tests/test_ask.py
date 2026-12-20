@@ -1203,7 +1203,7 @@ class PipelineAskTests(unittest.TestCase):
             self.assertTrue(pipeline.wait_idle(5.0))
             first = asker.payloads[0]
             self.assertEqual(first["text"], "")
-            self.assertEqual(first["instruction"], "make it formal")
+            self.assertTrue(first["instruction"].startswith("make it formal\n"))
             self.assertEqual(first["editable"], False)
             self.assertEqual(
                 first["image"], {"mime": "image/jpeg", "data": "/9j/"}

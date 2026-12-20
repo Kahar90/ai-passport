@@ -225,6 +225,46 @@ Ask sends the selected text, or the captured screen area as an image, to
 DeepSeek. With **Ask can search the web** on, DeepSeek may search the web or
 open links for the question. Audio never leaves the computer.
 
+### Walk through a task with Passport
+
+In a build from this branch, select **Type directly** and **Edit selected
+text by voice** under **Advanced**. Open the app you want help with and
+clear any text selection. Hold ▼ and say “Show me how to freeze the top
+row in Excel.” Release ▼ to see the first step. You can also ask in
+Indonesian.
+
+Passport reads the names of the controls in the window from Windows
+accessibility information, and DeepSeek picks the one to click. For a control
+that isn't in that list, Passport looks for it with local text recognition. If
+it finds one clear match, it points to it. You click the control yourself. Passport then looks at the window again and
+shows the next step, including in a menu or dialog that the click opened. If
+the match is unclear, use the written directions or say “I don't see it.”
+On a second display that uses different scaling, follow the written
+directions. Passport doesn't point there. Sometimes a “How do I” question
+gets an ordinary written answer. Say “Show me how” to ask for the steps.
+
+- If nothing is highlighted, do the step and choose **Next step**.
+  **Check step** verifies the current step. Hold ▼ to ask a follow-up.
+  If Passport couldn't verify a step, say “Try again.” Press Esc before
+  asking about a different topic.
+- Turn on **Advanced → Speak Ask answers** to hear answers in a Windows
+  voice. Speech is off by default. Asking another question interrupts it.
+- Choose **Hands-free…** and confirm to use the PC microphone between
+  answers. Wait for **Listening on PC…** before speaking. Switching apps,
+  12 seconds without speech or a two-minute session limit ends listening.
+  **Stop** ends hands-free mode. Esc closes the panel.
+
+Close or move private content before asking. DeepSeek may receive your
+question, a fresh image of the screen area occupied by the app, including
+anything covering it, and the names of the controls in it. Each click on a
+highlighted control sends a new image and list. Audio stays on the PC.
+
+Guidance never clicks for you. To hand the goal to computer use, type
+“Do it for me” in the panel or hold ▼ and say it. Computer use gets your goal
+and the controls you already clicked, so it continues from there. This requires
+[computer use](#do-things-on-your-pc) and its permissions. The hands-free
+microphone cannot start a task.
+
 ### Do things on your PC
 
 Install the [DeepSeek Harness](https://www.deepseek.com/en/harness/) desktop

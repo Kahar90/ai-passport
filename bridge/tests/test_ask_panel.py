@@ -17,8 +17,9 @@ from bridge.ask_panel import (
     AskPanel,
     PanelView,
     _demo_image,
+    table_widths,
     _demo_states,
-    ease_out_cubic,
+    ease_settle,
     next_frame_delay_ms,
     _new_thread,
     place_anchored,
@@ -576,12 +577,13 @@ class PlacementTests(unittest.TestCase):
 
 
 class MotionHelperTests(unittest.TestCase):
-    def test_ease_out_cubic_bounds(self):
-        self.assertEqual(ease_out_cubic(-1.0), 0.0)
-        self.assertEqual(ease_out_cubic(0.0), 0.0)
-        self.assertEqual(ease_out_cubic(1.0), 1.0)
-        self.assertEqual(ease_out_cubic(2.0), 1.0)
-        self.assertAlmostEqual(ease_out_cubic(0.5), 0.875)
+    def test_motion_starts_from_rest_and_lands(self):
+        self.assertEqual(ease_settle(-1.0), 0.0)
+        self.assertEqual(ease_settle(0.0), 0.0)
+        self.assertEqual(ease_settle(1.0), 1.0)
+        self.assertEqual(ease_settle(2.0), 1.0)
+        self.assertLess(ease_settle(0.05), 0.1)
+        self.assertGreater(ease_settle(0.6), 0.94)
 
     def test_next_frame_delay_reaches_deadline(self):
         delay = next_frame_delay_ms(1.0, 1.0, 140, 60)
@@ -798,6 +800,14 @@ class PanelGuardCaptureTests(unittest.TestCase):
             guard.attach(top)
         self.assertEqual(calls, [(500, 0x11)])
         self.assertEqual(guard.wrapper, 500)
+
+
+class TableWidthTests(unittest.TestCase):
+    def test_many_columns_fit_a_narrow_panel(self):
+        cells = [[80] * 7, [120] * 7]
+        widths = table_widths(cells, 300, 48)
+        self.assertLessEqual(sum(widths), 300)
+        self.assertEqual(table_widths([[10, 200], [10, 40]], 400, 48), [11, 389])
 
 
 if __name__ == "__main__":

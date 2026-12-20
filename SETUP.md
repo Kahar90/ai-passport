@@ -169,6 +169,29 @@ below. Audio stays local. Leave both features off to keep dictation local.
 Editing by voice works only with the official DeepSeek endpoint. If Minutes
 uses another provider, the edit fails and your text stays as it was.
 
+## Let Passport walk you through a task
+
+Passport can show you where to click in Excel, PowerPoint, Word, draw.io or a
+cloud console, one step at a time. Finish step 5 with **Type directly** and
+**Edit selected text by voice** enabled. You can leave polishing off. No
+firmware update is needed.
+
+Move private content away from the app first. Passport may send DeepSeek
+your question and an image of that part of your desktop, including windows
+on top of the app.
+
+1. Open Excel, clear any text selection, hold ▼ and say “Show me how to
+   freeze the top row.” Release ▼.
+2. Click the highlighted control yourself. Passport sends a new image and
+   shows the next step. If it doesn't continue, choose **Next step**. If you
+   can't find the control, hold ▼ and say “I don't see it.”
+3. Press Esc to close the guide.
+
+For spoken answers, turn on **Advanced → Speak Ask answers**. To ask
+follow-ups using your PC microphone, choose **Hands-free…** in the guide
+and confirm. Choose **Stop** to end listening. See the
+[walkthrough controls](README.md#walk-through-a-task-with-passport).
+
 ## Do things on your PC
 
 Passport can carry out a task on your computer, such as opening Notepad and

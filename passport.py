@@ -575,6 +575,9 @@ class TrayLauncher:
         self, generation: int
     ) -> Callable[[str, int], None]:
         def handler(event: str, number: int) -> None:
+            if (event == "recording" or event == "recording_edit"
+                    or event == "task_stop_press"):
+                self._interrupt_ask_voice()
             wake = False
             with self._state_lock:
                 if generation != self._generation:
@@ -985,6 +988,8 @@ class TrayLauncher:
     def set_ask(self, enabled: bool) -> bool:
         with self._state_lock:
             self._ask = bool(enabled)
+        if not self._ask:
+            self._interrupt_ask_voice()
         return True
 
     def set_ask_web(self, enabled: bool) -> bool:
@@ -995,6 +1000,19 @@ class TrayLauncher:
     def set_ask_controller(self, controller: Any) -> None:
         with self._state_lock:
             self._ask_controller = controller
+
+    def _interrupt_ask_voice(self) -> None:
+        controller = self._ask_controller
+        if controller is None:
+            return
+        interrupt = getattr(controller, "interrupt", None)
+        if not callable(interrupt):
+            interrupt = getattr(controller, "stop_voice", None)
+        if callable(interrupt):
+            try:
+                interrupt()
+            except Exception:
+                pass
 
     def stop(self) -> bool:
         with self._op_lock:
@@ -1040,7 +1058,7 @@ def needs_setup() -> bool:
 
 
 ASK_CONFIG_KEYS = (
-    "ask", "ask_web", "computer_use", "task_access", "default_skills"
+    "ask", "ask_web", "ask_speak", "computer_use", "task_access", "default_skills"
 )
 
 
@@ -1090,6 +1108,16 @@ def load_ask_web() -> bool:
     return _load_ask_flag("ask_web")
 
 
+def load_ask_speak() -> bool:
+    try:
+        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    return data.get("ask_speak") is True
+
+
 def load_computer_use() -> Optional[bool]:
     try:
         data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
@@ -1134,6 +1162,10 @@ def save_ask(enabled: bool) -> None:
 
 def save_ask_web(enabled: bool) -> None:
     _save_ask_flag("ask_web", enabled)
+
+
+def save_ask_speak(enabled: bool) -> None:
+    _save_ask_flag("ask_speak", bool(enabled))
 
 
 def save_computer_use(enabled: bool) -> None:
@@ -1259,6 +1291,7 @@ def build_task_workbench(
             excel_backup = None
 
     root = skills_root or skills.skills_dir()
+    skills.share_with_tasks(root)
     try:
         installed = skills.list_skills(root)
     except Exception:
@@ -1500,6 +1533,10 @@ def _task_event(name: str, number: int) -> None:
     print(f"event {name} {int(number)}", flush=True)
 
 
+# From a press on the highlighted control to the request for the next step.
+PRESS_SETTLE_MS = 300
+
+
 class AskPanelController:
     """Feeds the Tk Ask panel from pipeline callbacks and panel actions."""
 
@@ -1517,6 +1554,13 @@ class AskPanelController:
         visuals_factory: Optional[Callable[[Any, Optional[float]], Any]] = None,
         task_controller_factory: Optional[Callable[[], Any]] = None,
         escape_factory: Optional[Callable[[Callable[[], None]], Any]] = None,
+        voice_enabled: Optional[Callable[[], bool]] = None,
+        guide_presenter_factory: Optional[Callable[[Any], Any]] = None,
+        confirm_hands_free: Optional[Callable[[], bool]] = None,
+        guide_listener_factory: Optional[
+            Callable[[Callable[[str], str]], Any]
+        ] = None,
+        hands_free_clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self._root = root
         # An answer opens without the keyboard focus, so Escape is caught while it shows.
@@ -1534,6 +1578,14 @@ class AskPanelController:
         self._visuals: Any = None
         self._task_controller_factory = task_controller_factory
         self._task_controller: Any = None
+        self._voice_enabled = voice_enabled
+        self._speak_ask = False
+        self._guide_presenter_factory = guide_presenter_factory
+        self._guide: Any = None
+        self._confirm_hands_free = confirm_hands_free
+        self._guide_listener_factory = guide_listener_factory
+        self._hands_free_clock = hands_free_clock
+        self._live: Any = None
         self._device_status: Optional[Callable[[Any], None]] = None
         self._lock = threading.Lock()
         self._panel: Any = None
@@ -1551,6 +1603,292 @@ class AskPanelController:
             return bool(callback())
         except Exception:
             return False
+
+    def speak_ask(self) -> bool:
+        callback = self._voice_enabled
+        if callback is None:
+            return bool(self._speak_ask)
+        try:
+            return bool(callback())
+        except Exception:
+            return False
+
+    def set_speak_ask(self, enabled: bool) -> None:
+        self._speak_ask = bool(enabled)
+        if not self._speak_ask:
+            self.stop_voice()
+
+    def _stop_presenter_voice(self) -> None:
+        presenter = self._guide
+        if presenter is None:
+            return
+        stop = getattr(presenter, "stop_voice", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:
+                pass
+
+    def stop_voice(self) -> None:
+        live = self._live
+        if live is not None and live.active:
+            self._stop_hands_free("voice_stop")
+        else:
+            self._stop_presenter_voice()
+
+    def _stop_hands_free(
+        self, reason: str = "", hint: Optional[str] = None
+    ) -> None:
+        live = self._live
+        if live is None:
+            return
+        live.stop(reason, hint)
+
+    def interrupt(self, stop_live: bool = True) -> None:
+        live = self._live
+        if stop_live and live is not None and live.active:
+            self._stop_hands_free("interrupted")
+        else:
+            self._stop_presenter_voice()
+        presenter = self._guide
+        cancel = getattr(presenter, "cancel_cue", None) if presenter is not None else None
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                pass
+
+    def _ensure_guide(self) -> Any:
+        if self._guide is not None:
+            return self._guide
+        factory = self._guide_presenter_factory
+        if callable(factory):
+            try:
+                presenter = factory(self)
+            except Exception:
+                return None
+        else:
+            from bridge import guide_presenter
+
+            root = self._root
+            scale = self._scale if self._scale is not None else 1.0
+            after = getattr(root, "after", None) if root is not None else None
+            cancel = (
+                getattr(root, "after_cancel", None)
+                if root is not None
+                else None
+            )
+            presenter = guide_presenter.GuidePresenter(
+                root,
+                scale,
+                schedule=self._schedule,
+                after=after,
+                cancel=cancel,
+                voice_enabled=self.speak_ask,
+                on_target=lambda rect: self._avoid_guide_target(rect),
+                on_press=self._on_target_press,
+            )
+        if presenter is not None:
+            self._guide = presenter
+        return presenter
+
+    def _on_target_press(self) -> None:
+        """The user pressed the highlighted control, so look at what it did.
+
+        Asking them to press Next step instead would close the menu they opened.
+        """
+        after = getattr(self._root, "after", None)
+        pipeline = self._current_pipeline()
+        conversation = getattr(pipeline, "conversation", None)
+        if callable(after) and self._companion_guide_answer(conversation):
+            after(PRESS_SETTLE_MS, lambda: self._follow_press(conversation))
+
+    def _follow_press(self, conversation: Any, tries: int = 10) -> None:
+        from bridge.ask_panel import PRESSED_TEXT
+        from bridge.screen import belongs_to
+
+        pipeline = self._current_pipeline()
+        view = self._view_state()
+        if (
+            getattr(pipeline, "conversation", None) is not conversation
+            or view.conversation is not conversation
+            or view.mode == "closed"
+            or view.busy
+            or view.listening
+        ):
+            return
+        front = self._guide_foreground()
+        if not front:  # between two windows, as when a dialog opens
+            if tries > 1:
+                self._root.after(PRESS_SETTLE_MS, lambda: self._follow_press(conversation, tries - 1))
+            return
+        if not belongs_to(front, self._conversation_hwnd(conversation)):
+            return
+        live = self._live
+        if live is None or not live.active:
+            self._ask_again(PRESSED_TEXT)
+            return
+        self._stop_presenter_voice()
+        if not live.hear(PRESSED_TEXT) and tries > 1:
+            self._root.after(PRESS_SETTLE_MS, lambda: self._follow_press(conversation, tries - 1))
+
+    def _avoid_guide_target(self, rect: Any) -> None:
+        panel = self._panel
+        avoid = getattr(panel, "avoid_target", None)
+        if callable(avoid):
+            try:
+                avoid(rect)
+            except Exception:
+                pass
+
+    def _ensure_live(self) -> Any:
+        if self._live is not None:
+            return self._live
+        from bridge.guide_listen import GuideListener
+        from bridge.guide_live import GuideLive
+
+        root = self._root
+        after = getattr(root, "after", None) if root is not None else None
+        cancel = (
+            getattr(root, "after_cancel", None) if root is not None else None
+        )
+        factory = self._guide_listener_factory
+        if factory is None:
+            factory = lambda transcribe: GuideListener(transcribe)
+        kwargs: Dict[str, Any] = {}
+        if self._hands_free_clock is not None:
+            kwargs["clock"] = self._hands_free_clock
+        self._live = GuideLive(
+            schedule=self._schedule,
+            after=after,
+            cancel=cancel,
+            listener_factory=factory,
+            foreground=self._guide_foreground,
+            is_speaking=self._guide_is_speaking,
+            on_update=self._on_hands_free_update,
+            on_stop=self._on_hands_free_stop,
+            **kwargs,
+        )
+        return self._live
+
+    def _on_hands_free_stop(self, reason: str) -> None:
+        if reason in ("unexpected", "non_guide"):
+            return
+        self._stop_presenter_voice()
+
+    def _guide_foreground(self) -> int:
+        presenter = self._guide
+        if presenter is None:
+            return 0
+        foreground = getattr(presenter, "foreground", None)
+        if not callable(foreground):
+            return 0
+        try:
+            value = foreground()
+        except Exception:
+            return 0
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    def _guide_is_speaking(self) -> bool:
+        presenter = self._guide
+        if presenter is None:
+            return False
+        check = getattr(presenter, "is_speaking", None)
+        if not callable(check):
+            return False
+        try:
+            return bool(check())
+        except Exception:
+            return False
+
+    def _on_hands_free_update(
+        self, state: Optional[str], hint: Optional[str]
+    ) -> None:
+        from bridge.guide_live import STATUS_TEXT
+
+        label = STATUS_TEXT.get(state) if isinstance(state, str) else None
+
+        def work() -> None:
+            if self._view_state().mode == "closed":
+                return
+            self._apply(("hands_free", (label, hint)), False)
+
+        self._schedule(work)
+
+    def _ask_hands_free_consent(self) -> bool:
+        confirm = self._confirm_hands_free
+        if confirm is not None:
+            try:
+                return bool(confirm())
+            except Exception:
+                return False
+        parent = self._root
+        panel = self._panel
+        if panel is not None:
+            top = getattr(panel, "_top", None)
+            if top is not None:
+                parent = top
+        if parent is None:
+            return False
+        try:
+            from tkinter import messagebox
+
+            return bool(
+                messagebox.askokcancel(
+                    "Hands-free guide",
+                    "Hands-free listens to this computer's microphone between answers.\n\n"
+                    "Audio stays on this computer. Questions and app screenshots may go "
+                    "to DeepSeek. Passport takes no computer actions.\n\n"
+                    "Press Esc or Stop to end Hands-free.",
+                    parent=parent,
+                    default=messagebox.CANCEL,
+                )
+            )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _companion_guide_answer(conversation: Any) -> bool:
+        if conversation is None or not getattr(
+            conversation, "is_companion", False
+        ):
+            return False
+        turns = getattr(conversation, "turns", ())
+        if not turns:
+            return False
+        latest = turns[-1]
+        if getattr(latest, "mode", "answer") != "answer":
+            return False
+        return getattr(latest, "guide", None) is not None
+
+    def _start_hands_free(self) -> None:
+        view = self._view_state()
+        conversation = view.conversation
+        if view.mode == "closed" or view.notice is not None:
+            return
+        if view.busy or view.listening or not self._companion_guide_answer(
+            conversation
+        ):
+            return
+        pipeline = self._current_pipeline()
+        if pipeline is None or getattr(pipeline, "conversation", None) is not conversation:
+            return
+        live = self._ensure_live()
+        if live.active:
+            return
+        if not self._ask_hands_free_consent():
+            return
+        self._stop_presenter_voice()
+        view = self._view_state()
+        if view.mode == "closed" or view.conversation is not conversation:
+            return
+        if self._current_pipeline() is not pipeline:
+            return
+        target = self._conversation_hwnd(conversation)
+        if not target:
+            return
+        self._restore_guide_focus(conversation)
+        live.start(pipeline, conversation, target)
 
     def attach_device_status(self, send: Optional[Callable[[Any], None]]) -> None:
         """Remember how to show task progress on the Passport screen."""
@@ -1639,6 +1977,7 @@ class AskPanelController:
             pass
 
     def stop_task(self) -> None:
+        self.interrupt()
         controller = self._task_controller
         if controller is None:
             return
@@ -1648,6 +1987,7 @@ class AskPanelController:
             pass
 
     def on_task_note(self, text: Any) -> None:
+        self.interrupt()
         controller = self._ensure_task_controller()
         if controller is None:
             return
@@ -1657,6 +1997,7 @@ class AskPanelController:
             pass
 
     def on_task(self, goal: Any, background: bool = False) -> None:
+        self.interrupt()
         controller = self._ensure_task_controller()
         if controller is None:
             return
@@ -1757,7 +2098,103 @@ class AskPanelController:
         wrapper = getattr(panel, "wrapper", None)
         return (wrapper,) if wrapper else ()
 
+    def _conversation_hwnd(self, conversation: Any) -> int:
+        candidates: List[Any] = [getattr(conversation, "window", 0)]
+        snapshot = getattr(conversation, "snapshot", None)
+        if snapshot is not None:
+            for name in (
+                "foreground_hwnd",
+                "window_handle",
+                "hwnd",
+                "_foreground_hwnd",
+                "_window_handle",
+            ):
+                candidates.append(getattr(snapshot, name, 0))
+        if self._guide is not None:
+            active = getattr(self._guide, "active_hwnd", None)
+            if callable(active):
+                try:
+                    candidates.append(active())
+                except Exception:
+                    pass
+        for value in candidates:
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+        return 0
+
+    def _is_guide_conversation(self, conversation: Any) -> bool:
+        turns = getattr(conversation, "turns", ())
+        try:
+            return any(getattr(turn, "guide", None) is not None for turn in turns)
+        except TypeError:
+            return False
+
+    def _restore_guide_focus(self, conversation: Any) -> None:
+        presenter = self._guide
+        panel = self._panel
+        if presenter is None or panel is None:
+            return
+        restore = getattr(presenter, "restore_focus", None)
+        if not callable(restore):
+            return
+        target = self._conversation_hwnd(conversation)
+        if not target:
+            return
+        own: Tuple[int, ...] = ()
+        handles = getattr(panel, "handles", None)
+        if callable(handles):
+            try:
+                own = tuple(
+                    value
+                    for value in handles()
+                    if isinstance(value, int) and not isinstance(value, bool) and value
+                )
+            except Exception:
+                own = ()
+        active = False
+        if own:
+            active = presenter.foreground() in own
+        else:
+            check = getattr(panel, "owns_foreground", None)
+            if callable(check):
+                try:
+                    active = bool(check())
+                except Exception:
+                    active = False
+        if active:
+            try:
+                restored = bool(restore(target, own))
+            except Exception:
+                restored = False
+            if restored:
+                release = getattr(panel, "release_focus", None)
+                if callable(release):
+                    try:
+                        release()
+                    except Exception:
+                        pass
+
+    def _clear_visuals(self) -> None:
+        visuals = self._visuals
+        if visuals is None:
+            return
+        closed = getattr(visuals, "panel_closed", None)
+        if callable(closed):
+            try:
+                closed()
+            except Exception:
+                pass
+
     def on_companion_event(self, name: str, data: Any = None) -> None:
+        if name in ("press", "transcript", "ended"):
+            payload = data if isinstance(data, dict) else {}
+            keep_live = (
+                name == "transcript"
+                and not payload.get("live")
+                and self._live is not None
+                and self._live.expecting
+            )
+            self.interrupt(stop_live=not keep_live)
         def work() -> None:
             visuals = self._visuals if name == "level" else self._ensure_visuals()
             if visuals is None:
@@ -1853,7 +2290,67 @@ class AskPanelController:
                 "answer",
             ):
                 view = reduce(view, ("open", conversation))
-            self._show(reduce(view, ("answered", conversation)), False)
+            view = reduce(view, ("answered", conversation))
+            self._show(view, False)
+            turn = getattr(view, "latest_turn", None)
+            effective_mode = mode if mode is not None else getattr(turn, "mode", None)
+            text = ""
+            muted = False
+            if effective_mode == "answer":
+                from bridge.ask import plain_answer
+
+                raw = getattr(result, "text", "")
+                if not isinstance(raw, str):
+                    raw = getattr(turn, "answer", "") if turn is not None else ""
+                if turn is not None and getattr(turn, "mode", "answer") != "answer":
+                    raw = ""
+                text = plain_answer(raw).strip()
+                live = self._live
+                if live is not None and not live.active:
+                    consume = getattr(live, "consume_muted_answer", None)
+                    if callable(consume):
+                        try:
+                            muted = bool(consume(conversation, result))
+                        except Exception:
+                            muted = False
+                if text and not muted:
+                    presenter = self._guide
+                    if presenter is None and self.speak_ask():
+                        presenter = self._ensure_guide()
+                    if presenter is not None:
+                        speak = getattr(presenter, "speak", None)
+                        if callable(speak):
+                            try:
+                                speak(text)
+                            except Exception:
+                                pass
+            elif self._guide is not None:
+                self.stop_voice()
+            guide = getattr(result, "guide", None)
+            frame = getattr(result, "guide_frame", None)
+            if guide is None and turn is not None:
+                guide = getattr(turn, "guide", None)
+            if effective_mode == "answer" and (guide is not None or frame is not None):
+                self._clear_visuals()
+                presenter = self._guide
+                if presenter is None:
+                    presenter = self._ensure_guide()
+                present = getattr(presenter, "present", None)
+                if callable(present):
+                    try:
+                        present(result, conversation, text)
+                    except Exception:
+                        pass
+            elif self._guide is not None:
+                clear = getattr(self._guide, "clear_cue", None)
+                if callable(clear):
+                    try:
+                        clear()
+                    except Exception:
+                        pass
+            live = self._live
+            if live is not None and live.active:
+                live.on_answer(conversation, result)
 
         self._schedule(work)
 
@@ -1861,7 +2358,16 @@ class AskPanelController:
         self.on_conversation(conversation, result)
 
     def on_ask_state(self, state: str, question: Optional[str] = None) -> None:
-        if state == "task":
+        if state == "thinking":
+            live = self._live
+            keep_live = bool(
+                live is not None and live.on_thinking(question)
+            )
+            self.interrupt(stop_live=not keep_live)
+        elif state in ("listening", "failed", "task", "guide_end"):
+            self.interrupt()
+            self._forget_muted()
+        if state in ("task", "guide_end"):
             self._schedule(self._close_conversation)
             return
         if state == "listening":
@@ -1884,6 +2390,7 @@ class AskPanelController:
         self._schedule(work)
 
     def trigger(self) -> None:
+        self.interrupt()
         snapshot = None
         try:
             if self._load_selection is not None:
@@ -1925,6 +2432,7 @@ class AskPanelController:
         self._schedule(lambda: self._open_image(image))
 
     def _open_image(self, image: Any) -> None:
+        self.interrupt()
         pipeline = self._current_pipeline()
         if pipeline is None:
             self._apply(("notice", STARTING_TEXT), False)
@@ -1945,6 +2453,7 @@ class AskPanelController:
         self._apply(("open", conversation), True)
 
     def _open_snapshot(self, snapshot: Any) -> None:
+        self.interrupt()
         pipeline = self._current_pipeline()
         if pipeline is None:
             self._apply(("notice", STARTING_TEXT), False)
@@ -1964,6 +2473,7 @@ class AskPanelController:
     def _submit(self, question: str) -> None:
         pipeline = self._current_pipeline()
         if pipeline is None:
+            self.interrupt()
             self._schedule(lambda: self._apply(("failed", None), False))
             return
         try:
@@ -1971,6 +2481,7 @@ class AskPanelController:
         except Exception:
             accepted = False
         if not accepted:
+            self.interrupt()
             self._schedule(lambda: self._apply(("failed", None), False))
 
     def _copy_text(self, text: str) -> bool:
@@ -2020,7 +2531,24 @@ class AskPanelController:
             target=work, name="passport-ask-replace", daemon=True
         ).start()
 
+    def _forget_muted(self) -> None:
+        live = self._live
+        if live is not None:
+            live.forget_muted()
+
+    def _ask_again(self, question: str) -> None:
+        conversation = getattr(self._view_state(), "conversation", None)
+        if self._is_guide_conversation(conversation):
+            self._restore_guide_focus(conversation)
+        self.interrupt()
+        self._forget_muted()
+        self._last_question = question
+        self._apply(("typed_submit", question), False)
+        self._submit(question)
+
     def _close_conversation(self) -> None:
+        self.interrupt()
+        self._forget_muted()
         self._epoch += 1
         pipeline = self._current_pipeline()
         if pipeline is not None:
@@ -2032,13 +2560,20 @@ class AskPanelController:
         self._apply(("close", None), False)
 
     def _on_action(self, action: str, payload: Any) -> None:
+        if action == "hands_free":
+            self._start_hands_free()
+            return
+        if action == "hands_free_stop":
+            live = self._live
+            if live is not None and live.active:
+                self._stop_hands_free("stop")
+            else:
+                self._stop_presenter_voice()
+            return
         if action == "typed_submit":
             if not isinstance(payload, str) or not payload.strip():
                 return
-            question = payload.strip()
-            self._last_question = question
-            self._apply(("typed_submit", question), False)
-            self._submit(question)
+            self._ask_again(payload.strip())
         elif action == "retry":
             from bridge.ask_panel import REPLACE_ERRORS
 
@@ -2046,20 +2581,23 @@ class AskPanelController:
                 return
             question = self._last_question
             if question:
-                self._apply(("typed_submit", question), False)
-                self._submit(question)
+                self._ask_again(question)
         elif action == "copy":
             if not isinstance(payload, str) or not payload:
                 return
             if not self._copy_text(payload):
                 return
             self._apply(("copy_done", True), False)
+        elif action == "copy_part":
+            if isinstance(payload, str) and payload:
+                self._copy_text(payload)
         elif action == "copy_reset":
             self._apply(("copy_done", False), False)
         elif action == "replace":
             view = self._view_state()
             if view.busy or view.replacing or not view.can_replace:
                 return
+            self.interrupt()
             self._apply(("replace_started", None), False)
             if not self._view_state().replacing:
                 return
@@ -2074,11 +2612,20 @@ class AskPanelController:
     def close(self) -> None:
         self.stop_task()
         self._catch_escape(False)
+        presenter = self._guide
+        self._guide = None
         panel = self._panel
         visuals = self._visuals
         self._view = None
         self._panel = None
         self._visuals = None
+        if presenter is not None:
+            close_presenter = getattr(presenter, "close", None)
+            if callable(close_presenter):
+                try:
+                    close_presenter()
+                except Exception:
+                    pass
         if panel is not None:
             try:
                 panel.close()
@@ -2120,6 +2667,8 @@ def run_tray(
     load_ask: Callable[[], bool] = load_ask,
     save_ask_web: Callable[[bool], None] = save_ask_web,
     load_ask_web: Callable[[], bool] = load_ask_web,
+    save_ask_speak: Callable[[bool], None] = save_ask_speak,
+    load_ask_speak: Callable[[], bool] = load_ask_speak,
     save_computer_use: Callable[[bool], None] = save_computer_use,
     load_computer_use: Callable[[], Optional[bool]] = load_computer_use,
     save_default_skill: Callable[[str, str], None] = save_default_skill,
@@ -2155,6 +2704,11 @@ def run_tray(
         saved_consent = None
     consent = {"value": saved_consent}
     ask_holder: dict = {}
+    speak_state = {"value": False}
+    try:
+        speak_state["value"] = bool(load_ask_speak())
+    except Exception:
+        speak_state["value"] = False
 
     default_skills_state: Dict[str, str] = {}
     try:
@@ -2190,12 +2744,19 @@ def run_tray(
             clipboard_factory=clipboard_factory,
             post=getattr(ui, "post", None),
             web_enabled=lambda: bool(getattr(launcher, "ask_web", True)),
+            voice_enabled=lambda: bool(speak_state["value"]),
             task_controller_factory=build_task_controller,
             escape_factory=lambda trigger: AskHotkey(
                 trigger, ESCAPE_HOTKEY_ID, HOTKEY_MOD_NOREPEAT, ESCAPE_VK
             ),
         )
     ask_holder["controller"] = ask_controller
+    set_speak_ask = getattr(ask_controller, "set_speak_ask", None)
+    if callable(set_speak_ask):
+        try:
+            set_speak_ask(speak_state["value"])
+        except Exception:
+            pass
     launcher.set_ask_controller(ask_controller)
     ask_enabled = True
     try:
@@ -2440,6 +3001,51 @@ def run_tray(
             return
         launcher.set_ask_web(enabled)
 
+    def toggle_ask_speak() -> None:
+        enabled = not bool(speak_state["value"])
+        try:
+            save_ask_speak(enabled)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            if enabled:
+                notify(
+                    "Could not save the spoken answers setting. "
+                    "Spoken answers stay off."
+                )
+                return
+            speak_state["value"] = False
+            setter = getattr(ask_controller, "set_speak_ask", None)
+            if callable(setter):
+                try:
+                    setter(False)
+                except Exception:
+                    pass
+            stop = getattr(ask_controller, "stop_voice", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:
+                    pass
+            notify(
+                "Spoken answers are off for this session. "
+                "Restart restores the saved setting."
+            )
+            return
+        speak_state["value"] = enabled
+        setter = getattr(ask_controller, "set_speak_ask", None)
+        if callable(setter):
+            try:
+                setter(enabled)
+            except Exception:
+                pass
+        if not enabled:
+            stop = getattr(ask_controller, "stop_voice", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:
+                    pass
+
     def toggle_computer_use() -> None:
         enabled = consent["value"] is not True
         if not enabled:
@@ -2632,6 +3238,8 @@ def run_tray(
                     item("Ask can search the web", lambda *_: toggle_ask_web(),
                          checked=lambda _: launcher.ask_web,
                          visible=lambda _: launcher.mode == "direct"),
+                    item("Speak Ask answers", lambda *_: toggle_ask_speak(),
+                         checked=lambda _: bool(speak_state["value"])),
                     item("Let Passport use my computer", lambda *_: toggle_computer_use(),
                          checked=lambda _: consent["value"] is True,
                          visible=lambda _: launcher.mode == "direct" and _task_runtime() is not None),

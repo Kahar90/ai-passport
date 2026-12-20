@@ -67,7 +67,14 @@ def save_config_keep_ask(cfg: Any) -> None:
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
-            for key in ("ask", "ask_web", "computer_use", "task_access", "default_skills"):
+            for key in (
+                "ask",
+                "ask_web",
+                "ask_speak",
+                "computer_use",
+                "task_access",
+                "default_skills",
+            ):
                 if key in raw:
                     kept[key] = raw[key]
     except Exception:

@@ -1305,6 +1305,28 @@ class DshRunnerTests(unittest.TestCase):
             elif method == "session/prompt":
                 state["prompt_id"] = message["id"]
                 state["permissions"] = 1
+                for call, action, reason in (
+                    ("c1", "Read the diagram tool's help", "The sandbox blocked it."),
+                    ("c2", "List the folder", ""),
+                ):
+                    process.push(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "sid-one",
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": call,
+                                    "title": "pwsh",
+                                    "rawInput": {
+                                        "description": action,
+                                        "justification": reason,
+                                    },
+                                },
+                            },
+                        }
+                    )
                 process.push(
                     {
                         "jsonrpc": "2.0",
@@ -1338,7 +1360,10 @@ class DshRunnerTests(unittest.TestCase):
                             "method": "session/request_permission",
                             "params": {
                                 "sessionId": "sid-one",
-                                "toolCall": {"toolCallId": "c2"},
+                                "toolCall": {
+                                    "toolCallId": "c2",
+                                    "rawInput": {"justification": "It needs the network."},
+                                },
                                 "options": [
                                     {
                                         "optionId": "allow-once",
@@ -1396,6 +1421,14 @@ class DshRunnerTests(unittest.TestCase):
             and "outcome" in m["result"]
         ]
         self.assertEqual(len(permission_responses), 2)
+        cards = [u.detail.splitlines()[0] for u in updates if u.state == "confirm"]
+        self.assertEqual(
+            cards,
+            [
+                "Read the diagram tool's help. The sandbox blocked it.",
+                "List the folder. It needs the network.",
+            ],
+        )
         for response in permission_responses:
             outcome = response["result"]["outcome"]
             self.assertEqual(outcome["outcome"], "selected")

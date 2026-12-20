@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ from bridge.skills import (
     read_skill_file,
     resolve_skills,
     sanitize_skill_name,
+    share_with_tasks,
 )
 
 
@@ -86,6 +88,22 @@ class ImportArchiveTests(TempDirMixin, unittest.TestCase):
         self.assertEqual(info.description, "A helpful skill")
         self.assertTrue((self.root / "skills" / "my-skill" / "SKILL.md").is_file())
         self.assertTrue((self.root / "skills" / "my-skill" / "ref.md").is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows permissions")
+    def test_tasks_can_read_a_skill(self):
+        root = self.root / "skills"
+        archive = self.root / "flat.zip"
+        write_zip(archive, {"SKILL.md": SKILL_MD})
+        info = import_skill_archive(archive, root)
+        older = Path(tempfile.mkdtemp(dir=str(root)))
+        share_with_tasks(root)
+        for folder in (info.path, older):
+            listed = subprocess.run(
+                ["icacls", str(folder)], capture_output=True, text=True
+            ).stdout
+            self.assertIn("(I)", listed)
+        self.assertTrue((root / ".shared").is_file(), "the repair runs once")
+        self.assertEqual([skill.name for skill in list_skills(root)], ["my-skill"])
 
     def test_nested_skill_with_macosx(self):
         archive = self.root / "nested.skill"

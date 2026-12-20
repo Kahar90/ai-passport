@@ -55,6 +55,8 @@ class CopiedSelection:
     editable: Optional[bool] = None
     _foreground_hwnd: int = 0
     _focus_hwnd: int = 0
+    # There is a selection, but it is longer than one question can hold.
+    too_long: bool = False
 
     def __repr__(self) -> str:
         state = "present" if self.text is not None else "none"
@@ -174,7 +176,7 @@ class CopySelection:
             return CopiedSelection()
         text = _backup_text(after)
         if not text or len(text) > _uia.MAX_TEXT_CHARS:
-            return CopiedSelection()
+            return CopiedSelection(too_long=bool(text))
         return CopiedSelection(
             text=text,
             _foreground_hwnd=target.foreground_hwnd,

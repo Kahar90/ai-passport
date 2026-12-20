@@ -587,7 +587,8 @@ def panel_picture(
             y += _px(TITLE_LINE_H, scale)
 
     bar, quote_pad = _px(QUOTE_BAR, scale), _px(QUOTE_PAD_X, scale)
-    quote = _lines(view.goal, body, False, content - 2 * quote_pad - bar, QUOTE_MAX_LINES)
+    # What follows the first paragraph is for the task, such as where selected text is saved.
+    quote = _lines(view.goal.strip().split("\n\n")[0], body, False, content - 2 * quote_pad - bar, QUOTE_MAX_LINES)
     if quote:
         y += _px(BLOCK_GAP, scale)
         line_h, pad_y = _px(QUOTE_LINE_H, scale), _px(QUOTE_PAD_Y, scale)

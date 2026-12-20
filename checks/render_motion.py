@@ -139,7 +139,7 @@ class Runner:
         pass
 
     def say(self, state, title, steps, detail="") -> None:
-        self.on_update(SimpleNamespace(state=state, title=title, steps=steps, detail=detail))
+        self.on_update(SimpleNamespace(state=state, title=title, steps=steps, detail=detail, calls=0))
 
 
 class Dim:

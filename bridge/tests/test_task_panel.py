@@ -121,6 +121,13 @@ class TaskPanelRenderTests(unittest.TestCase):
                 right = max(rect[2] for rect in hits.values())
                 self.assertEqual(right - left, PANEL_WIDTH - 2 * 19)
 
+    def test_only_the_first_paragraph_of_the_goal_is_shown(self):
+        short, noted = (
+            render_panel(TaskPanelView("working", goal=goal, title="Drawing"))[0].tobytes()
+            for goal in ("Draw this.", "Draw this.\n\nThe text I have selected is in a file.")
+        )
+        self.assertEqual(short, noted)
+
     def test_long_title_and_goal_stay_inside_panel(self):
         bare, _ = render_panel(TaskPanelView(state="working"))
         title_only, _ = render_panel(

@@ -17,11 +17,13 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from bridge import sandbox_office
 from bridge.dsh_profile import (
     APP_AS_NODE,
     ELICIT_NONCE_ENV,
@@ -92,10 +94,8 @@ DSH_SIGN_IN_DETAIL = (
 _SIGNED_OUT_RE = re.compile(r"no API key for provider|Sign in to DeepSeek", re.IGNORECASE)
 ACCOUNT_PROVIDER = "deepseek-account"
 TITLE_DSH_PERMISSION = "Allow this action?"
-DSH_PERMISSION_DETAIL = (
-    "DeepSeek Harness asked for permission for one action. "
-    "This permission is for this one action only."
-)
+DSH_PERMISSION_DETAIL = "DeepSeek Harness didn't say what this action does."
+DSH_PERMISSION_NOTE = "This allows one action, this time only."
 APP_REMEMBERED_NOTE = (
     "If you allow it, Passport won't ask again. "
     "To reset this, open Advanced in the tray menu."
@@ -150,14 +150,19 @@ DSH_BACKGROUND_TEXT = (
 )
 DSH_DOCUMENT_TEXT = (
     "The active document matters only when the request is about it. Work on documents "
-    "with scripts or Office automation, not by clicking. Put finished files directly in "
+    "with Python scripts, not by clicking. Put finished files directly in "
     "the working folder, and scripts and other scratch files in its scratch subfolder. "
     "When the request is only about files or documents, leave the screen alone: do not "
     "look at windows or ask to use apps. "
-    "Do what was asked and nothing more: no extra charts, sheets or restyling. Check "
-    "the finished file once, by reading a workbook back or by looking at rendered slides "
-    "and pages, and fix real defects. Then reply with a short summary and the full path "
-    "of the finished file."
+    "Do what was asked and nothing more: no extra charts, sheets or restyling. "
+    "Check the finished file once, by reading it back with Python, and fix real defects. "
+    "Word and Excel can't run here, so a file can't be turned into a PDF or a picture: do "
+    "not try, and do not look for another program that can. To fit a page, keep a document "
+    "clearly shorter than the page. Store the result of each formula next to the formula, "
+    "with XlsxWriter's value argument for instance. Only PowerPoint can run here, and it "
+    "can export slides to check them. Script files (.ps1) are blocked, so use Python or a "
+    "command. Nothing can be installed. "
+    "Then reply with a short summary and the full path of the finished file."
 )
 
 UNSAFE_ENV_NAMES = frozenset(
@@ -275,6 +280,26 @@ def dsh_workspace() -> Path:
     path = Path(base) / "Passport" / "dsh-workspace"
     path.mkdir(parents=True, exist_ok=True)
     return path.resolve()
+
+
+def save_material(text: str, name: str = "selection") -> Path:
+    """Put text that a task works with in a file, so that its request stays short.
+
+    The text can be private, so what earlier tasks left is cleared after a day."""
+
+    folder = dsh_workspace() / "material"
+    folder.mkdir(exist_ok=True)
+    for old in folder.iterdir():
+        try:
+            if time.time() - old.stat().st_mtime > 86400:
+                old.unlink()
+        except OSError:
+            pass
+    head = text.splitlines()[:5]
+    table = len(head) > 1 and all("\t" in line for line in head)
+    path = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}-{name}.{'tsv' if table else 'txt'}"
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return path
 
 
 def _resolve_dsh_cmd(preferred: Optional[str] = None) -> Optional[str]:
@@ -409,7 +434,10 @@ def task_brief(goal: str, workbench: Any = None, background: bool = False) -> st
         if workbench.python_exe:
             lines.append("Python with the Office libraries: %s" % workbench.python_exe)
         if workbench.drawio_exe:
-            lines.append("draw.io: %s" % workbench.drawio_exe)
+            lines.append(
+                "draw.io: %s. It can't start from the shell without the user's permission, so "
+                "use it only when the user wants a picture file." % workbench.drawio_exe
+            )
         skill = workbench.selected_skill()
         if skill:
             lines.append("Follow this skill for this request: %s" % skill)
@@ -647,6 +675,17 @@ def _tool_label(update: Dict[str, Any]) -> str:
         if lowered in ("fetch", "web"):
             return "Fetching a page"
     return "Using the computer"
+
+
+def _permission_detail(call: Dict[str, Any]) -> str:
+    """What an action does and why it needs permission, in the agent's own words."""
+    given = _dict(call.get("rawInput"))
+    said = [
+        " ".join(_sanitize_ui_text(given.get(name)).split())
+        for name in ("description", "justification")
+    ]
+    said = [text if text.endswith((".", "?", "!")) else text + "." for text in said if text]
+    return "\n\n".join((" ".join(said) or DSH_PERMISSION_DETAIL, DSH_PERMISSION_NOTE))
 
 
 def _account_model(options: Any) -> str:
@@ -1104,6 +1143,8 @@ class DshTaskRunner:
         self._session_id = self._resume_session_id
         self._account_model = ""
         self._completed: List[str] = []
+        # The actions in progress, so that a permission card can say what it is about.
+        self._open_calls: Dict[str, Dict[str, Any]] = {}
         self._active_label: Optional[str] = None
         self._notes: List[str] = []
         self._takes_notes = True
@@ -1461,8 +1502,11 @@ class DshTaskRunner:
                 ):
                     allow_id = option_id
                     break
+        request = _dict(params.get("toolCall"))
+        call = self._open_calls.get(str(request.get("toolCallId")), {})
+        said = {**_dict(call.get("rawInput")), **_dict(request.get("rawInput"))}
         decision = self._ask_confirmation(
-            TITLE_DSH_PERMISSION, DSH_PERMISSION_DETAIL
+            TITLE_DSH_PERMISSION, _permission_detail({"rawInput": said})
         )
         if decision is None:
             if self._stopped or self._final_emitted:
@@ -1544,10 +1588,15 @@ class DshTaskRunner:
                 self._calls += 1
                 # Only what is said after the last action is the answer.
                 self._assistant_parts = []
+            self._open_calls[str(update.get("toolCallId"))] = update
             self._begin_step(_tool_label(update))
         elif kind == "tool_call_update" and update.get("status") in ("completed", "failed"):
+            self._open_calls.pop(str(update.get("toolCallId")), None)
             with self._lock:
                 self._complete_step_locked()
+        elif kind == "tool_call_update" and update.get("rawInput"):
+            call = self._open_calls.setdefault(str(update.get("toolCallId")), {})
+            call["rawInput"] = {**_dict(call.get("rawInput")), **_dict(update.get("rawInput"))}
 
     def _cancel_turn(self) -> None:
         self._write(
@@ -2073,9 +2122,13 @@ class DshTaskRunner:
         return server
 
     def _run(self) -> None:
-        if self._host is not None:
-            self._run_warm()
-            return
+        with sandbox_office.watched():
+            if self._host is not None:
+                self._run_warm()
+            else:
+                self._run_cold()
+
+    def _run_cold(self) -> None:
         process: Any = None
         reason: Optional[str] = None
         stop_reason: Optional[str] = None
