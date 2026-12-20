@@ -40,6 +40,7 @@ COBALT_SOFT = "#eef1ff"
 INK = "#0e0f12"
 MUTED = "#5b6070"
 MUTED_2 = "#8a90a0"
+SECTION = "#6b7080"
 DIVIDER = "#e6e8ee"
 SIDEBAR_BG = "#ffffff"
 SURFACE = "#f6f7f9"
@@ -139,13 +140,13 @@ class WorkspaceWindow:
         store: Any,
         previewer: Any,
         actions: WorkspaceActions,
-        scale: float = 1.0,
+        scale: Optional[float] = None,
     ) -> None:
         self.root = root
         self.store = store
         self.previewer = previewer
         self.actions = actions
-        self.scale = scale if scale and scale > 0 else 1.0
+        self.scale = self._compute_scale(scale)
 
         self._top: Optional[tk.Toplevel] = None
         self._visible = False
@@ -184,6 +185,17 @@ class WorkspaceWindow:
         self._widgets: Dict[str, Any] = {}
 
     # -- scale -----------------------------------------------------------
+    def _compute_scale(self, scale: Optional[float]) -> float:
+        if scale is not None and scale > 0:
+            return float(scale)
+        try:
+            dpi = self.root.winfo_fpixels("1i")
+        except Exception:
+            dpi = 96.0
+        if not dpi or dpi <= 0:
+            dpi = 96.0
+        return max(0.5, min(4.0, dpi / 96.0))
+
     def px(self, value: float) -> int:
         return int(round(float(value) * self.scale))
 
@@ -559,11 +571,24 @@ class WorkspaceWindow:
         self._search_entry = tk.Entry(
             search_wrap, textvariable=self._search_var, bd=0, relief="flat",
             bg=HOVER, fg=INK, insertbackground=COBALT,
-            font=self._font("search", 11),
+            font=self._font("search", 13),
         )
-        self._search_entry.place(x=self.px(30), y=self.px(8), relwidth=1.0, width=-self.px(38), height=self.px(18))
+        self._search_entry.place(x=self.px(30), y=self.px(8), relwidth=1.0, width=-self.px(76), height=self.px(18))
         self._search_entry.bind("<KeyRelease>", lambda e: self._on_search_key())
         self._search_entry.bind("<Escape>", lambda e: self._clear_search())
+        self._search_entry.bind("<FocusIn>", lambda e: self._update_search_placeholder())
+        self._search_entry.bind("<FocusOut>", lambda e: self._update_search_placeholder())
+        self._search_placeholder = tk.Label(
+            search_wrap, text="Search", bg=HOVER, fg=MUTED_2,
+            font=self._font("search", 13), anchor="w",
+        )
+        self._search_placeholder.place(x=self.px(30), y=self.px(8), height=self.px(18))
+        self._search_placeholder.bind("<Button-1>", lambda e: self._focus_search())
+        self._search_hint = tk.Label(
+            search_wrap, text="Ctrl+F", bg=HOVER, fg=MUTED_2,
+            font=self._font("searchhint", 11), anchor="e",
+        )
+        self._search_hint.place(relx=1.0, x=-self.px(10), y=self.px(9), height=self.px(16), anchor="ne")
 
         new_row = tk.Frame(sb, bg=SIDEBAR_BG)
         new_row.pack(fill="x", padx=pad, pady=(0, self.px(10)))
@@ -575,8 +600,8 @@ class WorkspaceWindow:
             self._new_btn.pack(fill="x")
 
         self._recent_label = tk.Label(
-            sb, text="Recent", bg=SIDEBAR_BG, fg=MUTED,
-            font=self._font("section", 10, bold=True),
+            sb, text="Recent", bg=SIDEBAR_BG, fg=SECTION,
+            font=self._font("section", 11, bold=True),
             anchor="w",
         )
         self._recent_label.pack(fill="x", padx=pad, pady=(self.px(6), self.px(4)))
@@ -604,7 +629,7 @@ class WorkspaceWindow:
 
         self._deleted_toggle = tk.Label(
             sb, text="Recently deleted", bg=SIDEBAR_BG, fg=MUTED_2,
-            font=self._font("deleted", 10), anchor="w", cursor="hand2",
+            font=self._font("deleted", 12), anchor="w", cursor="hand2",
         )
         self._deleted_toggle.pack(fill="x", padx=pad, pady=(self.px(4), self.px(10)))
         self._deleted_toggle.bind("<Button-1>", lambda e: self._toggle_deleted())
@@ -639,11 +664,28 @@ class WorkspaceWindow:
         c.delete("all")
         h = self.px(34)
         w = c.winfo_width() or self.px(220)
-        self._round_rect(c, 0, 0, w, h, self.px(9), fill=HOVER, outline="")
+        focused = False
+        try:
+            focused = c.focus_get() is self._search_entry
+        except (tk.TclError, KeyError):
+            focused = False
+        outline = COBALT if focused else ""
+        width = self.px(2) if focused else 0
+        self._round_rect(c, 0, 0, w, h, self.px(9), fill=HOVER, outline=outline, width=width)
         cx, cy = self.px(15), h // 2
         rr = self.px(5)
         c.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, outline=MUTED_2, width=max(1, self.px(1.4)))
         c.create_line(cx + rr - 1, cy + rr - 1, cx + rr + self.px(3), cy + rr + self.px(3), fill=MUTED_2, width=max(1, self.px(1.4)))
+
+    def _update_search_placeholder(self) -> None:
+        if not hasattr(self, "_search_placeholder"):
+            return
+        has_text = bool(self._search_var.get().strip())
+        if has_text:
+            self._search_placeholder.place_forget()
+        else:
+            self._search_placeholder.place(x=self.px(30), y=self.px(8), height=self.px(18))
+        self._draw_search_field()
 
     def _icon_button(self, parent: tk.Misc, icon: str, label: str, *, command: Callable[[], None]) -> tk.Frame:
         frame = tk.Frame(parent, bg=SIDEBAR_BG, cursor="hand2")
@@ -686,7 +728,7 @@ class WorkspaceWindow:
         if not threads:
             tk.Label(
                 self._thread_inner, text="No conversations yet", bg=SIDEBAR_BG,
-                fg=MUTED_2, font=self._font("empty", 10), anchor="w",
+                fg=MUTED_2, font=self._font("empty", 12), anchor="w",
             ).pack(fill="x", padx=self.px(8), pady=self.px(6))
             return
         running = self._running_thread_ids()
@@ -708,22 +750,24 @@ class WorkspaceWindow:
     def _render_thread_row(self, thread: Thread, task: Optional[TaskRecord]) -> None:
         selected = thread.id == self._thread_id
         bg = COBALT_SOFT if selected else SIDEBAR_BG
-        row = tk.Frame(self._thread_inner, bg=bg, cursor="hand2")
+        row_h = self.px(36)
+        row = tk.Frame(self._thread_inner, bg=bg, cursor="hand2", height=row_h)
         row.pack(fill="x", padx=self.px(4), pady=self.px(1))
+        row.pack_propagate(False)
 
         dot_w = self.px(12)
-        dot = tk.Canvas(row, width=dot_w, height=self.px(30), bg=bg, highlightthickness=0, bd=0)
+        dot = tk.Canvas(row, width=dot_w, height=row_h, bg=bg, highlightthickness=0, bd=0)
         dot.pack(side="left")
         if task is not None:
-            cx, cy = dot_w // 2, self.px(15)
+            cx, cy = dot_w // 2, row_h // 2
             r = self.px(3)
             dot.create_oval(cx - r, cy - r, cx + r, cy + r, fill=COBALT, outline="")
 
         right = tk.Frame(row, bg=bg)
-        right.pack(side="left", fill="x", expand=True, padx=(self.px(2), self.px(8)), pady=self.px(6))
+        right.pack(side="left", fill="both", expand=True, padx=(self.px(2), self.px(8)))
         title_row = tk.Frame(right, bg=bg)
-        title_row.pack(fill="x")
-        title_font = self._font("row", 11, bold=selected)
+        title_row.pack(fill="x", expand=True)
+        title_font = self._font("row", 13, bold=selected)
         avail = self.px(SIDEBAR_W - 90)
         tk.Label(
             title_row, text=_ellipsize(thread.title, title_font, avail),
@@ -731,12 +775,12 @@ class WorkspaceWindow:
         ).pack(side="left")
         tk.Label(
             title_row, text=_relative_time(thread.updated_at), bg=bg,
-            fg=MUTED_2, font=self._font("time", 9), anchor="e",
+            fg=MUTED_2, font=self._font("time", 11), anchor="e",
         ).pack(side="right")
         if thread.off_record:
             tk.Label(
                 right, text="Off the record", bg=bg, fg=MUTED_2,
-                font=self._font("offrec", 9), anchor="w",
+                font=self._font("offrec", 11), anchor="w",
             ).pack(fill="x")
 
         for widget in (row, right, title_row):
@@ -774,7 +818,7 @@ class WorkspaceWindow:
         if not deleted:
             tk.Label(
                 self._thread_inner, text="Nothing deleted", bg=SIDEBAR_BG,
-                fg=MUTED_2, font=self._font("empty", 10), anchor="w",
+                fg=MUTED_2, font=self._font("empty", 12), anchor="w",
             ).pack(fill="x", padx=self.px(8), pady=self.px(6))
             return
         for thread in deleted:
@@ -902,6 +946,7 @@ class WorkspaceWindow:
         self._body.pack(fill="both", expand=True, padx=self.px(24), pady=(0, self.px(8)))
 
         self._preview_col = tk.Frame(self._body, bg=SURFACE)
+        self._conv_divider = tk.Frame(self._body, bg=DIVIDER, width=1)
         self._conv_col = tk.Frame(self._body, bg=SURFACE, width=self.px(CONV_W))
         self._narrow = None
         self._layout_body(False)
@@ -919,6 +964,7 @@ class WorkspaceWindow:
     def _layout_body(self, narrow: bool) -> None:
         self._narrow = narrow
         self._preview_col.pack_forget()
+        self._conv_divider.pack_forget()
         self._conv_col.pack_forget()
         if narrow:
             self._preview_col.pack(side="top", fill="both", expand=True)
@@ -928,7 +974,8 @@ class WorkspaceWindow:
         else:
             self._conv_col.configure(width=self.px(CONV_W))
             self._preview_col.pack(side="left", fill="both", expand=True)
-            self._conv_col.pack(side="right", fill="y", padx=(self.px(16), 0))
+            self._conv_divider.pack(side="left", fill="y", padx=(self.px(16), self.px(16)))
+            self._conv_col.pack(side="right", fill="y")
             self._conv_col.pack_propagate(False)
 
     def _build_header(self) -> None:
@@ -937,25 +984,25 @@ class WorkspaceWindow:
         left = tk.Frame(self._header, bg=SURFACE)
         left.pack(side="left", fill="x", expand=True)
         self._crumb = tk.Label(
-            left, text="", bg=SURFACE, fg=MUTED, font=self._font("crumb", 11), anchor="w",
+            left, text="", bg=SURFACE, fg=MUTED, font=self._font("crumb", 12), anchor="w",
         )
         self._crumb.pack(fill="x")
         self._title_lbl = tk.Label(
             left, text="", bg=SURFACE, fg=INK,
-            font=self._font("title", 15, bold=True, display=True), anchor="w",
+            font=self._font("title", 18, bold=True, display=True), anchor="w",
         )
         self._title_lbl.pack(fill="x", pady=(self.px(2), 0))
 
         right = tk.Frame(self._header, bg=SURFACE)
         right.pack(side="right")
         self._version_sel = tk.Label(
-            right, text="", bg=SURFACE, fg=MUTED, font=self._font("version", 10),
+            right, text="", bg=SURFACE, fg=MUTED, font=self._font("version", 12),
             cursor="hand2", padx=self.px(8), pady=self.px(4),
         )
         self._version_sel.pack(side="left")
-        self._version_sel.bind("<Button-1>", lambda e: self._cycle_version())
+        self._version_sel.bind("<Button-1>", lambda e: self._version_menu(e))
         self._compare_toggle = tk.Label(
-            right, text="Compare", bg=SURFACE, fg=MUTED, font=self._font("compare", 10),
+            right, text="Compare", bg=SURFACE, fg=MUTED, font=self._font("compare", 12),
             cursor="hand2", padx=self.px(10), pady=self.px(4),
         )
         self._compare_toggle.pack(side="left", padx=(self.px(8), 0))
@@ -973,23 +1020,58 @@ class WorkspaceWindow:
             self._crumb.configure(text="")
         title = self._thread.title if self._thread is not None else "New conversation"
         self._title_lbl.configure(text=title)
-        if self._versions:
+        has_artifact = self._artifact is not None
+        if has_artifact and self._versions:
             self._version_sel.configure(
-                text=f"v{self._version.number} of {len(self._versions)}",
+                text=f"v{self._version.number}  {self._version.note or ''}".rstrip(),
                 fg=(COBALT if self._compare else MUTED),
                 bg=(COBALT_SOFT if self._compare else SURFACE),
             )
+            if not self._version_sel.winfo_ismapped():
+                self._version_sel.pack(side="left")
         else:
             self._version_sel.configure(text="")
-        self._compare_toggle.configure(
-            text="Compare",
-            fg=(COBALT if self._compare else MUTED),
-            bg=(COBALT_SOFT if self._compare else SURFACE),
-        )
+            self._version_sel.pack_forget()
+        show_compare = has_artifact and len(self._versions) >= 2
+        if show_compare:
+            self._compare_toggle.configure(
+                text="Compare",
+                fg=(COBALT if self._compare else MUTED),
+                bg=(COBALT_SOFT if self._compare else SURFACE),
+            )
+            if not self._compare_toggle.winfo_ismapped():
+                self._compare_toggle.pack(side="left", padx=(self.px(8), 0))
+        else:
+            self._compare_toggle.pack_forget()
 
     def _unit_label(self, unit: UnitRef) -> str:
         base = f"{unit.kind.capitalize()} {unit.index}"
         return base
+
+    def _version_menu(self, event: tk.Event) -> None:
+        if not self._versions:
+            return
+        menu = tk.Menu(self._top, tearoff=0)
+        for version in reversed(self._versions):
+            label = f"v{version.number}"
+            if version.note:
+                label += f"  {version.note}"
+            label += f"  {_relative_time(version.created_at)}"
+            menu.add_command(
+                label=label,
+                command=lambda v=version: self._select_version(v),
+            )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _select_version(self, version: Any) -> None:
+        self._version = version
+        self._selected_unit = None
+        self._load_preview_async()
+        self._render_header()
+        self._render_composer_chip()
 
     def _cycle_version(self) -> None:
         if len(self._versions) < 2:
@@ -1070,7 +1152,7 @@ class WorkspaceWindow:
         inner.place(relx=0.5, rely=0.45, anchor="center")
         tk.Label(
             inner, text=self._status_message or "Something went wrong.", bg=CARD,
-            fg=INK, font=self._font("errmsg", 12), wraplength=self.px(360), justify="center",
+            fg=INK, font=self._font("errmsg", 13), wraplength=self.px(360), justify="center",
         ).pack()
         if self.actions.on_retry is not None:
             btn = self._pill(inner, "Try again", primary=True, command=self._call_retry)
@@ -1087,7 +1169,7 @@ class WorkspaceWindow:
         ).pack()
         tk.Label(
             inner, text=self._status_message or "Set it up to let Passport work with your files.",
-            bg=CARD, fg=MUTED, font=self._font("offlinemsg", 11),
+            bg=CARD, fg=MUTED, font=self._font("offlinemsg", 12),
             wraplength=self.px(360), justify="center",
         ).pack(pady=(self.px(6), 0))
         if self.actions.on_setup is not None:
@@ -1105,7 +1187,7 @@ class WorkspaceWindow:
         ).pack()
         tk.Label(
             inner, text=self._preview.fallback, bg=CARD, fg=MUTED,
-            font=self._font("fbmsg", 11),
+            font=self._font("fbmsg", 12),
         ).pack(pady=(self.px(6), 0))
         if self.actions.on_open_file is not None and self._artifact is not None:
             btn = self._pill(
@@ -1125,7 +1207,7 @@ class WorkspaceWindow:
         bg = COBALT if primary else CARD
         fg = "#ffffff" if primary else COBALT
         lbl = tk.Label(
-            parent, text=text, bg=bg, fg=fg, font=self._font("pill", 10, bold=True),
+            parent, text=text, bg=bg, fg=fg, font=self._font("pill", 12, bold=True),
             padx=self.px(16), pady=self.px(7), cursor="hand2",
             highlightthickness=(0 if primary else 1),
             highlightbackground=(COBALT if not primary else bg),
@@ -1169,12 +1251,12 @@ class WorkspaceWindow:
 
     def _show_unit_image(self, label: tk.Label, unit: Optional[PreviewUnit]) -> None:
         if unit is None or not unit.image_path:
-            label.configure(text="No preview", fg=MUTED, font=self._font("noprev", 11))
+            label.configure(text="No preview", fg=MUTED, font=self._font("noprev", 12))
             return
         try:
             img = Image.open(unit.image_path)
         except Exception:
-            label.configure(text="No preview", fg=MUTED, font=self._font("noprev", 11))
+            label.configure(text="No preview", fg=MUTED, font=self._font("noprev", 12))
             return
         avail_w = max(self.px(120), self._preview_col.winfo_width() - self.px(80))
         avail_h = max(self.px(120), self._preview_col.winfo_height() - self.px(140))
@@ -1221,7 +1303,7 @@ class WorkspaceWindow:
                 tabs, text=unit.ref.title or f"Sheet {unit.ref.index}",
                 bg=(COBALT_SOFT if selected else CARD),
                 fg=(COBALT if selected else MUTED),
-                font=self._font("tab", 10, bold=selected),
+                font=self._font("tab", 12, bold=selected),
                 padx=self.px(12), pady=self.px(5), cursor="hand2",
             )
             tab.pack(side="left", padx=(0, self.px(6)))
@@ -1245,12 +1327,12 @@ class WorkspaceWindow:
         x0 = self.px(8)
         y0 = self.px(8)
         line = DIVIDER
-        font = self._font("cell", 10)
-        head_font = self._font("cellhead", 10, bold=True)
+        font = self._font("cell", 12)
+        head_font = self._font("cellhead", 12, bold=True)
         for r, row in enumerate(rows):
             y = y0 + r * row_h
             canvas.create_line(x0, y + row_h, x0 + head_w + cols * col_w, y + row_h, fill=line)
-            canvas.create_text(x0 + self.px(8), y + row_h // 2, text=str(r + 1), anchor="w", fill=MUTED_2, font=self._font("rownum", 9))
+            canvas.create_text(x0 + self.px(8), y + row_h // 2, text=str(r + 1), anchor="w", fill=MUTED_2, font=self._font("rownum", 11))
             for c in range(cols):
                 x = x0 + head_w + c * col_w
                 canvas.create_line(x, y, x, y + row_h, fill=line)
@@ -1317,7 +1399,7 @@ class WorkspaceWindow:
         if not turns and not self._stream_text:
             tk.Label(
                 inner, text="Ask or give Passport a task", bg=SURFACE, fg=MUTED,
-                font=self._font("emptyconv", 12),
+                font=self._font("emptyconv", 13),
             ).pack(pady=self.px(40))
             return
         for turn in turns:
@@ -1336,7 +1418,7 @@ class WorkspaceWindow:
             row.pack(fill="x", pady=self.px(6))
             bubble = tk.Label(
                 row, text=turn.text, bg=COBALT_SOFT, fg=INK,
-                font=self._font("user", 11), wraplength=self.px(420),
+                font=self._font("user", 13), wraplength=self.px(420),
                 justify="left", anchor="w", padx=self.px(12), pady=self.px(8),
             )
             bubble.pack(side="right")
@@ -1344,7 +1426,7 @@ class WorkspaceWindow:
         else:
             lbl = tk.Label(
                 parent, text=turn.text, bg=SURFACE, fg=INK,
-                font=self._font("assistant", 11), wraplength=self.px(520),
+                font=self._font("assistant", 13), wraplength=self.px(520),
                 justify="left", anchor="w",
             )
             lbl.pack(fill="x", pady=self.px(6))
@@ -1373,7 +1455,7 @@ class WorkspaceWindow:
         )
         for prompt in examples:
             btn = tk.Label(
-                box, text=prompt, bg=CARD, fg=INK, font=self._font("example", 11),
+                box, text=prompt, bg=CARD, fg=INK, font=self._font("example", 13),
                 padx=self.px(16), pady=self.px(9), cursor="hand2",
                 highlightthickness=1, highlightbackground=DIVIDER,
             )
@@ -1385,8 +1467,8 @@ class WorkspaceWindow:
         for child in self._conv_col.winfo_children():
             child.destroy()
         head = tk.Label(
-            self._conv_col, text="Activity", bg=SURFACE, fg=MUTED,
-            font=self._font("convhead", 10, bold=True), anchor="w",
+            self._conv_col, text="Activity", bg=SURFACE, fg=SECTION,
+            font=self._font("convhead", 11, bold=True), anchor="w",
         )
         head.pack(fill="x", pady=(self.px(4), self.px(8)))
         body = tk.Frame(self._conv_col, bg=SURFACE)
@@ -1398,13 +1480,13 @@ class WorkspaceWindow:
             if turn.role == "user":
                 tk.Label(
                     body, text=turn.text, bg=COBALT_SOFT, fg=INK,
-                    font=self._font("convuser", 10), wraplength=self.px(CONV_W - 40),
+                    font=self._font("convuser", 13), wraplength=self.px(CONV_W - 40),
                     justify="left", anchor="w", padx=self.px(10), pady=self.px(7),
                 ).pack(fill="x", pady=self.px(4))
             else:
                 tk.Label(
                     body, text=turn.text, bg=SURFACE, fg=INK,
-                    font=self._font("convassist", 10), wraplength=self.px(CONV_W - 20),
+                    font=self._font("convassist", 13), wraplength=self.px(CONV_W - 20),
                     justify="left", anchor="w",
                 ).pack(fill="x", pady=self.px(4))
         self._render_result_files(body)
@@ -1422,7 +1504,7 @@ class WorkspaceWindow:
         inner.pack(fill="x", padx=self.px(14), pady=self.px(12))
         tk.Label(
             inner, text=task.title or task.goal, bg=CARD, fg=INK,
-            font=self._font("tasktitle", 11, bold=True), anchor="w",
+            font=self._font("tasktitle", 13, bold=True), anchor="w",
             wraplength=self.px(CONV_W - 60), justify="left",
         ).pack(fill="x")
         for step in task.steps:
@@ -1437,7 +1519,7 @@ class WorkspaceWindow:
                 mark.create_oval(self.px(4), self.px(4), self.px(12), self.px(12), outline=MUTED_2)
             tk.Label(
                 row, text=step.label, bg=CARD, fg=(MUTED if step.done else INK),
-                font=self._font("step", 10), anchor="w",
+                font=self._font("step", 12), anchor="w",
             ).pack(side="left", padx=(self.px(6), 0))
 
         btns = tk.Frame(inner, bg=CARD)
@@ -1471,15 +1553,15 @@ class WorkspaceWindow:
             icon.pack(side="left")
             self._draw_file_icon(icon, artifact.kind)
             tk.Label(
-                row, text=_ellipsize(artifact.name, self._font("file", 10), self.px(CONV_W - 160)),
-                bg=SURFACE, fg=INK, font=self._font("file", 10), anchor="w",
+                row, text=_ellipsize(artifact.name, self._font("file", 12), self.px(CONV_W - 160)),
+                bg=SURFACE, fg=INK, font=self._font("file", 12), anchor="w",
             ).pack(side="left", padx=(self.px(6), 0))
             if self.actions.on_open_file is not None:
-                op = tk.Label(row, text="Open", bg=SURFACE, fg=COBALT, font=self._font("filelink", 9), cursor="hand2")
+                op = tk.Label(row, text="Open", bg=SURFACE, fg=COBALT, font=self._font("filelink", 11), cursor="hand2")
                 op.pack(side="right")
                 op.bind("<Button-1>", lambda e, p=artifact.source_path: self._open_file(p))
             if len(self._versions) > 1:
-                sv = tk.Label(row, text="Show versions", bg=SURFACE, fg=MUTED, font=self._font("filelink", 9), cursor="hand2")
+                sv = tk.Label(row, text="Show versions", bg=SURFACE, fg=MUTED, font=self._font("filelink", 11), cursor="hand2")
                 sv.pack(side="right", padx=(0, self.px(10)))
                 sv.bind("<Button-1>", lambda e: self._toggle_compare())
 
@@ -1601,13 +1683,15 @@ class WorkspaceWindow:
         lbl.pack(fill="x", pady=1)
 
     # -- composer --------------------------------------------------------
+    COMPOSER_PLACEHOLDER = "Ask anything, or tell Passport what to change"
+
     def _build_composer(self) -> None:
         self._chip_row = tk.Frame(self._composer, bg=SURFACE)
         self._chip_row.pack(fill="x")
         self._composer_card = tk.Frame(self._composer, bg=DIVIDER)
         self._composer_card.pack(fill="x")
         self._composer_inner = tk.Frame(self._composer_card, bg=CARD)
-        self._composer_inner.pack(fill="both", expand=True, padx=1, pady=1)
+        self._composer_inner.pack(fill="both", expand=True, padx=self.px(2), pady=self.px(2))
 
         self._file_chip = tk.Frame(self._composer_inner, bg=CARD)
         self._file_chip.pack(fill="x", padx=self.px(12), pady=(self.px(8), 0))
@@ -1616,15 +1700,17 @@ class WorkspaceWindow:
         text_row.pack(fill="x", padx=self.px(12), pady=(self.px(6), self.px(6)))
         self._composer_text = tk.Text(
             text_row, height=1, bg=CARD, fg=INK, bd=0, relief="flat",
-            font=self._font("composer", 11), wrap="word", insertbackground=COBALT,
+            font=self._font("composer", 14), wrap="word", insertbackground=COBALT,
             highlightthickness=0, padx=0, pady=self.px(4),
         )
         self._composer_text.pack(side="left", fill="both", expand=True)
         self._composer_text.bind("<Return>", self._on_return)
         self._composer_text.bind("<Shift-Return>", lambda e: None)
         self._composer_text.bind("<KeyRelease>", self._on_composer_key)
-        self._composer_text.bind("<FocusIn>", lambda e: self._composer_card.configure(bg=COBALT))
-        self._composer_text.bind("<FocusOut>", lambda e: self._composer_card.configure(bg=DIVIDER))
+        self._composer_text.bind("<FocusIn>", self._on_composer_focus_in)
+        self._composer_text.bind("<FocusOut>", self._on_composer_focus_out)
+        self._composer_placeholder_on = False
+        self._show_composer_placeholder()
 
         actions = tk.Frame(text_row, bg=CARD)
         actions.pack(side="right", padx=(self.px(8), 0))
@@ -1640,6 +1726,27 @@ class WorkspaceWindow:
             self._send_btn.pack(side="left")
             self._draw_send_button()
             self._send_btn.bind("<Button-1>", lambda e: self._send())
+
+    def _show_composer_placeholder(self) -> None:
+        if self._composer_text.get("1.0", "end-1c"):
+            return
+        self._composer_placeholder_on = True
+        self._composer_text.configure(fg=MUTED_2)
+        self._composer_text.insert("1.0", self.COMPOSER_PLACEHOLDER)
+
+    def _clear_composer_placeholder(self) -> None:
+        if self._composer_placeholder_on:
+            self._composer_placeholder_on = False
+            self._composer_text.delete("1.0", "end")
+            self._composer_text.configure(fg=INK)
+
+    def _on_composer_focus_in(self, event: tk.Event) -> None:
+        self._composer_card.configure(bg=COBALT)
+        self._clear_composer_placeholder()
+
+    def _on_composer_focus_out(self, event: tk.Event) -> None:
+        self._composer_card.configure(bg=DIVIDER)
+        self._show_composer_placeholder()
 
     def _draw_mic_button(self) -> None:
         c = self._mic_btn
@@ -1687,6 +1794,8 @@ class WorkspaceWindow:
         self._render_header()
 
     def _on_composer_key(self, event: tk.Event) -> None:
+        if self._composer_placeholder_on:
+            return
         text = self._composer_text.get("1.0", "end-1c")
         lines = text.count("\n") + 1
         self._composer_text.configure(height=min(5, max(1, lines)))
@@ -1697,8 +1806,21 @@ class WorkspaceWindow:
         self._send()
         return "break"
 
+    def _composer_has_placeholder(self) -> bool:
+        if not self._composer_placeholder_on:
+            return False
+        return self._composer_text.get("1.0", "end-1c") == self.COMPOSER_PLACEHOLDER
+
+    def _composer_text_value(self) -> str:
+        raw = self._composer_text.get("1.0", "end-1c")
+        if self._composer_placeholder_on:
+            raw = raw.replace(self.COMPOSER_PLACEHOLDER, "")
+        return raw.strip()
+
     def _send(self) -> None:
-        text = self._composer_text.get("1.0", "end-1c").strip()
+        if self._composer_has_placeholder():
+            return
+        text = self._composer_text_value()
         if not text:
             return
         if self.actions.on_submit is None:
@@ -1716,10 +1838,14 @@ class WorkspaceWindow:
             pass
         self._composer_text.delete("1.0", "end")
         self._composer_text.configure(height=1)
+        self._composer_placeholder_on = False
+        self._show_composer_placeholder()
 
     def _fill_composer(self, text: str) -> None:
+        self._clear_composer_placeholder()
         self._composer_text.delete("1.0", "end")
         self._composer_text.insert("1.0", text)
+        self._composer_text.configure(fg=INK)
         self._composer_text.focus_set()
 
     # -- signal ----------------------------------------------------------
@@ -1734,7 +1860,7 @@ class WorkspaceWindow:
         self._signal_wave.pack(fill="x", padx=self.px(40), pady=(self.px(20), self.px(10)))
         self._signal_words_label = tk.Label(
             self._signal, text="", bg=SIGNAL_BG, fg="#ffffff",
-            font=self._font("signalwords", 28, bold=True, display=True),
+            font=self._font("signalwords", 30, bold=True, display=True),
             wraplength=self.px(760), justify="center",
         )
         self._signal_words_label.pack(expand=True, padx=self.px(40))
@@ -1889,6 +2015,7 @@ class WorkspaceWindow:
         self.open_thread(thread_id)
 
     def _on_search_key(self) -> None:
+        self._update_search_placeholder()
         query = self._search_var.get().strip()
         if not query:
             self._search_hits = []
@@ -1908,29 +2035,31 @@ class WorkspaceWindow:
         if not self._search_hits:
             tk.Label(
                 self._thread_inner, text="No results", bg=SIDEBAR_BG, fg=MUTED_2,
-                font=self._font("empty", 10), anchor="w",
+                font=self._font("empty", 12), anchor="w",
             ).pack(fill="x", padx=self.px(8), pady=self.px(6))
             return
         for hit in self._search_hits:
             row = tk.Frame(self._thread_inner, bg=SIDEBAR_BG, cursor="hand2")
             row.pack(fill="x", padx=self.px(4), pady=self.px(2))
             tk.Label(
-                row, text=_ellipsize(hit.thread_title, self._font("row", 11), self.px(SIDEBAR_W - 40)),
-                bg=SIDEBAR_BG, fg=INK, font=self._font("row", 11), anchor="w",
+                row, text=_ellipsize(hit.thread_title, self._font("row", 13), self.px(SIDEBAR_W - 40)),
+                bg=SIDEBAR_BG, fg=INK, font=self._font("row", 13), anchor="w",
             ).pack(fill="x", padx=self.px(8))
             tk.Label(
-                row, text=_ellipsize(hit.snippet, self._font("snippet", 9), self.px(SIDEBAR_W - 40)),
-                bg=SIDEBAR_BG, fg=MUTED_2, font=self._font("snippet", 9), anchor="w",
+                row, text=_ellipsize(hit.snippet, self._font("snippet", 11), self.px(SIDEBAR_W - 40)),
+                bg=SIDEBAR_BG, fg=MUTED_2, font=self._font("snippet", 11), anchor="w",
             ).pack(fill="x", padx=self.px(8))
             self._bind_recursive(row, "<Button-1>", lambda e, t=hit.thread_id: self._on_select_thread(t))
 
     def _clear_search(self) -> None:
         self._search_var.set("")
         self._search_hits = []
+        self._update_search_placeholder()
         self._render_sidebar()
 
     def _focus_search(self) -> None:
         self._search_entry.focus_set()
+        self._update_search_placeholder()
 
     # -- keys ------------------------------------------------------------
     def _bind_keys(self) -> None:
