@@ -8,7 +8,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from bridge.doc_preview import DocumentPreviewer
+from bridge.doc_preview import DocumentPreviewer, unit_diff_lines
 from bridge.tests.ooxml_fixtures import build_docx, build_pptx, build_xlsx
 
 
@@ -177,6 +177,67 @@ class PreviewFallbackTests(unittest.TestCase):
         DocumentPreviewer(self.root / "cache", slide_renderer=lambda p, o: None).preview(str(path))
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(path.stat().st_mtime, before_mtime)
+
+
+class CompareTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.previewer = DocumentPreviewer(self.root / "cache", slide_renderer=lambda p, o: None)
+
+    def _changes(self, comparison):
+        return {change.ref.key: change for change in comparison.changes}
+
+    def test_changed_slide_text(self):
+        left = build_pptx(self.root / "a.pptx", [("Intro", ["old words"])])
+        right = build_pptx(self.root / "b.pptx", [("Intro", ["new words"])])
+        comparison = self.previewer.compare(str(left), str(right))
+        changes = self._changes(comparison)
+        self.assertEqual(changes["slide:1"].change, "changed")
+        self.assertIn("old words", changes["slide:1"].before)
+        self.assertIn("new words", changes["slide:1"].after)
+
+    def test_added_slide(self):
+        left = build_pptx(self.root / "a.pptx", [("One", ["a"])])
+        right = build_pptx(self.root / "b.pptx", [("One", ["a"]), ("Two", ["b"])])
+        comparison = self.previewer.compare(str(left), str(right))
+        changes = self._changes(comparison)
+        self.assertEqual(changes["slide:1"].change, "same")
+        self.assertEqual(changes["slide:2"].change, "added")
+
+    def test_changed_cell(self):
+        left = build_xlsx(self.root / "a.xlsx", [("Data", [["x", 10]])])
+        right = build_xlsx(self.root / "b.xlsx", [("Data", [["x", 12]])])
+        comparison = self.previewer.compare(str(left), str(right))
+        changes = self._changes(comparison)
+        self.assertEqual(changes["sheet:1"].change, "changed")
+        self.assertIn("B1: 10 -> 12", changes["sheet:1"].before)
+
+    def test_removed_section(self):
+        left = build_docx(
+            self.root / "a.docx",
+            [("heading", "Keep"), ("para", "text"), ("heading", "Gone"), ("para", "bye")],
+        )
+        right = build_docx(self.root / "b.docx", [("heading", "Keep"), ("para", "text")])
+        comparison = self.previewer.compare(str(left), str(right))
+        changes = self._changes(comparison)
+        self.assertEqual(changes["section:1"].change, "same")
+        self.assertEqual(changes["section:2"].change, "removed")
+
+    def test_identical_files_all_same(self):
+        left = build_pptx(self.root / "a.pptx", [("One", ["a"]), ("Two", ["b"])])
+        right = build_pptx(self.root / "b.pptx", [("One", ["a"]), ("Two", ["b"])])
+        comparison = self.previewer.compare(str(left), str(right))
+        self.assertTrue(comparison.changes)
+        self.assertTrue(all(change.change == "same" for change in comparison.changes))
+
+    def test_unit_diff_lines(self):
+        lines = unit_diff_lines("a\nb\nc", "a\nx\nc")
+        self.assertEqual(lines[0], ("same", "a"))
+        self.assertIn(("del", "b"), lines)
+        self.assertIn(("add", "x"), lines)
+        self.assertEqual(lines[-1], ("same", "c"))
 
 
 if __name__ == "__main__":

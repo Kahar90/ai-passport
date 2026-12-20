@@ -566,6 +566,130 @@ class DocumentPreviewer:
         unit = PreviewUnit(UnitRef("text", 1, os.path.basename(path)), text)
         return Preview(path=path, kind="text", units=(unit,), truncated=truncated)
 
+    # -- compare ----------------------------------------------------------
+
+    def compare(self, left_path: str, right_path: str) -> Comparison:
+        left = self.preview(left_path)
+        right = self.preview(right_path)
+        changes = self._compare_units(left, right)
+        return Comparison(left=left, right=right, changes=tuple(changes))
+
+    def _compare_units(self, left: Preview, right: Preview) -> List[UnitChange]:
+        left_units = list(left.units)
+        right_units = list(right.units)
+        changes: List[UnitChange] = []
+        if left.kind == "xlsx" and right.kind == "xlsx":
+            return self._compare_sheets(left_units, right_units)
+        right_by_key = {unit.ref.key: unit for unit in right_units}
+        left_keys = set()
+        for unit in left_units:
+            left_keys.add(unit.ref.key)
+            other = right_by_key.get(unit.ref.key)
+            if other is None:
+                changes.append(UnitChange(
+                    unit.ref, "removed", _short(unit.text), ""))
+            elif _unit_text(unit) == _unit_text(other):
+                changes.append(UnitChange(
+                    unit.ref, "same", _short(unit.text), _short(other.text)))
+            else:
+                changes.append(UnitChange(
+                    unit.ref, "changed", _short(unit.text), _short(other.text)))
+        for unit in right_units:
+            if unit.ref.key not in left_keys:
+                changes.append(UnitChange(
+                    unit.ref, "added", "", _short(unit.text)))
+        return changes
+
+    def _compare_sheets(
+        self, left_units: Sequence[PreviewUnit], right_units: Sequence[PreviewUnit]
+    ) -> List[UnitChange]:
+        changes: List[UnitChange] = []
+        right_by_name = {unit.ref.title: unit for unit in right_units}
+        left_names = set()
+        for unit in left_units:
+            left_names.add(unit.ref.title)
+            other = right_by_name.get(unit.ref.title)
+            if other is None:
+                changes.append(UnitChange(
+                    unit.ref, "removed", _short(unit.text), ""))
+                continue
+            if unit.rows == other.rows:
+                changes.append(UnitChange(
+                    unit.ref, "same", _short(unit.text), _short(other.text)))
+            else:
+                changes.append(UnitChange(
+                    unit.ref, "changed",
+                    _sheet_diff(unit.rows, other.rows),
+                    _sheet_diff(other.rows, unit.rows)))
+        for unit in right_units:
+            if unit.ref.title not in left_names:
+                changes.append(UnitChange(
+                    unit.ref, "added", "", _short(unit.text)))
+        return changes
+
+
+def _unit_text(unit: PreviewUnit) -> str:
+    return unit.text
+
+
+def _short(text: str) -> str:
+    if len(text) <= _DIFF_TEXT_MAX:
+        return text
+    return text[:_DIFF_TEXT_MAX]
+
+
+def _col_letter(index: int) -> str:
+    letters = ""
+    index += 1
+    while index:
+        index, rem = divmod(index - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def _sheet_diff(primary: Sequence[Sequence[str]], other: Sequence[Sequence[str]]) -> str:
+    """List cells that differ from ``other`` as 'B3: 10 -> 12', up to the cap."""
+    lines: List[str] = []
+    rows = max(len(primary), len(other))
+    for r in range(rows):
+        left_row = primary[r] if r < len(primary) else ()
+        right_row = other[r] if r < len(other) else ()
+        cols = max(len(left_row), len(right_row))
+        for c in range(cols):
+            before = left_row[c] if c < len(left_row) else ""
+            after = right_row[c] if c < len(right_row) else ""
+            if before == after:
+                continue
+            ref = f"{_col_letter(c)}{r + 1}"
+            lines.append(f"{ref}: {before} -> {after}")
+            if len(lines) >= _SHEET_DIFF_MAX:
+                return "\n".join(lines)
+    return "\n".join(lines)
+
+
+def unit_diff_lines(before: str, after: str) -> List[Tuple[str, str]]:
+    """Return ('same'|'add'|'del', line) pairs so the window can color a diff."""
+    before_lines = before.splitlines()
+    after_lines = after.splitlines()
+    matcher = difflib.SequenceMatcher(a=before_lines, b=after_lines)
+    result: List[Tuple[str, str]] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for line in before_lines[i1:i2]:
+                result.append(("same", line))
+        elif tag == "delete":
+            for line in before_lines[i1:i2]:
+                result.append(("del", line))
+        elif tag == "insert":
+            for line in after_lines[j1:j2]:
+                result.append(("add", line))
+        elif tag == "replace":
+            for line in before_lines[i1:i2]:
+                result.append(("del", line))
+            for line in after_lines[j1:j2]:
+                result.append(("add", line))
+    return result
+
 
 class _BytesReader:
     """Minimal file-like wrapper so zipfile can read from bytes."""
