@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from bridge.hermes_engine import HermesUnavailableError
-from bridge.workspace_app import ERR_NO_STORE, WorkspaceApp
+from bridge.workspace_app import ERR_NO_STORE, MAX_CONTEXT_SENT, WorkspaceApp
 from bridge.workspace_contract import ComposerRequest
 from bridge.workspace_store import SqliteWorkspaceStore
 
@@ -483,6 +483,16 @@ class WorkspaceAppTests(unittest.TestCase):
         self.assertEqual(window.streams, [])
         app.close()
         self.assertFalse(window.visible)
+
+    def test_context_sent_is_bounded(self):
+        app, store, window, controller = self._make()
+        self.assertTrue(app._remember_context_sent("t0"))
+        self.assertFalse(app._remember_context_sent("t0"))
+        for i in range(1, MAX_CONTEXT_SENT + 10):
+            app._remember_context_sent("t" + str(i))
+        self.assertLessEqual(len(app._context_sent), MAX_CONTEXT_SENT)
+        self.assertIn("t" + str(MAX_CONTEXT_SENT), app._context_sent)
+        self.assertNotIn("t0", app._context_sent)
 
     def test_task_that_does_not_start_fails_fast(self):
         class IdleController(FakeController):

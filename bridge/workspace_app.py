@@ -35,6 +35,7 @@ from .workspace_contract import (
 TITLE_CHARS = 60
 STREAM_FPS = 15
 MAX_HERMES_SCOPES = 2
+MAX_CONTEXT_SENT = 512
 ERR_NO_MIC = "I didn't catch that. Try again."
 ERR_NO_ANSWER = "Passport couldn't answer that. Try again."
 ERR_NO_STORE = "Passport couldn't open its workspace storage. Try again later."
@@ -761,6 +762,19 @@ class WorkspaceApp:
             with self._lock:
                 self._hermes_scopes.pop(scope, None)
 
+    def _remember_context_sent(self, thread_id: str) -> bool:
+        """Record that a thread already got its context; True the first time.
+
+        The set is bounded: once it is full it is cleared, so an old thread
+        only risks sending its context once more.
+        """
+        if thread_id in self._context_sent:
+            return False
+        if len(self._context_sent) >= MAX_CONTEXT_SENT:
+            self._context_sent.clear()
+        self._context_sent.add(thread_id)
+        return True
+
     def _ask_hermes(self, thread: Thread, text: str, context: str,
                     turn_id: str) -> None:
         scope = self._hermes_scope(thread)
@@ -769,8 +783,7 @@ class WorkspaceApp:
             self._hermes_scopes[scope] = time.time()
         self._trim_hermes_scopes(scope)
         prompt = text
-        if thread.id not in self._context_sent:
-            self._context_sent.add(thread.id)
+        if self._remember_context_sent(thread.id):
             prompt = context
         engine = self._hermes_engine
 
