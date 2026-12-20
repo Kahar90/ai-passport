@@ -169,6 +169,23 @@ below. Audio stays local. Leave both features off to keep dictation local.
 Editing by voice works only with the official DeepSeek endpoint. If Minutes
 uses another provider, the edit fails and your text stays as it was.
 
+Press Ctrl+Alt+Space for the hardware-free companion. It opens the Ask panel
+without a Bluetooth Passport and without a text selection, so you can ask a
+question from the keyboard alone. Ctrl+Alt+/ keeps its selection-or-snip
+behavior: it asks about the selected text, or starts a drag-to-capture overlay
+when nothing is selected.
+
+Project scopes keep task and agent memory separate per customer or project.
+The built-in scopes are **Personal**, **General**, and **Temporary**, and you
+can add custom project scopes under **Advanced -> Scope**. Work done in one
+scope does not carry over to another.
+
+**Use Hermes memory engine (experimental)** is an optional toggle under
+**Advanced**. It is off by default. When it is on and `hermes.exe` is
+installed, Passport uses isolated per-scope profiles under
+`%LOCALAPPDATA%\Passport\hermes_homes`. When it is off or `hermes.exe` is not
+available, Passport falls back to Quick Ask.
+
 ## Let Passport walk you through a task
 
 Passport can show you where to click in Excel, PowerPoint, Word, draw.io or a

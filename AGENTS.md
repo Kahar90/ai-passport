@@ -47,7 +47,7 @@ Passport and chooses **Pair a computer**.
 ```powershell
 $dir = Join-Path "$env:USERPROFILE\Downloads" ("ai-passport-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
-$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.10.0"
+$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.11.0"
 $files = "Passport.exe", "ai-passport-firmware.bin"
 foreach ($file in ($files + "SHA256SUMS.txt")) {
 	Invoke-WebRequest "$base/$file" -OutFile "$dir\$file"
@@ -221,6 +221,23 @@ nothing selected, Ctrl+Alt+/ starts a drag-to-capture overlay for a screen
 area. Answers appear in a panel, with up to three clickable source sites when
 web search was used. Turn **Ask can search the web** off if the user does not
 want DeepSeek to search the web or open links.
+
+**Ask with Ctrl+Alt+Space** is the hardware-free companion. It opens the Ask
+panel without a Bluetooth Passport and without a text selection, so the user
+can ask a question from the keyboard alone. Ctrl+Alt+/ keeps its
+selection-or-snip behavior: it asks about the selected text, or starts a
+drag-to-capture overlay when nothing is selected.
+
+Project scopes keep task and agent memory separate per customer or project.
+The built-in scopes are **Personal**, **General**, and **Temporary**, and the
+user can add custom project scopes under **Advanced -> Scope**. Work done in
+one scope does not carry over to another.
+
+**Use Hermes memory engine (experimental)** is an optional toggle under
+**Advanced**. It is off by default. When it is on and `hermes.exe` is
+installed, Passport uses isolated per-scope profiles under
+`%LOCALAPPDATA%\Passport\hermes_homes`. When it is off or `hermes.exe` is not
+available, Passport falls back to Quick Ask.
 
 For computer use, the user also installs the
 [DeepSeek Harness](https://www.deepseek.com/en/harness/) desktop app in the

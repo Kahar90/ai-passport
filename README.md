@@ -225,6 +225,25 @@ Ask sends the selected text, or the captured screen area as an image, to
 DeepSeek. With **Ask can search the web** on, DeepSeek may search the web or
 open links for the question. Audio never leaves the computer.
 
+Press Ctrl+Alt+Space for the hardware-free companion. It opens the Ask panel
+without a Bluetooth Passport and without a text selection, so you can ask a
+question from the keyboard alone. Ctrl+Alt+/ keeps its selection-or-snip
+behavior: it asks about the selected text, or starts a drag-to-capture overlay
+when nothing is selected.
+
+### Keep work in a scope
+
+Project scopes keep task and agent memory separate per customer or project.
+The built-in scopes are **Personal**, **General**, and **Temporary**, and you
+can add custom project scopes under **Advanced -> Scope**. Work done in one
+scope does not carry over to another.
+
+**Use Hermes memory engine (experimental)** is an optional toggle under
+**Advanced**. It is off by default. When it is on and `hermes.exe` is
+installed, Passport uses isolated per-scope profiles under
+`%LOCALAPPDATA%\Passport\hermes_homes`. When it is off or `hermes.exe` is not
+available, Passport falls back to Quick Ask.
+
 ### Walk through a task with Passport
 
 In a build from this branch, select **Type directly** and **Edit selected
