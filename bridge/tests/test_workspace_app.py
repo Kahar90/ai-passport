@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from bridge.hermes_engine import HermesUnavailableError
-from bridge.workspace_app import WorkspaceApp
+from bridge.workspace_app import ERR_NO_STORE, WorkspaceApp
 from bridge.workspace_contract import ComposerRequest
 from bridge.workspace_store import SqliteWorkspaceStore
 
@@ -436,6 +436,47 @@ class WorkspaceAppTests(unittest.TestCase):
             foreground_hwnd=lambda: False)
         window.visible = True
         self.assertFalse(app.wants_voice())
+
+    def test_device_voice_is_posted_to_the_ui_thread(self):
+        app, store, window, controller = self._make()
+        queued = []
+        app._post = queued.append
+        app.device_level(0.5)
+        app.device_words("hello")
+        app.voice_text("what is the capital of France?")
+        self.assertEqual(window.listening, [])
+        self.assertEqual(len(queued), 3)
+        while queued:
+            queued.pop(0)()
+        self.assertEqual(window.listening, [(0.5, None), (None, "hello")])
+        thread = store.recent_threads()[0]
+        user_turns = [t.text for t in store.turns(thread.id) if t.role == "user"]
+        self.assertEqual(user_turns, ["what is the capital of France?"])
+
+    def test_store_open_failure_shows_error_state(self):
+        def boom():
+            raise OSError("locked")
+
+        app = WorkspaceApp(
+            None, 1.0,
+            post=lambda fn: fn(),
+            store_factory=boom,
+            previewer_factory=lambda: object(),
+            task_controller_factory=lambda **kwargs: FakeController(),
+            open_path=lambda p: None,
+        )
+        window = FakeWindow()
+        compact = FakeCompact()
+        app._build()
+        app._window = window
+        app._compact = compact
+        app.show()
+        self.assertTrue(window.visible)
+        self.assertEqual(window.status, [("error", ERR_NO_STORE)])
+        app.on_submit(ComposerRequest(thread_id=None, text="hello there"))
+        self.assertEqual(window.streams, [])
+        app.close()
+        self.assertFalse(window.visible)
 
     def test_task_that_does_not_start_fails_fast(self):
         class IdleController(FakeController):

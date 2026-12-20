@@ -170,6 +170,7 @@ class WorkspaceWindow:
         self._compare_selected_key: Optional[str] = None
         self._listening = False
         self._search_hits: List[SearchHit] = []
+        self._search_gen = 0
         self._show_deleted = False
         self._confirm_delete_id: Optional[str] = None
         self._stream_text: Dict[str, str] = {}
@@ -2299,15 +2300,29 @@ class WorkspaceWindow:
         self._update_search_placeholder()
         query = self._search_var.get().strip()
         if not query:
+            self._search_gen += 1
             self._search_hits = []
             self._render_sidebar()
             return
         if self.actions.on_search is None:
             return
-        try:
-            self._search_hits = list(self.actions.on_search(query))
-        except Exception:
-            self._search_hits = []
+        self._search_gen += 1
+        gen = self._search_gen
+        on_search = self.actions.on_search
+
+        def work() -> None:
+            try:
+                hits = list(on_search(query))
+            except Exception:
+                hits = []
+            self._results.put(lambda: self._apply_search(hits, gen))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_search(self, hits: List[SearchHit], gen: int) -> None:
+        if gen != self._search_gen:
+            return
+        self._search_hits = hits
         self._render_search_results()
 
     def _render_search_results(self) -> None:

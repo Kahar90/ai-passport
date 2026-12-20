@@ -8,8 +8,8 @@ full-text search over thread titles and turn text.
 Privacy rules this module keeps:
 - Off-record threads (``off_record=True`` or ``scope_id == "temporary"``) live
   only in memory inside this store object. Their turns, tasks, artifacts and
-  versions never touch the database, and their version copies go to a temp
-  folder that ``purge_thread`` and ``close`` remove.
+  versions never touch the database, and nothing is ever copied to disk for
+  them: their versions point at the files that already exist.
 - Nothing here prints or logs titles, text or paths.
 - ``add_artifact`` copies the user's file and never writes to ``source_path``.
 - ``purge_thread`` deletes Passport's own copies only, never the originals.
@@ -22,7 +22,6 @@ import os
 import shutil
 import sqlite3
 import stat
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -47,9 +46,8 @@ SNIPPET_CHARS = 160
 class _OffRecord:
     """In-memory state for one off-record thread."""
 
-    def __init__(self, thread: Thread, folder: str) -> None:
+    def __init__(self, thread: Thread) -> None:
         self.thread = thread
-        self.folder = folder
         self.turns: List[Turn] = []
         self.tasks: Dict[str, TaskRecord] = {}
         self.artifacts: Dict[str, Artifact] = {}
@@ -123,7 +121,6 @@ class SqliteWorkspaceStore:
         self._clock = clock
         self._lock = threading.RLock()
         self._off: Dict[str, _OffRecord] = {}
-        self._temp_folders: List[str] = []
 
         self._conn = sqlite3.connect(
             str(self._db_path), check_same_thread=False, isolation_level=None
@@ -400,9 +397,7 @@ class SqliteWorkspaceStore:
                 deleted=False,
             )
             if off:
-                folder = tempfile.mkdtemp(prefix="passport-offrecord-")
-                self._temp_folders.append(folder)
-                self._off[thread.id] = _OffRecord(thread, folder)
+                self._off[thread.id] = _OffRecord(thread)
                 return thread
             self._conn.execute(
                 "INSERT INTO threads (id, title, scope_id, created_at, updated_at, off_record, deleted)"
@@ -636,22 +631,6 @@ class SqliteWorkspaceStore:
         shutil.rmtree(folder, ignore_errors=True)
 
     def _purge_off_record(self, thread_id: str, off: _OffRecord) -> None:
-        folder = Path(off.folder)
-        try:
-            resolved = folder.resolve()
-            root_resolved = self._versions_root.resolve()
-        except OSError:
-            resolved = folder
-            root_resolved = self._versions_root
-        for dirpath, _dirnames, filenames in os.walk(folder):
-            for name in filenames:
-                try:
-                    os.chmod(Path(dirpath) / name, stat.S_IWRITE | stat.S_IREAD)
-                except OSError:
-                    pass
-        shutil.rmtree(folder, ignore_errors=True)
-        if off.folder in self._temp_folders:
-            self._temp_folders.remove(off.folder)
         self._off.pop(thread_id, None)
 
     # -- turns --------------------------------------------------------------
@@ -820,11 +799,7 @@ class SqliteWorkspaceStore:
             pass
         return size, digest
 
-    def _off_artifact_folder(self, off: _OffRecord, artifact_id: str) -> Path:
-        return Path(off.folder) / artifact_id
-
-    def add_artifact(
-        self,
+    def add_artifact(        self,
         thread_id: str,
         source_path: str,
         *,
@@ -850,13 +825,12 @@ class SqliteWorkspaceStore:
                     source_path=str(source_path),
                     created_at=now,
                 )
-                dest = self._off_artifact_folder(off, artifact_id) / f"v1{source.suffix}"
-                size, digest = self._copy_snapshot(source, dest)
+                size, digest = _sha256_of(source)
                 version = ArtifactVersion(
                     id=new_id(),
                     artifact_id=artifact_id,
                     number=1,
-                    path=str(dest),
+                    path=str(source),
                     origin="original" if origin == "original" else origin,
                     created_at=now,
                     task_id=task_id,
@@ -933,13 +907,12 @@ class SqliteWorkspaceStore:
                 if artifact_id in off.artifacts:
                     existing = off.versions.get(artifact_id, [])
                     number = (existing[-1].number if existing else 0) + 1
-                    dest = self._off_artifact_folder(off, artifact_id) / f"v{number}{source.suffix}"
-                    size, digest = self._copy_snapshot(source, dest)
+                    size, digest = _sha256_of(source)
                     version = ArtifactVersion(
                         id=new_id(),
                         artifact_id=artifact_id,
                         number=number,
-                        path=str(dest),
+                        path=str(source),
                         origin=origin,
                         created_at=now,
                         task_id=task_id,
@@ -1019,18 +992,7 @@ class SqliteWorkspaceStore:
 
     def close(self) -> None:
         with self._lock:
-            for thread_id in list(self._off.keys()):
-                off = self._off[thread_id]
-                folder = Path(off.folder)
-                for dirpath, _dirnames, filenames in os.walk(folder):
-                    for name in filenames:
-                        try:
-                            os.chmod(Path(dirpath) / name, stat.S_IWRITE | stat.S_IREAD)
-                        except OSError:
-                            pass
-                shutil.rmtree(folder, ignore_errors=True)
             self._off.clear()
-            self._temp_folders.clear()
             try:
                 self._conn.close()
             except sqlite3.Error:
