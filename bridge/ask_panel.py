@@ -72,6 +72,8 @@ MUTED_TEXT = "#b5c6dd"
 QUOTE_TEXT = "#8fa3c0"
 BADGE_BG = "#e11d48"
 BADGE_TEXT = "#ffffff"
+SCOPE_BG = "#22344f"
+SCOPE_TEXT = "#9fb4d1"
 PRIMARY_BG = "#e0edff"
 PRIMARY_TEXT = "#142036"
 SECONDARY_BG = "#293b57"
@@ -124,6 +126,7 @@ class PanelView:
     replacing: bool = False
     hands_free: Optional[str] = None
     hands_free_hint: Optional[str] = None
+    scope_label: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -227,12 +230,21 @@ def reduce(view: PanelView, event: Any) -> PanelView:
     kind, payload = _unpack(event)
     if kind == "open":
         conversation = payload if isinstance(payload, AskConversation) else None
-        return PanelView(mode="compact", conversation=conversation)
+        return PanelView(
+            mode="compact", conversation=conversation, scope_label=view.scope_label
+        )
     if kind == "notice":
         message = payload.strip() if isinstance(payload, str) else ""
-        return PanelView(mode="compact", notice=message or NOTICE_TEXT)
+        return PanelView(
+            mode="compact",
+            notice=message or NOTICE_TEXT,
+            scope_label=view.scope_label,
+        )
     if kind == "close":
         return PanelView()
+    if kind == "scope":
+        label = payload.strip() if isinstance(payload, str) else ""
+        return replace(view, scope_label=label or None)
     if view.mode == "closed":
         return view
     if kind == "hands_free":
@@ -932,6 +944,7 @@ class AskPanel:
         self._notice_label: Optional[tk.Label] = None
         self._notice_badge_w = 0
         self._source_label: Optional[tk.Label] = None
+        self._scope_label: Optional[tk.Label] = None
         self._expand_button: Optional[tk.Label] = None
         self._close_button: Optional[tk.Label] = None
         self._quote_label: Optional[tk.Label] = None
@@ -1195,6 +1208,7 @@ class AskPanel:
         self._notice_label = None
         self._notice_badge_w = 0
         self._source_label = None
+        self._scope_label = None
         self._expand_button = None
         self._close_button = None
         self._quote_label = None
@@ -2402,6 +2416,16 @@ class AskPanel:
             bd=0,
         )
         self._source_label.pack(side="left", padx=(self.px(8), 0))
+        self._scope_label = tk.Label(
+            header,
+            text="",
+            font=self._fonts["source"],
+            bg=SCOPE_BG,
+            fg=SCOPE_TEXT,
+            padx=self.px(6),
+            pady=self.px(1),
+            bd=0,
+        )
         right = tk.Frame(header, bg=CARD_BG)
         right.pack(side="right")
         self._expand_button = self._icon_button(
@@ -2856,6 +2880,26 @@ class AskPanel:
                 else:
                     source_text = "\u00b7 Read-only page"
                 self._source_label.configure(text=source_text)
+        if self._scope_label is not None:
+            scope_text = view.scope_label
+            if isinstance(scope_text, str):
+                scope_text = scope_text.strip()
+            else:
+                scope_text = ""
+            if scope_text:
+                if len(scope_text) > 24:
+                    scope_text = scope_text[:23] + "\u2026"
+                self._scope_label.configure(text=scope_text)
+                try:
+                    managed = bool(self._scope_label.winfo_manager())
+                except tk.TclError:
+                    managed = True
+                if not managed:
+                    self._scope_label.pack(
+                        side="left", padx=(self.px(8), 0)
+                    )
+            else:
+                self._scope_label.pack_forget()
         if self._expand_button is not None and self._close_button is not None:
             if conversation is None:
                 self._expand_button.pack_forget()
