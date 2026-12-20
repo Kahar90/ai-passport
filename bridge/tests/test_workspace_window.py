@@ -225,6 +225,16 @@ class DeleteRestoreTests(_Base):
 
 
 class SearchTests(_Base):
+    def _pump_until(self, ready, n=200):
+        for _ in range(n):
+            try:
+                self.root.update()
+            except tk.TclError:
+                return
+            if ready():
+                return
+            time.sleep(0.005)
+
     def test_search_results_list(self):
         self.store.create_thread("Budget planning", "work")
         win = self.show()
@@ -232,8 +242,20 @@ class SearchTests(_Base):
         self.assertTrue(hits)
         win._search_var.set("budget")
         win._on_search_key()
-        self._pump()
+        self._pump_until(lambda: win._search_hits)
         self.assertEqual(len(win._search_hits), len(hits))
+
+    def test_search_runs_off_the_ui_thread_and_discards_stale_hits(self):
+        self.store.create_thread("Budget planning", "work")
+        win = self.show()
+        win._search_var.set("budget")
+        win._on_search_key()
+        win._search_var.set("other")
+        win._on_search_key()
+        self._pump_until(lambda: self.rec.searches == ["budget", "other"])
+        self._pump()
+        self.assertEqual(win._search_gen, 2)
+        self.assertEqual(win._search_hits, list(self.store.search("other")))
 
 
 class StreamTests(_Base):

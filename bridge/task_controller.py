@@ -157,6 +157,7 @@ class TaskController:
         self._pending_consent_goal: Optional[str] = None
         self._pending_consent_background = False
         self._pending_consent_followup = False
+        self._pending_consent_context: Optional[str] = None
 
     def available(self) -> bool:
         return self._runtime() is not None
@@ -361,6 +362,7 @@ class TaskController:
                 self._pending_consent_goal = goal
                 self._pending_consent_background = background
                 self._pending_consent_followup = bool(followup)
+                self._pending_consent_context = context
                 self._pending_goal = goal
                 self._pending_background = background
                 self._pending_followup = bool(followup)
@@ -369,6 +371,7 @@ class TaskController:
             self._pending_goal = goal
             self._pending_background = background
             self._pending_followup = bool(followup)
+            self._pending_consent_context = context
             self._show_view(
                 TaskPanelView(
                     state="consent",
@@ -766,15 +769,17 @@ class TaskController:
             return
         background = self._pending_consent_background
         followup = self._pending_consent_followup
+        context = self._pending_consent_context
         self._pending_consent_goal = None
         self._pending_consent_background = False
         self._pending_consent_followup = False
+        self._pending_consent_context = None
         self._pending_goal = None
         self._pending_background = False
         self._pending_followup = False
         self._persist_consent(bool(allow))
         if allow:
-            self._run_task(goal, background, followup)
+            self._run_task(goal, background, followup, context)
 
     def _close_warm_host(self) -> None:
         host = self._warm_host
@@ -796,12 +801,14 @@ class TaskController:
             goal = self._pending_goal
             background = self._pending_background
             followup = self._pending_followup
+            context = self._pending_consent_context
             self._pending_goal = None
             self._pending_background = False
             self._pending_followup = False
+            self._pending_consent_context = None
             self._persist_consent(True)
             if goal is not None:
-                self._run_task(goal, background, followup)
+                self._run_task(goal, background, followup, context)
             return
         if state == "confirm":
             runner = self._current_runner()
@@ -817,6 +824,7 @@ class TaskController:
         self._pending_goal = None
         self._pending_background = False
         self._pending_followup = False
+        self._pending_consent_context = None
         self._persist_consent(False)
         self._hide_panel()
 

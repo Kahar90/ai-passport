@@ -124,15 +124,21 @@ class StoreTest(unittest.TestCase):
                 db_bytes += p.read_bytes()
         self.assertNotIn(marker.encode(), db_bytes)
 
-    def test_offrecord_temp_folder_removed_on_close(self):
+    def test_offrecord_writes_no_copy_and_keeps_the_original(self):
         store = self._store()
         thread = store.create_thread("Secret", "temporary")
         src = self._make_source("secret.txt", b"data")
         artifact, version = store.add_artifact(thread.id, str(src))
-        folder = Path(version.path).parent.parent
-        self.assertTrue(folder.exists())
+        self.assertEqual(version.path, str(src))
+        self.assertEqual(version.size, 4)
+        self.assertEqual(list((self.root / "versions").iterdir()), [])
+        edited = self._make_source("edited.txt", b"more data")
+        version2 = store.add_version(artifact.id, str(edited))
+        self.assertEqual(version2.path, str(edited))
+        self.assertEqual(version2.number, 2)
         store.close()
-        self.assertFalse(folder.exists())
+        self.assertTrue(src.exists())
+        self.assertEqual(src.read_bytes(), b"data")
 
     def test_purge_removes_copies_keeps_original(self):
         store = self._store()

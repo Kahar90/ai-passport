@@ -37,6 +37,7 @@ STREAM_FPS = 15
 MAX_HERMES_SCOPES = 2
 ERR_NO_MIC = "I didn't catch that. Try again."
 ERR_NO_ANSWER = "Passport couldn't answer that. Try again."
+ERR_NO_STORE = "Passport couldn't open its workspace storage. Try again later."
 STATUS_BUSY = "Passport is finishing a task in {title}. Stop it or wait."
 CONSENT_TITLE = "Let Passport use your computer?"
 OFFICE_FILETYPES = [
@@ -56,6 +57,52 @@ def _title_for(text: str) -> str:
 
 def _ext(path: str) -> str:
     return os.path.splitext(path or "")[1].lower()
+
+
+class _FailedStore:
+    """A stand-in store used when the real one could not be opened.
+
+    Reads come back empty so the window can still open, and writes fail so
+    nothing is silently dropped.
+    """
+
+    def recent_threads(self, *args: Any, **kwargs: Any) -> List[Any]:
+        return []
+
+    def get_thread(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def turns(self, *args: Any, **kwargs: Any) -> List[Any]:
+        return []
+
+    def tasks(self, *args: Any, **kwargs: Any) -> List[Any]:
+        return []
+
+    def artifacts(self, *args: Any, **kwargs: Any) -> List[Any]:
+        return []
+
+    def versions(self, *args: Any, **kwargs: Any) -> List[Any]:
+        return []
+
+    def search(self, *args: Any, **kwargs: Any) -> List[Any]:
+        return []
+
+    def close(self) -> None:
+        return None
+
+    def _fail(self, *args: Any, **kwargs: Any) -> Any:
+        raise OSError("workspace store unavailable")
+
+    create_thread = _fail
+    add_turn = _fail
+    update_turn_text = _fail
+    save_task = _fail
+    add_artifact = _fail
+    add_version = _fail
+    delete_thread = _fail
+    restore_thread = _fail
+    purge_thread = _fail
+    rename_thread = _fail
 
 
 class WorkspaceApp:
@@ -99,6 +146,7 @@ class WorkspaceApp:
 
         self._built = False
         self._store: Any = None
+        self._store_error = False
         self._previewer: Any = None
         self._window: Any = None
         self._compact: Any = None
@@ -135,7 +183,12 @@ class WorkspaceApp:
             WorkspaceWindow,
         )
 
-        self._store = self._store_factory()
+        try:
+            self._store = self._store_factory()
+            self._store_error = False
+        except Exception:
+            self._store = _FailedStore()
+            self._store_error = True
         self._previewer = self._previewer_factory()
         actions = WorkspaceActions(
             on_submit=self.on_submit,
@@ -179,6 +232,8 @@ class WorkspaceApp:
         if thread_id is not None:
             self._thread_id = thread_id
         self._window.show(thread_id or self._thread_id)
+        if self._store_error:
+            self._set_status("error", ERR_NO_STORE)
         self._cache_hwnd()
         self._compact.hide()
 
@@ -289,7 +344,10 @@ class WorkspaceApp:
     def _ensure_thread(self, req: ComposerRequest) -> Optional[Thread]:
         thread_id = req.thread_id or self._thread_id
         if thread_id is not None:
-            thread = self._store.get_thread(thread_id)
+            try:
+                thread = self._store.get_thread(thread_id)
+            except Exception:
+                thread = None
             if thread is not None:
                 self._thread_id = thread.id
                 return thread
@@ -307,10 +365,6 @@ class WorkspaceApp:
         self._thread_id = None
         self._artifact_id = None
         self._target_unit = None
-        try:
-            self._window.open_thread("") if False else None
-        except Exception:
-            pass
         try:
             self._window.refresh_threads()
         except Exception:
@@ -940,27 +994,25 @@ class WorkspaceApp:
     def voice_text(self, text: str) -> None:
         if not isinstance(text, str) or not text.strip():
             return
+        stripped = text.strip()
+        self._post(lambda: self._voice_text_on_ui(stripped))
+
+    def _voice_text_on_ui(self, text: str) -> None:
         self._build()
         self.on_submit(ComposerRequest(
-            thread_id=self._thread_id, text=text.strip(), input="voice",
+            thread_id=self._thread_id, text=text, input="voice",
             artifact_id=self._artifact_id, target_unit=self._target_unit,
         ))
 
     def device_level(self, level: float) -> None:
         if not self._built:
             return
-        try:
-            self._window.listen(level=float(level))
-        except Exception:
-            pass
+        self._post(lambda: self._safe_listen(level=float(level)))
 
     def device_words(self, text: str) -> None:
         if not self._built:
             return
-        try:
-            self._window.listen(words=text or "")
-        except Exception:
-            pass
+        self._post(lambda: self._safe_listen(words=text or ""))
 
     # -- compact ---------------------------------------------------------
     def _open_from_compact(self) -> None:

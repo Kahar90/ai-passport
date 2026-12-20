@@ -1023,6 +1023,14 @@ class TaskControllerObserverTests(unittest.TestCase):
         self.assertEqual(len(harness.runners), 1)
         self.assertTrue(controller.active)
 
+    def test_show_panel_false_consent_keeps_context(self):
+        harness = ControllerHarness(consent=None)
+        controller = self._build(harness, show_panel=False)
+        controller.start("write a list", False, context="custom context text")
+        controller.grant_consent(True)
+        self.assertEqual(len(harness.runners), 1)
+        self.assertEqual(harness.runners[0].goal, "custom context text")
+
     def test_show_panel_false_consent_flow_deny(self):
         harness = ControllerHarness(consent=None)
         seen = []
