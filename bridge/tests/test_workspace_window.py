@@ -1,0 +1,277 @@
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+import time
+import unittest
+
+try:
+    import tkinter as tk
+
+    _root = tk.Tk()
+    _root.destroy()
+    _HAS_TK = True
+except Exception:
+    _HAS_TK = False
+
+if not _HAS_TK:
+    raise unittest.SkipTest("tkinter is not available")
+
+from bridge.workspace_contract import (
+    ComposerRequest,
+    TaskRecord,
+    TaskStep,
+    Thread,
+    UnitRef,
+)
+from bridge.workspace_fakes import FakePreviewer, MemoryStore
+from bridge.workspace_window import CompactStatus, WorkspaceActions, WorkspaceWindow
+
+
+class _Recorder:
+    def __init__(self):
+        self.submits = []
+        self.new_threads = 0
+        self.selected = []
+        self.stops = []
+        self.approvals = []
+        self.continues = []
+        self.mics = []
+        self.stop_listening = 0
+        self.retries = 0
+        self.setups = 0
+        self.opens = []
+        self.deleted = []
+        self.restored = []
+        self.purged = []
+        self.searches = []
+
+
+def self_store_search(rec, query):
+    store = getattr(rec, "store", None)
+    if store is None:
+        return []
+    return list(store.search(query))
+
+
+def _actions(rec, **overrides):
+    base = dict(
+        on_submit=lambda req: rec.submits.append(req),
+        on_new_thread=lambda: setattr(rec, "new_threads", rec.new_threads + 1),
+        on_select_thread=lambda tid: rec.selected.append(tid),
+        on_search=lambda q: (rec.searches.append(q) or self_store_search(rec, q)),
+        on_delete_thread=lambda tid: rec.deleted.append(tid),
+        on_restore_thread=lambda tid: rec.restored.append(tid),
+        on_purge_thread=lambda tid: rec.purged.append(tid),
+        on_stop=lambda tid: rec.stops.append(tid),
+        on_approve=lambda tid, allow: rec.approvals.append((tid, allow)),
+        on_continue=lambda tid: rec.continues.append(tid),
+        on_mic=lambda tid, aid, unit: rec.mics.append((tid, aid, unit)),
+        on_stop_listening=lambda: setattr(rec, "stop_listening", rec.stop_listening + 1),
+        on_retry=lambda: setattr(rec, "retries", rec.retries + 1),
+        on_setup=lambda: setattr(rec, "setups", rec.setups + 1),
+        on_open_file=lambda p: rec.opens.append(p),
+    )
+    base.update(overrides)
+    return WorkspaceActions(**base)
+
+
+class _Base(unittest.TestCase):
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.store = MemoryStore()
+        self.previewer = FakePreviewer()
+        self.rec = _Recorder()
+        self.rec.store = self.store
+        self.win = None
+
+    def tearDown(self):
+        if self.win is not None:
+            try:
+                self.win.hide()
+            except Exception:
+                pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def make_thread_with_slides(self):
+        thread = self.store.create_thread("Q3 review", "work")
+        self.store.add_turn(thread.id, "user", "ask", "Summarize this deck")
+        self.store.add_turn(thread.id, "assistant", "ask", "Here is the summary.")
+        artifact, version = self.store.add_artifact(thread.id, "C:/fake/Q3 review.pptx")
+        return thread, artifact, version
+
+    def show(self, thread_id=None, actions=None, **kw):
+        self.win = WorkspaceWindow(
+            self.root,
+            store=self.store,
+            previewer=self.previewer,
+            actions=actions or _actions(self.rec),
+            scale=1.0,
+        )
+        self.win.show(thread_id)
+        self._pump()
+        return self.win
+
+    def _pump(self, n=20):
+        for _ in range(n):
+            try:
+                self.root.update()
+            except tk.TclError:
+                return
+            time.sleep(0.005)
+
+
+class ComposerTests(_Base):
+    def test_enter_sends_request_with_chip_artifact_and_unit(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self.show(thread.id)
+        unit = UnitRef(kind="slide", index=2, title="Revenue")
+        win.select_unit(unit)
+        win._composer_text.insert("1.0", "Make this clearer")
+        win._send()
+        self.assertEqual(len(self.rec.submits), 1)
+        req = self.rec.submits[0]
+        self.assertIsInstance(req, ComposerRequest)
+        self.assertEqual(req.text, "Make this clearer")
+        self.assertEqual(req.artifact_id, artifact.id)
+        self.assertEqual(req.target_unit.key, "slide:2")
+
+    def test_shift_enter_does_not_send(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self.show(thread.id)
+        win._composer_text.insert("1.0", "line one")
+        event = type("E", (), {"state": 0x0001})()
+        win._on_return(event)
+        self.assertEqual(self.rec.submits, [])
+
+
+class SelectionTests(_Base):
+    def test_selecting_thumbnail_sets_unit_chip(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self.show(thread.id)
+        self.assertIsNotNone(win._preview)
+        unit = win._preview.units[1].ref
+        win.select_unit(unit)
+        self.assertEqual(win._selected_unit.key, unit.key)
+        self.assertEqual(win._selected_unit.index, 2)
+
+
+class ActionTests(_Base):
+    def _task(self, thread_id, state):
+        return TaskRecord(
+            id="t1",
+            thread_id=thread_id,
+            goal="Do the thing",
+            state=state,
+            title="Do the thing",
+            started_at=time.time(),
+            steps=(TaskStep("Step one", True), TaskStep("Step two", False)),
+            needs_approval=(state == "confirm"),
+        )
+
+    def test_stop_allow_continue_call_actions_with_thread_id(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self.show(thread.id)
+        win.set_task(self._task(thread.id, "confirm"))
+        self._pump()
+        win._approve(thread.id, True)
+        win._stop(thread.id)
+        win.set_task(self._task(thread.id, "waiting"))
+        self._pump()
+        win._continue(thread.id)
+        self.assertEqual(self.rec.approvals, [(thread.id, True)])
+        self.assertIn(thread.id, self.rec.stops)
+        self.assertEqual(self.rec.continues, [thread.id])
+
+    def test_none_actions_do_not_create_buttons(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        actions = WorkspaceActions(on_submit=lambda r: None)
+        win = self.show(thread.id, actions=actions)
+        win.set_task(self._task(thread.id, "confirm"))
+        self._pump()
+        texts = self._all_label_texts(win._conv_col)
+        self.assertNotIn("Allow", texts)
+        self.assertNotIn("Stop", texts)
+
+    def _all_label_texts(self, widget):
+        out = []
+        try:
+            if isinstance(widget, tk.Label):
+                out.append(widget.cget("text"))
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            out.extend(self._all_label_texts(child))
+        return out
+
+
+class DeleteRestoreTests(_Base):
+    def test_delete_confirm_then_restore(self):
+        thread = self.store.create_thread("To delete", "work")
+        win = self.show(thread.id)
+        win._ask_delete(thread.id)
+        win._do_delete(thread.id)
+        self.assertIn(thread.id, self.rec.deleted)
+        self.store.delete_thread(thread.id)
+        win._toggle_deleted()
+        self._pump()
+        win._on_restore_thread(thread.id)
+        self.assertIn(thread.id, self.rec.restored)
+
+
+class SearchTests(_Base):
+    def test_search_results_list(self):
+        self.store.create_thread("Budget planning", "work")
+        win = self.show()
+        hits = self.store.search("budget")
+        self.assertTrue(hits)
+        win._search_var.set("budget")
+        win._on_search_key()
+        self._pump()
+        self.assertEqual(len(win._search_hits), len(hits))
+
+
+class StreamTests(_Base):
+    def test_append_stream_updates_transcript_text(self):
+        thread = self.store.create_thread("Stream", "work")
+        win = self.show(thread.id)
+        win.append_stream(thread.id, "partial answer")
+        self._pump()
+        self.assertEqual(win._stream_text.get(thread.id), "partial answer")
+
+
+class SignalTests(_Base):
+    def test_listen_shows_signal_and_esc_calls_stop(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self.show(thread.id)
+        win.listen(level=0.6, words="hello there")
+        self._pump()
+        self.assertTrue(win._listening)
+        self.assertTrue(win._signal.winfo_ismapped())
+        win._on_escape(type("E", (), {})())
+        self.assertEqual(self.rec.stop_listening, 1)
+        self.assertFalse(win._listening)
+
+
+class CompactTests(_Base):
+    def test_compact_show_task_and_hide(self):
+        task = TaskRecord(
+            id="c1", thread_id="x", goal="g", state="working", title="Working",
+            started_at=time.time(), steps=(TaskStep("a", True),),
+        )
+        opened = []
+        compact = CompactStatus(self.root, 1.0, lambda: opened.append(True), lambda: None)
+        compact.show_task(task)
+        self._pump()
+        self.assertTrue(compact._top.winfo_exists())
+        compact.hide()
+        self._pump()
+
+
+if __name__ == "__main__":
+    unittest.main()
