@@ -2657,7 +2657,7 @@ class AskPanelController:
                 asker = direct.MinutesAsker(exe)
             except Exception:
                 asker = None
-        if asker is None:
+        if asker is None and not self._hermes_active():
             return None
         try:
             pipeline = direct.DirectPipeline(
