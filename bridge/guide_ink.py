@@ -830,6 +830,7 @@ def _visible_polylines(
     return out
 
 
+@lru_cache(maxsize=8)
 def _render_ink(
     paths: Tuple[Path, ...], rect: Rect, progress: float, scale: float
 ) -> Image.Image:
@@ -853,26 +854,28 @@ def _render_ink(
         radius = core_width / 2.0
         for px, py in (pts[0], pts[-1]):
             draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=255)
-    canvas = Image.new("RGBA", size, (0, 0, 0, 0))
+    final_size = (width, height)
+    soft = mask.resize(final_size, Image.LANCZOS) if size != final_size else mask
+    canvas = Image.new("RGBA", final_size, (0, 0, 0, 0))
 
-    violet_blur = mask.filter(
-        ImageFilter.GaussianBlur(radius=max(1.0, 5.0 * scale * ss))
+    violet_blur = soft.filter(
+        ImageFilter.GaussianBlur(radius=max(1.0, 5.0 * scale))
     )
-    violet = Image.new("RGBA", size, _rgba(GLOW_VIOLET, 0))
+    violet = Image.new("RGBA", final_size, _rgba(GLOW_VIOLET, 0))
     violet.putalpha(violet_blur.point(lambda value: min(255, int(value * 0.62))))
     canvas.alpha_composite(violet)
 
-    cyan_blur = mask.filter(
-        ImageFilter.GaussianBlur(radius=max(1.0, 2.4 * scale * ss))
+    cyan_blur = soft.filter(
+        ImageFilter.GaussianBlur(radius=max(1.0, 2.4 * scale))
     )
-    cyan = Image.new("RGBA", size, _rgba(GLOW_CYAN, 0))
+    cyan = Image.new("RGBA", final_size, _rgba(GLOW_CYAN, 0))
     cyan.putalpha(cyan_blur.point(lambda value: min(255, int(value * 0.92))))
     canvas.alpha_composite(cyan)
 
-    core = Image.new("RGBA", size, _rgba(CORE_COLOR, 0))
-    core.putalpha(mask)
+    core = Image.new("RGBA", final_size, _rgba(CORE_COLOR, 0))
+    core.putalpha(soft)
     canvas.alpha_composite(core)
-    return canvas.resize((width, height), Image.LANCZOS)
+    return canvas
 
 
 def _draw_cue(layout: GuideLayout, age: float, motion: bool) -> Image.Image:
@@ -884,6 +887,19 @@ def _draw_cue(layout: GuideLayout, age: float, motion: bool) -> Image.Image:
 
 
 def _draw_pointer(layout: GuideLayout, age: float, motion: bool) -> Image.Image:
+    if not motion or age >= 0.98:
+        return _still_pointer(layout)
+    return _draw_pointer_moving(layout, age, motion)
+
+
+@lru_cache(maxsize=8)
+def _still_pointer(layout: GuideLayout) -> Image.Image:
+    return _draw_pointer_moving(layout, 0.0, False)
+
+
+def _draw_pointer_moving(
+    layout: GuideLayout, age: float, motion: bool
+) -> Image.Image:
     rect = layout.pointer_rect
     width, height = max(1, rect[2] - rect[0]), max(1, rect[3] - rect[1])
     scale = layout.scale

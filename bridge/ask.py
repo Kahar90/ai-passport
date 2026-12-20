@@ -196,6 +196,7 @@ class AskConversation:
         must_see: bool = False,
         rules: bool = False,
         known: str = "",
+        table: Any = sums._UNPARSED,
     ) -> Dict[str, Any]:
         """Build one ask. Minutes looks at ``screen`` only if the words seem to
         need it, and always looks when ``must_see`` is set. ``rules`` adds how to
@@ -205,7 +206,13 @@ class AskConversation:
             notes = [_LAYOUT_RULE] if _LAYOUT_WORDS.search(instruction) else []
             counted = self.text or (instruction if _COUNT_WORDS.search(instruction) else "")
             if self.image is not None or len(re.findall(r"\d", counted)) > 2:
-                notes.append(sums.hint(self.rows or self.text, not known and sums.compares(instruction)))
+                notes.append(
+                    sums.hint(
+                        self.rows or self.text,
+                        not known and sums.compares(instruction),
+                        table=table,
+                    )
+                )
             if known:
                 notes.append(known)
             if notes:
@@ -235,18 +242,21 @@ class AskConversation:
             payload["task"] = True
         return payload
 
-    def settled(self, result: AskResult) -> AskResult:
+    def settled(self, result: AskResult, *, table: Any = sums._UNPARSED) -> AskResult:
         """The result with its calculations worked out. A replacement with one that
         can't be worked out is shown as an answer instead of going into the document."""
         if result.mode == "task":
             return result
-        table = self.rows or self.text
+        selected = self.rows or self.text
         if result.mode == "replace":
             try:
-                return replace(result, text=sums.settle(result.text, table, plain=True))
+                return replace(
+                    result,
+                    text=sums.settle(result.text, selected, plain=True, table=table),
+                )
             except ValueError:
                 result = replace(result, mode="answer")
-        return replace(result, text=sums.settle(result.text, table))
+        return replace(result, text=sums.settle(result.text, selected, table=table))
 
     @classmethod
     def companion(cls, window: int, web: bool = True) -> "AskConversation":

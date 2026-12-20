@@ -13,6 +13,7 @@ import operator
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from functools import lru_cache
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 MAX_CALCULATION_CHARS = 20000
@@ -23,6 +24,10 @@ _CALL = re.compile(r"\b(sum|count|avg|min|max)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)
 _FILTER = re.compile(r"^(.+?)\s*(!=|>=|<=|=|~|>|<)\s*(.*)$", re.S)
 _CODE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]+`", re.S)
 _NUMBER = re.compile(r"-?\d[\d.,'\u00a0 ]*")
+_LEADING_MINUS = re.compile(r"^[^\d]*-")
+_TRAILING_MINUS = re.compile(r"\d\s*-\s*$")
+_PERCENT_AFTER = re.compile(r"\s*%")
+_UNPARSED = object()
 
 
 @dataclass(frozen=True)
@@ -39,6 +44,7 @@ class Table:
         raise ValueError(f"no column {name}")
 
 
+@lru_cache(maxsize=4096)
 def _key(text: str) -> str:
     return " ".join(text.strip().strip("\"'“”").split()).casefold()
 
@@ -77,6 +83,12 @@ def read_table(text: str) -> Optional[Table]:
     return None
 
 
+def _parsed_table(selected: str, table: Any) -> Optional[Table]:
+    if table is not _UNPARSED:
+        return table
+    return read_table(selected) if selected else None
+
+
 def _digits(cell: str) -> str:
     match = _NUMBER.search(cell)
     return re.sub(r"['\u00a0 ]", "", match.group()).rstrip(".,") if match else ""
@@ -94,6 +106,35 @@ def _grouping(texts: Sequence[str]) -> str:
         )
     }
     return marks.pop() if len(marks) == 1 else ""
+
+
+def _wrapped_amount(cell: str, token: str) -> bool:
+    """True when ``token`` sits inside parentheses with up to four pad chars."""
+
+    if not token or "(" not in cell or ")" not in cell:
+        return False
+    start = 0
+    while True:
+        left = cell.find("(", start)
+        if left < 0:
+            return False
+        right = cell.find(")", left + 1)
+        if right < 0:
+            return False
+        inner = cell[left + 1 : right]
+        at = inner.find(token)
+        while at >= 0:
+            before = inner[:at]
+            after = inner[at + len(token) :]
+            if (
+                len(before) <= 4
+                and len(after) <= 4
+                and all(not char.isdecimal() and char not in "()" for char in before)
+                and all(not char.isdecimal() and char not in "()" for char in after)
+            ):
+                return True
+            at = inner.find(token, at + 1)
+        start = left + 1
 
 
 # Cells that say there is no amount, as opposed to text such as TBD where one is missing.
@@ -148,12 +189,12 @@ def _numbers(cells: Sequence[str], alike: Sequence[Sequence[str]] = ()) -> List[
         # -$1,204.50, $(1,204.50) and 1,204.50- are negative too, and 10% is 0.10.
         amount = _NUMBER.search(cell)
         if value is not None and value > 0 and amount and (
-            re.match(r"^[^\d]*-", cell)
-            or re.search(r"\([^\d()]{0,4}" + re.escape(amount.group().strip()) + r"[^\d()]{0,4}\)", cell)
-            or re.search(r"\d\s*-\s*$", cell)
+            _LEADING_MINUS.match(cell)
+            or _wrapped_amount(cell, amount.group().strip())
+            or _TRAILING_MINUS.search(cell)
         ):
             value = -value
-        if value is not None and amount and re.match(r"\s*%", cell[amount.end():]):
+        if value is not None and amount and _PERCENT_AFTER.match(cell, amount.end()):
             value /= 100
         values.append(value)
     return values
@@ -376,10 +417,10 @@ def _copied(text: str, table: Table) -> int:
 _FAILURES = (ValueError, SyntaxError, ArithmeticError, RecursionError, MemoryError)
 
 
-def problem(answer: str, selected: str = "") -> str:
+def problem(answer: str, selected: str = "", *, table: Any = _UNPARSED) -> str:
     """What to tell the model about calculations over the table that can't be worked out."""
 
-    table = read_table(selected) if selected else None
+    table = _parsed_table(selected, table)
     failed = []
     answer = _WORK.sub("", answer)
     if table is not None and len(table.rows) > HAND_LIST_ROWS:
@@ -421,13 +462,13 @@ def compares(instruction: str) -> bool:
     return bool(_COMPARES.search(instruction))
 
 
-def results(answer: str, selected: str = "") -> str:
+def results(answer: str, selected: str = "", *, table: Any = _UNPARSED) -> str:
     """The calculations of a first try with their results, for an answer that compares them.
 
     The model writes a calculation before it knows the result, so a first try can only
     guess which one is the largest."""
 
-    table = read_table(selected) if selected else None
+    table = _parsed_table(selected, table)
     found: Dict[str, str] = {}
     for match in _CALCULATION.finditer(answer):
         try:
@@ -444,7 +485,9 @@ def results(answer: str, selected: str = "") -> str:
     )
 
 
-def settle(answer: str, selected: str = "", plain: bool = False) -> str:
+def settle(
+    answer: str, selected: str = "", plain: bool = False, *, table: Any = _UNPARSED
+) -> str:
     """Leave out the model's plan and put the result in place of every calculation.
     One that can't be worked out stays readable as it was written, without the marks.
 
@@ -458,7 +501,7 @@ def settle(answer: str, selected: str = "", plain: bool = False) -> str:
         answer = finished or answer.replace("<work>", "").replace("</work>", "").strip()
     if "[[" not in answer:
         return answer
-    table = read_table(selected) if selected else None
+    table = _parsed_table(selected, table)
     code = [span.span() for span in _CODE.finditer(answer)]
 
     def result(match: "re.Match[str]") -> str:
@@ -475,10 +518,10 @@ def settle(answer: str, selected: str = "", plain: bool = False) -> str:
     return _CALCULATION.sub(result, answer)
 
 
-def hint(selected: str, comparing: bool = False) -> str:
+def hint(selected: str, comparing: bool = False, *, table: Any = _UNPARSED) -> str:
     """Tell the model how to leave the arithmetic to Passport."""
 
-    table = read_table(selected)
+    table = _parsed_table(selected, table)
     text = (
         "Whether you answer or replace my selection, never work out a number in your head, because "
         "you often get it wrong. Write each calculated number, also the first one in a sentence, as its "
