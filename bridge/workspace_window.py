@@ -1242,9 +1242,9 @@ class WorkspaceWindow:
         outer.pack(fill="both", expand=True)
         current = self._current_unit(preview)
 
-        stage_card = self._shadow_card(outer)
-        stage_card.pack(fill="x", pady=(0, self.px(16)))
-        stage = tk.Frame(stage_card, bg=CARD)
+        stage_shell = self._shadow_card(outer)
+        stage_shell.pack(fill="x", pady=(0, self.px(16)))
+        stage = tk.Frame(stage_shell._card, bg=CARD)
         stage.pack(fill="x", padx=self.px(24), pady=self.px(24))
         image_lbl = tk.Label(stage, bg=CARD)
         image_lbl.pack(fill="x")
@@ -1255,11 +1255,13 @@ class WorkspaceWindow:
         self._render_filmstrip(strip_wrap, preview, current)
 
     def _shadow_card(self, parent: tk.Misc) -> tk.Frame:
+        # Soft shadow imitation: a 2px #eef0f4 bottom line behind a 1px
+        # #e6e8ee bordered white card. The shell is what gets packed.
         shell = tk.Frame(parent, bg="#eef0f4")
         card = tk.Frame(shell, bg=CARD, highlightthickness=1, highlightbackground=DIVIDER)
         card.pack(fill="both", expand=True, padx=(0, 0), pady=(0, self.px(2)))
         shell._card = card
-        return card
+        return shell
 
     def _render_filmstrip(self, parent: tk.Misc, preview: Preview,
                           current: Optional[PreviewUnit]) -> None:
@@ -1274,7 +1276,24 @@ class WorkspaceWindow:
                    lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         for unit in preview.units:
             self._make_thumb(inner, unit, current)
-        scroll.pack(fill="x")
+
+        def _sync_scroll(_event=None) -> None:
+            try:
+                cw = canvas.winfo_width()
+                if cw <= 1:
+                    cw = parent.winfo_width()
+                need = cw > 1 and inner.winfo_reqwidth() > cw
+            except tk.TclError:
+                return
+            if need and not scroll.winfo_ismapped():
+                scroll.pack(fill="x")
+            elif not need and scroll.winfo_ismapped():
+                scroll.pack_forget()
+
+        inner.bind("<Configure>", lambda e: (canvas.configure(scrollregion=canvas.bbox("all")), _sync_scroll()))
+        canvas.bind("<Configure>", lambda e: _sync_scroll())
+        parent.bind("<Configure>", lambda e: _sync_scroll())
+        self._top.after_idle(_sync_scroll)
         canvas.bind("<Shift-MouseWheel>",
                     lambda e: canvas.xview_scroll(-1 if e.delta > 0 else 1, "units"))
         canvas.bind("<MouseWheel>",
@@ -1719,10 +1738,15 @@ class WorkspaceWindow:
         card.pack(fill="x")
         inner = tk.Frame(card, bg=CARD)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
-        unit = preview.units[0] if preview.units else None
+        unit = self._compare_side_unit(preview)
         img_lbl = tk.Label(inner, bg=CARD)
         img_lbl.pack(fill="x", padx=self.px(10), pady=self.px(10))
-        if unit is not None and unit.image_path:
+        if unit is None:
+            img_lbl.configure(
+                text="Not in this version", fg=MUTED_2,
+                font=self._font("cmpmissing", 12), pady=self.px(40),
+            )
+        elif unit.image_path:
             try:
                 img = Image.open(unit.image_path)
                 w = max(self.px(100), (self._preview_col.winfo_width() // 2) - self.px(60))
@@ -1737,6 +1761,18 @@ class WorkspaceWindow:
             dot.place(relx=1.0, rely=0.0, anchor="ne", x=-self.px(6), y=self.px(6))
             r = self.px(4)
             dot.create_oval(self.px(2), self.px(2), self.px(2) + 2 * r, self.px(2) + 2 * r, fill=COBALT, outline="")
+
+    def _compare_side_unit(self, preview: Preview) -> Optional[PreviewUnit]:
+        key = self._compare_selected_key
+        if key is not None:
+            for unit in preview.units:
+                if unit.ref.key == key:
+                    return unit
+            # The selected unit is not present on this side (for example the
+            # "added" slide on the before side): show nothing rather than a
+            # misleading first slide.
+            return None
+        return preview.units[0] if preview.units else None
 
     def _render_unit_chips(self, parent: tk.Frame, comp: Any) -> None:
         changed = [c for c in comp.changes if c.change != "same"]

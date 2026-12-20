@@ -381,6 +381,55 @@ class PreviewCompareTests(_Base):
         self._pump()
         self.assertEqual(win._compare_selected_key, target)
 
+    def test_slide_stage_image_is_mapped(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self.show(thread.id)
+        self._pump_until(lambda: win._preview is not None)
+        win.select_unit("slide:2")
+        self._pump()
+        stage_photos = [k for k in win._photos if k == "stage"]
+        self.assertTrue(stage_photos, "stage photo was not created")
+        labels = self._image_labels(win._preview_col)
+        self.assertTrue(labels, "no image label on the slide stage")
+        mapped = [lbl for lbl in labels if lbl.winfo_ismapped()]
+        self.assertTrue(mapped, "slide stage image label is not mapped (invisible)")
+
+    def _image_labels(self, widget):
+        out = []
+        try:
+            if isinstance(widget, tk.Label) and widget.cget("image"):
+                out.append(widget)
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            out.extend(self._image_labels(child))
+        return out
+
+    def test_compare_side_resolves_selected_unit(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        self.store.add_version(artifact.id, "C:/fake/Q3 review v2.pptx", note="Restyled")
+        win = self.show(thread.id)
+        win._toggle_compare()
+        self._pump_until(lambda: win._comparison is not None)
+        # Select the changed slide 2: both sides must resolve to slide 2.
+        win._select_compare_unit("slide:2")
+        self._pump()
+        left_unit = win._compare_side_unit(win._comparison.left)
+        right_unit = win._compare_side_unit(win._comparison.right)
+        self.assertIsNotNone(left_unit)
+        self.assertIsNotNone(right_unit)
+        self.assertEqual(left_unit.ref.key, "slide:2")
+        self.assertEqual(right_unit.ref.key, "slide:2")
+        # Select the added slide: neither side has a rendered unit for it, so
+        # both fall back to the "not in this version" placeholder rather than
+        # showing a misleading slide 1.
+        added = [c for c in win._comparison.changes if c.change == "added"]
+        self.assertTrue(added)
+        win._select_compare_unit(added[0].ref.key)
+        self._pump()
+        self.assertIsNone(win._compare_side_unit(win._comparison.left))
+        self.assertIsNone(win._compare_side_unit(win._comparison.right))
+
     def _pump_until(self, ready, n=200):
         for _ in range(n):
             try:

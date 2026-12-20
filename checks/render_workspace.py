@@ -347,7 +347,7 @@ def main() -> int:
     _pump(root, 0.3, win)
 
     # compact task
-    compact = CompactStatus(root, 1.0, lambda: None, lambda: None)
+    compact = CompactStatus(root, scale, lambda: None, lambda: None)
     task = store.tasks(ids["task"])[0]
     compact.show_task(task)
     for _ in range(20):
