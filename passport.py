@@ -2080,10 +2080,15 @@ class AskPanelController:
         return label if isinstance(label, str) and label else "Personal"
 
     def _apply_scope_label(self) -> None:
-        try:
-            self._apply(("scope", self.active_scope_label()), False)
-        except Exception:
-            pass
+        label = self.active_scope_label()
+
+        def work() -> None:
+            try:
+                self._apply(("scope", label), False)
+            except Exception:
+                pass
+
+        self._schedule(work)
 
     def set_scope(self, scope_id: str) -> None:
         registry = self._scope_registry
@@ -3480,6 +3485,7 @@ def run_tray(
             except Exception:
                 return None
         name: Optional[str] = None
+        done = threading.Event()
 
         def ask() -> None:
             nonlocal name
@@ -3493,15 +3499,18 @@ def run_tray(
                 )
             except Exception:
                 name = None
+            finally:
+                done.set()
 
-        post = getattr(ui, "post", None)
-        if callable(post):
+        root = ui_root
+        if root is not None:
             try:
-                post(ask)
+                root.after(0, ask)
+                done.wait()
+                return name
             except Exception:
-                ask()
-        else:
-            ask()
+                pass
+        ask()
         return name
 
     def add_project_scope() -> None:
