@@ -237,7 +237,8 @@ class DocumentPreviewer:
                 fallback="Preview isn't available for this file here. "
                          "Open it in its app.",
             )
-        except (zipfile.BadZipFile, ET.ParseError, KeyError, ValueError, OSError):
+        except (zipfile.BadZipFile, ET.ParseError, KeyError, ValueError, OSError,
+                NotImplementedError):
             return Preview(path=path, kind=kind,
                            fallback="This file couldn't be read.")
 
@@ -261,7 +262,8 @@ class DocumentPreviewer:
         title = ""
         paragraphs: List[str] = []
         for shape in root.iter():
-            if _local(shape.tag) != "sp":
+            tag = _local(shape.tag)
+            if tag not in ("sp", "graphicFrame", "pic", "cxnSp"):
                 continue
             is_title = False
             for ph in shape.iter():
@@ -314,7 +316,7 @@ class DocumentPreviewer:
         except OSError:
             return {}
         existing = self._cached_images(cache, count)
-        if existing:
+        if len(existing) == count:
             return existing
         try:
             produced = self._slide_renderer(path, str(cache))
@@ -605,26 +607,36 @@ class DocumentPreviewer:
     ) -> List[UnitChange]:
         changes: List[UnitChange] = []
         right_by_name = {unit.ref.title: unit for unit in right_units}
+        right_by_index = {unit.ref.index: unit for unit in right_units}
+        matched_right = set()
         left_names = set()
         for unit in left_units:
             left_names.add(unit.ref.title)
             other = right_by_name.get(unit.ref.title)
             if other is None:
+                candidate = right_by_index.get(unit.ref.index)
+                if candidate is not None and candidate.ref.title not in left_names:
+                    other = candidate
+            if other is None:
                 changes.append(UnitChange(
                     unit.ref, "removed", _short(unit.text), ""))
                 continue
+            matched_right.add(id(other))
             if unit.rows == other.rows:
                 changes.append(UnitChange(
                     unit.ref, "same", _short(unit.text), _short(other.text)))
             else:
                 changes.append(UnitChange(
                     unit.ref, "changed",
-                    _sheet_diff(unit.rows, other.rows),
-                    _sheet_diff(other.rows, unit.rows)))
+                    _short(_sheet_diff(unit.rows, other.rows)),
+                    _short(_sheet_diff(other.rows, unit.rows))))
         for unit in right_units:
-            if unit.ref.title not in left_names:
-                changes.append(UnitChange(
-                    unit.ref, "added", "", _short(unit.text)))
+            if id(unit) in matched_right:
+                continue
+            if unit.ref.title in left_names:
+                continue
+            changes.append(UnitChange(
+                unit.ref, "added", "", _short(unit.text)))
         return changes
 
 

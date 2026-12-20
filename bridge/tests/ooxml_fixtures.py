@@ -122,6 +122,75 @@ def _col_letter(index: int) -> str:
     return letters
 
 
+def _table_slide_xml(title: str, rows: Sequence[Sequence[str]]) -> str:
+    def cell(text: str) -> str:
+        return (
+            "<a:tc><a:txBody><a:bodyPr/><a:p>"
+            f"<a:r><a:t>{_esc(text)}</a:t></a:r></a:p></a:txBody></a:tc>"
+        )
+
+    table_rows = "".join(
+        f"<a:tr>{''.join(cell(value) for value in row)}</a:tr>" for row in rows
+    )
+    return (
+        f"{_XML_DECL}"
+        f'<p:sld xmlns:a="{_NS_A}" xmlns:p="{_NS_P}" xmlns:r="{_NS_R}">'
+        "<p:cSld><p:spTree>"
+        "<p:sp><p:nvSpPr><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr>"
+        f"<p:txBody><a:bodyPr/><a:p><a:r><a:t>{_esc(title)}</a:t></a:r></a:p></p:txBody></p:sp>"
+        "<p:graphicFrame><a:graphic><a:graphicData>"
+        f"<a:tbl>{table_rows}</a:tbl>"
+        "</a:graphicData></a:graphic></p:graphicFrame>"
+        "</p:spTree></p:cSld></p:sld>"
+    )
+
+
+def build_pptx_table(path, title: str, rows: Sequence[Sequence[str]]) -> Path:
+    """Write a one-slide .pptx whose body is a table (graphicFrame) of a:t runs."""
+    path = Path(path)
+    parts: List[Tuple[str, str]] = [
+        (
+            "[Content_Types].xml",
+            f"{_XML_DECL}"
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Default Extension="rels" '
+            'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Override PartName="/ppt/presentation.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
+            "</Types>",
+        ),
+        (
+            "_rels/.rels",
+            f"{_XML_DECL}"
+            f'<Relationships xmlns="{_NS_REL}">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="ppt/presentation.xml"/>'
+            "</Relationships>",
+        ),
+        ("ppt/slides/slide1.xml", _table_slide_xml(title, rows)),
+        (
+            "ppt/presentation.xml",
+            f"{_XML_DECL}"
+            f'<p:presentation xmlns:a="{_NS_A}" xmlns:p="{_NS_P}" xmlns:r="{_NS_R}">'
+            '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>'
+            "</p:presentation>",
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            f"{_XML_DECL}"
+            f'<Relationships xmlns="{_NS_REL}">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+            'Target="slides/slide1.xml"/>'
+            "</Relationships>",
+        ),
+    ]
+    _write_zip(path, parts)
+    return path
+
+
 def build_xlsx(path, sheets: Sequence[Tuple[str, Sequence[Sequence[object]]]]) -> Path:
     """Write an .xlsx. Each sheet is (name, rows); a cell of None is left empty."""
     path = Path(path)

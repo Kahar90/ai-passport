@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 from bridge.doc_preview import DocumentPreviewer, unit_diff_lines
-from bridge.tests.ooxml_fixtures import build_docx, build_pptx, build_xlsx
+from bridge.tests.ooxml_fixtures import build_docx, build_pptx, build_pptx_table, build_xlsx
 
 
 def _png(path: Path) -> None:
@@ -73,6 +73,43 @@ class PreviewPptxTests(unittest.TestCase):
         self.assertEqual(len(preview.units), 1)
         self.assertEqual(preview.units[0].ref.title, "Only")
         self.assertIsNone(preview.units[0].image_path)
+
+    def test_table_text_is_read(self):
+        path = build_pptx_table(
+            self.root / "table.pptx", "Numbers", [["A", "B"], ["1", "2"]]
+        )
+        preview = DocumentPreviewer(
+            self.root / "cache", slide_renderer=lambda p, o: None
+        ).preview(str(path))
+        self.assertEqual(len(preview.units), 1)
+        self.assertEqual(preview.units[0].ref.title, "Numbers")
+        self.assertIn("A", preview.units[0].text)
+        self.assertIn("2", preview.units[0].text)
+
+    def test_partial_cache_is_retried(self):
+        path = build_pptx(self.root / "deck.pptx", [("A", ["a"]), ("B", ["b"])])
+        calls = []
+
+        def fake_renderer(p, out_dir):
+            calls.append(p)
+            out = Path(out_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            made = []
+            for index in (1, 2):
+                target = out / f"slide-{index}.png"
+                _png(target)
+                made.append(str(target))
+            return made
+
+        previewer = DocumentPreviewer(self.root / "cache", slide_renderer=fake_renderer)
+        previewer.preview(str(path))
+        self.assertEqual(len(calls), 1)
+        cache = previewer.cache_dir
+        digest_dirs = [d for d in cache.iterdir() if d.is_dir()]
+        self.assertEqual(len(digest_dirs), 1)
+        (digest_dirs[0] / "slide-2.png").unlink()
+        previewer.preview(str(path))
+        self.assertEqual(len(calls), 2)
 
 
 class PreviewXlsxTests(unittest.TestCase):
@@ -238,6 +275,25 @@ class CompareTests(unittest.TestCase):
         self.assertIn(("del", "b"), lines)
         self.assertIn(("add", "x"), lines)
         self.assertEqual(lines[-1], ("same", "c"))
+
+    def test_renamed_sheet_matches_by_index(self):
+        left = build_xlsx(self.root / "a.xlsx", [("Old", [["x", 1]])])
+        right = build_xlsx(self.root / "b.xlsx", [("New", [["x", 2]])])
+        comparison = self.previewer.compare(str(left), str(right))
+        changes = self._changes(comparison)
+        self.assertEqual(len(comparison.changes), 1)
+        self.assertEqual(changes["sheet:1"].change, "changed")
+
+    def test_sheet_diff_capped_at_400(self):
+        left_rows = [[f"{'L' * 40}{r}{c}" for c in range(15)] for r in range(50)]
+        right_rows = [[f"{'R' * 40}{r}{c}" for c in range(15)] for r in range(50)]
+        left = build_xlsx(self.root / "a.xlsx", [("Data", left_rows)])
+        right = build_xlsx(self.root / "b.xlsx", [("Data", right_rows)])
+        comparison = self.previewer.compare(str(left), str(right))
+        change = comparison.changes[0]
+        self.assertEqual(change.change, "changed")
+        self.assertLessEqual(len(change.before), 400)
+        self.assertLessEqual(len(change.after), 400)
 
 
 if __name__ == "__main__":
