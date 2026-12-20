@@ -1667,6 +1667,7 @@ class AskPanelController:
         self._epoch = 0
         self._replacing = False
         self._scope_registry = scope_registry
+        self._voice_memory_cancel = None
         self._hermes_engine = hermes_engine
         self._hermes_enabled = hermes_enabled
         self._local_pipeline_factory = local_pipeline_factory
@@ -2119,6 +2120,8 @@ class AskPanelController:
                 router.switch_scope(scope_id)
             except Exception:
                 pass
+        if previous != scope_id:
+            self._schedule(self._close_conversation)
         self._apply_scope_label()
         if previous == "temporary" and scope_id != "temporary":
             engine = self._hermes_engine
@@ -2803,7 +2806,9 @@ class AskPanelController:
         text = getattr(conversation, "text", "")
         rows = getattr(conversation, "rows", "")
         image = getattr(conversation, "image", None)
-        return not text and not rows and image is None
+        return not (text or rows or image is not None or any(
+            turn.used_screen or turn.guide for turn in conversation.turns
+        ))
 
     def _engine_ready(self, engine: Any, scope_id: str) -> bool:
         try:
@@ -2823,8 +2828,68 @@ class AskPanelController:
                 pass
         return persistent
 
-    def _submit_hermes(self, pipeline: Any, question: str) -> bool:
+    def ask_voice_memory(self, pipeline, conversation, question, live):
+        from bridge.hermes_engine import HermesUnavailableError
+
+        if self._current_pipeline() is not pipeline or not self._hermes_active():
+            return None
+        engine = self._hermes_engine
+        scope = self.active_scope()
+        persistent = self._scope_persistent(scope)
+        if not self._engine_ready(engine, scope):
+            engine.warm(scope, persistent)
+            return None
+        epoch = self._epoch
+
+        def current():
+            return (self._epoch == epoch and self.active_scope() == scope
+                    and self._current_pipeline() is pipeline and live())
+
+        def start():
+            if current():
+                self._apply(("open", conversation))
+                self._apply(("thinking", question))
+
+        def cancel():
+            engine.cancel(scope)
+
+        self._voice_memory_cancel = cancel
+        self._schedule(start)
+        try:
+            if not current():
+                return None
+            return self._hermes_answer(engine, scope, persistent, question, current)
+        except HermesUnavailableError:
+            return None
+        finally:
+            if self._voice_memory_cancel is cancel:
+                self._voice_memory_cancel = None
+
+    def _hermes_answer(self, engine, scope_id, persistent, prompt, current):
         from bridge.ask import AskResult
+
+        pieces = []
+        next_frame = 0.0
+
+        def stream(piece: str) -> None:
+            nonlocal next_frame
+            pieces.append(piece)
+            now = time.monotonic()
+            if now < next_frame:
+                return
+            next_frame = now + 0.06
+            preview = "".join(pieces)
+
+            def paint() -> None:
+                if current():
+                    self._apply(("stream", preview))
+
+            self._schedule(paint)
+
+        reply = engine.ask(scope_id, prompt, persistent=persistent, on_chunk=stream)
+        return AskResult("answer", reply.text)
+
+    def _submit_hermes(self, pipeline: Any, question: str) -> bool:
         from bridge.hermes_engine import HermesUnavailableError
 
         engine = self._hermes_engine
@@ -2833,32 +2898,12 @@ class AskPanelController:
         epoch = self._epoch
 
         def runner(conversation: Any, prompt: str) -> Any:
-            pieces = []
-            next_frame = 0.0
-
-            def stream(piece: str) -> None:
-                nonlocal next_frame
-                pieces.append(piece)
-                now = time.monotonic()
-                if now < next_frame:
-                    return
-                next_frame = now + 0.06
-                preview = "".join(pieces)
-
-                def paint() -> None:
-                    if (
-                        self._epoch == epoch
-                        and self._view_state().conversation is conversation
-                        and pipeline.conversation is conversation
-                    ):
-                        self._apply(("stream", preview))
-
-                self._schedule(paint)
+            def current():
+                return (self._epoch == epoch and pipeline.conversation is conversation
+                        and self._view_state().conversation is conversation)
 
             try:
-                reply = engine.ask(
-                    scope_id, prompt, persistent=persistent, on_chunk=stream
-                )
+                return self._hermes_answer(engine, scope_id, persistent, prompt, current)
             except HermesUnavailableError:
                 if self._epoch != epoch or pipeline.conversation is not conversation:
                     return None
@@ -2872,7 +2917,6 @@ class AskPanelController:
                     self.interrupt()
                     self._schedule(lambda: self._apply(("failed", None), False))
                 return None
-            return AskResult("answer", reply.text)
 
         def on_cancel() -> None:
             try:
@@ -2953,6 +2997,9 @@ class AskPanelController:
 
     def _close_conversation(self) -> None:
         self.interrupt()
+        cancel, self._voice_memory_cancel = self._voice_memory_cancel, None
+        if cancel is not None:
+            cancel()
         self._forget_muted()
         self._epoch += 1
         pipeline = self._current_pipeline()

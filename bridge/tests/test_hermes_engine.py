@@ -106,6 +106,13 @@ class FakeProcessFactory:
 
 
 class HermesEngineTests(unittest.TestCase):
+    def test_missing_provider_key_keeps_quick_ask_available(self):
+        engine = he.HermesEngine(
+            he.HermesConfig(enabled=True, executable=sys.executable),
+            env_provider=lambda: {},
+        )
+        self.assertFalse(engine.available())
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="hermes-test-"))
         self.addCleanup(self._cleanup)

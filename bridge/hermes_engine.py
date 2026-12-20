@@ -568,6 +568,9 @@ class HermesEngine:
             return False
         if callable(self._process_factory):
             return True
+        env = self._env_provider() if self._env_provider else os.environ
+        if not env.get("DEEPSEEK_API_KEY", "").strip():
+            return False
         return find_hermes_executable(self.config.executable) is not None
 
     def warm(self, scope_id: str, persistent: bool = True) -> None:

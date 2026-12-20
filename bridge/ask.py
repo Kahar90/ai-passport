@@ -365,6 +365,23 @@ def about_selection(instruction: str) -> bool:
     return bool(_TO_TEXT.search(words) or _COUNT_WORDS.search(words)) and not _ON_SCREEN.search(words)
 
 
+_CONTEXT_WORDS = re.compile(
+    r"\b(?:this(?! (?:morning|afternoon|evening|week|month|year)\b)|these|here|selected|selection|highlighted|above|below|cursor|page|tab|"
+    r"document|slide|spreadsheet|worksheet|cells?|columns?|rows?|screenshot|clipboard|"
+    r"ini|sini|terpilih|halaman|dokumen|sel|kolom|baris|kursor)\b", re.I)
+_ACTION_WORDS = re.compile(
+    _POLITE + r"(?:open|launch|click|send|download|upload|close|run|search|browse|copy|"
+    r"rewrite|rephrase|translate|summari[sz]e|buka|klik|kirim|unduh|jalankan|cari|salin|"
+    r"terjemahkan|ringkas)\b", re.I)
+
+
+def plain_voice_question(instruction: str) -> bool:
+    words = " ".join(instruction.split())
+    return not any(pattern.search(words) for pattern in (
+        _ON_SCREEN, _CONTEXT_WORDS, _CHANGES, _ACTION_WORDS, _MAKES_FILE,
+    ))
+
+
 def reads_cells(instruction: str, tasks: bool) -> bool:
     """True when a question about a spreadsheet needs the values of the selected cells.
 

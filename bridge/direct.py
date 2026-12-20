@@ -40,6 +40,7 @@ from .ask import (
     about_selection,
     makes_file,
     plain_answer,
+    plain_voice_question,
     reads_cells,
 )
 from .audio import (
@@ -3436,8 +3437,29 @@ class DirectPipeline:
                     self._progress_enter_polishing(
                         progress_job, "_enter_thinking"
                     )
+                memory = getattr(self._on_conversation, "ask_voice_memory", None)
+                result = None
+                if (
+                    typed_text is None and not voice_job and not wants_guide
+                    and conversation.is_companion and not selected and not conversation.rows
+                    and conversation.image is None and not picked
+                    and not any(turn.used_screen for turn in conversation.turns)
+                    and not self._asks_to_copy(instruction)
+                    and callable(memory) and plain_voice_question(instruction)
+                ):
+                    if not valid() or not ask_live():
+                        emit("cancelled", 0)
+                        return
+                    try:
+                        result = memory(self, conversation, instruction, ask_live)
+                    except Exception:
+                        fail()
+                        return
+                    if not valid() or not ask_live():
+                        emit("cancelled", 0)
+                        return
                 screen: Optional[AskImage] = None
-                if guide_ready and conversation.is_companion:
+                if result is None and guide_ready and conversation.is_companion:
                     started = time.monotonic()
                     try:
                         captured = capture_window(conversation.window)
@@ -3468,7 +3490,8 @@ class DirectPipeline:
                     )
 
                 try:
-                    result = ask(instruction)
+                    if result is None:
+                        result = ask(instruction)
                     wrong = sums.problem(
                         str(getattr(result, "text", "")),
                         selected,

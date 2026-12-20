@@ -233,10 +233,19 @@ when nothing is selected.
 
 ### One memory for every Ask
 
-Passport keeps one memory across all your Asks. It uses the Hermes memory
-engine, which is on by default and stored under
-`%LOCALAPPDATA%\Passport\hermes_homes`. When `hermes.exe` is not installed,
-Passport falls back to Quick Ask.
+Plain questions spoken with ▼ and typed with Ctrl+Alt+Space share Hermes
+memory. In press-on/off mode, tap ▼ to start and tap again to send. In
+hold mode, release ▼ to send. Answers appear as Hermes writes them.
+▲ dictation, selected text, screenshots, walkthroughs and computer tasks
+keep their existing routes. Passport uses the words in a voice question
+to decide whether it needs screen context.
+
+**Use Hermes memory** is on by default. It requires `hermes.exe` on PATH
+and a `DEEPSEEK_API_KEY` environment variable available to Passport.
+Hermes sends questions and relevant history to DeepSeek and keeps local
+data under `%LOCALAPPDATA%\Passport\hermes_homes`. Quick Ask handles
+questions while Hermes starts or when it is unavailable. Those turns
+do not enter Hermes memory.
 
 **Off the record (don't remember)** in **Advanced** stops Passport from
 remembering. Turn it on to keep an Ask out of memory, and turn it off to go
