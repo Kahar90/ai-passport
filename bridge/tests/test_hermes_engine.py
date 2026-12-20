@@ -235,6 +235,59 @@ class HermesEngineTests(unittest.TestCase):
         self.assertTrue(result.get("cancelled"), result)
         engine.close()
 
+    def test_warm_starts_session_once(self):
+        import time
+
+        engine = self._engine()
+        engine.warm("customer-a")
+        engine.warm("customer-a")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not engine.ready("customer-a"):
+            time.sleep(0.02)
+        self.assertTrue(engine.ready("customer-a"))
+        self.assertEqual(len(self.factory.spawned), 1)
+        engine.close()
+
+    def test_ready_false_before_true_after(self):
+        import time
+
+        engine = self._engine()
+        self.assertFalse(engine.ready("customer-a"))
+        engine.warm("customer-a")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not engine.ready("customer-a"):
+            time.sleep(0.02)
+        self.assertTrue(engine.ready("customer-a"))
+        engine.close()
+
+    def test_ready_false_after_process_exits(self):
+        import time
+
+        engine = self._engine()
+        engine.warm("customer-a")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not engine.ready("customer-a"):
+            time.sleep(0.02)
+        self.assertTrue(engine.ready("customer-a"))
+        process = self.factory.spawned[0]
+        process.terminate()
+        process.wait(timeout=5)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and engine.ready("customer-a"):
+            time.sleep(0.02)
+        self.assertFalse(engine.ready("customer-a"))
+        engine.close()
+
+    def test_warm_disabled_does_nothing(self):
+        import time
+
+        engine = self._engine(enabled=False)
+        engine.warm("customer-a")
+        time.sleep(0.2)
+        self.assertFalse(engine.ready("customer-a"))
+        self.assertEqual(len(self.factory.spawned), 0)
+        engine.close()
+
     def test_redact_secrets(self):
         text = "key sk-abcdef123456 and api_key: supersecretvalue"
         redacted = he.redact_secrets(text)

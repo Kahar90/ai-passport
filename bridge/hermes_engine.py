@@ -9,6 +9,7 @@ session id per scope. Raw model data is never logged here.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -39,6 +40,14 @@ _SK_RE = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
 _API_KEY_RE = re.compile(
     r"(?i)\b(api[_-]?key|apikey|secret|token)\b(\s*[:=]\s*)(['\"]?)([A-Za-z0-9_\-]{6,})\3"
 )
+
+_logger = logging.getLogger(__name__)
+
+
+def _log_warm_error(exc: BaseException) -> None:
+    """Log a warm-up failure by exception name only, never its data."""
+
+    _logger.warning("hermes_warm_error %s", type(exc).__name__)
 
 
 class HermesError(RuntimeError):
@@ -155,6 +164,21 @@ class HermesSession:
     @property
     def session_id(self) -> Optional[str]:
         return self._session_id
+
+    def ready(self) -> bool:
+        """True when the session is warm and can take a prompt without starting."""
+
+        if self._closed:
+            return False
+        process = self._process
+        if process is None:
+            return False
+        try:
+            if process.poll() is not None:
+                return False
+        except Exception:
+            return False
+        return self._session_id is not None
 
     def _session_id_path(self) -> Path:
         return self._home / SESSION_ID_FILE
@@ -503,6 +527,8 @@ class HermesEngine:
         self._env_provider = env_provider
         self._sessions: Dict[str, HermesSession] = {}
         self._lock = threading.Lock()
+        self._warming: set = set()
+        self._warming_lock = threading.Lock()
         self._enabled = bool(self.config.enabled)
 
     @property
@@ -518,6 +544,41 @@ class HermesEngine:
         if callable(self._process_factory):
             return True
         return find_hermes_executable(self.config.executable) is not None
+
+    def warm(self, scope_id: str, persistent: bool = True) -> None:
+        """Start a scope's session on a daemon thread so the next ask is warm."""
+
+        if not self._enabled or not self.available():
+            return
+        if not isinstance(scope_id, str) or not scope_id.strip():
+            return
+        with self._warming_lock:
+            if scope_id in self._warming:
+                return
+            self._warming.add(scope_id)
+
+        def _run() -> None:
+            try:
+                with self._lock:
+                    session = self._session_for(scope_id, persistent)
+                session.start()
+            except Exception as exc:
+                _log_warm_error(exc)
+            finally:
+                with self._warming_lock:
+                    self._warming.discard(scope_id)
+
+        thread = threading.Thread(target=_run, name=f"hermes-warm-{scope_id}", daemon=True)
+        thread.start()
+
+    def ready(self, scope_id: str) -> bool:
+        """True when the scope has a warm session that can take a prompt."""
+
+        with self._lock:
+            session = self._sessions.get(scope_id)
+        if session is None:
+            return False
+        return session.ready()
 
     def _executable(self) -> str:
         executable = find_hermes_executable(self.config.executable)
