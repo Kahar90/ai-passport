@@ -228,16 +228,14 @@ can ask a question from the keyboard alone. Ctrl+Alt+/ keeps its
 selection-or-snip behavior: it asks about the selected text, or starts a
 drag-to-capture overlay when nothing is selected.
 
-Project scopes keep task and agent memory separate per customer or project.
-The built-in scopes are **Personal**, **General**, and **Temporary**, and the
-user can add custom project scopes under **Advanced -> Scope**. Work done in
-one scope does not carry over to another.
+Passport keeps one memory across all your Asks. It uses the Hermes memory
+engine, which is on by default and stored under
+`%LOCALAPPDATA%\Passport\hermes_homes`. When `hermes.exe` is not installed,
+Passport falls back to Quick Ask.
 
-**Use Hermes memory engine (experimental)** is an optional toggle under
-**Advanced**. It is off by default. When it is on and `hermes.exe` is
-installed, Passport uses isolated per-scope profiles under
-`%LOCALAPPDATA%\Passport\hermes_homes`. When it is off or `hermes.exe` is not
-available, Passport falls back to Quick Ask.
+**Off the record (don't remember)** in **Advanced** stops Passport from
+remembering. Turn it on to keep an Ask out of memory, and turn it off to go
+back to the shared memory.
 
 For computer use, the user also installs the
 [DeepSeek Harness](https://www.deepseek.com/en/harness/) desktop app in the
