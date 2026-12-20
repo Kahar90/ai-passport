@@ -1,4 +1,4 @@
-"""Tests for WorkspaceApp routing, context isolation, tasks, ask, and mic."""
+﻿"""Tests for WorkspaceApp routing, context isolation, tasks, ask, and mic."""
 
 from __future__ import annotations
 
@@ -217,6 +217,38 @@ class WorkspaceAppTests(unittest.TestCase):
             "event": "update", "state": "done", "title": "Done",
             "detail": "", "steps": [], "output_path": None,
         })
+
+    def _add_file(self, app, path, thread_id=None):
+        from unittest import mock
+
+        with mock.patch("tkinter.filedialog.askopenfilename", return_value=path):
+            app._on_add_file(thread_id)
+
+    def test_add_file_without_thread_starts_a_conversation_about_it(self):
+        app, store, window, controller = self._make()
+        doc = Path(self.root) / "Plan.docx"
+        doc.write_bytes(b"not really a docx")
+        self._add_file(app, str(doc))
+        threads = store.recent_threads()
+        self.assertEqual(len(threads), 1)
+        self.assertFalse(threads[0].off_record)
+        self.assertEqual([a.name for a in store.artifacts(threads[0].id)], ["Plan.docx"])
+        self.assertEqual(window.opened, [threads[0].id])
+        self.assertEqual(doc.read_bytes(), b"not really a docx")
+
+    def test_add_file_cancelled_creates_nothing(self):
+        app, store, window, controller = self._make()
+        self._add_file(app, "")
+        self.assertEqual(store.recent_threads(), [])
+
+    def test_add_file_in_temporary_scope_is_off_record(self):
+        app, store, window, controller = self._make(scope="temporary")
+        doc = Path(self.root) / "Notes.xlsx"
+        doc.write_bytes(b"x")
+        self._add_file(app, str(doc))
+        self.assertTrue(app._thread_id)
+        self.assertTrue(store.get_thread(app._thread_id).off_record)
+        self.assertEqual(store.search("Notes"), [])
 
     def test_routing_plain_question_is_ask(self):
         app, store, window, controller = self._make(task_enabled=lambda: True)

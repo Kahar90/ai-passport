@@ -188,6 +188,36 @@ class ActionTests(_Base):
         self.assertIn(thread.id, self.rec.stops)
         self.assertEqual(self.rec.continues, [thread.id])
 
+    def test_attach_button_only_with_add_file_action(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self.show(thread.id)
+        self.assertIsNone(win._attach_btn)
+        win.hide()
+        added = []
+        win = self.show(thread.id, actions=_actions(self.rec, on_add_file=added.append))
+        self.assertIsNotNone(win._attach_btn)
+        win._add_file()
+        self.assertEqual(added, [thread.id])
+
+    def test_new_thread_clears_the_open_conversation(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self.show(thread.id)
+        self.assertEqual(win._thread_id, thread.id)
+        self.assertIsNotNone(win._artifact)
+        win._on_new_thread()
+        self._pump()
+        self.assertEqual(self.rec.new_threads, 1)
+        self.assertIsNone(win._thread_id)
+        self.assertIsNone(win._artifact)
+        self.assertEqual(win._turns, [])
+        self.assertIsNone(win._preview)
+
+    def test_open_thread_selects_the_newest_file(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        newer, _v = self.store.add_artifact(thread.id, "C:/fake/Budget.xlsx")
+        win = self.show(thread.id)
+        self.assertEqual(win._artifact.id, newer.id)
+
     def test_none_actions_do_not_create_buttons(self):
         thread, artifact, version = self.make_thread_with_slides()
         actions = WorkspaceActions(on_submit=lambda r: None)

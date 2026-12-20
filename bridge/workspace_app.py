@@ -303,14 +303,17 @@ class WorkspaceApp:
         self._thread_id = thread.id
         return thread
 
+    def _safe_scope(self) -> str:
+        try:
+            value = self._scope_id()
+        except Exception:
+            return "personal"
+        return value if isinstance(value, str) and value else "personal"
+
     def _on_new_thread(self) -> None:
         self._thread_id = None
         self._artifact_id = None
         self._target_unit = None
-        try:
-            self._window.open_thread("") if False else None
-        except Exception:
-            pass
         try:
             self._window.refresh_threads()
         except Exception:
@@ -809,16 +812,34 @@ class WorkspaceApp:
 
     def _on_add_file(self, thread_id: Optional[str] = None) -> None:
         target = thread_id or self._thread_id
-        if target is None:
-            return
         try:
             from tkinter import filedialog
 
-            path = filedialog.askopenfilename(filetypes=OFFICE_FILETYPES)
+            path = filedialog.askopenfilename(
+                title="Add a file", filetypes=OFFICE_FILETYPES,
+                parent=getattr(self._window, "_top", None),
+            )
         except Exception:
             path = ""
         if not path:
             return
+        if target is None:
+            # Adding a file to a fresh workspace starts a conversation about it.
+            name = os.path.basename(path)
+            try:
+                thread = self._store.create_thread(
+                    _title_for(name), self._safe_scope(),
+                    off_record=self._safe_scope() == "temporary",
+                )
+            except Exception:
+                self._window.set_status("error", "Could not add that file.")
+                return
+            target = thread.id
+            self._thread_id = target
+            try:
+                self._window.refresh_threads()
+            except Exception:
+                pass
         try:
             artifact, _version = self._store.add_artifact(target, path, origin="original")
         except Exception:

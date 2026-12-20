@@ -302,7 +302,8 @@ class WorkspaceWindow:
             self._turns = []
             self._tasks = []
             self._artifacts = []
-        self._artifact = self._artifacts[0] if self._artifacts else None
+        # The newest file is the one the conversation is working on.
+        self._artifact = self._artifacts[-1] if self._artifacts else None
         self._versions = []
         self._version = None
         self._preview = None
@@ -1895,6 +1896,13 @@ class WorkspaceWindow:
         actions.pack(side="right", padx=(self.px(8), 0))
         self._mic_btn = None
         self._send_btn = None
+        self._attach_btn = None
+        if self.actions.on_add_file is not None:
+            self._attach_btn = tk.Canvas(actions, width=self.px(30), height=self.px(30), bg=CARD, highlightthickness=0, bd=0, cursor="hand2")
+            self._attach_btn.pack(side="left", padx=(0, self.px(6)))
+            self._draw_attach_button()
+            self._attach_btn.bind("<Button-1>", lambda e: self._add_file())
+            self._composer_text.bind("<Control-o>", lambda e: (self._add_file(), "break")[1])
         if self.actions.on_mic is not None:
             self._mic_btn = tk.Canvas(actions, width=self.px(30), height=self.px(30), bg=CARD, highlightthickness=0, bd=0, cursor="hand2")
             self._mic_btn.pack(side="left", padx=(0, self.px(6)))
@@ -1926,6 +1934,31 @@ class WorkspaceWindow:
     def _on_composer_focus_out(self, event: tk.Event) -> None:
         self._composer_card.configure(bg=DIVIDER)
         self._show_composer_placeholder()
+
+    def _add_file(self) -> None:
+        callback = self.actions.on_add_file
+        if callback is None:
+            return
+        try:
+            callback(self._thread_id or "")
+        except Exception:
+            pass
+
+    def _draw_attach_button(self) -> None:
+        # A page with a plus: "Add a file to this conversation".
+        c = self._attach_btn
+        c.delete("all")
+        s = self.px(30)
+        c.create_oval(0, 0, s, s, fill=HOVER, outline="")
+        cx, cy = s // 2, s // 2
+        w = max(1, self.px(1.4))
+        left, top = cx - self.px(5), cy - self.px(7)
+        right, bottom = cx + self.px(5), cy + self.px(7)
+        fold = self.px(3)
+        c.create_line(left, top, right - fold, top, right, top + fold, right, bottom,
+                      left, bottom, left, top, fill=MUTED, width=w, joinstyle="round")
+        c.create_line(cx - self.px(3), cy + self.px(1), cx + self.px(3), cy + self.px(1), fill=MUTED, width=w)
+        c.create_line(cx, cy - self.px(2), cx, cy + self.px(4), fill=MUTED, width=w)
 
     def _draw_mic_button(self) -> None:
         c = self._mic_btn
@@ -2227,6 +2260,29 @@ class WorkspaceWindow:
                 self.actions.on_new_thread()
             except Exception:
                 pass
+        self.start_new()
+
+    def start_new(self) -> None:
+        """Show an empty conversation; the first send or added file creates it."""
+        self._ensure_window()
+        self._thread_id = None
+        self._thread = None
+        self._turns = []
+        self._tasks = []
+        self._artifacts = []
+        self._artifact = None
+        self._versions = []
+        self._version = None
+        self._preview = None
+        self._compare = False
+        self._comparison = None
+        self._selected_unit = None
+        self._stream_text.clear()
+        self._render_all()
+        try:
+            self._composer_text.focus_set()
+        except Exception:
+            pass
 
     def _on_select_thread(self, thread_id: str) -> None:
         if self.actions.on_select_thread is not None:
