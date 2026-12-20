@@ -1712,6 +1712,10 @@ class WorkspaceWindow:
         left_ver = self._compare_left_version()
         right_ver = self._compare_right_version()
         changed_keys = {c.ref.key for c in comp.changes if c.change != "same"}
+        # Pick the unit before drawing the sides, so both show the selected change.
+        changed = [c for c in comp.changes if c.change != "same"]
+        if changed and self._compare_selected_key not in changed_keys:
+            self._compare_selected_key = changed[0].ref.key
         self._render_compare_side(left, comp.left, "Before", left_ver, changed_keys, "left")
         self._render_compare_side(right, comp.right, "After", right_ver, changed_keys, "right")
         self._render_unit_chips(holder, comp)
