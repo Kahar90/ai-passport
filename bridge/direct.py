@@ -3450,10 +3450,17 @@ class DirectPipeline:
                 task_requested = (
                     conversation.is_companion and self._task_mode_enabled()
                 )
+                selected = conversation.rows or conversation.text
+                parsed_table = sums.read_table(selected) if selected else None
                 def ask(words: str, known: str = "") -> Any:
                     return self._asker.ask(
                         conversation.request(
-                            words, screen, task=task_requested, rules=True, known=known
+                            words,
+                            screen,
+                            task=task_requested,
+                            rules=True,
+                            known=known,
+                            table=parsed_table,
                         ),
                         on_progress=lambda word: self._companion_event(
                             "screen", {"used": word == "screen"}
@@ -3462,13 +3469,20 @@ class DirectPipeline:
 
                 try:
                     result = ask(instruction)
-                    table = conversation.rows or conversation.text
-                    wrong = sums.problem(str(getattr(result, "text", "")), table)
+                    wrong = sums.problem(
+                        str(getattr(result, "text", "")),
+                        selected,
+                        table=parsed_table,
+                    )
                     if wrong and valid() and ask_live():
                         result = ask(f"{instruction}\n\n({wrong})")
                     known = ""
                     if sums.compares(instruction) and getattr(result, "mode", None) != "task":
-                        known = sums.results(str(getattr(result, "text", "")), table)
+                        known = sums.results(
+                            str(getattr(result, "text", "")),
+                            selected,
+                            table=parsed_table,
+                        )
                     if known and valid() and ask_live():
                         result = ask(instruction, known)
                 except Exception:
@@ -3478,7 +3492,7 @@ class DirectPipeline:
                     emit("cancelled", 0)
                     return
                 if isinstance(result, AskResult):
-                    result = conversation.settled(result)
+                    result = conversation.settled(result, table=parsed_table)
                 if conversation.is_companion:
                     self._status(
                         "used_screen",
