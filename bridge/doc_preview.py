@@ -609,13 +609,16 @@ class DocumentPreviewer:
         right_by_name = {unit.ref.title: unit for unit in right_units}
         right_by_index = {unit.ref.index: unit for unit in right_units}
         matched_right = set()
-        left_names = set()
+        left_names = {unit.ref.title for unit in left_units}
         for unit in left_units:
-            left_names.add(unit.ref.title)
             other = right_by_name.get(unit.ref.title)
             if other is None:
                 candidate = right_by_index.get(unit.ref.index)
-                if candidate is not None and candidate.ref.title not in left_names:
+                if (
+                    candidate is not None
+                    and candidate.ref.title not in left_names
+                    and id(candidate) not in matched_right
+                ):
                     other = candidate
             if other is None:
                 changes.append(UnitChange(
@@ -632,8 +635,6 @@ class DocumentPreviewer:
                     _short(_sheet_diff(other.rows, unit.rows))))
         for unit in right_units:
             if id(unit) in matched_right:
-                continue
-            if unit.ref.title in left_names:
                 continue
             changes.append(UnitChange(
                 unit.ref, "added", "", _short(unit.text)))

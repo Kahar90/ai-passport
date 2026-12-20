@@ -284,6 +284,16 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(len(comparison.changes), 1)
         self.assertEqual(changes["sheet:1"].change, "changed")
 
+    def test_deleted_first_sheet_is_removed_not_rematched(self):
+        left = build_xlsx(self.root / "a.xlsx", [("Q1", [["a", 1]]), ("Q2", [["b", 2]])])
+        right = build_xlsx(self.root / "b.xlsx", [("Q2", [["b", 2]]), ("Q3", [["c", 3]])])
+        comparison = self.previewer.compare(str(left), str(right))
+        by_title = {(c.ref.title, c.change) for c in comparison.changes}
+        self.assertIn(("Q1", "removed"), by_title)
+        self.assertIn(("Q2", "same"), by_title)
+        self.assertIn(("Q3", "added"), by_title)
+        self.assertEqual(len(comparison.changes), 3)
+
     def test_sheet_diff_capped_at_400(self):
         left_rows = [[f"{'L' * 40}{r}{c}" for c in range(15)] for r in range(50)]
         right_rows = [[f"{'R' * 40}{r}{c}" for c in range(15)] for r in range(50)]
