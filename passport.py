@@ -3280,7 +3280,20 @@ def run_tray(
         pipeline = ask_controller._current_pipeline()
         asker = getattr(pipeline, "_asker", None) if pipeline is not None else None
         if asker is None:
-            return None
+            # No Passport connected yet: ask Minutes directly, as the
+            # hardware-free Ask panel does.
+            asker = workspace_holder.get("asker")
+        if asker is None:
+            try:
+                from bridge import direct
+
+                exe = direct.find_minutes_exe(None)
+                asker = direct.MinutesAsker(exe) if exe else None
+            except Exception:
+                asker = None
+            if asker is None:
+                return None
+            workspace_holder["asker"] = asker
         try:
             result = asker.ask({
                 "text": context,

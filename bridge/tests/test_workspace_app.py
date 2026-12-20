@@ -236,6 +236,14 @@ class WorkspaceAppTests(unittest.TestCase):
         self.assertEqual(window.opened, [threads[0].id])
         self.assertEqual(doc.read_bytes(), b"not really a docx")
 
+    def test_first_send_opens_the_new_conversation(self):
+        app, store, window, controller = self._make(ask_fallback=lambda q, c: "ok")
+        app.on_submit(ComposerRequest(thread_id=None, text="what is two plus two?"))
+        thread = store.recent_threads()[0]
+        self.assertEqual(window.opened, [thread.id])
+        app.on_submit(ComposerRequest(thread_id=thread.id, text="and three?"))
+        self.assertEqual(window.opened, [thread.id])
+
     def test_add_file_cancelled_creates_nothing(self):
         app, store, window, controller = self._make()
         self._add_file(app, "")

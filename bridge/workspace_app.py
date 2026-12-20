@@ -303,6 +303,12 @@ class WorkspaceApp:
         self._thread_id = thread.id
         return thread
 
+    def _safe_open(self, thread_id: str) -> None:
+        try:
+            self._window.open_thread(thread_id)
+        except Exception:
+            pass
+
     def _safe_scope(self) -> str:
         try:
             value = self._scope_id()
@@ -338,9 +344,11 @@ class WorkspaceApp:
         text = (req.text or "").strip()
         if not text:
             return
+        shown = req.thread_id or self._thread_id
         thread = self._ensure_thread(req)
         if thread is None:
             return
+        opened = thread.id != shown
         artifact_id = req.artifact_id or self._artifact_id
         target_unit = req.target_unit or self._target_unit
         kind = self._route(thread, text, artifact_id, req.kind)
@@ -355,6 +363,9 @@ class WorkspaceApp:
             target_unit=target_unit.key if target_unit is not None else None,
             artifact_id=artifact_id,
         )
+        if opened:
+            # A new conversation: show it, with the question, in the sidebar.
+            self._post(lambda: self._safe_open(thread.id))
         if kind == "task":
             self._start_task(thread, text, artifact_id, target_unit)
         else:
