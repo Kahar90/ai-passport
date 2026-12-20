@@ -35,6 +35,7 @@ TITLE_CHARS = 60
 STREAM_FPS = 15
 MAX_HERMES_SCOPES = 2
 ERR_NO_MIC = "I didn't catch that. Try again."
+ERR_NO_ANSWER = "Passport couldn't answer that. Try again."
 STATUS_BUSY = "Passport is finishing a task in {title}. Stop it or wait."
 CONSENT_TITLE = "Let Passport use your computer?"
 OFFICE_FILETYPES = [
@@ -293,13 +294,13 @@ class WorkspaceApp:
             return
         artifact_id = req.artifact_id or self._artifact_id
         target_unit = req.target_unit or self._target_unit
+        kind = self._route(thread, text, artifact_id, req.kind)
         self._store.add_turn(
-            thread.id, "user", "ask", text,
+            thread.id, "user", kind, text,
             input=req.input if req.input in ("keyboard", "voice") else "keyboard",
             target_unit=target_unit.key if target_unit is not None else None,
             artifact_id=artifact_id,
         )
-        kind = self._route(thread, text, artifact_id, req.kind)
         if kind == "task":
             self._start_task(thread, text, artifact_id, target_unit)
         else:
@@ -318,12 +319,36 @@ class WorkspaceApp:
         return "ask"
 
     # -- task ------------------------------------------------------------
+    def _set_status(self, kind: str, message: str = "") -> None:
+        try:
+            self._window.set_status(kind, message)
+        except Exception:
+            pass
+
+    def _ensure_controller(self) -> Any:
+        if self._controller is not None:
+            return self._controller
+        try:
+            controller = self._task_controller_factory(
+                observer=self._on_any_task_event, show_panel=False,
+            )
+        except Exception:
+            return None
+        self._controller = controller
+        return controller
+
+    def _on_any_task_event(self, payload: Any) -> None:
+        thread_id = self._task_thread_id
+        if thread_id is None:
+            return
+        self._on_task_event(thread_id, payload)
+
     def _start_task(self, thread: Thread, text: str, artifact_id: Optional[str],
                     target_unit: Optional[UnitRef]) -> None:
-        if self._controller is not None and self._task_thread_id is not None:
+        if self._task_thread_id is not None:
             other = self._store.get_thread(self._task_thread_id)
             title = other.title if other is not None else "another thread"
-            self._window.set_status("busy", STATUS_BUSY.format(title=title))
+            self._set_status("error", STATUS_BUSY.format(title=title))
             return
         self._emit("workspace_task", 1)
         try:
@@ -333,13 +358,10 @@ class WorkspaceApp:
             )
         except Exception:
             context = text
-        observer = lambda payload: self._on_task_event(thread.id, payload)
-        try:
-            controller = self._task_controller_factory(observer=observer, show_panel=False)
-        except Exception:
-            self._window.set_status("error", "Could not start the task.")
+        controller = self._ensure_controller()
+        if controller is None:
+            self._set_status("error", "Could not start the task.")
             return
-        self._controller = controller
         self._task_thread_id = thread.id
         self._consent_pending = False
         record = TaskRecord(
@@ -404,7 +426,6 @@ class WorkspaceApp:
             pass
         if output_path:
             self._record_output(thread_id, output_path)
-        self._controller = None
         self._task_thread_id = None
         self._consent_pending = False
         self._post(self._refresh_preview)
@@ -451,11 +472,18 @@ class WorkspaceApp:
         controller = self._controller
         if controller is None:
             return
+        if self._consent_pending:
+            try:
+                controller.grant_consent(False)
+            except Exception:
+                pass
+            self._consent_pending = False
+            self._task_thread_id = None
+            return
         try:
             controller.stop()
         except Exception:
             pass
-        self._controller = None
         self._task_thread_id = None
         self._consent_pending = False
 
@@ -588,7 +616,8 @@ class WorkspaceApp:
             if isinstance(answer, str) and answer.strip():
                 self._finish_ask(thread.id, turn_id, answer.strip())
             else:
-                self._post(lambda: self._window.set_status("error", ""))
+                self._finish_ask(thread.id, turn_id, ERR_NO_ANSWER)
+                self._post(lambda: self._set_status("error", ERR_NO_ANSWER))
 
         threading.Thread(target=work, name="workspace-ask-local", daemon=True).start()
 

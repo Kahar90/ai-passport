@@ -147,8 +147,10 @@ def _make_app(root, *, hermes=None, hermes_enabled=None, ask_fallback=None,
     window = FakeWindow()
     compact = FakeCompact()
     controller = controller or FakeController()
+    calls = {"n": 0}
 
     def factory(observer=None, show_panel=False):
+        calls["n"] += 1
         controller.observer = observer
         controller.show_panel = show_panel
         return controller
@@ -171,6 +173,7 @@ def _make_app(root, *, hermes=None, hermes_enabled=None, ask_fallback=None,
     app._build()
     app._window = window
     app._compact = compact
+    app._factory_calls = calls
     return app, store, window, controller
 
 
@@ -221,7 +224,7 @@ class WorkspaceAppTests(unittest.TestCase):
         app.on_submit(ComposerRequest(thread_id=None, text="make a powerpoint deck about cats"))
         thread = store.recent_threads()[0]
         self.assertEqual(len(controller.started), 1)
-        self.assertEqual(store.turns(thread.id)[0].kind, "ask")
+        self.assertEqual(store.turns(thread.id)[0].kind, "task")
 
     def test_followup_after_two_minutes_keeps_first_turn(self):
         app, store, window, controller = self._make(task_enabled=lambda: True)
@@ -298,6 +301,29 @@ class WorkspaceAppTests(unittest.TestCase):
         app2._on_continue()
         self.assertEqual(controller2.resumed, 1)
 
+    def test_controller_created_once_and_reused(self):
+        app, store, window, controller = self._make(task_enabled=lambda: True)
+        app.on_submit(ComposerRequest(thread_id=None, text="make a deck about lakes"))
+        self._complete(controller)
+        app._thread_id = None
+        app.on_submit(ComposerRequest(thread_id=None, text="make a deck about rivers"))
+        self.assertEqual(app._factory_calls["n"], 1)
+        self.assertEqual(len(controller.started), 2)
+
+    def test_stop_while_consent_pending_denies_consent(self):
+        app, store, window, controller = self._make(task_enabled=lambda: True)
+        app.on_submit(ComposerRequest(thread_id=None, text="make a deck about hills"))
+        controller.observer({"event": "consent", "goal": "make a deck about hills"})
+        app._on_stop()
+        self.assertEqual(controller.granted, [False])
+        self.assertEqual(controller.stopped, 0)
+
+    def test_close_closes_controller(self):
+        app, store, window, controller = self._make(task_enabled=lambda: True)
+        app.on_submit(ComposerRequest(thread_id=None, text="make a deck about clouds"))
+        app.close()
+        self.assertEqual(controller.closed, 1)
+
     def test_second_task_refused_with_status(self):
         app, store, window, controller = self._make(task_enabled=lambda: True)
         app.on_submit(ComposerRequest(thread_id=None, text="make a deck about sun"))
@@ -308,7 +334,7 @@ class WorkspaceAppTests(unittest.TestCase):
         app._thread_id = t2.id
         app.on_submit(ComposerRequest(thread_id=t2.id, text="make a deck about stars"))
         self.assertEqual(len(controller.started), 1)
-        self.assertTrue(any(k == "busy" for k, _m in window.status))
+        self.assertTrue(any(k == "error" and "finishing a task" in m for k, m in window.status))
 
     def test_hermes_unavailable_falls_back(self):
         hermes = FakeHermes(fail=True)
