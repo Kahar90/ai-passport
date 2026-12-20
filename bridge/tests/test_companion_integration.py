@@ -13,6 +13,7 @@ from bridge import config
 from bridge import scope as sc
 from bridge.ask import AskConversation, AskResult
 from bridge.hermes_engine import HermesUnavailableError
+from bridge.tests.test_launcher_skills import run_fake_tray, wait_until
 
 
 class _ConfigSandbox:
@@ -398,6 +399,93 @@ class RealHermesToggleAndFallbackTests(unittest.TestCase):
             self.assertIsNotNone(controller._view_state().error)
         finally:
             controller.close()
+
+
+def _scope_menu(icon):
+    return icon.menu.find("Advanced").action.find("Scope").action
+
+
+class TrayProjectScopeTests(unittest.TestCase):
+    def test_add_project_scope_creates_selects_saves_and_lists(self):
+        with _ConfigSandbox() as sandbox:
+            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
+            observed = {}
+
+            def play(icon, ui):
+                menu = _scope_menu(icon)
+                add_item = menu.find("New project\u2026")
+                add_item.action(icon, add_item)
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            "Added scope Beacon Cloud" in msg
+                            for msg, _ in icon.notifications
+                        )
+                    )
+                )
+                observed["labels"] = [
+                    it.label() for it in _scope_menu(icon).items
+                ]
+
+            code, _pystray, _ui = run_fake_tray(
+                passport.parse_tray_args(passport.cli, []),
+                play,
+                scope_registry=registry,
+                prompt_project_name=lambda: "Beacon Cloud",
+            )
+            self.assertEqual(code, 0)
+            self.assertIsNotNone(registry.get("beacon-cloud"))
+            self.assertEqual(registry.active().id, "beacon-cloud")
+            self.assertEqual(sandbox.read()["active_scope"], "beacon-cloud")
+            self.assertIn("Beacon Cloud", observed["labels"])
+
+    def test_remove_project_scope_falls_back_to_personal(self):
+        with _ConfigSandbox() as sandbox:
+            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
+            registry.add_project("Beacon Cloud")
+            registry.select("beacon-cloud")
+            observed = {}
+
+            def play(icon, ui):
+                remove_menu = _scope_menu(icon).find("Remove project").action
+                remove_item = remove_menu.find("Beacon Cloud")
+                remove_item.action(icon, remove_item)
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            "Removed the project scope" in msg
+                            for msg, _ in icon.notifications
+                        )
+                    )
+                )
+                observed["labels"] = [
+                    it.label() for it in _scope_menu(icon).items
+                ]
+
+            code, _pystray, _ui = run_fake_tray(
+                passport.parse_tray_args(passport.cli, []),
+                play,
+                scope_registry=registry,
+            )
+            self.assertEqual(code, 0)
+            self.assertIsNone(registry.get("beacon-cloud"))
+            self.assertEqual(registry.active().id, "personal")
+            self.assertEqual(sandbox.read()["active_scope"], "personal")
+            self.assertNotIn("Beacon Cloud", observed["labels"])
+
+    def test_active_scope_label_reflects_selected_scope(self):
+        with _ConfigSandbox() as sandbox:
+            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
+            controller = _controller(scope_registry=registry)
+            try:
+                self.assertEqual(controller.active_scope_label(), "Personal")
+                registry.add_project("Beacon Cloud")
+                controller.set_scope("beacon-cloud")
+                self.assertEqual(controller.active_scope_label(), "Beacon Cloud")
+                controller.set_scope("personal")
+                self.assertEqual(controller.active_scope_label(), "Personal")
+            finally:
+                controller.close()
 
 
 if __name__ == "__main__":
