@@ -127,6 +127,7 @@ class PanelView:
     hands_free: Optional[str] = None
     hands_free_hint: Optional[str] = None
     scope_label: Optional[str] = None
+    partial: str = ""
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -288,6 +289,10 @@ def reduce(view: PanelView, event: Any) -> PanelView:
             hands_free=None,
             hands_free_hint=None,
         )
+    if kind == "stream":
+        if view.busy and view.pending and isinstance(payload, str):
+            return replace(view, partial=payload)
+        return view
     if kind == "thinking":
         if not isinstance(payload, str):
             return view
@@ -297,6 +302,7 @@ def reduce(view: PanelView, event: Any) -> PanelView:
         return replace(
             view,
             pending=question,
+            partial="",
             busy=True,
             replacing=False,
             listening=False,
@@ -325,6 +331,7 @@ def reduce(view: PanelView, event: Any) -> PanelView:
             view,
             conversation=conversation,
             pending=None,
+            partial="",
             busy=False,
             replacing=False,
             listening=False,
@@ -350,6 +357,7 @@ def reduce(view: PanelView, event: Any) -> PanelView:
             replacing=False,
             listening=False,
             error=message or ERROR_TEXT,
+            partial="",
             copied=False,
             hands_free=None,
             hands_free_hint=None,
@@ -1583,6 +1591,8 @@ class AskPanel:
             self._veil.lift()
 
     def _answer_is_new(self, previous: PanelView, view: PanelView) -> bool:
+        if previous.partial:
+            return False
         latest = view.latest_turn
         if latest is None:
             return False
@@ -2335,6 +2345,11 @@ class AskPanel:
         ).pack(side="left")
 
     def _add_pending(self, parent: tk.Misc, view: PanelView, width: int) -> None:
+        if view.partial:
+            limit = self._compact_max_lines() if view.mode == "compact" else None
+            turn = AskTurn(view.pending or "", view.partial, typed=True)
+            self._add_turn(parent, turn, width, limit)
+            return
         frame = tk.Frame(parent, bg=CARD_BG)
         frame.pack(fill="x")
         if view.pending:
@@ -2989,6 +3004,7 @@ class AskPanel:
             view.busy,
             view.listening,
             view.pending,
+            view.partial,
             inner_w,
         )
         expanded = view.mode == "expanded" and conversation is not None

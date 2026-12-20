@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -193,6 +194,66 @@ class _SwallowingPipeline(_FakePipeline):
 
 
 class HermesRoutingTests(unittest.TestCase):
+    def test_stream_is_visible_before_completion_and_never_enters_history(self):
+        pipeline = _FakePipeline()
+        engine = _FakeEngine()
+        controller = _controller(
+            local_pipeline_factory=lambda: pipeline,
+            hermes_engine=engine,
+            hermes_enabled=lambda: True,
+        )
+        seen = []
+
+        def ask(scope_id, prompt, *, persistent, on_chunk):
+            on_chunk("first")
+            seen.append(controller._view_state())
+            on_chunk(" second")
+            return SimpleNamespace(text="first second")
+
+        engine.ask = ask
+        try:
+            controller.trigger_companion()
+            controller._ask_again("question")
+            self.assertEqual(seen[0].partial, "first")
+            self.assertTrue(seen[0].busy)
+            self.assertFalse(seen[0].conversation.turns)
+            controller.on_conversation(pipeline.conversation)
+            view = controller._view_state()
+            self.assertFalse(view.partial)
+            self.assertEqual([t.answer for t in view.conversation.turns], ["first second"])
+        finally:
+            controller.close()
+
+    def test_queued_stream_cannot_reopen_a_dismissed_panel(self):
+        pipeline = _FakePipeline()
+        engine = _FakeEngine()
+        controller = _controller(
+            local_pipeline_factory=lambda: pipeline,
+            hermes_engine=engine,
+            hermes_enabled=lambda: True,
+        )
+        queued = []
+        original = engine.ask
+
+        def ask(scope_id, prompt, *, persistent, on_chunk):
+            controller._post = queued.append
+            on_chunk("old answer")
+            controller._post = lambda work: work()
+            return original(scope_id, prompt, persistent=persistent)
+
+        engine.ask = ask
+        try:
+            controller.trigger_companion()
+            controller._ask_again("question")
+            controller._close_conversation()
+            self.assertTrue(queued)
+            for work in queued:
+                work()
+            self.assertEqual(controller._view_state().mode, "closed")
+            self.assertFalse(controller._view_state().partial)
+        finally:
+            controller.close()
+
     def test_routes_via_agent_with_active_scope(self):
         with _ConfigSandbox() as sandbox:
             sandbox.write({"active_scope": "temporary"})

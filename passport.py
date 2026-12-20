@@ -2830,11 +2830,38 @@ class AskPanelController:
         engine = self._hermes_engine
         scope_id = self.active_scope()
         persistent = self._scope_persistent(scope_id)
+        epoch = self._epoch
 
         def runner(conversation: Any, prompt: str) -> Any:
+            pieces = []
+            next_frame = 0.0
+
+            def stream(piece: str) -> None:
+                nonlocal next_frame
+                pieces.append(piece)
+                now = time.monotonic()
+                if now < next_frame:
+                    return
+                next_frame = now + 0.06
+                preview = "".join(pieces)
+
+                def paint() -> None:
+                    if (
+                        self._epoch == epoch
+                        and self._view_state().conversation is conversation
+                        and pipeline.conversation is conversation
+                    ):
+                        self._apply(("stream", preview))
+
+                self._schedule(paint)
+
             try:
-                reply = engine.ask(scope_id, prompt, persistent=persistent)
+                reply = engine.ask(
+                    scope_id, prompt, persistent=persistent, on_chunk=stream
+                )
             except HermesUnavailableError:
+                if self._epoch != epoch or pipeline.conversation is not conversation:
+                    return None
                 # The agent worker swallows exceptions, so fall back to Quick Ask
                 # here instead of letting the question silently drop.
                 try:
