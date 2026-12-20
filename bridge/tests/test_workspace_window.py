@@ -331,6 +331,129 @@ class SignalTests(_Base):
         self.assertFalse(win._listening)
 
 
+class PreviewCompareTests(_Base):
+    def _labels(self, widget):
+        out = []
+        try:
+            if isinstance(widget, tk.Label):
+                out.append(widget.cget("text"))
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            out.extend(self._labels(child))
+        return out
+
+    def test_fake_compare_returns_real_changes(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        self.store.add_version(artifact.id, "C:/fake/Q3 review v2.pptx", note="Restyled")
+        versions = list(self.store.versions(artifact.id))
+        comp = self.previewer.compare(versions[0].path, versions[-1].path)
+        changed = [c for c in comp.changes if c.change == "changed"]
+        added = [c for c in comp.changes if c.change == "added"]
+        self.assertTrue(changed)
+        self.assertEqual(changed[0].ref.index, 2)
+        self.assertNotEqual(changed[0].before, changed[0].after)
+        self.assertEqual(len(added), 1)
+
+    def test_compare_view_shows_version_pickers_and_unit_chips(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        self.store.add_version(artifact.id, "C:/fake/Q3 review v2.pptx", note="Restyled")
+        win = self.show(thread.id)
+        win._toggle_compare()
+        self._pump_until(lambda: win._comparison is not None)
+        texts = self._labels(win._preview_col)
+        self.assertTrue(any(t.startswith("Before: v") for t in texts), texts)
+        self.assertTrue(any(t.startswith("After: v") for t in texts), texts)
+        self.assertIsNotNone(win._compare_selected_key)
+        changed_keys = {c.ref.key for c in win._comparison.changes if c.change != "same"}
+        self.assertIn(win._compare_selected_key, changed_keys)
+
+    def test_selecting_changed_unit_chip_changes_diff(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        self.store.add_version(artifact.id, "C:/fake/Q3 review v2.pptx", note="Restyled")
+        win = self.show(thread.id)
+        win._toggle_compare()
+        self._pump_until(lambda: win._comparison is not None)
+        changed = [c for c in win._comparison.changes if c.change != "same"]
+        self.assertGreaterEqual(len(changed), 2)
+        target = changed[-1].ref.key
+        win._select_compare_unit(target)
+        self._pump()
+        self.assertEqual(win._compare_selected_key, target)
+
+    def _pump_until(self, ready, n=200):
+        for _ in range(n):
+            try:
+                self.root.update()
+            except tk.TclError:
+                return
+            if ready():
+                return
+            time.sleep(0.005)
+
+
+class EmptyStateTests(_Base):
+    def _labels(self, widget):
+        out = []
+        try:
+            if isinstance(widget, tk.Label):
+                out.append(widget.cget("text"))
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            out.extend(self._labels(child))
+        return out
+
+    def test_empty_state_hides_activity_column_and_heading(self):
+        win = self.show()
+        self.assertTrue(win._is_empty())
+        self.assertFalse(win._conv_col.winfo_ismapped())
+        self.assertNotIn("Activity", self._labels(win._conv_col))
+        texts = self._labels(win._preview_col)
+        self.assertIn("Summarize this deck", texts)
+        self.assertIn("Make a chart of Q3 revenue", texts)
+        self.assertIn("Fix the typos in my report", texts)
+
+    def test_example_chip_fills_composer(self):
+        win = self.show()
+        win._fill_composer("Summarize this deck")
+        self.assertEqual(win._composer_text_value(), "Summarize this deck")
+
+
+class DocSheetTests(_Base):
+    def _labels(self, widget):
+        out = []
+        try:
+            if isinstance(widget, tk.Label):
+                out.append(widget.cget("text"))
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            out.extend(self._labels(child))
+        return out
+
+    def test_doc_renders_section_cards(self):
+        thread = self.store.create_thread("Launch memo", "work")
+        self.store.add_turn(thread.id, "user", "ask", "Tighten it")
+        self.store.add_artifact(thread.id, "C:/fake/Launch memo.docx")
+        win = self.show(thread.id)
+        self._pump_until(lambda: win._preview is not None)
+        texts = self._labels(win._preview_col)
+        self.assertIn("Summary", texts)
+        self.assertIn("Highlights", texts)
+        self.assertIn("Risks", texts)
+
+    def _pump_until(self, ready, n=200):
+        for _ in range(n):
+            try:
+                self.root.update()
+            except tk.TclError:
+                return
+            if ready():
+                return
+            time.sleep(0.005)
+
+
 class CompactTests(_Base):
     def test_compact_show_task_and_hide(self):
         task = TaskRecord(

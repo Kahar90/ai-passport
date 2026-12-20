@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageTk
 
+from .doc_preview import unit_diff_lines
 from .workspace_contract import (
     ComposerRequest,
     Preview,
@@ -166,6 +167,7 @@ class WorkspaceWindow:
         self._comparison: Any = None
         self._compare_left_id: Optional[str] = None
         self._compare_right_id: Optional[str] = None
+        self._compare_selected_key: Optional[str] = None
         self._listening = False
         self._search_hits: List[SearchHit] = []
         self._show_deleted = False
@@ -287,6 +289,7 @@ class WorkspaceWindow:
         self._comparison = None
         self._compare_left_id = None
         self._compare_right_id = None
+        self._compare_selected_key = None
         self._selected_unit = None
         self._stream_text.clear()
         try:
@@ -966,6 +969,9 @@ class WorkspaceWindow:
         self._preview_col.pack_forget()
         self._conv_divider.pack_forget()
         self._conv_col.pack_forget()
+        if self._is_empty():
+            self._preview_col.pack(side="top", fill="both", expand=True)
+            return
         if narrow:
             self._preview_col.pack(side="top", fill="both", expand=True)
             self._conv_col.configure(width=self.px(CONV_W), height=self.px(180))
@@ -1089,6 +1095,7 @@ class WorkspaceWindow:
         if self._compare:
             self._compare_left_id = None
             self._compare_right_id = None
+            self._compare_selected_key = None
             self._load_compare_async()
         self._render_center()
         self._render_header()
@@ -1109,7 +1116,10 @@ class WorkspaceWindow:
             self._render_compare()
             return
         if self._artifact is None:
-            self._render_transcript()
+            if self._is_empty():
+                self._render_empty_center()
+            else:
+                self._render_transcript()
             return
         if self._preview is None:
             self._render_loading()
@@ -1228,19 +1238,47 @@ class WorkspaceWindow:
             self._render_fallback()
 
     def _render_slides(self, preview: Preview) -> None:
-        card = self._white_card()
-        card.pack(fill="both", expand=True)
-        stage = tk.Frame(card, bg=CARD)
-        stage.pack(fill="both", expand=True, padx=self.px(20), pady=(self.px(20), self.px(10)))
+        outer = tk.Frame(self._preview_col, bg=SURFACE)
+        outer.pack(fill="both", expand=True)
         current = self._current_unit(preview)
+
+        stage_card = self._shadow_card(outer)
+        stage_card.pack(fill="x", pady=(0, self.px(16)))
+        stage = tk.Frame(stage_card, bg=CARD)
+        stage.pack(fill="x", padx=self.px(24), pady=self.px(24))
         image_lbl = tk.Label(stage, bg=CARD)
-        image_lbl.pack(fill="both", expand=True)
+        image_lbl.pack(fill="x")
         self._show_unit_image(image_lbl, current)
 
-        strip = tk.Frame(card, bg=CARD)
-        strip.pack(fill="x", padx=self.px(20), pady=(0, self.px(16)))
+        strip_wrap = tk.Frame(outer, bg=SURFACE)
+        strip_wrap.pack(fill="x")
+        self._render_filmstrip(strip_wrap, preview, current)
+
+    def _shadow_card(self, parent: tk.Misc) -> tk.Frame:
+        shell = tk.Frame(parent, bg="#eef0f4")
+        card = tk.Frame(shell, bg=CARD, highlightthickness=1, highlightbackground=DIVIDER)
+        card.pack(fill="both", expand=True, padx=(0, 0), pady=(0, self.px(2)))
+        shell._card = card
+        return card
+
+    def _render_filmstrip(self, parent: tk.Misc, preview: Preview,
+                          current: Optional[PreviewUnit]) -> None:
+        canvas = tk.Canvas(parent, bg=SURFACE, highlightthickness=0, bd=0,
+                           height=self.px(96))
+        scroll = tk.Scrollbar(parent, orient="horizontal", command=canvas.xview)
+        canvas.configure(xscrollcommand=scroll.set)
+        canvas.pack(fill="x", expand=True)
+        inner = tk.Frame(canvas, bg=SURFACE)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         for unit in preview.units:
-            self._make_thumb(strip, unit, current)
+            self._make_thumb(inner, unit, current)
+        scroll.pack(fill="x")
+        canvas.bind("<Shift-MouseWheel>",
+                    lambda e: canvas.xview_scroll(-1 if e.delta > 0 else 1, "units"))
+        canvas.bind("<MouseWheel>",
+                    lambda e: canvas.xview_scroll(-1 if e.delta > 0 else 1, "units"))
 
     def _current_unit(self, preview: Preview) -> Optional[PreviewUnit]:
         if self._selected_unit is not None:
@@ -1258,9 +1296,12 @@ class WorkspaceWindow:
         except Exception:
             label.configure(text="No preview", fg=MUTED, font=self._font("noprev", 12))
             return
-        avail_w = max(self.px(120), self._preview_col.winfo_width() - self.px(80))
-        avail_h = max(self.px(120), self._preview_col.winfo_height() - self.px(140))
-        ratio = min(avail_w / img.width, avail_h / img.height)
+        # Fill the card width with 24px padding on each side and a 1px border.
+        # The height follows the slide's real aspect ratio (16:9 for slides),
+        # so the card is sized to its content and never a tall empty box.
+        pad = self.px(24) * 2 + 2
+        avail_w = max(self.px(160), self._preview_col.winfo_width() - pad)
+        ratio = avail_w / img.width if img.width else 1.0
         size = (max(1, int(img.width * ratio)), max(1, int(img.height * ratio)))
         photo = ImageTk.PhotoImage(img.resize(size, Image.LANCZOS), master=self._top)
         self._photos["stage"] = photo
@@ -1268,35 +1309,48 @@ class WorkspaceWindow:
 
     def _make_thumb(self, parent: tk.Misc, unit: PreviewUnit, current: Optional[PreviewUnit]) -> None:
         selected = current is not None and unit.ref.key == current.ref.key
+        col = tk.Frame(parent, bg=SURFACE, cursor="hand2")
+        col.pack(side="left", padx=(0, self.px(10)))
         holder = tk.Frame(
-            parent, bg=(COBALT if selected else DIVIDER),
+            col, bg=(COBALT if selected else DIVIDER),
             padx=(2 if selected else 1), pady=(2 if selected else 1),
-            cursor="hand2",
         )
-        holder.pack(side="left", padx=(0, self.px(8)))
+        holder.pack()
         thumb = tk.Label(holder, bg=CARD)
         thumb.pack()
+        tw = self.px(120)
         if unit.image_path:
             try:
                 img = Image.open(unit.image_path)
-                tw = self.px(96)
                 th = max(1, int(tw * img.height / img.width))
                 photo = ImageTk.PhotoImage(img.resize((tw, th), Image.LANCZOS), master=self._top)
                 self._photos[f"thumb-{unit.ref.key}"] = photo
                 thumb.configure(image=photo)
             except Exception:
-                thumb.configure(text=f"{unit.ref.index}", width=8, height=3)
+                thumb.configure(text=f"{unit.ref.index}", width=14, height=5)
         else:
-            thumb.configure(text=f"{unit.ref.index}", width=8, height=3, fg=MUTED)
-        for w in (holder, thumb):
+            thumb.configure(text=f"{unit.ref.index}", width=14, height=5, fg=MUTED)
+        num = tk.Label(
+            col, text=str(unit.ref.index), bg=SURFACE,
+            fg=(COBALT if selected else MUTED_2),
+            font=self._font("thumbnum", 11), anchor="center",
+        )
+        num.pack(pady=(self.px(4), 0))
+        for w in (col, holder, thumb, num):
             w.bind("<Button-1>", lambda e, u=unit.ref: self.select_unit(u))
 
     def _render_sheet(self, preview: Preview) -> None:
         card = self._white_card()
         card.pack(fill="both", expand=True)
-        tabs = tk.Frame(card, bg=CARD)
-        tabs.pack(fill="x", padx=self.px(16), pady=(self.px(14), self.px(6)))
+        grid_holder = tk.Frame(card, bg=CARD)
+        grid_holder.pack(fill="both", expand=True, padx=self.px(16), pady=(self.px(16), 0))
+        canvas = tk.Canvas(grid_holder, bg=CARD, highlightthickness=0, bd=0)
+        canvas.pack(fill="both", expand=True)
         current = self._current_unit(preview)
+        canvas.bind("<Configure>", lambda e, u=current: self._draw_sheet_grid(canvas, u))
+
+        tabs = tk.Frame(card, bg=CARD)
+        tabs.pack(fill="x", padx=self.px(16), pady=(self.px(8), self.px(12)))
         for unit in preview.units:
             selected = current is not None and unit.ref.key == current.ref.key
             tab = tk.Label(
@@ -1304,16 +1358,12 @@ class WorkspaceWindow:
                 bg=(COBALT_SOFT if selected else CARD),
                 fg=(COBALT if selected else MUTED),
                 font=self._font("tab", 12, bold=selected),
-                padx=self.px(12), pady=self.px(5), cursor="hand2",
+                padx=self.px(14), pady=self.px(6), cursor="hand2",
+                highlightthickness=1,
+                highlightbackground=(COBALT if selected else DIVIDER),
             )
             tab.pack(side="left", padx=(0, self.px(6)))
             tab.bind("<Button-1>", lambda e, u=unit.ref: self.select_unit(u))
-
-        grid_holder = tk.Frame(card, bg=CARD)
-        grid_holder.pack(fill="both", expand=True, padx=self.px(16), pady=(0, self.px(16)))
-        canvas = tk.Canvas(grid_holder, bg=CARD, highlightthickness=0, bd=0)
-        canvas.pack(fill="both", expand=True)
-        canvas.bind("<Configure>", lambda e, u=current: self._draw_sheet_grid(canvas, u))
 
     def _draw_sheet_grid(self, canvas: tk.Canvas, unit: Optional[PreviewUnit]) -> None:
         canvas.delete("all")
@@ -1322,54 +1372,93 @@ class WorkspaceWindow:
         rows = unit.rows
         cols = max(len(r) for r in rows)
         row_h = self.px(28)
-        head_w = self.px(96)
-        col_w = self.px(90)
+        head_w = self.px(120)
+        col_w = self.px(110)
         x0 = self.px(8)
         y0 = self.px(8)
         line = DIVIDER
         font = self._font("cell", 12)
         head_font = self._font("cellhead", 12, bold=True)
+        total_w = head_w + cols * col_w
+        total_h = len(rows) * row_h
+        canvas.create_rectangle(x0, y0, x0 + total_w, y0 + row_h, fill=HOVER, outline="")
         for r, row in enumerate(rows):
             y = y0 + r * row_h
-            canvas.create_line(x0, y + row_h, x0 + head_w + cols * col_w, y + row_h, fill=line)
-            canvas.create_text(x0 + self.px(8), y + row_h // 2, text=str(r + 1), anchor="w", fill=MUTED_2, font=self._font("rownum", 11))
+            canvas.create_line(x0, y + row_h, x0 + total_w, y + row_h, fill=line)
+            canvas.create_text(x0 + self.px(8), y + row_h // 2, text=str(r + 1),
+                               anchor="w", fill=MUTED_2, font=self._font("rownum", 11))
             for c in range(cols):
                 x = x0 + head_w + c * col_w
                 canvas.create_line(x, y, x, y + row_h, fill=line)
                 val = row[c] if c < len(row) else ""
-                f = head_font if r == 0 else font
-                fg = INK if r == 0 else MUTED
-                canvas.create_text(x + self.px(8), y + row_h // 2, text=str(val), anchor="w", fill=fg, font=f)
+                is_head = (r == 0)
+                first_col = (c == 0)
+                f = head_font if is_head else font
+                fg = INK if is_head else MUTED
+                if is_head or first_col:
+                    canvas.create_text(x + self.px(8), y + row_h // 2, text=str(val),
+                                       anchor="w", fill=fg, font=f)
+                else:
+                    canvas.create_text(x + col_w - self.px(8), y + row_h // 2, text=str(val),
+                                       anchor="e", fill=fg, font=f)
         for c in range(cols + 1):
             x = x0 + head_w + c * col_w
-            canvas.create_line(x, y0, x, y0 + len(rows) * row_h, fill=line)
-        canvas.create_line(x0, y0, x0, y0 + len(rows) * row_h, fill=line)
-        canvas.create_line(x0, y0, x0 + head_w + cols * col_w, y0, fill=line)
+            canvas.create_line(x, y0, x, y0 + total_h, fill=line)
+        canvas.create_line(x0, y0, x0, y0 + total_h, fill=line)
+        canvas.create_line(x0, y0, x0 + total_w, y0, fill=line)
+        canvas.create_line(x0, y0 + row_h, x0 + total_w, y0 + row_h, fill=line)
 
     def _render_doc(self, preview: Preview) -> None:
-        card = self._white_card()
-        card.pack(fill="both", expand=True)
-        text = tk.Text(
-            card, bg=CARD, fg=INK, bd=0, relief="flat", wrap="word",
-            font=self._font("doc", 12), padx=self.px(28), pady=self.px(24),
-            highlightthickness=0, cursor="arrow",
-        )
-        text.pack(fill="both", expand=True)
+        outer = tk.Frame(self._preview_col, bg=SURFACE)
+        outer.pack(fill="both", expand=True)
+        canvas = tk.Canvas(outer, bg=SURFACE, highlightthickness=0, bd=0)
+        scroll = tk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        inner = tk.Frame(canvas, bg=SURFACE)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfigure(win, width=min(e.width, self.px(760))))
         current = self._current_unit(preview)
         for unit in preview.units:
             selected = current is not None and unit.ref.key == current.ref.key
-            if selected:
-                text.tag_configure(f"sel-{unit.ref.key}", background=COBALT_SOFT)
-            start = text.index("end-1c")
-            text.insert("end", f"{unit.ref.title}\n", ("head", f"unit-{unit.ref.key}"))
-            text.insert("end", f"{unit.text}\n\n", (f"unit-{unit.ref.key}",))
-            if selected:
-                text.tag_add(f"sel-{unit.ref.key}", start, "end-1c")
-        text.tag_configure("head", font=self._font("dochead", 13, bold=True), spacing1=self.px(8), spacing3=self.px(4))
-        for unit in preview.units:
-            tag = f"unit-{unit.ref.key}"
-            text.tag_bind(tag, "<Button-1>", lambda e, u=unit.ref: self.select_unit(u))
-        text.configure(state="disabled")
+            card = tk.Frame(
+                inner, bg=CARD, highlightthickness=1,
+                highlightbackground=(COBALT if selected else DIVIDER),
+            )
+            card.pack(fill="x", padx=self.px(24), pady=(0, self.px(12)))
+            body = tk.Frame(card, bg=CARD)
+            body.pack(fill="x", padx=self.px(20), pady=self.px(16))
+            tk.Label(
+                body, text=unit.ref.title, bg=CARD, fg=INK,
+                font=self._font("dochead", 13, bold=True), anchor="w",
+            ).pack(fill="x")
+            txt = tk.Text(
+                body, bg=CARD, fg=MUTED, bd=0, relief="flat", wrap="word",
+                font=self._font("doc", 14), height=1, highlightthickness=0,
+                cursor="arrow", padx=0, pady=self.px(6),
+            )
+            txt.insert("1.0", unit.text)
+            txt.configure(state="disabled")
+            self._fit_text_height(txt, unit.text, self.px(700))
+            txt.pack(fill="x")
+            for w in (card, body, txt):
+                w.bind("<Button-1>", lambda e, u=unit.ref: self.select_unit(u))
+
+    def _fit_text_height(self, txt: tk.Text, text: str, wrap_px: int) -> None:
+        font = txt.cget("font")
+        try:
+            f = tkfont.Font(root=self._top, font=font)
+        except tk.TclError:
+            return
+        chars_per_line = max(1, int(wrap_px / max(1, f.measure("m"))))
+        lines = 0
+        for para in (text or "").split("\n"):
+            lines += max(1, (len(para) + chars_per_line - 1) // chars_per_line)
+        txt.configure(height=max(1, lines))
 
     # -- transcript ------------------------------------------------------
     def _render_transcript(self) -> None:
@@ -1432,6 +1521,13 @@ class WorkspaceWindow:
             lbl.pack(fill="x", pady=self.px(6))
             return lbl
 
+    def _render_empty_center(self) -> None:
+        holder = tk.Frame(self._preview_col, bg=SURFACE)
+        holder.pack(fill="both", expand=True)
+        box = tk.Frame(holder, bg=SURFACE)
+        box.place(relx=0.5, rely=0.42, anchor="center")
+        self._render_empty(box)
+
     def _render_empty(self, parent: tk.Frame) -> None:
         box = tk.Frame(parent, bg=SURFACE)
         box.pack(expand=True, pady=self.px(40))
@@ -1461,11 +1557,15 @@ class WorkspaceWindow:
             )
             btn.pack(fill="x", pady=self.px(4))
             btn.bind("<Button-1>", lambda e, p=prompt: self._fill_composer(p))
+            btn.bind("<Enter>", lambda e, b=btn: b.configure(bg=HOVER))
+            btn.bind("<Leave>", lambda e, b=btn: b.configure(bg=CARD))
 
     # -- conversation column --------------------------------------------
     def _render_conversation(self) -> None:
         for child in self._conv_col.winfo_children():
             child.destroy()
+        if self._is_empty():
+            return
         head = tk.Label(
             self._conv_col, text="Activity", bg=SURFACE, fg=SECTION,
             font=self._font("convhead", 11, bold=True), anchor="w",
@@ -1585,7 +1685,7 @@ class WorkspaceWindow:
         holder = tk.Frame(self._preview_col, bg=SURFACE)
         holder.pack(fill="both", expand=True)
         cols = tk.Frame(holder, bg=SURFACE)
-        cols.pack(fill="both", expand=True)
+        cols.pack(fill="x")
         left = tk.Frame(cols, bg=SURFACE)
         left.pack(side="left", fill="both", expand=True, padx=(0, self.px(8)))
         right = tk.Frame(cols, bg=SURFACE)
@@ -1595,28 +1695,33 @@ class WorkspaceWindow:
         changed_keys = {c.ref.key for c in comp.changes if c.change != "same"}
         self._render_compare_side(left, comp.left, "Before", left_ver, changed_keys, "left")
         self._render_compare_side(right, comp.right, "After", right_ver, changed_keys, "right")
+        self._render_unit_chips(holder, comp)
         self._render_diff(holder, comp)
 
     def _render_compare_side(self, parent: tk.Frame, preview: Preview, label: str,
                              version: Any, changed_keys: set, side: str) -> None:
         head = tk.Frame(parent, bg=SURFACE)
         head.pack(fill="x", pady=(0, self.px(6)))
-        tk.Label(head, text=label, bg=SURFACE, fg=MUTED, font=self._font("cmplabel", 10, bold=True)).pack(side="left")
+        text = label
+        if version is not None:
+            text = f"{label}: v{version.number}"
+        tk.Label(head, text=text, bg=SURFACE, fg=MUTED,
+                 font=self._font("cmplabel", 11, bold=True)).pack(side="left")
         if version is not None:
             picker = tk.Label(
-                head, text=f"v{version.number}", bg=COBALT_SOFT, fg=COBALT,
-                font=self._font("cmpver", 9, bold=True), padx=self.px(8), pady=self.px(2),
+                head, text="\u25be", bg=SURFACE, fg=MUTED,
+                font=self._font("cmpver", 10), padx=self.px(6), pady=self.px(2),
                 cursor="hand2",
             )
             picker.pack(side="right")
             picker.bind("<Button-1>", lambda e, s=side: self._compare_version_menu(e, s))
         card = tk.Frame(parent, bg=DIVIDER)
-        card.pack(fill="both", expand=True)
+        card.pack(fill="x")
         inner = tk.Frame(card, bg=CARD)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
         unit = preview.units[0] if preview.units else None
         img_lbl = tk.Label(inner, bg=CARD)
-        img_lbl.pack(fill="both", expand=True, padx=self.px(10), pady=self.px(10))
+        img_lbl.pack(fill="x", padx=self.px(10), pady=self.px(10))
         if unit is not None and unit.image_path:
             try:
                 img = Image.open(unit.image_path)
@@ -1632,6 +1737,39 @@ class WorkspaceWindow:
             dot.place(relx=1.0, rely=0.0, anchor="ne", x=-self.px(6), y=self.px(6))
             r = self.px(4)
             dot.create_oval(self.px(2), self.px(2), self.px(2) + 2 * r, self.px(2) + 2 * r, fill=COBALT, outline="")
+
+    def _render_unit_chips(self, parent: tk.Frame, comp: Any) -> None:
+        changed = [c for c in comp.changes if c.change != "same"]
+        if not changed:
+            return
+        if self._compare_selected_key not in {c.ref.key for c in changed}:
+            self._compare_selected_key = changed[0].ref.key
+        row = tk.Frame(parent, bg=SURFACE)
+        row.pack(fill="x", pady=(self.px(12), 0))
+        for change in changed:
+            selected = change.ref.key == self._compare_selected_key
+            chip = tk.Frame(
+                row, bg=(COBALT_SOFT if selected else CARD),
+                highlightthickness=1,
+                highlightbackground=(COBALT if selected else DIVIDER),
+            )
+            chip.pack(side="left", padx=(0, self.px(8)))
+            dot = tk.Canvas(chip, width=self.px(8), height=self.px(8), bg=(COBALT_SOFT if selected else CARD),
+                            highlightthickness=0, bd=0)
+            dot.pack(side="left", padx=(self.px(8), self.px(4)), pady=self.px(6))
+            dot.create_oval(0, 0, self.px(6), self.px(6), fill=COBALT, outline="")
+            tk.Label(
+                chip, text=self._unit_label(change.ref), bg=(COBALT_SOFT if selected else CARD),
+                fg=(COBALT if selected else INK), font=self._font("chipunit", 11),
+                padx=self.px(2), pady=self.px(5),
+            ).pack(side="left", padx=(0, self.px(8)))
+            for w in (chip, dot):
+                w.bind("<Button-1>", lambda e, k=change.ref.key: self._select_compare_unit(k))
+
+    def _select_compare_unit(self, key: str) -> None:
+        self._compare_selected_key = key
+        if self._top is not None:
+            self._render_center()
 
     def _compare_version_menu(self, event: tk.Event, side: str) -> None:
         menu = tk.Menu(self._top, tearoff=0)
@@ -1651,33 +1789,34 @@ class WorkspaceWindow:
     def _render_diff(self, parent: tk.Frame, comp: Any) -> None:
         changed = [c for c in comp.changes if c.change != "same"]
         if not changed:
-            tk.Label(parent, text="No changes between these versions", bg=SURFACE, fg=MUTED, font=self._font("nodiff", 10)).pack(pady=self.px(8))
+            tk.Label(parent, text="No changes between these versions", bg=SURFACE,
+                     fg=MUTED, font=self._font("nodiff", 11)).pack(pady=self.px(8))
             return
+        selected = None
+        for change in changed:
+            if change.ref.key == self._compare_selected_key:
+                selected = change
+                break
+        if selected is None:
+            selected = changed[0]
         box = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=DIVIDER)
         box.pack(fill="x", pady=(self.px(10), 0))
         inner = tk.Frame(box, bg=CARD)
-        inner.pack(fill="x", padx=self.px(12), pady=self.px(10))
-        tk.Label(inner, text=f"{len(changed)} changed", bg=CARD, fg=MUTED, font=self._font("diffhead", 10, bold=True), anchor="w").pack(fill="x")
-        for change in changed[:6]:
-            unit_row = tk.Frame(inner, bg=CARD)
-            unit_row.pack(fill="x", pady=(self.px(4), 0))
-            dot = tk.Canvas(unit_row, width=self.px(10), height=self.px(10), bg=CARD, highlightthickness=0, bd=0)
-            dot.pack(side="left", padx=(0, self.px(4)))
-            dot.create_oval(self.px(2), self.px(2), self.px(8), self.px(8), fill=COBALT, outline="")
-            tk.Label(
-                unit_row, text=self._unit_label(change.ref), bg=CARD, fg=INK,
-                font=self._font("diffunit", 9, bold=True), anchor="w",
-            ).pack(side="left")
-            if change.change == "removed" or change.change == "changed":
-                if change.before:
-                    self._diff_line(inner, "- " + change.before, REMOVED_BG, REMOVED_FG)
-            if change.change == "added" or change.change == "changed":
-                if change.after:
-                    self._diff_line(inner, "+ " + change.after, ADDED_BG, ADDED_FG)
+        inner.pack(fill="x", padx=self.px(14), pady=self.px(12))
+        head = f"{self._unit_label(selected.ref)}  \u00b7  {selected.change}"
+        tk.Label(inner, text=head, bg=CARD, fg=MUTED,
+                 font=self._font("diffhead", 11, bold=True), anchor="w").pack(fill="x")
+        for kind, line in unit_diff_lines(selected.before, selected.after):
+            if kind == "same":
+                self._diff_line(inner, "  " + line, CARD, MUTED)
+            elif kind == "del":
+                self._diff_line(inner, "- " + line, REMOVED_BG, REMOVED_FG)
+            else:
+                self._diff_line(inner, "+ " + line, ADDED_BG, ADDED_FG)
 
     def _diff_line(self, parent: tk.Frame, text: str, bg: str, fg: str) -> None:
         lbl = tk.Label(
-            parent, text=text, bg=bg, fg=fg, font=self._font("diffline", 10),
+            parent, text=text, bg=bg, fg=fg, font=self._font("diffline", 12),
             anchor="w", justify="left", wraplength=self.px(560), padx=self.px(8), pady=self.px(3),
         )
         lbl.pack(fill="x", pady=1)
@@ -1932,15 +2071,35 @@ class WorkspaceWindow:
         self.stop_listening()
 
     # -- render orchestration -------------------------------------------
+    def _is_empty(self) -> bool:
+        if self._thread is not None:
+            return False
+        if self._turns:
+            return False
+        if self._stream_text.get(self._thread_id or "", ""):
+            return False
+        if self._artifact is not None:
+            return False
+        return True
+
     def _render_all(self) -> None:
         if self._top is None:
             return
         self._render_sidebar()
         self._render_header()
+        self._apply_activity_visibility()
         self._render_center()
         self._render_conversation()
         self._render_composer_chip()
         self._render_signal()
+
+    def _apply_activity_visibility(self) -> None:
+        empty = self._is_empty()
+        if empty:
+            self._conv_col.pack_forget()
+            self._conv_divider.pack_forget()
+        else:
+            self._layout_body(self._narrow)
 
     # -- action wrappers -------------------------------------------------
     def _call_retry(self) -> None:

@@ -377,6 +377,8 @@ class FakePreviewer:
     def compare(self, left_path: str, right_path: str) -> Comparison:
         left = self.preview(left_path)
         right = self.preview(right_path)
+        if left_path != right_path and left.kind == "pptx" and right.kind == "pptx":
+            return self._slides_compare(left, right)
         changes: List[UnitChange] = []
         right_by_key = {u.ref.key: u for u in right.units}
         for unit in left.units:
@@ -391,6 +393,24 @@ class FakePreviewer:
         for unit in right.units:
             if unit.ref.key not in left_keys:
                 changes.append(UnitChange(unit.ref, "added", "", unit.text))
+        return Comparison(left=left, right=right, changes=tuple(changes))
+
+    def _slides_compare(self, left: Preview, right: Preview) -> Comparison:
+        """Two deck versions: slide 2 is restyled, and the newer deck adds a slide."""
+        before_text = "Revenue by region\nQ2 revenue grew 12% across the North."
+        after_text = "Revenue by region\nQ3 revenue grew 25% across the North, led by two new accounts."
+        left_units = list(left.units)
+        changes: List[UnitChange] = []
+        for unit in left_units:
+            if unit.ref.index == 2:
+                changes.append(UnitChange(unit.ref, "changed", before_text, after_text))
+            else:
+                changes.append(UnitChange(unit.ref, "same", unit.text, unit.text))
+        added_ref = UnitRef(kind="slide", index=len(left_units) + 1, title="Appendix: sources")
+        changes.append(UnitChange(
+            added_ref, "added", "",
+            "Appendix: sources\nData from the regional finance teams, September close.",
+        ))
         return Comparison(left=left, right=right, changes=tuple(changes))
 
     # -- builders --------------------------------------------------------
