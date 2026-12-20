@@ -1202,8 +1202,8 @@ def load_active_scope() -> str:
     if not isinstance(data, dict):
         return "personal"
     value = data.get("active_scope")
-    if isinstance(value, str) and value.strip():
-        return value
+    if value == "temporary":
+        return "temporary"
     return "personal"
 
 
@@ -2074,12 +2074,14 @@ class AskPanelController:
                 registry = ScopeRegistry()
                 self._scope_registry = registry
             except Exception:
-                return "Personal"
+                return ""
         try:
-            label = registry.active().label
+            scope = registry.active()
         except Exception:
-            return "Personal"
-        return label if isinstance(label, str) and label else "Personal"
+            return ""
+        if getattr(scope, "kind", None) == "temporary":
+            return "Off the record"
+        return ""
 
     def _apply_scope_label(self) -> None:
         label = self.active_scope_label()
@@ -3022,7 +3024,6 @@ def run_tray(
     hermes_engine: Any = None,
     save_hermes_enabled: Callable[[bool], None] = save_hermes_enabled,
     load_hermes_enabled: Callable[[], bool] = load_hermes_enabled,
-    prompt_project_name: Optional[Callable[[], Optional[str]]] = None,
 ) -> int:
     """Tk owns the main thread; the tray icon runs on its own thread."""
 
@@ -3480,118 +3481,23 @@ def run_tray(
         except Exception as exc:
             print(f"config_error {type(exc).__name__}", flush=True)
 
-    def _ask_project_name() -> Optional[str]:
-        if prompt_project_name is not None:
+    def _active_scope_id() -> str:
+        getter = getattr(ask_controller, "active_scope", None)
+        if callable(getter):
             try:
-                return prompt_project_name()
-            except Exception:
-                return None
-        name: Optional[str] = None
-        done = threading.Event()
-
-        def ask() -> None:
-            nonlocal name
-            try:
-                import tkinter.simpledialog as simpledialog
-
-                name = simpledialog.askstring(
-                    "New project scope",
-                    "Project or customer name:",
-                    parent=ui_root,
-                )
-            except Exception:
-                name = None
-            finally:
-                done.set()
-
-        root = ui_root
-        if root is not None:
-            try:
-                root.after(0, ask)
-                done.wait()
-                return name
+                value = getter()
+                if isinstance(value, str) and value:
+                    return value
             except Exception:
                 pass
-        ask()
-        return name
+        return "personal"
 
-    def add_project_scope() -> None:
-        registry = scope_registry
-        if registry is None:
-            notify("Project scopes are not available on this computer.")
-            return
-        name = _ask_project_name()
-        if not isinstance(name, str) or not name.strip():
-            return
-        try:
-            created = registry.add_project(name)
-        except ValueError:
-            notify("That project name is not allowed. Try another name.")
-            return
-        except Exception as exc:
-            print(f"scope_error {type(exc).__name__}", flush=True)
-            notify("Could not add the project scope.")
-            return
-        set_scope(created.id)
-        rebuild_menu()
-        notify(f"Added scope {created.label}")
-
-    def remove_project_scope(scope_id: str) -> None:
-        registry = scope_registry
-        if registry is None:
-            return
-        try:
-            registry.remove_project(scope_id)
-        except Exception as exc:
-            print(f"scope_error {type(exc).__name__}", flush=True)
-            notify("Could not remove the project scope.")
-            return
-        try:
-            set_scope(registry.active().id)
-        except Exception:
+    def toggle_off_record() -> None:
+        if _active_scope_id() == "temporary":
             set_scope("personal")
+        else:
+            set_scope("temporary")
         rebuild_menu()
-        notify("Removed the project scope.")
-
-    def scope_items() -> List[Any]:
-        registry = scope_registry
-        if registry is None:
-            return []
-        try:
-            scopes = list(registry.list_scopes())
-        except Exception:
-            return []
-        active_getter = getattr(ask_controller, "active_scope", None)
-        items: List[Any] = []
-        projects: List[Any] = []
-        for scope in scopes:
-            scope_id = scope.id
-            items.append(
-                item(
-                    scope.label,
-                    lambda *_, s=scope_id: set_scope(s),
-                    checked=(
-                        lambda _, s=scope_id: (
-                            active_getter() if callable(active_getter) else None
-                        )
-                        == s
-                    ),
-                    radio=True,
-                )
-            )
-            if getattr(scope, "kind", None) == "project":
-                projects.append(
-                    item(
-                        scope.label,
-                        lambda *_, s=scope_id: remove_project_scope(s),
-                    )
-                )
-        items.append(item("New project\u2026", lambda *_: add_project_scope()))
-        if projects:
-            items.append(
-                item("Remove project", pystray_module.Menu(*projects))
-            )
-        return items
 
     def forget_allowed_apps() -> None:
         from bridge.dsh_profile import forget_permissions
@@ -3770,8 +3676,9 @@ def run_tray(
                     item("Use Hermes memory",
                          lambda *_: toggle_hermes(),
                          checked=lambda _: bool(load_hermes_enabled())),
-                    item("Scope", pystray_module.Menu(*scope_items()),
-                         visible=lambda _: bool(scope_items())),
+                    item("Off the record (don't remember)",
+                         lambda *_: toggle_off_record(),
+                         checked=lambda _: _active_scope_id() == "temporary"),
                 ),
             ),
             item("Quit", on_quit),

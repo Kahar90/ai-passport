@@ -8,57 +8,25 @@ from bridge import task_controller as tc
 from bridge.task_session import TaskUpdate
 
 
-class NormalizeScopeIdTests(unittest.TestCase):
-    def test_lowercases_and_collapses_runs(self):
-        self.assertEqual(sc.normalize_scope_id("Acme Corp"), "acme-corp")
-        self.assertEqual(sc.normalize_scope_id("  Foo__Bar  "), "foo-bar")
-        self.assertEqual(sc.normalize_scope_id("a---b"), "a-b")
-
-    def test_strips_leading_and_trailing_separators(self):
-        self.assertEqual(sc.normalize_scope_id("--hello--"), "hello")
-        self.assertEqual(sc.normalize_scope_id("!!!hi!!!"), "hi")
-
-    def test_caps_length_at_forty(self):
-        long_raw = "a" * 100
-        result = sc.normalize_scope_id(long_raw)
-        self.assertEqual(result, "a" * 40)
-        self.assertEqual(len(result), 40)
-
-    def test_truncation_strips_trailing_dash(self):
-        raw = "a" * 39 + "-" + "b" * 10
-        result = sc.normalize_scope_id(raw)
-        self.assertEqual(len(result), 39)
-        self.assertFalse(result.endswith("-"))
-
-    def test_empty_and_non_string_raise(self):
-        for bad in ("", "   ", "!!!", "---", None, 123):
-            with self.assertRaises(ValueError):
-                sc.normalize_scope_id(bad)
-
-
 class BuiltinScopeTests(unittest.TestCase):
     def test_builtin_ids(self):
-        self.assertEqual(sc.BUILTIN_SCOPE_IDS, ("personal", "general", "temporary"))
+        self.assertEqual(sc.BUILTIN_SCOPE_IDS, ("personal", "temporary"))
 
     def test_helpers(self):
-        self.assertEqual(sc.personal_scope().id, "personal")
-        self.assertEqual(sc.personal_scope().kind, "personal")
-        self.assertTrue(sc.personal_scope().persistent)
-        self.assertEqual(sc.general_scope().id, "general")
-        self.assertEqual(sc.general_scope().kind, "general")
+        personal = sc.personal_scope()
+        self.assertEqual(personal.id, "personal")
+        self.assertEqual(personal.kind, "personal")
+        self.assertEqual(personal.label, "Memory")
+        self.assertTrue(personal.persistent)
         temp = sc.temporary_scope()
         self.assertEqual(temp.id, "temporary")
         self.assertEqual(temp.kind, "temporary")
+        self.assertEqual(temp.label, "Off the record")
         self.assertFalse(temp.persistent)
 
-    def test_project_scope(self):
-        scope = sc.project_scope("Acme Corp")
-        self.assertEqual(scope.id, "acme-corp")
-        self.assertEqual(scope.label, "Acme Corp")
-        self.assertEqual(scope.kind, "project")
-        self.assertTrue(scope.persistent)
-        explicit = sc.project_scope("Acme Corp", scope_id="custom-id")
-        self.assertEqual(explicit.id, "custom-id")
+    def test_project_and_general_scopes_are_gone(self):
+        self.assertFalse(hasattr(sc, "project_scope"))
+        self.assertFalse(hasattr(sc, "general_scope"))
 
 
 class ScopeRegistryTests(unittest.TestCase):
@@ -73,47 +41,32 @@ class ScopeRegistryTests(unittest.TestCase):
         registry = sc.ScopeRegistry(self.path)
         self.assertEqual(registry.active().id, "personal")
         ids = [scope.id for scope in registry.list_scopes()]
-        self.assertEqual(ids, ["personal", "general", "temporary"])
-
-    def test_add_project_persists_and_reloads(self):
-        registry = sc.ScopeRegistry(self.path)
-        scope = registry.add_project("Acme Corp")
-        self.assertEqual(scope.id, "acme-corp")
-        reloaded = sc.ScopeRegistry(self.path)
-        self.assertIsNotNone(reloaded.get("acme-corp"))
-        self.assertEqual(reloaded.get("acme-corp").label, "Acme Corp")
+        self.assertEqual(ids, ["personal", "temporary"])
 
     def test_select_persists_active(self):
         registry = sc.ScopeRegistry(self.path)
-        registry.add_project("Acme")
-        registry.select("acme")
+        registry.select("temporary")
         reloaded = sc.ScopeRegistry(self.path)
-        self.assertEqual(reloaded.active().id, "acme")
+        self.assertEqual(reloaded.active().id, "temporary")
 
     def test_select_unknown_raises(self):
         registry = sc.ScopeRegistry(self.path)
         with self.assertRaises(ValueError):
             registry.select("nope")
 
-    def test_add_project_rejects_reserved_id(self):
+    def test_old_project_active_falls_back_to_personal(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(
+            json.dumps({"active_id": "acme", "projects": [{"id": "acme", "label": "Acme"}]}),
+            encoding="utf-8",
+        )
         registry = sc.ScopeRegistry(self.path)
-        with self.assertRaises(ValueError):
-            registry.add_project("Personal")
-        with self.assertRaises(ValueError):
-            registry.add_project("Temporary")
-
-    def test_remove_project(self):
-        registry = sc.ScopeRegistry(self.path)
-        registry.add_project("Acme")
-        registry.select("acme")
-        self.assertTrue(registry.remove_project("acme"))
         self.assertIsNone(registry.get("acme"))
         self.assertEqual(registry.active().id, "personal")
-        self.assertFalse(registry.remove_project("acme"))
 
     def test_atomic_write_leaves_no_temp(self):
         registry = sc.ScopeRegistry(self.path)
-        registry.add_project("Acme")
+        registry.select("temporary")
         leftovers = list(self.path.parent.glob("*.tmp"))
         self.assertEqual(leftovers, [])
         self.assertTrue(self.path.exists())
@@ -124,7 +77,7 @@ class ScopeRegistryTests(unittest.TestCase):
         registry = sc.ScopeRegistry(self.path)
         self.assertEqual(registry.active().id, "personal")
         self.assertEqual([s.id for s in registry.list_scopes()],
-                         ["personal", "general", "temporary"])
+                         ["personal", "temporary"])
 
     def test_non_dict_and_bad_entries_are_ignored(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -133,20 +86,10 @@ class ScopeRegistryTests(unittest.TestCase):
         self.assertEqual(registry.active().id, "personal")
 
         self.path.write_text(
-            json.dumps({
-                "active_id": "ghost",
-                "projects": [
-                    {"id": "ok", "label": "Ok"},
-                    {"id": "personal", "label": "Reserved"},
-                    {"id": 5, "label": "Bad"},
-                    "not a dict",
-                    {"id": "", "label": "Empty"},
-                ],
-            }),
+            json.dumps({"active_id": "ghost"}),
             encoding="utf-8",
         )
         registry = sc.ScopeRegistry(self.path)
-        self.assertIsNotNone(registry.get("ok"))
         self.assertIsNone(registry.get("ghost"))
         self.assertEqual(registry.active().id, "personal")
 
@@ -157,10 +100,6 @@ class ScopeRegistryTests(unittest.TestCase):
         self.assertEqual(
             registry.profile_dir(sc.personal_scope(), root=root),
             root / "personal",
-        )
-        self.assertEqual(
-            registry.profile_dir(sc.project_scope("Acme"), root=root),
-            root / "acme",
         )
 
 
@@ -315,8 +254,8 @@ class ScopedTaskRouterTemporaryTests(unittest.TestCase):
         personal = controllers["personal"]
         self.assertTrue(personal._turns)
 
-        active["id"] = "general"
-        router.switch_scope("general")
+        active["id"] = "temporary"
+        router.switch_scope("temporary")
         self.assertTrue(personal._turns)
 
     def test_active_property_reflects_controller(self):

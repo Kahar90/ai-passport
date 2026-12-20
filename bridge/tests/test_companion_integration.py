@@ -303,9 +303,9 @@ class ScopedRoutingTests(unittest.TestCase):
                 router.start("goal temp")
                 self.assertEqual(built["temporary"].started, [("goal temp",)])
 
-                controller.set_scope("general")
+                controller.set_scope("personal")
                 self.assertEqual(built["temporary"].reset, 1)
-                self.assertIsNot(built["temporary"], built["general"])
+                self.assertIsNot(built["temporary"], built["personal"])
             finally:
                 controller.close()
 
@@ -322,11 +322,11 @@ class ScopedRoutingTests(unittest.TestCase):
                 scope_registry=registry, task_controller_factory=factory
             )
             try:
-                controller.set_scope("general")
+                controller.set_scope("temporary")
                 router = controller._ensure_task_controller()
                 self.assertIsInstance(router, sc.ScopedTaskRouter)
                 router.start("goal")
-                self.assertEqual(seen, ["general"])
+                self.assertEqual(seen, ["temporary"])
             finally:
                 controller.close()
 
@@ -343,7 +343,7 @@ class ScopedRoutingTests(unittest.TestCase):
                 scope_registry=registry, task_controller_factory=factory
             )
             try:
-                controller.set_scope("general")
+                controller.set_scope("temporary")
                 controller._ensure_task_controller()
                 self.assertEqual(built, [1])
             finally:
@@ -406,66 +406,27 @@ class RealHermesToggleAndFallbackTests(unittest.TestCase):
             controller.close()
 
 
-def _scope_menu(icon):
-    return icon.menu.find("Advanced").action.find("Scope").action
+def _off_record_item(icon):
+    return icon.menu.find("Advanced").action.find("Off the record (don't remember)")
 
 
-class TrayProjectScopeTests(unittest.TestCase):
-    def test_add_project_scope_creates_selects_saves_and_lists(self):
+class TrayOffTheRecordTests(unittest.TestCase):
+    def test_toggle_off_record_on_and_off(self):
         with _ConfigSandbox() as sandbox:
             registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
             observed = {}
 
             def play(icon, ui):
-                menu = _scope_menu(icon)
-                add_item = menu.find("New project\u2026")
-                add_item.action(icon, add_item)
-                self.assertTrue(
-                    wait_until(
-                        lambda: any(
-                            "Added scope Beacon Cloud" in msg
-                            for msg, _ in icon.notifications
-                        )
-                    )
-                )
-                observed["labels"] = [
-                    it.label() for it in _scope_menu(icon).items
-                ]
-
-            code, _pystray, _ui = run_fake_tray(
-                passport.parse_tray_args(passport.cli, []),
-                play,
-                scope_registry=registry,
-                prompt_project_name=lambda: "Beacon Cloud",
-            )
-            self.assertEqual(code, 0)
-            self.assertIsNotNone(registry.get("beacon-cloud"))
-            self.assertEqual(registry.active().id, "beacon-cloud")
-            self.assertEqual(sandbox.read()["active_scope"], "beacon-cloud")
-            self.assertIn("Beacon Cloud", observed["labels"])
-
-    def test_remove_project_scope_falls_back_to_personal(self):
-        with _ConfigSandbox() as sandbox:
-            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
-            registry.add_project("Beacon Cloud")
-            registry.select("beacon-cloud")
-            observed = {}
-
-            def play(icon, ui):
-                remove_menu = _scope_menu(icon).find("Remove project").action
-                remove_item = remove_menu.find("Beacon Cloud")
-                remove_item.action(icon, remove_item)
-                self.assertTrue(
-                    wait_until(
-                        lambda: any(
-                            "Removed the project scope" in msg
-                            for msg, _ in icon.notifications
-                        )
-                    )
-                )
-                observed["labels"] = [
-                    it.label() for it in _scope_menu(icon).items
-                ]
+                off_item = _off_record_item(icon)
+                self.assertFalse(off_item.checked())
+                off_item.action(icon, off_item)
+                self.assertTrue(wait_until(lambda: registry.active().id == "temporary"))
+                observed["on"] = sandbox.read()["active_scope"]
+                off_item = _off_record_item(icon)
+                self.assertTrue(off_item.checked())
+                off_item.action(icon, off_item)
+                self.assertTrue(wait_until(lambda: registry.active().id == "personal"))
+                observed["off"] = sandbox.read()["active_scope"]
 
             code, _pystray, _ui = run_fake_tray(
                 passport.parse_tray_args(passport.cli, []),
@@ -473,22 +434,19 @@ class TrayProjectScopeTests(unittest.TestCase):
                 scope_registry=registry,
             )
             self.assertEqual(code, 0)
-            self.assertIsNone(registry.get("beacon-cloud"))
-            self.assertEqual(registry.active().id, "personal")
-            self.assertEqual(sandbox.read()["active_scope"], "personal")
-            self.assertNotIn("Beacon Cloud", observed["labels"])
+            self.assertEqual(observed["on"], "temporary")
+            self.assertEqual(observed["off"], "personal")
 
-    def test_active_scope_label_reflects_selected_scope(self):
+    def test_active_scope_label_only_when_off_record(self):
         with _ConfigSandbox() as sandbox:
             registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
             controller = _controller(scope_registry=registry)
             try:
-                self.assertEqual(controller.active_scope_label(), "Personal")
-                registry.add_project("Beacon Cloud")
-                controller.set_scope("beacon-cloud")
-                self.assertEqual(controller.active_scope_label(), "Beacon Cloud")
+                self.assertEqual(controller.active_scope_label(), "")
+                controller.set_scope("temporary")
+                self.assertEqual(controller.active_scope_label(), "Off the record")
                 controller.set_scope("personal")
-                self.assertEqual(controller.active_scope_label(), "Personal")
+                self.assertEqual(controller.active_scope_label(), "")
             finally:
                 controller.close()
 

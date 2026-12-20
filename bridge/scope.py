@@ -1,37 +1,24 @@
-"""Project and scope isolation for Passport tasks.
+"""Memory modes for Passport tasks.
 
-A scope is a named context that owns its own task history, so dismissing one
-customer's task never leaks context into another scope.
+Passport keeps one persistent memory (the brain) plus an off-the-record mode
+that is not persisted and is cleared when the user leaves it. The two scopes
+keep their historical ids so existing ``hermes_homes/personal`` memory keeps
+working.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional
 
 from . import config
 
-ScopeKind = Literal["personal", "general", "project", "temporary"]
+ScopeKind = Literal["personal", "temporary"]
 
-BUILTIN_SCOPE_IDS = ("personal", "general", "temporary")
-
-SCOPE_ID_MAX = 40
-_NON_ALNUM = re.compile(r"[^a-z0-9]+")
-
-
-def normalize_scope_id(raw: str) -> str:
-    """A lowercase ASCII slug of at most 40 chars, or ValueError when empty."""
-    if not isinstance(raw, str):
-        raise ValueError("scope id must be a string")
-    slug = _NON_ALNUM.sub("-", raw.lower()).strip("-")
-    slug = slug[:SCOPE_ID_MAX].strip("-")
-    if not slug:
-        raise ValueError("scope id is empty")
-    return slug
+BUILTIN_SCOPE_IDS = ("personal", "temporary")
 
 
 @dataclass(frozen=True)
@@ -43,37 +30,23 @@ class Scope:
 
 
 def personal_scope() -> Scope:
-    return Scope(id="personal", label="Personal", kind="personal")
-
-
-def general_scope() -> Scope:
-    return Scope(id="general", label="General", kind="general")
+    return Scope(id="personal", label="Memory", kind="personal")
 
 
 def temporary_scope() -> Scope:
-    return Scope(id="temporary", label="Temporary", kind="temporary", persistent=False)
-
-
-def project_scope(name: str, scope_id: Optional[str] = None) -> Scope:
-    label = str(name).strip() or "Project"
-    return Scope(
-        id=normalize_scope_id(scope_id if scope_id is not None else label),
-        label=label,
-        kind="project",
-    )
+    return Scope(id="temporary", label="Off the record", kind="temporary", persistent=False)
 
 
 def _builtin_scopes() -> Dict[str, Scope]:
-    scopes = (personal_scope(), general_scope(), temporary_scope())
+    scopes = (personal_scope(), temporary_scope())
     return {scope.id: scope for scope in scopes}
 
 
 class ScopeRegistry:
-    """Persists custom project scopes and the active scope id."""
+    """Persists the active scope id."""
 
     def __init__(self, path: Optional[Path] = None) -> None:
         self._path = path if path is not None else config.app_dir() / "scopes.json"
-        self._projects: Dict[str, Scope] = {}
         self._active_id = "personal"
         self._load()
 
@@ -84,36 +57,12 @@ class ScopeRegistry:
             return
         if not isinstance(raw, dict):
             return
-        projects = raw.get("projects")
-        if isinstance(projects, list):
-            for item in projects:
-                if not isinstance(item, dict):
-                    continue
-                scope_id = item.get("id")
-                label = item.get("label")
-                if not isinstance(scope_id, str) or not isinstance(label, str):
-                    continue
-                try:
-                    normalized = normalize_scope_id(scope_id)
-                except ValueError:
-                    continue
-                if normalized in BUILTIN_SCOPE_IDS or normalized in self._projects:
-                    continue
-                self._projects[normalized] = Scope(
-                    id=normalized, label=label, kind="project"
-                )
         active = raw.get("active_id")
         if isinstance(active, str) and self.get(active) is not None:
             self._active_id = active
 
     def _save(self) -> None:
-        data = {
-            "active_id": self._active_id,
-            "projects": [
-                {"id": scope.id, "label": scope.label}
-                for scope in self._projects.values()
-            ],
-        }
+        data = {"active_id": self._active_id}
         target = self._path
         target.parent.mkdir(parents=True, exist_ok=True)
         temp = target.with_suffix(".tmp")
@@ -125,17 +74,12 @@ class ScopeRegistry:
         return scope if scope is not None else personal_scope()
 
     def list_scopes(self) -> List[Scope]:
-        scopes = list(_builtin_scopes().values())
-        scopes.extend(self._projects.values())
-        return scopes
+        return list(_builtin_scopes().values())
 
     def get(self, scope_id: str) -> Optional[Scope]:
         if not isinstance(scope_id, str):
             return None
-        builtin = _builtin_scopes()
-        if scope_id in builtin:
-            return builtin[scope_id]
-        return self._projects.get(scope_id)
+        return _builtin_scopes().get(scope_id)
 
     def select(self, scope_id: str) -> Scope:
         scope = self.get(scope_id)
@@ -144,23 +88,6 @@ class ScopeRegistry:
         self._active_id = scope.id
         self._save()
         return scope
-
-    def add_project(self, name: str) -> Scope:
-        scope = project_scope(name)
-        if scope.id in BUILTIN_SCOPE_IDS:
-            raise ValueError(f"scope id is reserved: {scope.id}")
-        self._projects[scope.id] = scope
-        self._save()
-        return scope
-
-    def remove_project(self, scope_id: str) -> bool:
-        if scope_id not in self._projects:
-            return False
-        del self._projects[scope_id]
-        if self._active_id == scope_id:
-            self._active_id = "personal"
-        self._save()
-        return True
 
     def profile_dir(self, scope: Scope, root: Optional[Path] = None) -> Optional[Path]:
         if scope.kind == "temporary" or not scope.persistent:
