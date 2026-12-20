@@ -63,26 +63,30 @@ def build_followup_context(
     parts: List[str] = []
     parts.append(new_text)
 
+    tail: List[str] = []
+    artifact = _choose_artifact(store, thread_id, artifact_id)
+    if artifact is not None:
+        tail.append(f"Artifact: {artifact.name}")
+        versions = store.versions(artifact.id)
+        if versions:
+            latest = versions[-1]
+            tail.append(f"Latest version: {latest.path}")
+        tail.append(f"Original source: {artifact.source_path}")
+        tail.append(NO_OVERWRITE_LINE)
+
+    if target_unit is not None:
+        tail.append(f"Apply the change to {target_unit.describe()} only.")
+
     earlier = _earlier_lines(store, thread_id)
     if earlier:
-        budget = max_chars - len(new_text) - len(EARLIER_HEADER) - 2
+        reserved = len(new_text) + 1 + sum(len(line) + 1 for line in tail)
+        budget = max_chars - reserved - len(EARLIER_HEADER) - 1
         kept = _trim(earlier, budget)
         if kept:
             parts.append(EARLIER_HEADER)
             parts.extend(kept)
 
-    artifact = _choose_artifact(store, thread_id, artifact_id)
-    if artifact is not None:
-        parts.append(f"Artifact: {artifact.name}")
-        versions = store.versions(artifact.id)
-        if versions:
-            latest = versions[-1]
-            parts.append(f"Latest version: {latest.path}")
-        parts.append(f"Original source: {artifact.source_path}")
-        parts.append(NO_OVERWRITE_LINE)
-
-    if target_unit is not None:
-        parts.append(f"Apply the change to {target_unit.describe()} only.")
+    parts.extend(tail)
 
     return "\n".join(parts)
 

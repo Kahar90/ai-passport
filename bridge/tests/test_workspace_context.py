@@ -95,6 +95,20 @@ class ContextTest(unittest.TestCase):
         self.assertIn(art_a.name, text)
         self.assertNotIn(art_b.name, text)
 
+    def test_bounded_with_artifact_and_unit(self):
+        thread = self.store.create_thread("Work", "personal")
+        for i in range(50):
+            self.store.add_turn(thread.id, "user", "ask", f"old turn {i} " + "z" * 60)
+        src = self._source("orig.txt", b"original")
+        artifact, _ = self.store.add_artifact(thread.id, str(src))
+        ref = UnitRef("slide", 2, "Title")
+        text = build_followup_context(
+            self.store, thread.id, "new", target_unit=ref, max_chars=600
+        )
+        self.assertLessEqual(len(text), 600)
+        self.assertIn(artifact.name, text)
+        self.assertIn("Apply the change to slide 2", text)
+
 
 if __name__ == "__main__":
     unittest.main()

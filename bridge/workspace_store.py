@@ -138,6 +138,7 @@ class SqliteWorkspaceStore:
         else:
             self._use_fts = bool(use_fts)
         self._build_search_index()
+        self._backfill_search_index()
 
     # -- schema -------------------------------------------------------------
 
@@ -357,23 +358,29 @@ class SqliteWorkspaceStore:
     def _index_turn(self, thread: Thread, turn: Turn) -> None:
         if not self._use_fts:
             return
-        self._conn.execute(
-            "INSERT INTO search_index (thread_id, turn_id, title, body) VALUES (?, ?, ?, ?)",
-            (thread.id, turn.id, thread.title, turn.text),
-        )
+        self._reindex_thread(thread)
 
     def _reindex_thread(self, thread: Thread) -> None:
         if not self._use_fts:
             return
         self._conn.execute("DELETE FROM search_index WHERE thread_id = ?", (thread.id,))
         rows = self._conn.execute(
-            "SELECT * FROM turns WHERE thread_id = ? ORDER BY seq", (thread.id,)
+            "SELECT id, text FROM turns WHERE thread_id = ? ORDER BY seq", (thread.id,)
+        ).fetchall()
+        body = "\n".join(str(row["text"]) for row in rows)
+        self._conn.execute(
+            "INSERT INTO search_index (thread_id, turn_id, title, body) VALUES (?, ?, ?, ?)",
+            (thread.id, None, thread.title, body),
+        )
+
+    def _backfill_search_index(self) -> None:
+        if not self._use_fts:
+            return
+        rows = self._conn.execute(
+            "SELECT * FROM threads WHERE off_record = 0"
         ).fetchall()
         for row in rows:
-            self._conn.execute(
-                "INSERT INTO search_index (thread_id, turn_id, title, body) VALUES (?, ?, ?, ?)",
-                (thread.id, row["id"], thread.title, row["text"]),
-            )
+            self._reindex_thread(self._row_to_thread(row))
 
     # -- threads ------------------------------------------------------------
 
@@ -400,6 +407,7 @@ class SqliteWorkspaceStore:
                 " VALUES (?, ?, ?, ?, ?, 0, 0)",
                 (thread.id, thread.title, thread.scope_id, now, now),
             )
+            self._reindex_thread(thread)
             return thread
 
     def get_thread(self, thread_id: str) -> Optional[Thread]:
@@ -481,37 +489,58 @@ class SqliteWorkspaceStore:
         tokens = [tok for tok in query.split() if tok]
         if not tokens:
             return []
-        clauses = []
-        params: List[str] = []
-        for tok in tokens:
-            clauses.append("(t.title LIKE ? OR u.text LIKE ?)")
-            like = f"%{tok}%"
-            params.extend([like, like])
-        sql = (
-            "SELECT t.id AS thread_id, u.id AS turn_id, t.title AS title, u.text AS body"
-            " FROM threads t LEFT JOIN turns u ON u.thread_id = t.id"
-            " WHERE t.deleted = 0 AND t.off_record = 0 AND ("
-            + " AND ".join(clauses)
-            + ")"
-        )
-        rows = self._conn.execute(sql, params).fetchall()
-        return self._rows_to_hits(rows, query, limit)
+        threads = self._conn.execute(
+            "SELECT * FROM threads WHERE deleted = 0 AND off_record = 0"
+        ).fetchall()
+        hits: List[SearchHit] = []
+        for trow in threads:
+            thread = self._row_to_thread(trow)
+            turn_rows = self._conn.execute(
+                "SELECT id, text FROM turns WHERE thread_id = ? ORDER BY seq",
+                (thread.id,),
+            ).fetchall()
+            body = "\n".join(str(r["text"]) for r in turn_rows)
+            haystack = (thread.title + "\n" + body).lower()
+            if not all(tok.lower() in haystack for tok in tokens):
+                continue
+            if body and any(tok.lower() in body.lower() for tok in tokens):
+                snippet = _snippet(body, query)
+                turn_id = next(
+                    (r["id"] for r in turn_rows if any(tok.lower() in str(r["text"]).lower() for tok in tokens)),
+                    None,
+                )
+            else:
+                snippet = _snippet(thread.title, query)
+                turn_id = None
+            hits.append(
+                SearchHit(
+                    thread_id=thread.id,
+                    thread_title=thread.title,
+                    snippet=snippet,
+                    turn_id=turn_id,
+                    updated_at=thread.updated_at,
+                )
+            )
+        return hits
 
     def _rows_to_hits(self, rows, query: str, limit: int) -> List[SearchHit]:
         hits: List[SearchHit] = []
         seen_threads = set()
         for row in rows:
             thread_id = row["thread_id"]
+            if thread_id in seen_threads:
+                continue
             trow = self._conn.execute(
                 "SELECT * FROM threads WHERE id = ? AND deleted = 0 AND off_record = 0",
                 (thread_id,),
             ).fetchone()
             if trow is None:
                 continue
+            seen_threads.add(thread_id)
             thread = self._row_to_thread(trow)
             body = row["body"] or ""
             title = row["title"] or thread.title
-            if body:
+            if body and any(tok.lower() in body.lower() for tok in query.split() if tok):
                 snippet = _snippet(body, query)
             else:
                 snippet = _snippet(title, query)

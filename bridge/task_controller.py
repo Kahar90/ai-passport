@@ -762,6 +762,8 @@ class TaskController:
     def grant_consent(self, allow: bool) -> None:
         """Answer a consent request that arrived through the observer."""
         goal = self._pending_consent_goal
+        if goal is None:
+            return
         background = self._pending_consent_background
         followup = self._pending_consent_followup
         self._pending_consent_goal = None
@@ -771,7 +773,7 @@ class TaskController:
         self._pending_background = False
         self._pending_followup = False
         self._persist_consent(bool(allow))
-        if allow and goal is not None:
+        if allow:
             self._run_task(goal, background, followup)
 
     def _close_warm_host(self) -> None:

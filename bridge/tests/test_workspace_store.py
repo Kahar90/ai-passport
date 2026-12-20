@@ -234,6 +234,43 @@ class StoreTest(unittest.TestCase):
         finally:
             store.close()
 
+    def test_fts_backfill_after_reopen_from_like_mode(self):
+        like_store = SqliteWorkspaceStore(self.root, clock=self.clock, use_fts=False)
+        t = like_store.create_thread("Alpha report", "personal")
+        like_store.add_turn(t.id, "user", "ask", "the gamma value")
+        like_store.close()
+        fts_store = SqliteWorkspaceStore(self.root, clock=self.clock, use_fts=True)
+        try:
+            self.assertEqual(len(fts_store.search("gamma")), 1)
+            self.assertEqual(len(fts_store.search("Alpha")), 1)
+        finally:
+            fts_store.close()
+
+    def test_fts_title_search_zero_turn_thread(self):
+        store = self._store(use_fts=True)
+        try:
+            store.create_thread("Empty thread title", "personal")
+            hits = store.search("Empty")
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0].thread_title, "Empty thread title")
+        finally:
+            store.close()
+
+    def test_search_returns_one_hit_per_thread(self):
+        store = self._store(use_fts=True)
+        try:
+            t = store.create_thread("Many", "personal")
+            for i in range(40):
+                store.add_turn(t.id, "user", "ask", f"needle number {i}")
+            t2 = store.create_thread("Other", "personal")
+            store.add_turn(t2.id, "user", "ask", "needle here too")
+            hits = store.search("needle")
+            ids = [h.thread_id for h in hits]
+            self.assertEqual(len(ids), len(set(ids)))
+            self.assertEqual(set(ids), {t.id, t2.id})
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

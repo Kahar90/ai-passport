@@ -1040,6 +1040,14 @@ class TaskControllerObserverTests(unittest.TestCase):
         harness.runners[0].on_update(TaskUpdate("working", "Typing", ()))
         self.assertEqual(harness.panel.calls, [])
 
+    def test_stray_grant_consent_does_not_persist(self):
+        harness = ControllerHarness(consent=None)
+        controller = self._build(harness, show_panel=False)
+        controller.grant_consent(True)
+        controller.grant_consent(False)
+        self.assertEqual(harness.saved, [])
+        self.assertEqual(harness.runners, [])
+
 
 if __name__ == "__main__":
     unittest.main()
