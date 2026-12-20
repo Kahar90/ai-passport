@@ -23,6 +23,7 @@ from .workspace_contract import (
     Artifact,
     ArtifactVersion,
     ComposerRequest,
+    FINAL_TASK_STATES,
     TaskRecord,
     TaskStep,
     Thread,
@@ -77,6 +78,7 @@ class WorkspaceApp:
         open_path: Callable[[str], Any] = os.startfile,
         scope_id: Callable[[], str] = lambda: "personal",
         on_event: Optional[Callable[[str, int], None]] = None,
+        foreground_hwnd: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._root = root
         self._scale = scale
@@ -92,6 +94,8 @@ class WorkspaceApp:
         self._open_path = open_path
         self._scope_id = scope_id
         self._on_event = on_event
+        self._foreground_hwnd = foreground_hwnd
+        self._hwnd: Optional[int] = None
 
         self._built = False
         self._store: Any = None
@@ -108,6 +112,7 @@ class WorkspaceApp:
         self._task_thread_id: Optional[str] = None
         self._task_record: Optional[TaskRecord] = None
         self._consent_pending = False
+        self._run_events = 0
 
         self._listening = False
         self._mic_active = False
@@ -174,6 +179,7 @@ class WorkspaceApp:
         if thread_id is not None:
             self._thread_id = thread_id
         self._window.show(thread_id or self._thread_id)
+        self._cache_hwnd()
         self._compact.hide()
 
     def hide(self) -> None:
@@ -210,18 +216,41 @@ class WorkspaceApp:
         return self._window_foreground()
 
     def _window_foreground(self) -> bool:
+        checker = self._foreground_hwnd
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception:
+                return False
+        return self._default_foreground()
+
+    def _default_foreground(self) -> bool:
+        hwnd = self._hwnd
+        if hwnd is None:
+            return False
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            foreground = user32.GetForegroundWindow()
+            if not foreground:
+                return False
+            root_fg = user32.GetAncestor(int(foreground), 2)
+            return int(root_fg) == int(hwnd)
+        except Exception:
+            return False
+
+    def _cache_hwnd(self) -> None:
         top = getattr(self._window, "_top", None)
         if top is None:
-            return True
+            return
         try:
-            if top.state() == "iconic":
-                return False
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            self._hwnd = int(user32.GetAncestor(int(top.winfo_id()), 2))
         except Exception:
-            return True
-        try:
-            return bool(top.focus_displayof())
-        except Exception:
-            return True
+            pass
 
     def close(self) -> None:
         if not self._built:
@@ -389,6 +418,7 @@ class WorkspaceApp:
             context = text
         self._task_thread_id = thread.id
         self._consent_pending = False
+        self._run_events = 0
         record = TaskRecord(
             id=new_id(), thread_id=thread.id, goal=text, state="starting",
             title="Getting started", started_at=time.time(),
@@ -401,6 +431,21 @@ class WorkspaceApp:
             controller.start(text, context=context)
         except Exception:
             self._finish_task(thread.id, "failed", "Could not start the task.", None)
+            return
+        self._post(lambda: self._check_task_started(thread.id))
+
+    def _check_task_started(self, thread_id: str) -> None:
+        if self._task_thread_id != thread_id:
+            return
+        if self._consent_pending or self._run_events > 0:
+            return
+        active = getattr(self._controller, "active", None)
+        try:
+            running = bool(active) if active is not None else False
+        except Exception:
+            running = False
+        if not running:
+            self._finish_task(thread_id, "failed", "Couldn't start the task", None)
 
     def _controller_ready(self, controller: Any) -> bool:
         available = getattr(controller, "available", None)
@@ -422,6 +467,7 @@ class WorkspaceApp:
     def _on_task_event(self, thread_id: str, payload: Any) -> None:
         if not isinstance(payload, dict):
             return
+        self._run_events += 1
         event = payload.get("event")
         if event == "consent":
             self._consent_pending = True
@@ -479,6 +525,7 @@ class WorkspaceApp:
             self._record_output(thread_id, output_path)
         self._task_thread_id = None
         self._consent_pending = False
+        self._task_record = None
         self._post(self._refresh_preview)
         self._post(self._update_compact)
 
@@ -539,6 +586,23 @@ class WorkspaceApp:
         except Exception:
             pass
         self._consent_pending = False
+        target = self._task_thread_id
+        if target is not None:
+            self._schedule_stop_clear(target)
+
+    def _schedule_stop_clear(self, thread_id: str) -> None:
+        after = getattr(self._root, "after", None)
+        if not callable(after):
+            return
+        try:
+            after(5000, lambda: self._clear_busy_if_running(thread_id))
+        except Exception:
+            pass
+
+    def _clear_busy_if_running(self, thread_id: str) -> None:
+        if self._task_thread_id != thread_id:
+            return
+        self._finish_task(thread_id, "stopped", "Stopped", None)
 
     def _on_approve(self, thread_id: str = "", allow: bool = True) -> None:
         controller = self._controller
@@ -912,9 +976,12 @@ class WorkspaceApp:
         if not self._built:
             return
         hidden = not self.visible()
-        if self._controller is not None and self._task_record is not None and hidden:
+        record = self._task_record
+        if record is not None and record.state in FINAL_TASK_STATES:
+            record = None
+        if self._controller is not None and record is not None and hidden:
             try:
-                self._compact.show_task(self._task_record)
+                self._compact.show_task(record)
             except Exception:
                 pass
         elif self._listening and hidden:

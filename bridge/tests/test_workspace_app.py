@@ -81,9 +81,14 @@ class FakeController:
         self.resumed = 0
         self.granted = []
         self.closed = 0
+        self._finished = False
 
     def start(self, goal, background=False, *, context=None):
         self.started.append((goal, context))
+
+    @property
+    def active(self):
+        return bool(self.started) and not self._finished
 
     def stop(self):
         self.stopped += 1
@@ -142,7 +147,7 @@ class FakeListener:
 
 def _make_app(root, *, hermes=None, hermes_enabled=None, ask_fallback=None,
               task_enabled=None, scope="personal", controller=None,
-              listener_factory=None):
+              listener_factory=None, foreground_hwnd=None):
     store = SqliteWorkspaceStore(Path(root))
     window = FakeWindow()
     compact = FakeCompact()
@@ -169,6 +174,7 @@ def _make_app(root, *, hermes=None, hermes_enabled=None, ask_fallback=None,
         open_path=lambda p: None,
         scope_id=lambda: scope,
         on_event=None,
+        foreground_hwnd=foreground_hwnd,
     )
     app._build()
     app._window = window
@@ -206,6 +212,7 @@ class WorkspaceAppTests(unittest.TestCase):
         return app, store, window, controller
 
     def _complete(self, controller):
+        controller._finished = True
         controller.observer({
             "event": "update", "state": "done", "title": "Done",
             "detail": "", "steps": [], "output_path": None,
@@ -374,28 +381,87 @@ class WorkspaceAppTests(unittest.TestCase):
         self.assertLessEqual(len(hermes.reset), 1)
 
     def test_wants_voice_requires_foreground_or_listening(self):
-        class FakeTop:
-            def __init__(self, state="normal", focused=True):
-                self._state = state
-                self._focused = focused
-
-            def state(self):
-                return self._state
-
-            def focus_displayof(self):
-                return "widget" if self._focused else None
-
-        app, store, window, controller = self._make()
+        state = {"fg": True}
+        app, store, window, controller = self._make(
+            foreground_hwnd=lambda: state["fg"])
         window.visible = True
-        window._top = FakeTop(state="normal", focused=True)
         self.assertTrue(app.wants_voice())
-        window._top = FakeTop(state="iconic", focused=True)
+        state["fg"] = False
         self.assertFalse(app.wants_voice())
-        window._top = FakeTop(state="normal", focused=False)
-        self.assertFalse(app.wants_voice())
-        window._top = FakeTop(state="iconic", focused=False)
         app._listening = True
         self.assertTrue(app.wants_voice())
+
+    def test_wants_voice_false_when_other_window_has_focus(self):
+        app, store, window, controller = self._make(
+            foreground_hwnd=lambda: False)
+        window.visible = True
+        self.assertFalse(app.wants_voice())
+
+    def test_task_that_does_not_start_fails_fast(self):
+        class IdleController(FakeController):
+            def available(self):
+                return True
+
+            def consent(self):
+                return True
+
+            @property
+            def active(self):
+                return False
+
+        idle = IdleController()
+        app, store, window, controller = self._make(
+            task_enabled=lambda: True, controller=idle)
+        app.on_submit(ComposerRequest(thread_id=None, text="make a deck about fog"))
+        thread = store.recent_threads()[0]
+        self.assertIsNone(app._task_thread_id)
+        assistant = [t for t in store.turns(thread.id) if t.role == "assistant"]
+        self.assertTrue(assistant)
+        self.assertIn("Couldn't start the task", assistant[-1].text)
+
+    def test_stop_clears_busy_after_timeout(self):
+        class AfterRoot:
+            def __init__(self):
+                self.calls = []
+
+            def after(self, ms, fn):
+                self.calls.append((ms, fn))
+
+        class RunningController(FakeController):
+            def available(self):
+                return True
+
+            def consent(self):
+                return True
+
+            @property
+            def active(self):
+                return True
+
+        root = AfterRoot()
+        running = RunningController()
+        app, store, window, controller = self._make(
+            task_enabled=lambda: True, controller=running)
+        app._root = root
+        app.on_submit(ComposerRequest(thread_id=None, text="make a deck about rain"))
+        thread = store.recent_threads()[0]
+        app._on_stop()
+        self.assertTrue(root.calls)
+        _ms, fn = root.calls[-1]
+        self.assertEqual(_ms, 5000)
+        fn()
+        self.assertIsNone(app._task_thread_id)
+        stopped = [t for t in store.turns(thread.id)
+                   if t.role == "assistant" and t.text == "Stopped"]
+        self.assertTrue(stopped)
+
+    def test_finished_task_clears_record_and_hides_compact(self):
+        app, store, window, controller = self._make(task_enabled=lambda: True)
+        app.on_submit(ComposerRequest(thread_id=None, text="make a deck about ice"))
+        self._complete(controller)
+        self.assertIsNone(app._task_record)
+        app._update_compact()
+        self.assertEqual(app._compact.shown[-1], ("hide",))
 
     def test_second_task_refused_with_status(self):
         app, store, window, controller = self._make(task_enabled=lambda: True)
