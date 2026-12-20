@@ -39,8 +39,9 @@ from .workspace_contract import (
 COBALT = "#1738ff"
 COBALT_SOFT = "#eef1ff"
 INK = "#0e0f12"
+INK_2 = "#2f3440"  # control labels: quieter than INK, clearly not a caption
 MUTED = "#5b6070"
-MUTED_2 = "#8a90a0"
+MUTED_2 = "#687083"  # 4.6:1 on SURFACE, so small captions stay readable
 SECTION = "#6b7080"
 DIVIDER = "#e6e8ee"
 SIDEBAR_BG = "#ffffff"
@@ -224,6 +225,15 @@ class WorkspaceWindow:
         top.title(TITLE)
         top.configure(bg=SURFACE)
         top.minsize(self.px(720), self.px(520))
+        # A fixed starting size that fits the screen: without one the window
+        # takes its content's size and grows when a large preview loads.
+        try:
+            sw, sh = top.winfo_screenwidth(), top.winfo_screenheight()
+            w = max(self.px(720), min(self.px(1280), sw - self.px(80)))
+            h = max(self.px(520), min(self.px(820), sh - self.px(120)))
+            top.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        except tk.TclError:
+            pass
         top.protocol("WM_DELETE_WINDOW", self._on_close)
         self._top = top
         self._build()
@@ -964,6 +974,11 @@ class WorkspaceWindow:
         self._header.pack(fill="x", padx=self.px(24), pady=(self.px(16), self.px(8)))
         self._build_header()
 
+        # The composer is packed first, at the bottom, so it keeps its space
+        # however much the body asks for.
+        self._composer = tk.Frame(main, bg=SURFACE)
+        self._composer.pack(side="bottom", fill="x", padx=self.px(24), pady=(0, self.px(16)))
+
         self._body = tk.Frame(main, bg=SURFACE)
         self._body.pack(fill="both", expand=True, padx=self.px(24), pady=(0, self.px(8)))
 
@@ -973,15 +988,42 @@ class WorkspaceWindow:
         self._narrow = None
         self._layout_body(False)
         self._body.bind("<Configure>", self._on_body_configure)
-
-        self._composer = tk.Frame(main, bg=SURFACE)
-        self._composer.pack(fill="x", padx=self.px(24), pady=(0, self.px(16)))
         self._build_composer()
 
     def _on_body_configure(self, event: tk.Event) -> None:
         narrow = event.width < self.px(NARROW_W)
         if narrow != self._narrow:
             self._layout_body(narrow)
+        if self._narrow:
+            # The stacked activity band takes at most a quarter of the body,
+            # so a short window still shows the slide and its thumbnails.
+            band = max(self.px(96), min(self.px(180), event.height // 4))
+            try:
+                if int(self._conv_col.cget("height")) != band:
+                    self._conv_col.configure(height=band)
+            except (tk.TclError, ValueError):
+                pass
+        # Pictures are sized to the column: re-fit them once a resize settles.
+        size = (event.width // self.px(24), event.height // self.px(24))
+        if size == getattr(self, "_fitted_size", None):
+            return
+        self._fitted_size = size
+        job = getattr(self, "_refit_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+        self._refit_job = self.root.after(180, self._refit)
+
+    def _refit(self) -> None:
+        self._refit_job = None
+        if self._top is None or (self._preview is None and not self._compare):
+            return
+        try:
+            self._render_center()
+        except tk.TclError:
+            pass
 
     def _layout_body(self, narrow: bool) -> None:
         self._narrow = narrow
@@ -992,10 +1034,12 @@ class WorkspaceWindow:
             self._preview_col.pack(side="top", fill="both", expand=True)
             return
         if narrow:
-            self._preview_col.pack(side="top", fill="both", expand=True)
+            # Activity is packed first so it keeps its band; the preview takes
+            # what is left and fits its picture to that.
             self._conv_col.configure(width=self.px(CONV_W), height=self.px(180))
             self._conv_col.pack(side="bottom", fill="x", pady=(self.px(8), 0))
             self._conv_col.pack_propagate(False)
+            self._preview_col.pack(side="top", fill="both", expand=True)
         else:
             self._conv_col.configure(width=self.px(CONV_W))
             self._preview_col.pack(side="left", fill="both", expand=True)
@@ -1020,18 +1064,36 @@ class WorkspaceWindow:
 
         right = tk.Frame(self._header, bg=SURFACE)
         right.pack(side="right")
+        # Both are real controls, so they look like buttons: a card face with
+        # a fine border, ink on hover, cobalt when compare is on.
         self._version_sel = tk.Label(
-            right, text="", bg=SURFACE, fg=MUTED, font=self._font("version", 12),
-            cursor="hand2", padx=self.px(8), pady=self.px(4),
+            right, text="", bg=CARD, fg=INK_2, font=self._font("version", 12),
+            cursor="hand2", padx=self.px(10), pady=self.px(5),
+            highlightthickness=1, highlightbackground=DIVIDER,
         )
         self._version_sel.pack(side="left")
         self._version_sel.bind("<Button-1>", lambda e: self._version_menu(e))
         self._compare_toggle = tk.Label(
-            right, text="Compare", bg=SURFACE, fg=MUTED, font=self._font("compare", 12),
-            cursor="hand2", padx=self.px(10), pady=self.px(4),
+            right, text="Compare", bg=CARD, fg=INK_2, font=self._font("compare", 12),
+            cursor="hand2", padx=self.px(12), pady=self.px(5),
+            highlightthickness=1, highlightbackground=DIVIDER,
         )
         self._compare_toggle.pack(side="left", padx=(self.px(8), 0))
         self._compare_toggle.bind("<Button-1>", lambda e: self._toggle_compare())
+        for control in (self._version_sel, self._compare_toggle):
+            control.bind("<Enter>", lambda e, c=control: self._header_hover(c, True))
+            control.bind("<Leave>", lambda e, c=control: self._header_hover(c, False))
+
+    def _header_hover(self, control: tk.Label, inside: bool) -> None:
+        if self._compare:
+            return  # the pressed state wins while comparing
+        try:
+            control.configure(
+                fg=(INK if inside else INK_2),
+                highlightbackground=(MUTED_2 if inside else DIVIDER),
+            )
+        except tk.TclError:
+            pass
 
     def _render_header(self) -> None:
         if not hasattr(self, "_crumb"):
@@ -1049,8 +1111,9 @@ class WorkspaceWindow:
         if has_artifact and self._versions:
             self._version_sel.configure(
                 text=f"v{self._version.number}  {self._version.note or ''}".rstrip(),
-                fg=(COBALT if self._compare else MUTED),
-                bg=(COBALT_SOFT if self._compare else SURFACE),
+                fg=(COBALT if self._compare else INK_2),
+                bg=(COBALT_SOFT if self._compare else CARD),
+                highlightbackground=(COBALT_SOFT if self._compare else DIVIDER),
             )
             if not self._version_sel.winfo_ismapped():
                 self._version_sel.pack(side="left")
@@ -1061,8 +1124,9 @@ class WorkspaceWindow:
         if show_compare:
             self._compare_toggle.configure(
                 text="Compare",
-                fg=(COBALT if self._compare else MUTED),
-                bg=(COBALT_SOFT if self._compare else SURFACE),
+                fg=(COBALT if self._compare else INK_2),
+                bg=(COBALT_SOFT if self._compare else CARD),
+                highlightbackground=(COBALT if self._compare else DIVIDER),
             )
             if not self._compare_toggle.winfo_ismapped():
                 self._compare_toggle.pack(side="left", padx=(self.px(8), 0))
@@ -1334,12 +1398,22 @@ class WorkspaceWindow:
         except Exception:
             label.configure(text="No preview", fg=MUTED, font=self._font("noprev", 12))
             return
-        # Fill the card width with 24px padding on each side and a 1px border.
-        # The height follows the slide's real aspect ratio (16:9 for slides),
-        # so the card is sized to its content and never a tall empty box.
+        # Fit the slide inside the column, by width and by height, keeping its
+        # aspect ratio. The height leaves room for the thumbnail strip, so the
+        # stage never pushes the strip, the activity or the composer out of
+        # the window, and the window never grows to hold it.
         pad = self.px(24) * 2 + 2
         avail_w = max(self.px(160), self._preview_col.winfo_width() - pad)
-        ratio = avail_w / img.width if img.width else 1.0
+        col_h = self._preview_col.winfo_height()
+        if col_h <= 1 and self._top is not None:
+            col_h = self._top.winfo_height() - self.px(260)
+        units = len(self._preview.units) if self._preview is not None else 1
+        strip = self.px(150) if units > 1 else 0
+        avail_h = max(self.px(80), col_h - strip - pad)
+        if not img.width or not img.height:
+            ratio = 1.0
+        else:
+            ratio = min(avail_w / img.width, avail_h / img.height)
         size = (max(1, int(img.width * ratio)), max(1, int(img.height * ratio)))
         photo = ImageTk.PhotoImage(img.resize(size, Image.LANCZOS), master=self._top)
         self._photos["stage"] = photo
@@ -1513,10 +1587,24 @@ class WorkspaceWindow:
         canvas.pack(side="left", fill="both", expand=True)
         inner = tk.Frame(canvas, bg=SURFACE)
         win = canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        def on_inner(_e: Any) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.yview_moveto(1.0)  # open on the newest turn
+
+        inner.bind("<Configure>", on_inner)
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
         self._transcript_inner = inner
         self._fill_transcript(inner)
+
+        def wheel(e: tk.Event) -> str:
+            canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+            return "break"
+
+        stack: List[tk.Misc] = [canvas, inner]
+        while stack:
+            widget = stack.pop()
+            widget.bind("<MouseWheel>", wheel)
+            stack.extend(widget.winfo_children())
 
     def _fill_transcript(self, inner: tk.Frame) -> None:
         turns = self._turns
@@ -1615,7 +1703,9 @@ class WorkspaceWindow:
         body.pack(fill="both", expand=True)
         active = self._active_task()
         if active is not None:
+            # Pinned above the scroll, so Allow and Stop are always in reach.
             self._render_task_card(body, active)
+        body = self._conv_scroll_area(body)
         # Without a file the transcript fills the centre, so the turns are not
         # repeated here; with a file this column is the conversation.
         turns = self._turns if self._artifact is not None else []
@@ -1642,6 +1732,38 @@ class WorkspaceWindow:
                 justify="left", anchor="w",
             ).pack(fill="x", pady=self.px(4))
         self._render_result_files(body)
+        self._bind_conv_wheel(body)
+
+    def _conv_scroll_area(self, parent: tk.Frame) -> tk.Frame:
+        """A vertically scrolling area that opens on its newest line."""
+        canvas = tk.Canvas(parent, bg=SURFACE, highlightthickness=0, bd=0)
+        canvas.pack(fill="both", expand=True)
+        inner = tk.Frame(canvas, bg=SURFACE)
+        item = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        def on_inner(_e: Any) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.yview_moveto(1.0)
+
+        inner.bind("<Configure>", on_inner)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(item, width=e.width))
+        self._conv_canvas = canvas
+        return inner
+
+    def _bind_conv_wheel(self, inner: tk.Frame) -> None:
+        canvas = getattr(self, "_conv_canvas", None)
+        if canvas is None:
+            return
+
+        def wheel(e: tk.Event) -> str:
+            canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+            return "break"
+
+        stack: List[tk.Misc] = [canvas, inner]
+        while stack:
+            widget = stack.pop()
+            widget.bind("<MouseWheel>", wheel)
+            stack.extend(widget.winfo_children())
 
     def _active_task(self) -> Optional[TaskRecord]:
         for task in reversed(self._tasks):
@@ -1913,8 +2035,11 @@ class WorkspaceWindow:
 
         text_row = tk.Frame(self._composer_inner, bg=CARD)
         text_row.pack(fill="x", padx=self.px(12), pady=(self.px(6), self.px(6)))
+        # Buttons first, so a narrow window squeezes the text, not the buttons.
+        actions = tk.Frame(text_row, bg=CARD)
+        actions.pack(side="right", padx=(self.px(8), 0))
         self._composer_text = tk.Text(
-            text_row, height=1, bg=CARD, fg=INK, bd=0, relief="flat",
+            text_row, height=1, width=1, bg=CARD, fg=INK, bd=0, relief="flat",
             font=self._font("composer", 14), wrap="word", insertbackground=COBALT,
             highlightthickness=0, padx=0, pady=self.px(4),
         )
@@ -1927,8 +2052,6 @@ class WorkspaceWindow:
         self._composer_placeholder_on = False
         self._show_composer_placeholder()
 
-        actions = tk.Frame(text_row, bg=CARD)
-        actions.pack(side="right", padx=(self.px(8), 0))
         self._mic_btn = None
         self._send_btn = None
         self._attach_btn = None
@@ -2028,11 +2151,17 @@ class WorkspaceWindow:
         if self._selected_unit is not None:
             label = f"{self._artifact.name}  /  {self._unit_label(self._selected_unit)}"
         tk.Label(
-            chip, text=label, bg=COBALT_SOFT, fg=COBALT, font=self._font("chip", 9),
-            padx=self.px(8), pady=self.px(3),
+            chip, text=label, bg=COBALT_SOFT, fg=COBALT, font=self._font("chip", 12),
+            padx=self.px(10), pady=self.px(4),
         ).pack(side="left")
-        x = tk.Label(chip, text="\u00d7", bg=COBALT_SOFT, fg=COBALT, font=self._font("chipx", 10), cursor="hand2", padx=self.px(4))
-        x.pack(side="left")
+        if self._selected_unit is None:
+            return  # the file itself stays attached; only a slide/section clears
+        size = self.px(22)
+        x = tk.Canvas(chip, width=size, height=size, bg=COBALT_SOFT, highlightthickness=0, bd=0, cursor="hand2")
+        x.pack(side="left", padx=(0, self.px(4)))
+        a, b = self.px(8), size - self.px(8)
+        for coords in ((a, a, b, b), (a, b, b, a)):
+            x.create_line(*coords, fill=COBALT, width=max(1, self.px(1.5)), capstyle="round")
         x.bind("<Button-1>", lambda e: self._clear_unit())
 
     def _clear_unit(self) -> None:
