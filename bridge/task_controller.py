@@ -5,6 +5,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, List, Optional
 
@@ -108,6 +109,8 @@ class TaskController:
         workbench_factory: Optional[Callable[[str], Any]] = None,
         now: Optional[Callable[[], Any]] = None,
         scope_id: str = "personal",
+        observer: Optional[Callable[[dict], None]] = None,
+        show_panel: bool = True,
     ) -> None:
         self.scope_id = scope_id
         self._root = root
@@ -116,6 +119,8 @@ class TaskController:
         self._load_consent = load_consent
         self._save_consent = save_consent
         self._on_event = on_event
+        self._observer = observer
+        self._show_panel = bool(show_panel)
         self._panel_factory = panel_factory
         self._runner_factory = runner_factory or DshTaskRunner
         self._uses_default_runner = runner_factory is None
@@ -148,6 +153,10 @@ class TaskController:
         self._current_turn: Optional[_TaskTurnRecord] = None
         self._chain_stopped = False
         self._session_id: Optional[str] = None
+        self._run_id: Optional[str] = None
+        self._pending_consent_goal: Optional[str] = None
+        self._pending_consent_background = False
+        self._pending_consent_followup = False
 
     def available(self) -> bool:
         return self._runtime() is not None
@@ -227,6 +236,15 @@ class TaskController:
         except Exception:
             pass
 
+    def _notify(self, payload: dict) -> None:
+        callback = self._observer
+        if not callable(callback):
+            return
+        try:
+            callback(payload)
+        except Exception:
+            pass
+
     def _work_area(self) -> Any:
         try:
             return _primary_work_area()
@@ -277,8 +295,10 @@ class TaskController:
             return None
 
     def _show_view(self, view: TaskPanelView) -> None:
-        panel = self._ensure_panel()
         self._panel_state = view.state
+        if not self._show_panel:
+            return
+        panel = self._ensure_panel()
         if panel is None:
             return
         try:
@@ -301,12 +321,13 @@ class TaskController:
         except Exception:
             pass
 
-    def start(self, goal: Any, background: Any = False) -> None:
+    def start(self, goal: Any, background: Any = False, *, context: Any = None) -> None:
         if not _has_text(goal):
             return
         flag = bool(background)
         text = str(goal)
-        self._post(lambda: self._start_on_thread(text, flag))
+        ctx = context if _has_text(context) else None
+        self._post(lambda: self._start_on_thread(text, flag, False, ctx))
 
     def add_note(self, text: Any) -> None:
         """The user spoke while a task ran. The task takes it, or it starts a follow-up."""
@@ -328,7 +349,7 @@ class TaskController:
         self._start_on_thread(note, self._last_background, True)
 
     def _start_on_thread(
-        self, goal: str, background: bool, followup: bool = False
+        self, goal: str, background: bool, followup: bool = False, context: Optional[str] = None
     ) -> None:
         if not self.available():
             return
@@ -336,6 +357,15 @@ class TaskController:
         if consent is False:
             return
         if consent is None:
+            if not self._show_panel:
+                self._pending_consent_goal = goal
+                self._pending_consent_background = background
+                self._pending_consent_followup = bool(followup)
+                self._pending_goal = goal
+                self._pending_background = background
+                self._pending_followup = bool(followup)
+                self._notify({"event": "consent", "goal": goal})
+                return
             self._pending_goal = goal
             self._pending_background = background
             self._pending_followup = bool(followup)
@@ -348,7 +378,7 @@ class TaskController:
                 )
             )
             return
-        self._run_task(goal, background, bool(followup))
+        self._run_task(goal, background, bool(followup), context)
 
     def _recent_turns(self) -> List[_TaskTurnRecord]:
         """Prior turns still inside the follow-up window, oldest first."""
@@ -456,7 +486,7 @@ class TaskController:
             self._session_id = None
 
     def _run_task(
-        self, goal: str, background: bool, followup: bool = False
+        self, goal: str, background: bool, followup: bool = False, context: Optional[str] = None
     ) -> None:
         runtime = self._runtime()
         if runtime is None:
@@ -469,10 +499,18 @@ class TaskController:
         resume_id = self._session_id
         if self._runner is not None:
             self._stop_runner()
-        if not followup or not self._recent_turns():
+        if context is not None:
+            resume_id = None
+        elif not followup or not self._recent_turns():
             resume_id = None
         self._session_id = resume_id
-        run_goal = self._composed_goal(self._date_anchor(goal))
+        if context is not None:
+            run_goal = self._date_anchor(context)
+        else:
+            run_goal = self._composed_goal(self._date_anchor(goal))
+
+        run_id = uuid.uuid4().hex
+        self._run_id = run_id
 
         def on_update(update: TaskUpdate) -> None:
             self._post(lambda: self._apply_update(runner_ref, update, goal, background))
@@ -550,6 +588,7 @@ class TaskController:
         self._last_state = None
         self._last_background = background
         self._record_turn_start(goal, self._last_started)
+        self._notify({"event": "started", "goal": goal, "run_id": run_id})
 
     def _apply_update(
         self,
@@ -628,6 +667,43 @@ class TaskController:
         except Exception:
             return
         self._show_view(view)
+        self._notify_update(state, title, detail, steps, self._output)
+
+    def _notify_update(
+        self,
+        state: Any,
+        title: Any,
+        detail: Any,
+        steps: Any,
+        output: Optional[TaskOutput],
+    ) -> None:
+        step_list: List[Any] = []
+        try:
+            for step in steps or ():
+                if not isinstance(step, (tuple, list)) or len(step) != 2:
+                    continue
+                label, done = step
+                if not isinstance(label, str):
+                    continue
+                step_list.append((label, bool(done)))
+        except Exception:
+            step_list = []
+        output_path: Optional[str] = None
+        if isinstance(output, TaskOutput) and output.kind == "file":
+            target = output.target
+            if isinstance(target, str) and target.strip():
+                output_path = target.strip()
+        self._notify(
+            {
+                "event": "update",
+                "run_id": self._run_id,
+                "state": state,
+                "title": title,
+                "detail": detail,
+                "steps": step_list,
+                "output_path": output_path,
+            }
+        )
 
     def _current_runner(self) -> Any:
         with self._lock:
@@ -654,6 +730,49 @@ class TaskController:
         """An explicit stop: stop the run and drop the warm process."""
         self._stop_runner()
         self._close_warm_host()
+
+    def approve(self, allow: bool) -> None:
+        """Allow or stop a run waiting on a confirm card."""
+        runner = self._current_runner()
+        if allow:
+            if runner is not None:
+                try:
+                    runner.approve(True)
+                except Exception:
+                    pass
+            return
+        self._chain_stopped = True
+        if runner is not None:
+            try:
+                runner.approve(False)
+            except Exception:
+                pass
+        self.stop()
+
+    def resume(self) -> None:
+        """Continue a run that is waiting for the user."""
+        runner = self._current_runner()
+        if runner is None:
+            return
+        try:
+            runner.resume()
+        except Exception:
+            pass
+
+    def grant_consent(self, allow: bool) -> None:
+        """Answer a consent request that arrived through the observer."""
+        goal = self._pending_consent_goal
+        background = self._pending_consent_background
+        followup = self._pending_consent_followup
+        self._pending_consent_goal = None
+        self._pending_consent_background = False
+        self._pending_consent_followup = False
+        self._pending_goal = None
+        self._pending_background = False
+        self._pending_followup = False
+        self._persist_consent(bool(allow))
+        if allow and goal is not None:
+            self._run_task(goal, background, followup)
 
     def _close_warm_host(self) -> None:
         host = self._warm_host
