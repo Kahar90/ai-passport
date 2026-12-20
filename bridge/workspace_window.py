@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageTk
 
+from .doc_preview import unit_diff_lines
 from .workspace_contract import (
     ComposerRequest,
     Preview,
@@ -40,6 +41,7 @@ COBALT_SOFT = "#eef1ff"
 INK = "#0e0f12"
 MUTED = "#5b6070"
 MUTED_2 = "#8a90a0"
+SECTION = "#6b7080"
 DIVIDER = "#e6e8ee"
 SIDEBAR_BG = "#ffffff"
 SURFACE = "#f6f7f9"
@@ -139,13 +141,13 @@ class WorkspaceWindow:
         store: Any,
         previewer: Any,
         actions: WorkspaceActions,
-        scale: float = 1.0,
+        scale: Optional[float] = None,
     ) -> None:
         self.root = root
         self.store = store
         self.previewer = previewer
         self.actions = actions
-        self.scale = scale if scale and scale > 0 else 1.0
+        self.scale = self._compute_scale(scale)
 
         self._top: Optional[tk.Toplevel] = None
         self._visible = False
@@ -163,6 +165,9 @@ class WorkspaceWindow:
         self._status_message = ""
         self._compare = False
         self._comparison: Any = None
+        self._compare_left_id: Optional[str] = None
+        self._compare_right_id: Optional[str] = None
+        self._compare_selected_key: Optional[str] = None
         self._listening = False
         self._search_hits: List[SearchHit] = []
         self._show_deleted = False
@@ -182,6 +187,17 @@ class WorkspaceWindow:
         self._widgets: Dict[str, Any] = {}
 
     # -- scale -----------------------------------------------------------
+    def _compute_scale(self, scale: Optional[float]) -> float:
+        if scale is not None and scale > 0:
+            return float(scale)
+        try:
+            dpi = self.root.winfo_fpixels("1i")
+        except Exception:
+            dpi = 96.0
+        if not dpi or dpi <= 0:
+            dpi = 96.0
+        return max(0.5, min(4.0, dpi / 96.0))
+
     def px(self, value: float) -> int:
         return int(round(float(value) * self.scale))
 
@@ -271,6 +287,9 @@ class WorkspaceWindow:
         self._confirm_delete_id = None
         self._compare = False
         self._comparison = None
+        self._compare_left_id = None
+        self._compare_right_id = None
+        self._compare_selected_key = None
         self._selected_unit = None
         self._stream_text.clear()
         try:
@@ -309,9 +328,21 @@ class WorkspaceWindow:
         if self._top is None:
             return
         if self._artifact is None:
-            self._render_transcript()
+            self._update_stream_transcript()
         else:
             self._render_conversation()
+
+    def _update_stream_transcript(self) -> None:
+        text = self._stream_text.get(self._thread_id or "", "")
+        label = getattr(self, "_stream_label", None)
+        if label is not None and self._stream_label_thread == self._thread_id:
+            try:
+                if label.winfo_exists():
+                    label.configure(text=text)
+                    return
+            except tk.TclError:
+                pass
+        self._render_transcript()
 
     def set_task(self, task: TaskRecord) -> None:
         if task.thread_id != self._thread_id:
@@ -367,8 +398,15 @@ class WorkspaceWindow:
             if self._top is not None:
                 self._render_center()
             return
-        left = self._versions[-2]
-        right = self._versions[-1]
+        left = self._compare_left_version()
+        right = self._compare_right_version()
+        if left is None or right is None or left.id == right.id:
+            self._comparison = None
+            if self._top is not None:
+                self._render_center()
+            return
+        self._compare_left_id = left.id
+        self._compare_right_id = right.id
         previewer = self.previewer
 
         def work() -> None:
@@ -379,6 +417,31 @@ class WorkspaceWindow:
             self._results.put(lambda: self._apply_compare(comp, gen))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _compare_left_version(self) -> Any:
+        if self._compare_left_id is not None:
+            for v in self._versions:
+                if v.id == self._compare_left_id:
+                    return v
+        return self._versions[-2] if len(self._versions) >= 2 else None
+
+    def _compare_right_version(self) -> Any:
+        if self._compare_right_id is not None:
+            for v in self._versions:
+                if v.id == self._compare_right_id:
+                    return v
+        return self._versions[-1] if self._versions else None
+
+    def _set_compare_version(self, side: str, version_id: str) -> None:
+        if side == "left":
+            if version_id == self._compare_right_id:
+                return
+            self._compare_left_id = version_id
+        else:
+            if version_id == self._compare_left_id:
+                return
+            self._compare_right_id = version_id
+        self._load_compare_async()
 
     def _apply_compare(self, comp: Any, gen: int) -> None:
         if gen != self._preview_gen:
@@ -511,11 +574,24 @@ class WorkspaceWindow:
         self._search_entry = tk.Entry(
             search_wrap, textvariable=self._search_var, bd=0, relief="flat",
             bg=HOVER, fg=INK, insertbackground=COBALT,
-            font=self._font("search", 11),
+            font=self._font("search", 13),
         )
-        self._search_entry.place(x=self.px(30), y=self.px(8), relwidth=1.0, width=-self.px(38), height=self.px(18))
+        self._search_entry.place(x=self.px(30), y=self.px(8), relwidth=1.0, width=-self.px(76), height=self.px(18))
         self._search_entry.bind("<KeyRelease>", lambda e: self._on_search_key())
         self._search_entry.bind("<Escape>", lambda e: self._clear_search())
+        self._search_entry.bind("<FocusIn>", lambda e: self._update_search_placeholder())
+        self._search_entry.bind("<FocusOut>", lambda e: self._update_search_placeholder())
+        self._search_placeholder = tk.Label(
+            search_wrap, text="Search", bg=HOVER, fg=MUTED_2,
+            font=self._font("search", 13), anchor="w",
+        )
+        self._search_placeholder.place(x=self.px(30), y=self.px(8), height=self.px(18))
+        self._search_placeholder.bind("<Button-1>", lambda e: self._focus_search())
+        self._search_hint = tk.Label(
+            search_wrap, text="Ctrl+F", bg=HOVER, fg=MUTED_2,
+            font=self._font("searchhint", 11), anchor="e",
+        )
+        self._search_hint.place(relx=1.0, x=-self.px(10), y=self.px(9), height=self.px(16), anchor="ne")
 
         new_row = tk.Frame(sb, bg=SIDEBAR_BG)
         new_row.pack(fill="x", padx=pad, pady=(0, self.px(10)))
@@ -527,8 +603,8 @@ class WorkspaceWindow:
             self._new_btn.pack(fill="x")
 
         self._recent_label = tk.Label(
-            sb, text="Recent", bg=SIDEBAR_BG, fg=MUTED,
-            font=self._font("section", 10, bold=True),
+            sb, text="Recent", bg=SIDEBAR_BG, fg=SECTION,
+            font=self._font("section", 11, bold=True),
             anchor="w",
         )
         self._recent_label.pack(fill="x", padx=pad, pady=(self.px(6), self.px(4)))
@@ -556,7 +632,7 @@ class WorkspaceWindow:
 
         self._deleted_toggle = tk.Label(
             sb, text="Recently deleted", bg=SIDEBAR_BG, fg=MUTED_2,
-            font=self._font("deleted", 10), anchor="w", cursor="hand2",
+            font=self._font("deleted", 12), anchor="w", cursor="hand2",
         )
         self._deleted_toggle.pack(fill="x", padx=pad, pady=(self.px(4), self.px(10)))
         self._deleted_toggle.bind("<Button-1>", lambda e: self._toggle_deleted())
@@ -591,11 +667,28 @@ class WorkspaceWindow:
         c.delete("all")
         h = self.px(34)
         w = c.winfo_width() or self.px(220)
-        self._round_rect(c, 0, 0, w, h, self.px(9), fill=HOVER, outline="")
+        focused = False
+        try:
+            focused = c.focus_get() is self._search_entry
+        except (tk.TclError, KeyError):
+            focused = False
+        outline = COBALT if focused else ""
+        width = self.px(2) if focused else 0
+        self._round_rect(c, 0, 0, w, h, self.px(9), fill=HOVER, outline=outline, width=width)
         cx, cy = self.px(15), h // 2
         rr = self.px(5)
         c.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, outline=MUTED_2, width=max(1, self.px(1.4)))
         c.create_line(cx + rr - 1, cy + rr - 1, cx + rr + self.px(3), cy + rr + self.px(3), fill=MUTED_2, width=max(1, self.px(1.4)))
+
+    def _update_search_placeholder(self) -> None:
+        if not hasattr(self, "_search_placeholder"):
+            return
+        has_text = bool(self._search_var.get().strip())
+        if has_text:
+            self._search_placeholder.place_forget()
+        else:
+            self._search_placeholder.place(x=self.px(30), y=self.px(8), height=self.px(18))
+        self._draw_search_field()
 
     def _icon_button(self, parent: tk.Misc, icon: str, label: str, *, command: Callable[[], None]) -> tk.Frame:
         frame = tk.Frame(parent, bg=SIDEBAR_BG, cursor="hand2")
@@ -638,7 +731,7 @@ class WorkspaceWindow:
         if not threads:
             tk.Label(
                 self._thread_inner, text="No conversations yet", bg=SIDEBAR_BG,
-                fg=MUTED_2, font=self._font("empty", 10), anchor="w",
+                fg=MUTED_2, font=self._font("empty", 12), anchor="w",
             ).pack(fill="x", padx=self.px(8), pady=self.px(6))
             return
         running = self._running_thread_ids()
@@ -660,22 +753,24 @@ class WorkspaceWindow:
     def _render_thread_row(self, thread: Thread, task: Optional[TaskRecord]) -> None:
         selected = thread.id == self._thread_id
         bg = COBALT_SOFT if selected else SIDEBAR_BG
-        row = tk.Frame(self._thread_inner, bg=bg, cursor="hand2")
+        row_h = self.px(36)
+        row = tk.Frame(self._thread_inner, bg=bg, cursor="hand2", height=row_h)
         row.pack(fill="x", padx=self.px(4), pady=self.px(1))
+        row.pack_propagate(False)
 
         dot_w = self.px(12)
-        dot = tk.Canvas(row, width=dot_w, height=self.px(30), bg=bg, highlightthickness=0, bd=0)
+        dot = tk.Canvas(row, width=dot_w, height=row_h, bg=bg, highlightthickness=0, bd=0)
         dot.pack(side="left")
         if task is not None:
-            cx, cy = dot_w // 2, self.px(15)
+            cx, cy = dot_w // 2, row_h // 2
             r = self.px(3)
             dot.create_oval(cx - r, cy - r, cx + r, cy + r, fill=COBALT, outline="")
 
         right = tk.Frame(row, bg=bg)
-        right.pack(side="left", fill="x", expand=True, padx=(self.px(2), self.px(8)), pady=self.px(6))
+        right.pack(side="left", fill="both", expand=True, padx=(self.px(2), self.px(8)))
         title_row = tk.Frame(right, bg=bg)
-        title_row.pack(fill="x")
-        title_font = self._font("row", 11, bold=selected)
+        title_row.pack(fill="x", expand=True)
+        title_font = self._font("row", 13, bold=selected)
         avail = self.px(SIDEBAR_W - 90)
         tk.Label(
             title_row, text=_ellipsize(thread.title, title_font, avail),
@@ -683,12 +778,12 @@ class WorkspaceWindow:
         ).pack(side="left")
         tk.Label(
             title_row, text=_relative_time(thread.updated_at), bg=bg,
-            fg=MUTED_2, font=self._font("time", 9), anchor="e",
+            fg=MUTED_2, font=self._font("time", 11), anchor="e",
         ).pack(side="right")
         if thread.off_record:
             tk.Label(
                 right, text="Off the record", bg=bg, fg=MUTED_2,
-                font=self._font("offrec", 9), anchor="w",
+                font=self._font("offrec", 11), anchor="w",
             ).pack(fill="x")
 
         for widget in (row, right, title_row):
@@ -726,7 +821,7 @@ class WorkspaceWindow:
         if not deleted:
             tk.Label(
                 self._thread_inner, text="Nothing deleted", bg=SIDEBAR_BG,
-                fg=MUTED_2, font=self._font("empty", 10), anchor="w",
+                fg=MUTED_2, font=self._font("empty", 12), anchor="w",
             ).pack(fill="x", padx=self.px(8), pady=self.px(6))
             return
         for thread in deleted:
@@ -854,6 +949,7 @@ class WorkspaceWindow:
         self._body.pack(fill="both", expand=True, padx=self.px(24), pady=(0, self.px(8)))
 
         self._preview_col = tk.Frame(self._body, bg=SURFACE)
+        self._conv_divider = tk.Frame(self._body, bg=DIVIDER, width=1)
         self._conv_col = tk.Frame(self._body, bg=SURFACE, width=self.px(CONV_W))
         self._narrow = None
         self._layout_body(False)
@@ -871,7 +967,11 @@ class WorkspaceWindow:
     def _layout_body(self, narrow: bool) -> None:
         self._narrow = narrow
         self._preview_col.pack_forget()
+        self._conv_divider.pack_forget()
         self._conv_col.pack_forget()
+        if self._is_empty():
+            self._preview_col.pack(side="top", fill="both", expand=True)
+            return
         if narrow:
             self._preview_col.pack(side="top", fill="both", expand=True)
             self._conv_col.configure(width=self.px(CONV_W), height=self.px(180))
@@ -880,7 +980,8 @@ class WorkspaceWindow:
         else:
             self._conv_col.configure(width=self.px(CONV_W))
             self._preview_col.pack(side="left", fill="both", expand=True)
-            self._conv_col.pack(side="right", fill="y", padx=(self.px(16), 0))
+            self._conv_divider.pack(side="left", fill="y", padx=(self.px(16), self.px(16)))
+            self._conv_col.pack(side="right", fill="y")
             self._conv_col.pack_propagate(False)
 
     def _build_header(self) -> None:
@@ -889,25 +990,25 @@ class WorkspaceWindow:
         left = tk.Frame(self._header, bg=SURFACE)
         left.pack(side="left", fill="x", expand=True)
         self._crumb = tk.Label(
-            left, text="", bg=SURFACE, fg=MUTED, font=self._font("crumb", 11), anchor="w",
+            left, text="", bg=SURFACE, fg=MUTED, font=self._font("crumb", 12), anchor="w",
         )
         self._crumb.pack(fill="x")
         self._title_lbl = tk.Label(
             left, text="", bg=SURFACE, fg=INK,
-            font=self._font("title", 15, bold=True, display=True), anchor="w",
+            font=self._font("title", 18, bold=True, display=True), anchor="w",
         )
         self._title_lbl.pack(fill="x", pady=(self.px(2), 0))
 
         right = tk.Frame(self._header, bg=SURFACE)
         right.pack(side="right")
         self._version_sel = tk.Label(
-            right, text="", bg=SURFACE, fg=MUTED, font=self._font("version", 10),
+            right, text="", bg=SURFACE, fg=MUTED, font=self._font("version", 12),
             cursor="hand2", padx=self.px(8), pady=self.px(4),
         )
         self._version_sel.pack(side="left")
-        self._version_sel.bind("<Button-1>", lambda e: self._cycle_version())
+        self._version_sel.bind("<Button-1>", lambda e: self._version_menu(e))
         self._compare_toggle = tk.Label(
-            right, text="Compare", bg=SURFACE, fg=MUTED, font=self._font("compare", 10),
+            right, text="Compare", bg=SURFACE, fg=MUTED, font=self._font("compare", 12),
             cursor="hand2", padx=self.px(10), pady=self.px(4),
         )
         self._compare_toggle.pack(side="left", padx=(self.px(8), 0))
@@ -925,23 +1026,58 @@ class WorkspaceWindow:
             self._crumb.configure(text="")
         title = self._thread.title if self._thread is not None else "New conversation"
         self._title_lbl.configure(text=title)
-        if self._versions:
+        has_artifact = self._artifact is not None
+        if has_artifact and self._versions:
             self._version_sel.configure(
-                text=f"v{self._version.number} of {len(self._versions)}",
+                text=f"v{self._version.number}  {self._version.note or ''}".rstrip(),
                 fg=(COBALT if self._compare else MUTED),
                 bg=(COBALT_SOFT if self._compare else SURFACE),
             )
+            if not self._version_sel.winfo_ismapped():
+                self._version_sel.pack(side="left")
         else:
             self._version_sel.configure(text="")
-        self._compare_toggle.configure(
-            text="Compare",
-            fg=(COBALT if self._compare else MUTED),
-            bg=(COBALT_SOFT if self._compare else SURFACE),
-        )
+            self._version_sel.pack_forget()
+        show_compare = has_artifact and len(self._versions) >= 2
+        if show_compare:
+            self._compare_toggle.configure(
+                text="Compare",
+                fg=(COBALT if self._compare else MUTED),
+                bg=(COBALT_SOFT if self._compare else SURFACE),
+            )
+            if not self._compare_toggle.winfo_ismapped():
+                self._compare_toggle.pack(side="left", padx=(self.px(8), 0))
+        else:
+            self._compare_toggle.pack_forget()
 
     def _unit_label(self, unit: UnitRef) -> str:
         base = f"{unit.kind.capitalize()} {unit.index}"
         return base
+
+    def _version_menu(self, event: tk.Event) -> None:
+        if not self._versions:
+            return
+        menu = tk.Menu(self._top, tearoff=0)
+        for version in reversed(self._versions):
+            label = f"v{version.number}"
+            if version.note:
+                label += f"  {version.note}"
+            label += f"  {_relative_time(version.created_at)}"
+            menu.add_command(
+                label=label,
+                command=lambda v=version: self._select_version(v),
+            )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _select_version(self, version: Any) -> None:
+        self._version = version
+        self._selected_unit = None
+        self._load_preview_async()
+        self._render_header()
+        self._render_composer_chip()
 
     def _cycle_version(self) -> None:
         if len(self._versions) < 2:
@@ -957,6 +1093,9 @@ class WorkspaceWindow:
     def _toggle_compare(self) -> None:
         self._compare = not self._compare
         if self._compare:
+            self._compare_left_id = None
+            self._compare_right_id = None
+            self._compare_selected_key = None
             self._load_compare_async()
         self._render_center()
         self._render_header()
@@ -977,7 +1116,10 @@ class WorkspaceWindow:
             self._render_compare()
             return
         if self._artifact is None:
-            self._render_transcript()
+            if self._is_empty():
+                self._render_empty_center()
+            else:
+                self._render_transcript()
             return
         if self._preview is None:
             self._render_loading()
@@ -995,15 +1137,15 @@ class WorkspaceWindow:
         for w, h in ((0.4, 22), (0.9, 14), (0.85, 14), (0.7, 14)):
             row = tk.Frame(inner, bg=CARD)
             row.pack(fill="x", pady=self.px(6))
-            row.update_idletasks()
             block = tk.Frame(row, bg=HOVER, height=self.px(h))
-            block.pack(side="left", fill="x", expand=True)
+            block.pack(side="left")
             block.pack_propagate(False)
-            spacer = tk.Frame(row, bg=CARD)
-            spacer.configure(width=0)
             row._fraction = w
             row._block = block
             row.bind("<Configure>", lambda e, r=row: self._size_skeleton(r))
+        inner.update_idletasks()
+        for row in inner.winfo_children():
+            self._size_skeleton(row)
 
     def _size_skeleton(self, row: tk.Frame) -> None:
         block = getattr(row, "_block", None)
@@ -1020,7 +1162,7 @@ class WorkspaceWindow:
         inner.place(relx=0.5, rely=0.45, anchor="center")
         tk.Label(
             inner, text=self._status_message or "Something went wrong.", bg=CARD,
-            fg=INK, font=self._font("errmsg", 12), wraplength=self.px(360), justify="center",
+            fg=INK, font=self._font("errmsg", 13), wraplength=self.px(360), justify="center",
         ).pack()
         if self.actions.on_retry is not None:
             btn = self._pill(inner, "Try again", primary=True, command=self._call_retry)
@@ -1037,7 +1179,7 @@ class WorkspaceWindow:
         ).pack()
         tk.Label(
             inner, text=self._status_message or "Set it up to let Passport work with your files.",
-            bg=CARD, fg=MUTED, font=self._font("offlinemsg", 11),
+            bg=CARD, fg=MUTED, font=self._font("offlinemsg", 12),
             wraplength=self.px(360), justify="center",
         ).pack(pady=(self.px(6), 0))
         if self.actions.on_setup is not None:
@@ -1055,7 +1197,7 @@ class WorkspaceWindow:
         ).pack()
         tk.Label(
             inner, text=self._preview.fallback, bg=CARD, fg=MUTED,
-            font=self._font("fbmsg", 11),
+            font=self._font("fbmsg", 12),
         ).pack(pady=(self.px(6), 0))
         if self.actions.on_open_file is not None and self._artifact is not None:
             btn = self._pill(
@@ -1075,7 +1217,7 @@ class WorkspaceWindow:
         bg = COBALT if primary else CARD
         fg = "#ffffff" if primary else COBALT
         lbl = tk.Label(
-            parent, text=text, bg=bg, fg=fg, font=self._font("pill", 10, bold=True),
+            parent, text=text, bg=bg, fg=fg, font=self._font("pill", 12, bold=True),
             padx=self.px(16), pady=self.px(7), cursor="hand2",
             highlightthickness=(0 if primary else 1),
             highlightbackground=(COBALT if not primary else bg),
@@ -1096,19 +1238,66 @@ class WorkspaceWindow:
             self._render_fallback()
 
     def _render_slides(self, preview: Preview) -> None:
-        card = self._white_card()
-        card.pack(fill="both", expand=True)
-        stage = tk.Frame(card, bg=CARD)
-        stage.pack(fill="both", expand=True, padx=self.px(20), pady=(self.px(20), self.px(10)))
+        outer = tk.Frame(self._preview_col, bg=SURFACE)
+        outer.pack(fill="both", expand=True)
         current = self._current_unit(preview)
+
+        stage_shell = self._shadow_card(outer)
+        stage_shell.pack(fill="x", pady=(0, self.px(16)))
+        stage = tk.Frame(stage_shell._card, bg=CARD)
+        stage.pack(fill="x", padx=self.px(24), pady=self.px(24))
         image_lbl = tk.Label(stage, bg=CARD)
-        image_lbl.pack(fill="both", expand=True)
+        image_lbl.pack(fill="x")
         self._show_unit_image(image_lbl, current)
 
-        strip = tk.Frame(card, bg=CARD)
-        strip.pack(fill="x", padx=self.px(20), pady=(0, self.px(16)))
+        strip_wrap = tk.Frame(outer, bg=SURFACE)
+        strip_wrap.pack(fill="x")
+        self._render_filmstrip(strip_wrap, preview, current)
+
+    def _shadow_card(self, parent: tk.Misc) -> tk.Frame:
+        # Soft shadow imitation: a 2px #eef0f4 bottom line behind a 1px
+        # #e6e8ee bordered white card. The shell is what gets packed.
+        shell = tk.Frame(parent, bg="#eef0f4")
+        card = tk.Frame(shell, bg=CARD, highlightthickness=1, highlightbackground=DIVIDER)
+        card.pack(fill="both", expand=True, padx=(0, 0), pady=(0, self.px(2)))
+        shell._card = card
+        return shell
+
+    def _render_filmstrip(self, parent: tk.Misc, preview: Preview,
+                          current: Optional[PreviewUnit]) -> None:
+        canvas = tk.Canvas(parent, bg=SURFACE, highlightthickness=0, bd=0,
+                           height=self.px(96))
+        scroll = tk.Scrollbar(parent, orient="horizontal", command=canvas.xview)
+        canvas.configure(xscrollcommand=scroll.set)
+        canvas.pack(fill="x", expand=True)
+        inner = tk.Frame(canvas, bg=SURFACE)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         for unit in preview.units:
-            self._make_thumb(strip, unit, current)
+            self._make_thumb(inner, unit, current)
+
+        def _sync_scroll(_event=None) -> None:
+            try:
+                cw = canvas.winfo_width()
+                if cw <= 1:
+                    cw = parent.winfo_width()
+                need = cw > 1 and inner.winfo_reqwidth() > cw
+            except tk.TclError:
+                return
+            if need and not scroll.winfo_ismapped():
+                scroll.pack(fill="x")
+            elif not need and scroll.winfo_ismapped():
+                scroll.pack_forget()
+
+        inner.bind("<Configure>", lambda e: (canvas.configure(scrollregion=canvas.bbox("all")), _sync_scroll()))
+        canvas.bind("<Configure>", lambda e: _sync_scroll())
+        parent.bind("<Configure>", lambda e: _sync_scroll())
+        self._top.after_idle(_sync_scroll)
+        canvas.bind("<Shift-MouseWheel>",
+                    lambda e: canvas.xview_scroll(-1 if e.delta > 0 else 1, "units"))
+        canvas.bind("<MouseWheel>",
+                    lambda e: canvas.xview_scroll(-1 if e.delta > 0 else 1, "units"))
 
     def _current_unit(self, preview: Preview) -> Optional[PreviewUnit]:
         if self._selected_unit is not None:
@@ -1119,16 +1308,19 @@ class WorkspaceWindow:
 
     def _show_unit_image(self, label: tk.Label, unit: Optional[PreviewUnit]) -> None:
         if unit is None or not unit.image_path:
-            label.configure(text="No preview", fg=MUTED, font=self._font("noprev", 11))
+            label.configure(text="No preview", fg=MUTED, font=self._font("noprev", 12))
             return
         try:
             img = Image.open(unit.image_path)
         except Exception:
-            label.configure(text="No preview", fg=MUTED, font=self._font("noprev", 11))
+            label.configure(text="No preview", fg=MUTED, font=self._font("noprev", 12))
             return
-        avail_w = max(self.px(120), self._preview_col.winfo_width() - self.px(80))
-        avail_h = max(self.px(120), self._preview_col.winfo_height() - self.px(140))
-        ratio = min(avail_w / img.width, avail_h / img.height)
+        # Fill the card width with 24px padding on each side and a 1px border.
+        # The height follows the slide's real aspect ratio (16:9 for slides),
+        # so the card is sized to its content and never a tall empty box.
+        pad = self.px(24) * 2 + 2
+        avail_w = max(self.px(160), self._preview_col.winfo_width() - pad)
+        ratio = avail_w / img.width if img.width else 1.0
         size = (max(1, int(img.width * ratio)), max(1, int(img.height * ratio)))
         photo = ImageTk.PhotoImage(img.resize(size, Image.LANCZOS), master=self._top)
         self._photos["stage"] = photo
@@ -1136,52 +1328,61 @@ class WorkspaceWindow:
 
     def _make_thumb(self, parent: tk.Misc, unit: PreviewUnit, current: Optional[PreviewUnit]) -> None:
         selected = current is not None and unit.ref.key == current.ref.key
+        col = tk.Frame(parent, bg=SURFACE, cursor="hand2")
+        col.pack(side="left", padx=(0, self.px(10)))
         holder = tk.Frame(
-            parent, bg=(COBALT if selected else DIVIDER),
+            col, bg=(COBALT if selected else DIVIDER),
             padx=(2 if selected else 1), pady=(2 if selected else 1),
-            cursor="hand2",
         )
-        holder.pack(side="left", padx=(0, self.px(8)))
+        holder.pack()
         thumb = tk.Label(holder, bg=CARD)
         thumb.pack()
+        tw = self.px(120)
         if unit.image_path:
             try:
                 img = Image.open(unit.image_path)
-                tw = self.px(96)
                 th = max(1, int(tw * img.height / img.width))
                 photo = ImageTk.PhotoImage(img.resize((tw, th), Image.LANCZOS), master=self._top)
                 self._photos[f"thumb-{unit.ref.key}"] = photo
                 thumb.configure(image=photo)
             except Exception:
-                thumb.configure(text=f"{unit.ref.index}", width=8, height=3)
+                thumb.configure(text=f"{unit.ref.index}", width=14, height=5)
         else:
-            thumb.configure(text=f"{unit.ref.index}", width=8, height=3, fg=MUTED)
-        for w in (holder, thumb):
+            thumb.configure(text=f"{unit.ref.index}", width=14, height=5, fg=MUTED)
+        num = tk.Label(
+            col, text=str(unit.ref.index), bg=SURFACE,
+            fg=(COBALT if selected else MUTED_2),
+            font=self._font("thumbnum", 11), anchor="center",
+        )
+        num.pack(pady=(self.px(4), 0))
+        for w in (col, holder, thumb, num):
             w.bind("<Button-1>", lambda e, u=unit.ref: self.select_unit(u))
 
     def _render_sheet(self, preview: Preview) -> None:
         card = self._white_card()
         card.pack(fill="both", expand=True)
-        tabs = tk.Frame(card, bg=CARD)
-        tabs.pack(fill="x", padx=self.px(16), pady=(self.px(14), self.px(6)))
+        grid_holder = tk.Frame(card, bg=CARD)
+        grid_holder.pack(fill="both", expand=True, padx=self.px(16), pady=(self.px(16), 0))
+        canvas = tk.Canvas(grid_holder, bg=CARD, highlightthickness=0, bd=0)
+        canvas.pack(fill="both", expand=True)
         current = self._current_unit(preview)
+        canvas.bind("<Configure>", lambda e, u=current: self._draw_sheet_grid(canvas, u))
+
+        tabs = tk.Frame(card, bg=CARD)
+        tabs.pack(fill="x", padx=self.px(16), pady=(self.px(8), self.px(12)))
         for unit in preview.units:
             selected = current is not None and unit.ref.key == current.ref.key
             tab = tk.Label(
                 tabs, text=unit.ref.title or f"Sheet {unit.ref.index}",
                 bg=(COBALT_SOFT if selected else CARD),
                 fg=(COBALT if selected else MUTED),
-                font=self._font("tab", 10, bold=selected),
-                padx=self.px(12), pady=self.px(5), cursor="hand2",
+                font=self._font("tab", 12, bold=selected),
+                padx=self.px(14), pady=self.px(6), cursor="hand2",
+                highlightthickness=1,
+                highlightbackground=(COBALT if selected else DIVIDER),
             )
             tab.pack(side="left", padx=(0, self.px(6)))
             tab.bind("<Button-1>", lambda e, u=unit.ref: self.select_unit(u))
-
-        grid_holder = tk.Frame(card, bg=CARD)
-        grid_holder.pack(fill="both", expand=True, padx=self.px(16), pady=(0, self.px(16)))
-        canvas = tk.Canvas(grid_holder, bg=CARD, highlightthickness=0, bd=0)
-        canvas.pack(fill="both", expand=True)
-        canvas.bind("<Configure>", lambda e, u=current: self._draw_sheet_grid(canvas, u))
 
     def _draw_sheet_grid(self, canvas: tk.Canvas, unit: Optional[PreviewUnit]) -> None:
         canvas.delete("all")
@@ -1190,59 +1391,103 @@ class WorkspaceWindow:
         rows = unit.rows
         cols = max(len(r) for r in rows)
         row_h = self.px(28)
-        head_w = self.px(96)
-        col_w = self.px(90)
+        head_w = self.px(120)
+        col_w = self.px(110)
         x0 = self.px(8)
         y0 = self.px(8)
         line = DIVIDER
-        font = self._font("cell", 10)
-        head_font = self._font("cellhead", 10, bold=True)
+        font = self._font("cell", 12)
+        head_font = self._font("cellhead", 12, bold=True)
+        total_w = head_w + cols * col_w
+        total_h = len(rows) * row_h
+        canvas.create_rectangle(x0, y0, x0 + total_w, y0 + row_h, fill=HOVER, outline="")
         for r, row in enumerate(rows):
             y = y0 + r * row_h
-            canvas.create_line(x0, y + row_h, x0 + head_w + cols * col_w, y + row_h, fill=line)
-            canvas.create_text(x0 + self.px(8), y + row_h // 2, text=str(r + 1), anchor="w", fill=MUTED_2, font=self._font("rownum", 9))
+            canvas.create_line(x0, y + row_h, x0 + total_w, y + row_h, fill=line)
+            canvas.create_text(x0 + self.px(8), y + row_h // 2, text=str(r + 1),
+                               anchor="w", fill=MUTED_2, font=self._font("rownum", 11))
             for c in range(cols):
                 x = x0 + head_w + c * col_w
                 canvas.create_line(x, y, x, y + row_h, fill=line)
                 val = row[c] if c < len(row) else ""
-                f = head_font if r == 0 else font
-                fg = INK if r == 0 else MUTED
-                canvas.create_text(x + self.px(8), y + row_h // 2, text=str(val), anchor="w", fill=fg, font=f)
+                is_head = (r == 0)
+                first_col = (c == 0)
+                f = head_font if is_head else font
+                fg = INK if is_head else MUTED
+                if is_head or first_col:
+                    canvas.create_text(x + self.px(8), y + row_h // 2, text=str(val),
+                                       anchor="w", fill=fg, font=f)
+                else:
+                    canvas.create_text(x + col_w - self.px(8), y + row_h // 2, text=str(val),
+                                       anchor="e", fill=fg, font=f)
         for c in range(cols + 1):
             x = x0 + head_w + c * col_w
-            canvas.create_line(x, y0, x, y0 + len(rows) * row_h, fill=line)
-        canvas.create_line(x0, y0, x0, y0 + len(rows) * row_h, fill=line)
-        canvas.create_line(x0, y0, x0 + head_w + cols * col_w, y0, fill=line)
+            canvas.create_line(x, y0, x, y0 + total_h, fill=line)
+        canvas.create_line(x0, y0, x0, y0 + total_h, fill=line)
+        canvas.create_line(x0, y0, x0 + total_w, y0, fill=line)
+        canvas.create_line(x0, y0 + row_h, x0 + total_w, y0 + row_h, fill=line)
 
     def _render_doc(self, preview: Preview) -> None:
-        card = self._white_card()
-        card.pack(fill="both", expand=True)
-        text = tk.Text(
-            card, bg=CARD, fg=INK, bd=0, relief="flat", wrap="word",
-            font=self._font("doc", 12), padx=self.px(28), pady=self.px(24),
-            highlightthickness=0, cursor="arrow",
-        )
-        text.pack(fill="both", expand=True)
+        outer = tk.Frame(self._preview_col, bg=SURFACE)
+        outer.pack(fill="both", expand=True)
+        canvas = tk.Canvas(outer, bg=SURFACE, highlightthickness=0, bd=0)
+        scroll = tk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        inner = tk.Frame(canvas, bg=SURFACE)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfigure(win, width=min(e.width, self.px(760))))
         current = self._current_unit(preview)
         for unit in preview.units:
             selected = current is not None and unit.ref.key == current.ref.key
-            if selected:
-                text.tag_configure(f"sel-{unit.ref.key}", background=COBALT_SOFT)
-            start = text.index("end-1c")
-            text.insert("end", f"{unit.ref.title}\n", ("head", f"unit-{unit.ref.key}"))
-            text.insert("end", f"{unit.text}\n\n", (f"unit-{unit.ref.key}",))
-            if selected:
-                text.tag_add(f"sel-{unit.ref.key}", start, "end-1c")
-        text.tag_configure("head", font=self._font("dochead", 13, bold=True), spacing1=self.px(8), spacing3=self.px(4))
-        for unit in preview.units:
-            tag = f"unit-{unit.ref.key}"
-            text.tag_bind(tag, "<Button-1>", lambda e, u=unit.ref: self.select_unit(u))
-        text.configure(state="disabled")
+            card = tk.Frame(
+                inner, bg=CARD, highlightthickness=1,
+                highlightbackground=(COBALT if selected else DIVIDER),
+            )
+            card.pack(fill="x", padx=self.px(24), pady=(0, self.px(12)))
+            body = tk.Frame(card, bg=CARD)
+            body.pack(fill="x", padx=self.px(20), pady=self.px(16))
+            tk.Label(
+                body, text=unit.ref.title, bg=CARD, fg=INK,
+                font=self._font("dochead", 13, bold=True), anchor="w",
+            ).pack(fill="x")
+            txt = tk.Text(
+                body, bg=CARD, fg=MUTED, bd=0, relief="flat", wrap="word",
+                font=self._font("doc", 14), height=1, highlightthickness=0,
+                cursor="arrow", padx=0, pady=self.px(6),
+            )
+            txt.insert("1.0", unit.text)
+            txt.configure(state="disabled")
+            self._fit_text_height(txt, unit.text, self.px(700))
+            txt.pack(fill="x")
+            for w in (card, body, txt):
+                w.bind("<Button-1>", lambda e, u=unit.ref: self.select_unit(u))
+
+    def _fit_text_height(self, txt: tk.Text, text: str, wrap_px: int) -> None:
+        font = txt.cget("font")
+        try:
+            f = tkfont.Font(root=self._top, font=font)
+        except tk.TclError:
+            return
+        chars_per_line = max(1, int(wrap_px / max(1, f.measure("m"))))
+        lines = 0
+        for para in (text or "").split("\n"):
+            lines += max(1, (len(para) + chars_per_line - 1) // chars_per_line)
+        txt.configure(height=max(1, lines))
 
     # -- transcript ------------------------------------------------------
     def _render_transcript(self) -> None:
+        for child in self._preview_col.winfo_children():
+            child.destroy()
+        self._stream_label = None
+        self._stream_label_thread = None
         holder = tk.Frame(self._preview_col, bg=SURFACE)
         holder.pack(fill="both", expand=True)
+        self._transcript_holder = holder
         canvas = tk.Canvas(holder, bg=SURFACE, highlightthickness=0, bd=0)
         scroll = tk.Scrollbar(holder, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=scroll.set)
@@ -1262,35 +1507,45 @@ class WorkspaceWindow:
         if not turns and not self._stream_text:
             tk.Label(
                 inner, text="Ask or give Passport a task", bg=SURFACE, fg=MUTED,
-                font=self._font("emptyconv", 12),
+                font=self._font("emptyconv", 13),
             ).pack(pady=self.px(40))
             return
         for turn in turns:
             self._render_turn(inner, turn)
         stream = self._stream_text.get(self._thread_id or "", "")
         if stream:
-            self._render_turn(inner, Turn(
+            self._stream_label = self._render_turn(inner, Turn(
                 id="stream", thread_id=self._thread_id or "", seq=0,
                 role="assistant", kind="ask", text=stream, created_at=0,
             ))
+            self._stream_label_thread = self._thread_id
 
-    def _render_turn(self, parent: tk.Frame, turn: Turn) -> None:
+    def _render_turn(self, parent: tk.Frame, turn: Turn) -> Optional[tk.Label]:
         if turn.role == "user":
             row = tk.Frame(parent, bg=SURFACE)
             row.pack(fill="x", pady=self.px(6))
             bubble = tk.Label(
                 row, text=turn.text, bg=COBALT_SOFT, fg=INK,
-                font=self._font("user", 11), wraplength=self.px(420),
+                font=self._font("user", 13), wraplength=self.px(420),
                 justify="left", anchor="w", padx=self.px(12), pady=self.px(8),
             )
             bubble.pack(side="right")
+            return None
         else:
             lbl = tk.Label(
                 parent, text=turn.text, bg=SURFACE, fg=INK,
-                font=self._font("assistant", 11), wraplength=self.px(520),
+                font=self._font("assistant", 13), wraplength=self.px(520),
                 justify="left", anchor="w",
             )
             lbl.pack(fill="x", pady=self.px(6))
+            return lbl
+
+    def _render_empty_center(self) -> None:
+        holder = tk.Frame(self._preview_col, bg=SURFACE)
+        holder.pack(fill="both", expand=True)
+        box = tk.Frame(holder, bg=SURFACE)
+        box.place(relx=0.5, rely=0.42, anchor="center")
+        self._render_empty(box)
 
     def _render_empty(self, parent: tk.Frame) -> None:
         box = tk.Frame(parent, bg=SURFACE)
@@ -1315,20 +1570,24 @@ class WorkspaceWindow:
         )
         for prompt in examples:
             btn = tk.Label(
-                box, text=prompt, bg=CARD, fg=INK, font=self._font("example", 11),
+                box, text=prompt, bg=CARD, fg=INK, font=self._font("example", 13),
                 padx=self.px(16), pady=self.px(9), cursor="hand2",
                 highlightthickness=1, highlightbackground=DIVIDER,
             )
             btn.pack(fill="x", pady=self.px(4))
             btn.bind("<Button-1>", lambda e, p=prompt: self._fill_composer(p))
+            btn.bind("<Enter>", lambda e, b=btn: b.configure(bg=HOVER))
+            btn.bind("<Leave>", lambda e, b=btn: b.configure(bg=CARD))
 
     # -- conversation column --------------------------------------------
     def _render_conversation(self) -> None:
         for child in self._conv_col.winfo_children():
             child.destroy()
+        if self._is_empty():
+            return
         head = tk.Label(
-            self._conv_col, text="Activity", bg=SURFACE, fg=MUTED,
-            font=self._font("convhead", 10, bold=True), anchor="w",
+            self._conv_col, text="Activity", bg=SURFACE, fg=SECTION,
+            font=self._font("convhead", 11, bold=True), anchor="w",
         )
         head.pack(fill="x", pady=(self.px(4), self.px(8)))
         body = tk.Frame(self._conv_col, bg=SURFACE)
@@ -1340,13 +1599,13 @@ class WorkspaceWindow:
             if turn.role == "user":
                 tk.Label(
                     body, text=turn.text, bg=COBALT_SOFT, fg=INK,
-                    font=self._font("convuser", 10), wraplength=self.px(CONV_W - 40),
+                    font=self._font("convuser", 13), wraplength=self.px(CONV_W - 40),
                     justify="left", anchor="w", padx=self.px(10), pady=self.px(7),
                 ).pack(fill="x", pady=self.px(4))
             else:
                 tk.Label(
                     body, text=turn.text, bg=SURFACE, fg=INK,
-                    font=self._font("convassist", 10), wraplength=self.px(CONV_W - 20),
+                    font=self._font("convassist", 13), wraplength=self.px(CONV_W - 20),
                     justify="left", anchor="w",
                 ).pack(fill="x", pady=self.px(4))
         self._render_result_files(body)
@@ -1364,7 +1623,7 @@ class WorkspaceWindow:
         inner.pack(fill="x", padx=self.px(14), pady=self.px(12))
         tk.Label(
             inner, text=task.title or task.goal, bg=CARD, fg=INK,
-            font=self._font("tasktitle", 11, bold=True), anchor="w",
+            font=self._font("tasktitle", 13, bold=True), anchor="w",
             wraplength=self.px(CONV_W - 60), justify="left",
         ).pack(fill="x")
         for step in task.steps:
@@ -1379,7 +1638,7 @@ class WorkspaceWindow:
                 mark.create_oval(self.px(4), self.px(4), self.px(12), self.px(12), outline=MUTED_2)
             tk.Label(
                 row, text=step.label, bg=CARD, fg=(MUTED if step.done else INK),
-                font=self._font("step", 10), anchor="w",
+                font=self._font("step", 12), anchor="w",
             ).pack(side="left", padx=(self.px(6), 0))
 
         btns = tk.Frame(inner, bg=CARD)
@@ -1413,15 +1672,15 @@ class WorkspaceWindow:
             icon.pack(side="left")
             self._draw_file_icon(icon, artifact.kind)
             tk.Label(
-                row, text=_ellipsize(artifact.name, self._font("file", 10), self.px(CONV_W - 160)),
-                bg=SURFACE, fg=INK, font=self._font("file", 10), anchor="w",
+                row, text=_ellipsize(artifact.name, self._font("file", 12), self.px(CONV_W - 160)),
+                bg=SURFACE, fg=INK, font=self._font("file", 12), anchor="w",
             ).pack(side="left", padx=(self.px(6), 0))
             if self.actions.on_open_file is not None:
-                op = tk.Label(row, text="Open", bg=SURFACE, fg=COBALT, font=self._font("filelink", 9), cursor="hand2")
+                op = tk.Label(row, text="Open", bg=SURFACE, fg=COBALT, font=self._font("filelink", 11), cursor="hand2")
                 op.pack(side="right")
                 op.bind("<Button-1>", lambda e, p=artifact.source_path: self._open_file(p))
             if len(self._versions) > 1:
-                sv = tk.Label(row, text="Show versions", bg=SURFACE, fg=MUTED, font=self._font("filelink", 9), cursor="hand2")
+                sv = tk.Label(row, text="Show versions", bg=SURFACE, fg=MUTED, font=self._font("filelink", 11), cursor="hand2")
                 sv.pack(side="right", padx=(0, self.px(10)))
                 sv.bind("<Button-1>", lambda e: self._toggle_compare())
 
@@ -1445,39 +1704,53 @@ class WorkspaceWindow:
         holder = tk.Frame(self._preview_col, bg=SURFACE)
         holder.pack(fill="both", expand=True)
         cols = tk.Frame(holder, bg=SURFACE)
-        cols.pack(fill="both", expand=True)
+        cols.pack(fill="x")
         left = tk.Frame(cols, bg=SURFACE)
         left.pack(side="left", fill="both", expand=True, padx=(0, self.px(8)))
         right = tk.Frame(cols, bg=SURFACE)
         right.pack(side="left", fill="both", expand=True, padx=(self.px(8), 0))
-        left_ver = self._versions[-2] if len(self._versions) >= 2 else None
-        right_ver = self._versions[-1] if self._versions else None
+        left_ver = self._compare_left_version()
+        right_ver = self._compare_right_version()
         changed_keys = {c.ref.key for c in comp.changes if c.change != "same"}
-        self._render_compare_side(left, comp.left, "Older", left_ver, changed_keys)
-        self._render_compare_side(right, comp.right, "Newer", right_ver, changed_keys)
+        # Pick the unit before drawing the sides, so both show the selected change.
+        changed = [c for c in comp.changes if c.change != "same"]
+        if changed and self._compare_selected_key not in changed_keys:
+            self._compare_selected_key = changed[0].ref.key
+        self._render_compare_side(left, comp.left, "Before", left_ver, changed_keys, "left")
+        self._render_compare_side(right, comp.right, "After", right_ver, changed_keys, "right")
+        self._render_unit_chips(holder, comp)
         self._render_diff(holder, comp)
 
     def _render_compare_side(self, parent: tk.Frame, preview: Preview, label: str,
-                             version: Any, changed_keys: set) -> None:
+                             version: Any, changed_keys: set, side: str) -> None:
         head = tk.Frame(parent, bg=SURFACE)
         head.pack(fill="x", pady=(0, self.px(6)))
-        tk.Label(head, text=label, bg=SURFACE, fg=MUTED, font=self._font("cmplabel", 10, bold=True)).pack(side="left")
+        text = label
+        if version is not None:
+            text = f"{label}: v{version.number}"
+        tk.Label(head, text=text, bg=SURFACE, fg=MUTED,
+                 font=self._font("cmplabel", 11, bold=True)).pack(side="left")
         if version is not None:
             picker = tk.Label(
-                head, text=f"v{version.number}", bg=COBALT_SOFT, fg=COBALT,
-                font=self._font("cmpver", 9, bold=True), padx=self.px(8), pady=self.px(2),
+                head, text="\u25be", bg=SURFACE, fg=MUTED,
+                font=self._font("cmpver", 10), padx=self.px(6), pady=self.px(2),
                 cursor="hand2",
             )
             picker.pack(side="right")
-            picker.bind("<Button-1>", lambda e: self._cycle_version())
+            picker.bind("<Button-1>", lambda e, s=side: self._compare_version_menu(e, s))
         card = tk.Frame(parent, bg=DIVIDER)
-        card.pack(fill="both", expand=True)
+        card.pack(fill="x")
         inner = tk.Frame(card, bg=CARD)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
-        unit = preview.units[0] if preview.units else None
+        unit = self._compare_side_unit(preview)
         img_lbl = tk.Label(inner, bg=CARD)
-        img_lbl.pack(fill="both", expand=True, padx=self.px(10), pady=self.px(10))
-        if unit is not None and unit.image_path:
+        img_lbl.pack(fill="x", padx=self.px(10), pady=self.px(10))
+        if unit is None:
+            img_lbl.configure(
+                text="Not in this version", fg=MUTED_2,
+                font=self._font("cmpmissing", 12), pady=self.px(40),
+            )
+        elif unit.image_path:
             try:
                 img = Image.open(unit.image_path)
                 w = max(self.px(100), (self._preview_col.winfo_width() // 2) - self.px(60))
@@ -1493,48 +1766,111 @@ class WorkspaceWindow:
             r = self.px(4)
             dot.create_oval(self.px(2), self.px(2), self.px(2) + 2 * r, self.px(2) + 2 * r, fill=COBALT, outline="")
 
+    def _compare_side_unit(self, preview: Preview) -> Optional[PreviewUnit]:
+        key = self._compare_selected_key
+        if key is not None:
+            for unit in preview.units:
+                if unit.ref.key == key:
+                    return unit
+            # The selected unit is not present on this side (for example the
+            # "added" slide on the before side): show nothing rather than a
+            # misleading first slide.
+            return None
+        return preview.units[0] if preview.units else None
+
+    def _render_unit_chips(self, parent: tk.Frame, comp: Any) -> None:
+        changed = [c for c in comp.changes if c.change != "same"]
+        if not changed:
+            return
+        if self._compare_selected_key not in {c.ref.key for c in changed}:
+            self._compare_selected_key = changed[0].ref.key
+        row = tk.Frame(parent, bg=SURFACE)
+        row.pack(fill="x", pady=(self.px(12), 0))
+        for change in changed:
+            selected = change.ref.key == self._compare_selected_key
+            chip = tk.Frame(
+                row, bg=(COBALT_SOFT if selected else CARD),
+                highlightthickness=1,
+                highlightbackground=(COBALT if selected else DIVIDER),
+            )
+            chip.pack(side="left", padx=(0, self.px(8)))
+            dot = tk.Canvas(chip, width=self.px(8), height=self.px(8), bg=(COBALT_SOFT if selected else CARD),
+                            highlightthickness=0, bd=0)
+            dot.pack(side="left", padx=(self.px(8), self.px(4)), pady=self.px(6))
+            dot.create_oval(0, 0, self.px(6), self.px(6), fill=COBALT, outline="")
+            tk.Label(
+                chip, text=self._unit_label(change.ref), bg=(COBALT_SOFT if selected else CARD),
+                fg=(COBALT if selected else INK), font=self._font("chipunit", 11),
+                padx=self.px(2), pady=self.px(5),
+            ).pack(side="left", padx=(0, self.px(8)))
+            for w in (chip, dot):
+                w.bind("<Button-1>", lambda e, k=change.ref.key: self._select_compare_unit(k))
+
+    def _select_compare_unit(self, key: str) -> None:
+        self._compare_selected_key = key
+        if self._top is not None:
+            self._render_center()
+
+    def _compare_version_menu(self, event: tk.Event, side: str) -> None:
+        menu = tk.Menu(self._top, tearoff=0)
+        for version in self._versions:
+            label = f"v{version.number}"
+            if version.note:
+                label += f"  {version.note}"
+            menu.add_command(
+                label=label,
+                command=lambda vid=version.id, s=side: self._set_compare_version(s, vid),
+            )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
     def _render_diff(self, parent: tk.Frame, comp: Any) -> None:
         changed = [c for c in comp.changes if c.change != "same"]
         if not changed:
-            tk.Label(parent, text="No changes between these versions", bg=SURFACE, fg=MUTED, font=self._font("nodiff", 10)).pack(pady=self.px(8))
+            tk.Label(parent, text="No changes between these versions", bg=SURFACE,
+                     fg=MUTED, font=self._font("nodiff", 11)).pack(pady=self.px(8))
             return
+        selected = None
+        for change in changed:
+            if change.ref.key == self._compare_selected_key:
+                selected = change
+                break
+        if selected is None:
+            selected = changed[0]
         box = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=DIVIDER)
         box.pack(fill="x", pady=(self.px(10), 0))
         inner = tk.Frame(box, bg=CARD)
-        inner.pack(fill="x", padx=self.px(12), pady=self.px(10))
-        tk.Label(inner, text=f"{len(changed)} changed", bg=CARD, fg=MUTED, font=self._font("diffhead", 10, bold=True), anchor="w").pack(fill="x")
-        for change in changed[:6]:
-            unit_row = tk.Frame(inner, bg=CARD)
-            unit_row.pack(fill="x", pady=(self.px(4), 0))
-            dot = tk.Canvas(unit_row, width=self.px(10), height=self.px(10), bg=CARD, highlightthickness=0, bd=0)
-            dot.pack(side="left", padx=(0, self.px(4)))
-            dot.create_oval(self.px(2), self.px(2), self.px(8), self.px(8), fill=COBALT, outline="")
-            tk.Label(
-                unit_row, text=self._unit_label(change.ref), bg=CARD, fg=INK,
-                font=self._font("diffunit", 9, bold=True), anchor="w",
-            ).pack(side="left")
-            if change.change == "removed" or change.change == "changed":
-                if change.before:
-                    self._diff_line(inner, "- " + change.before, REMOVED_BG, REMOVED_FG)
-            if change.change == "added" or change.change == "changed":
-                if change.after:
-                    self._diff_line(inner, "+ " + change.after, ADDED_BG, ADDED_FG)
+        inner.pack(fill="x", padx=self.px(14), pady=self.px(12))
+        head = f"{self._unit_label(selected.ref)}  \u00b7  {selected.change}"
+        tk.Label(inner, text=head, bg=CARD, fg=MUTED,
+                 font=self._font("diffhead", 11, bold=True), anchor="w").pack(fill="x")
+        for kind, line in unit_diff_lines(selected.before, selected.after):
+            if kind == "same":
+                self._diff_line(inner, "  " + line, CARD, MUTED)
+            elif kind == "del":
+                self._diff_line(inner, "- " + line, REMOVED_BG, REMOVED_FG)
+            else:
+                self._diff_line(inner, "+ " + line, ADDED_BG, ADDED_FG)
 
     def _diff_line(self, parent: tk.Frame, text: str, bg: str, fg: str) -> None:
         lbl = tk.Label(
-            parent, text=text, bg=bg, fg=fg, font=self._font("diffline", 10),
+            parent, text=text, bg=bg, fg=fg, font=self._font("diffline", 12),
             anchor="w", justify="left", wraplength=self.px(560), padx=self.px(8), pady=self.px(3),
         )
         lbl.pack(fill="x", pady=1)
 
     # -- composer --------------------------------------------------------
+    COMPOSER_PLACEHOLDER = "Ask anything, or tell Passport what to change"
+
     def _build_composer(self) -> None:
         self._chip_row = tk.Frame(self._composer, bg=SURFACE)
         self._chip_row.pack(fill="x")
         self._composer_card = tk.Frame(self._composer, bg=DIVIDER)
         self._composer_card.pack(fill="x")
         self._composer_inner = tk.Frame(self._composer_card, bg=CARD)
-        self._composer_inner.pack(fill="both", expand=True, padx=1, pady=1)
+        self._composer_inner.pack(fill="both", expand=True, padx=self.px(2), pady=self.px(2))
 
         self._file_chip = tk.Frame(self._composer_inner, bg=CARD)
         self._file_chip.pack(fill="x", padx=self.px(12), pady=(self.px(8), 0))
@@ -1543,15 +1879,17 @@ class WorkspaceWindow:
         text_row.pack(fill="x", padx=self.px(12), pady=(self.px(6), self.px(6)))
         self._composer_text = tk.Text(
             text_row, height=1, bg=CARD, fg=INK, bd=0, relief="flat",
-            font=self._font("composer", 11), wrap="word", insertbackground=COBALT,
+            font=self._font("composer", 14), wrap="word", insertbackground=COBALT,
             highlightthickness=0, padx=0, pady=self.px(4),
         )
         self._composer_text.pack(side="left", fill="both", expand=True)
         self._composer_text.bind("<Return>", self._on_return)
         self._composer_text.bind("<Shift-Return>", lambda e: None)
         self._composer_text.bind("<KeyRelease>", self._on_composer_key)
-        self._composer_text.bind("<FocusIn>", lambda e: self._composer_card.configure(bg=COBALT))
-        self._composer_text.bind("<FocusOut>", lambda e: self._composer_card.configure(bg=DIVIDER))
+        self._composer_text.bind("<FocusIn>", self._on_composer_focus_in)
+        self._composer_text.bind("<FocusOut>", self._on_composer_focus_out)
+        self._composer_placeholder_on = False
+        self._show_composer_placeholder()
 
         actions = tk.Frame(text_row, bg=CARD)
         actions.pack(side="right", padx=(self.px(8), 0))
@@ -1567,6 +1905,27 @@ class WorkspaceWindow:
             self._send_btn.pack(side="left")
             self._draw_send_button()
             self._send_btn.bind("<Button-1>", lambda e: self._send())
+
+    def _show_composer_placeholder(self) -> None:
+        if self._composer_text.get("1.0", "end-1c"):
+            return
+        self._composer_placeholder_on = True
+        self._composer_text.configure(fg=MUTED_2)
+        self._composer_text.insert("1.0", self.COMPOSER_PLACEHOLDER)
+
+    def _clear_composer_placeholder(self) -> None:
+        if self._composer_placeholder_on:
+            self._composer_placeholder_on = False
+            self._composer_text.delete("1.0", "end")
+            self._composer_text.configure(fg=INK)
+
+    def _on_composer_focus_in(self, event: tk.Event) -> None:
+        self._composer_card.configure(bg=COBALT)
+        self._clear_composer_placeholder()
+
+    def _on_composer_focus_out(self, event: tk.Event) -> None:
+        self._composer_card.configure(bg=DIVIDER)
+        self._show_composer_placeholder()
 
     def _draw_mic_button(self) -> None:
         c = self._mic_btn
@@ -1614,6 +1973,8 @@ class WorkspaceWindow:
         self._render_header()
 
     def _on_composer_key(self, event: tk.Event) -> None:
+        if self._composer_placeholder_on:
+            return
         text = self._composer_text.get("1.0", "end-1c")
         lines = text.count("\n") + 1
         self._composer_text.configure(height=min(5, max(1, lines)))
@@ -1624,8 +1985,21 @@ class WorkspaceWindow:
         self._send()
         return "break"
 
+    def _composer_has_placeholder(self) -> bool:
+        if not self._composer_placeholder_on:
+            return False
+        return self._composer_text.get("1.0", "end-1c") == self.COMPOSER_PLACEHOLDER
+
+    def _composer_text_value(self) -> str:
+        raw = self._composer_text.get("1.0", "end-1c")
+        if self._composer_placeholder_on:
+            raw = raw.replace(self.COMPOSER_PLACEHOLDER, "")
+        return raw.strip()
+
     def _send(self) -> None:
-        text = self._composer_text.get("1.0", "end-1c").strip()
+        if self._composer_has_placeholder():
+            return
+        text = self._composer_text_value()
         if not text:
             return
         if self.actions.on_submit is None:
@@ -1643,10 +2017,14 @@ class WorkspaceWindow:
             pass
         self._composer_text.delete("1.0", "end")
         self._composer_text.configure(height=1)
+        self._composer_placeholder_on = False
+        self._show_composer_placeholder()
 
     def _fill_composer(self, text: str) -> None:
+        self._clear_composer_placeholder()
         self._composer_text.delete("1.0", "end")
         self._composer_text.insert("1.0", text)
+        self._composer_text.configure(fg=INK)
         self._composer_text.focus_set()
 
     # -- signal ----------------------------------------------------------
@@ -1656,25 +2034,40 @@ class WorkspaceWindow:
             self._signal, text="", bg=SIGNAL_BG, fg="#9aa0ae",
             font=self._font("signalctx", 12), anchor="w",
         )
-        self._signal_ctx.pack(fill="x", padx=self.px(40), pady=(self.px(28), 0))
+        self._signal_ctx.place(x=self.px(40), y=self.px(28), anchor="nw")
         self._signal_wave = tk.Canvas(self._signal, bg=SIGNAL_BG, highlightthickness=0, bd=0)
-        self._signal_wave.pack(fill="x", padx=self.px(40), pady=(self.px(20), self.px(10)))
         self._signal_words_label = tk.Label(
             self._signal, text="", bg=SIGNAL_BG, fg="#ffffff",
-            font=self._font("signalwords", 28, bold=True, display=True),
+            font=self._font("signalwords", 30, bold=True, display=True),
             wraplength=self.px(760), justify="center",
         )
-        self._signal_words_label.pack(expand=True, padx=self.px(40))
-        stop_wrap = tk.Frame(self._signal, bg=SIGNAL_BG)
-        stop_wrap.pack(pady=(0, self.px(40)))
         self._signal_stop = tk.Label(
-            stop_wrap, text="Stop   Esc", bg=SIGNAL_BG, fg=MINT,
+            self._signal, text="", bg=SIGNAL_BG, fg=MINT,
             font=self._font("signalstop", 13, bold=True),
             padx=self.px(24), pady=self.px(10), cursor="hand2",
             highlightthickness=max(1, self.px(1.5)), highlightbackground=MINT,
         )
-        self._signal_stop.pack()
         self._signal_stop.bind("<Button-1>", lambda e: self._stop_listening_action())
+        self._signal.bind("<Configure>", lambda e: self._layout_signal())
+
+    def _layout_signal(self) -> None:
+        if not hasattr(self, "_signal"):
+            return
+        w = self._signal.winfo_width() or self.px(1200)
+        h = self._signal.winfo_height() or self.px(800)
+        wave_w = min(self.px(760), max(self.px(320), w - self.px(160)))
+        wave_h = self.px(140)
+        cx = w // 2
+        # Waveform centered a little above the middle.
+        wave_cy = int(h * 0.42)
+        self._signal_wave.place(x=cx, y=wave_cy, anchor="center", width=wave_w, height=wave_h)
+        # Live words directly under the waveform.
+        self._signal_words_label.place(
+            x=cx, y=wave_cy + wave_h // 2 + self.px(28), anchor="n",
+        )
+        # Stop pill centered, 48px from the bottom.
+        self._signal_stop.place(x=cx, y=h - self.px(48), anchor="s")
+        self._draw_signal_wave()
 
     def _render_signal(self) -> None:
         if not hasattr(self, "_signal"):
@@ -1687,9 +2080,10 @@ class WorkspaceWindow:
                     ctx += f"  /  {self._unit_label(self._selected_unit)}"
             self._signal_ctx.configure(text=ctx)
             self._signal_words_label.configure(text=self._signal_words_text())
+            self._signal_stop.configure(text="Stop    Esc")
             self._signal.place(relx=0, rely=0, relwidth=1, relheight=1)
             self._signal.lift()
-            self._draw_signal_wave()
+            self._layout_signal()
         else:
             self._signal.place_forget()
 
@@ -1708,17 +2102,24 @@ class WorkspaceWindow:
         c = self._signal_wave
         c.delete("all")
         w = c.winfo_width() or self.px(760)
-        h = self.px(140)
-        c.configure(height=h)
+        h = c.winfo_height() or self.px(140)
         bars = 32
         gap = self.px(6)
         bw = max(2, (w - gap * (bars - 1)) // bars)
         import math
+        level = self._signal_level
         for i in range(bars):
             phase = self._signal_phase + i * 0.35
-            amp = 0.15 + 0.85 * self._signal_level
+            # Gentle per-bar variation so neighbouring bars differ a little.
+            variation = 0.85 + 0.15 * math.sin(phase * 1.7 + i)
             env = math.sin((i / (bars - 1)) * math.pi)
-            value = abs(math.sin(phase)) * env * amp
+            if level <= 0.001:
+                # Idle breathing at level 0: a slow, small swell.
+                breath = 0.06 + 0.04 * (0.5 + 0.5 * math.sin(self._signal_phase * 0.6 + i * 0.4))
+                value = breath * env
+            else:
+                amp = 0.15 + 0.85 * level
+                value = abs(math.sin(phase)) * env * amp * variation
             bh = max(self.px(4), int(h * 0.85 * value))
             x = i * (bw + gap)
             y0 = (h - bh) // 2
@@ -1733,15 +2134,35 @@ class WorkspaceWindow:
         self.stop_listening()
 
     # -- render orchestration -------------------------------------------
+    def _is_empty(self) -> bool:
+        if self._thread is not None:
+            return False
+        if self._turns:
+            return False
+        if self._stream_text.get(self._thread_id or "", ""):
+            return False
+        if self._artifact is not None:
+            return False
+        return True
+
     def _render_all(self) -> None:
         if self._top is None:
             return
         self._render_sidebar()
         self._render_header()
+        self._apply_activity_visibility()
         self._render_center()
         self._render_conversation()
         self._render_composer_chip()
         self._render_signal()
+
+    def _apply_activity_visibility(self) -> None:
+        empty = self._is_empty()
+        if empty:
+            self._conv_col.pack_forget()
+            self._conv_divider.pack_forget()
+        else:
+            self._layout_body(self._narrow)
 
     # -- action wrappers -------------------------------------------------
     def _call_retry(self) -> None:
@@ -1816,6 +2237,7 @@ class WorkspaceWindow:
         self.open_thread(thread_id)
 
     def _on_search_key(self) -> None:
+        self._update_search_placeholder()
         query = self._search_var.get().strip()
         if not query:
             self._search_hits = []
@@ -1835,29 +2257,31 @@ class WorkspaceWindow:
         if not self._search_hits:
             tk.Label(
                 self._thread_inner, text="No results", bg=SIDEBAR_BG, fg=MUTED_2,
-                font=self._font("empty", 10), anchor="w",
+                font=self._font("empty", 12), anchor="w",
             ).pack(fill="x", padx=self.px(8), pady=self.px(6))
             return
         for hit in self._search_hits:
             row = tk.Frame(self._thread_inner, bg=SIDEBAR_BG, cursor="hand2")
             row.pack(fill="x", padx=self.px(4), pady=self.px(2))
             tk.Label(
-                row, text=_ellipsize(hit.thread_title, self._font("row", 11), self.px(SIDEBAR_W - 40)),
-                bg=SIDEBAR_BG, fg=INK, font=self._font("row", 11), anchor="w",
+                row, text=_ellipsize(hit.thread_title, self._font("row", 13), self.px(SIDEBAR_W - 40)),
+                bg=SIDEBAR_BG, fg=INK, font=self._font("row", 13), anchor="w",
             ).pack(fill="x", padx=self.px(8))
             tk.Label(
-                row, text=_ellipsize(hit.snippet, self._font("snippet", 9), self.px(SIDEBAR_W - 40)),
-                bg=SIDEBAR_BG, fg=MUTED_2, font=self._font("snippet", 9), anchor="w",
+                row, text=_ellipsize(hit.snippet, self._font("snippet", 11), self.px(SIDEBAR_W - 40)),
+                bg=SIDEBAR_BG, fg=MUTED_2, font=self._font("snippet", 11), anchor="w",
             ).pack(fill="x", padx=self.px(8))
             self._bind_recursive(row, "<Button-1>", lambda e, t=hit.thread_id: self._on_select_thread(t))
 
     def _clear_search(self) -> None:
         self._search_var.set("")
         self._search_hits = []
+        self._update_search_placeholder()
         self._render_sidebar()
 
     def _focus_search(self) -> None:
         self._search_entry.focus_set()
+        self._update_search_placeholder()
 
     # -- keys ------------------------------------------------------------
     def _bind_keys(self) -> None:
@@ -1909,6 +2333,14 @@ class CompactStatus:
     def px(self, value: float) -> int:
         return int(round(float(value) * self.scale))
 
+    def _round_rect(self, canvas: tk.Canvas, x0: int, y0: int, x1: int, y1: int, r: int, **kw: Any) -> int:
+        r = max(0, min(r, (x1 - x0) // 2, (y1 - y0) // 2))
+        pts = [
+            x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
+            x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0,
+        ]
+        return canvas.create_polygon(pts, smooth=True, **kw)
+
     def _ensure(self) -> None:
         if self._top is not None:
             return
@@ -1938,7 +2370,7 @@ class CompactStatus:
 
     def _place(self) -> None:
         top = self._top
-        w, h = self.px(320), self.px(64)
+        w, h = self.px(340), self.px(64)
         top.geometry(f"{w}x{h}")
         try:
             sw = top.winfo_screenwidth()
@@ -2007,24 +2439,34 @@ class CompactStatus:
             return
         c = self._canvas
         c.delete("all")
-        w = c.winfo_width() or self.px(320)
+        w = c.winfo_width() or self.px(340)
         h = c.winfo_height() or self.px(64)
-        c.create_rectangle(0, 0, w, h, fill=SIGNAL_BG, outline="")
+        # Rounded near-black card.
+        self._round_rect(c, 0, 0, w, h, self.px(14), fill=SIGNAL_BG, outline="")
+        # Small Stop pill on the right.
+        stop_w = self.px(52)
+        stop_h = self.px(26)
+        sx = w - stop_w - self.px(14)
+        sy = (h - stop_h) // 2
+        self._round_rect(c, sx, sy, sx + stop_w, sy + stop_h, stop_h // 2,
+                         outline=MINT, width=max(1, self.px(1.4)))
+        c.create_text(sx + stop_w // 2, h // 2, text="Stop", fill=MINT,
+                      font=self._font("cstop", 10, bold=True))
+        content_right = sx - self.px(10)
         if self._listening:
-            self._draw_wave(c, w, h)
+            wave_w = self.px(120)
+            self._draw_wave(c, self.px(16), self.px(16), wave_w, h)
             words = self._words or "Listening\u2026"
-            c.create_text(self.px(20), h // 2, text=words, anchor="w", fill="#ffffff", font=self._font("cw", 11, bold=True))
+            c.create_text(self.px(16) + wave_w + self.px(12), h // 2, text=words,
+                          anchor="w", fill="#ffffff", font=self._font("cw", 11, bold=True))
         elif self._task is not None:
             done = sum(1 for s in self._task.steps if s.done)
             total = len(self._task.steps)
             title = self._task.title or self._task.goal
-            c.create_text(self.px(20), self.px(22), text=title, anchor="w", fill="#ffffff", font=self._font("ct", 11, bold=True))
-            c.create_text(self.px(20), self.px(42), text=f"{done} of {total} steps", anchor="w", fill="#9aa0ae", font=self._font("cs", 9))
-        stop_w = self.px(56)
-        sx = w - stop_w - self.px(14)
-        c.create_rectangle(sx, self.px(18), sx + stop_w, h - self.px(18), outline=MINT, width=max(1, self.px(1.4)))
-        c.create_text(sx + stop_w // 2, h // 2, text="Stop", fill=MINT, font=self._font("cstop", 10, bold=True))
-        c.tag_bind("all", "<Button-1>", lambda e: None)
+            c.create_text(self.px(20), self.px(22), text=title, anchor="w",
+                          fill="#ffffff", font=self._font("ct", 11, bold=True))
+            c.create_text(self.px(20), self.px(42), text=f"{done} of {total} steps",
+                          anchor="w", fill="#9aa0ae", font=self._font("cs", 9))
         c.bind("<Button-1>", self._on_click)
 
     def _on_click(self, event: tk.Event) -> None:
@@ -2033,16 +2475,16 @@ class CompactStatus:
         else:
             self._open()
 
-    def _draw_wave(self, c: tk.Canvas, w: int, h: int) -> None:
+    def _draw_wave(self, c: tk.Canvas, x0: int, y0: int, w: int, h: int) -> None:
         import math
-        bars = 10
-        gap = self.px(3)
-        start = self.px(16)
-        bw = self.px(3)
+        bars = 12
+        gap = self.px(2)
+        bw = max(2, (w - gap * (bars - 1)) // bars)
+        cy = h // 2
         for i in range(bars):
             phase = self._phase + i * 0.5
             value = abs(math.sin(phase)) * (0.2 + 0.8 * self._level)
             bh = max(self.px(3), int((h - self.px(24)) * value))
-            x = start + i * (bw + gap)
-            y0 = (h - bh) // 2
-            c.create_rectangle(x, y0, x + bw, y0 + bh, fill=MINT, outline="")
+            x = x0 + i * (bw + gap)
+            self._round_rect(c, x, cy - bh // 2, x + bw, cy + bh // 2,
+                             bw // 2, fill=MINT, outline="")

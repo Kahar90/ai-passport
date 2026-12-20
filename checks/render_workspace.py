@@ -212,10 +212,26 @@ def _make_actions():
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
-        print("usage: python checks/render_workspace.py OUT_DIR")
+    argv = sys.argv[1:]
+    scale = 1.0
+    out_arg = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--scale":
+            if i + 1 < len(argv):
+                scale = float(argv[i + 1])
+                i += 2
+                continue
+        elif a.startswith("--scale="):
+            scale = float(a.split("=", 1)[1])
+        elif not a.startswith("--"):
+            out_arg = a
+        i += 1
+    if out_arg is None:
+        print("usage: python checks/render_workspace.py OUT_DIR [--scale 1.5]")
         return 2
-    out = Path(sys.argv[1]).resolve()
+    out = Path(out_arg).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
     store = MemoryStore()
@@ -225,7 +241,7 @@ def main() -> int:
 
     root = tk.Tk()
     root.withdraw()
-    win = WorkspaceWindow(root, store=store, previewer=previewer, actions=actions, scale=1.0)
+    win = WorkspaceWindow(root, store=store, previewer=previewer, actions=actions, scale=scale)
     win._ensure_window()
     top = win._top
     top.geometry(f"{WINDOW_W}x{WINDOW_H}+40+40")
@@ -234,7 +250,7 @@ def main() -> int:
 
     # empty: fresh store with no threads
     empty_store = MemoryStore()
-    empty_win = WorkspaceWindow(root, store=empty_store, previewer=previewer, actions=actions, scale=1.0)
+    empty_win = WorkspaceWindow(root, store=empty_store, previewer=previewer, actions=actions, scale=scale)
     empty_win._ensure_window()
     empty_top = empty_win._top
     empty_top.geometry(f"{WINDOW_W}x{WINDOW_H}+40+40")
@@ -249,6 +265,19 @@ def main() -> int:
     win.select_unit("slide:2")
     _pump(root, 0.3, win)
     _grab(top, out, "ws-thread-slides.png", win)
+
+    # slides thread at 150% scaling
+    win150 = WorkspaceWindow(root, store=store, previewer=previewer, actions=actions, scale=1.5)
+    win150._ensure_window()
+    top150 = win150._top
+    top150.geometry(f"{WINDOW_W}x{WINDOW_H}+40+40")
+    top150.deiconify()
+    win150.open_thread(ids["slides"])
+    _pump_until(root, win150, lambda: win150._preview is not None)
+    win150.select_unit("slide:2")
+    _pump(root, 0.4, win150)
+    _grab(top150, out, "ws-thread-slides@150.png", win150)
+    win150.hide()
 
     # task confirm with progress card
     win.open_thread(ids["task"])
@@ -318,7 +347,7 @@ def main() -> int:
     _pump(root, 0.3, win)
 
     # compact task
-    compact = CompactStatus(root, 1.0, lambda: None, lambda: None)
+    compact = CompactStatus(root, scale, lambda: None, lambda: None)
     task = store.tasks(ids["task"])[0]
     compact.show_task(task)
     for _ in range(20):

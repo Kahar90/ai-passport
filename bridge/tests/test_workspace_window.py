@@ -244,6 +244,79 @@ class StreamTests(_Base):
         self._pump()
         self.assertEqual(win._stream_text.get(thread.id), "partial answer")
 
+    def test_streaming_twenty_chunks_keeps_one_transcript_holder(self):
+        thread = self.store.create_thread("Stream", "work")
+        win = self.show(thread.id)
+        for i in range(20):
+            win.append_stream(thread.id, "chunk " + "x" * (i + 1))
+            self._pump(3)
+        self._pump()
+        holders = [
+            child for child in win._preview_col.winfo_children()
+            if isinstance(child, tk.Frame)
+        ]
+        self.assertEqual(len(holders), 1)
+        self.assertEqual(win._stream_text.get(thread.id), "chunk " + "x" * 20)
+
+
+class SkeletonTests(_Base):
+    def test_loading_skeleton_blocks_use_fraction_widths(self):
+        thread = self.store.create_thread("Loading", "work")
+        win = self.show(thread.id)
+        win.set_status("loading")
+        self._pump()
+        rows = [c for c in win._preview_col.winfo_children()]
+        self.assertTrue(rows)
+        blocks = []
+        for row in self._walk(win._preview_col):
+            if hasattr(row, "_fraction"):
+                blocks.append(row)
+        self.assertEqual(len(blocks), 4)
+        fractions = [b._fraction for b in blocks]
+        self.assertEqual(fractions, [0.4, 0.9, 0.85, 0.7])
+        for row in blocks:
+            block = row._block
+            self.assertNotEqual(block.pack_info().get("expand"), "1")
+            self.assertGreater(block.winfo_reqwidth(), 0)
+        widths = [b._block.winfo_reqwidth() for b in blocks]
+        self.assertLess(widths[0], widths[1])
+        self.assertLess(widths[3], widths[1])
+
+    def _walk(self, widget):
+        out = [widget]
+        for child in widget.winfo_children():
+            out.extend(self._walk(child))
+        return out
+
+
+class CompareVersionTests(_Base):
+    def test_picking_compare_version_reruns_comparison(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        self.store.add_version(artifact.id, "C:/fake/Q3 review v2.pptx", note="Restyled")
+        self.store.add_version(artifact.id, "C:/fake/Q3 review v3.pptx", note="More")
+        win = self.show(thread.id)
+        win._toggle_compare()
+        self._pump_until(lambda: win._comparison is not None)
+        self.assertIsNotNone(win._comparison)
+        versions = list(self.store.versions(artifact.id))
+        self.assertEqual(len(versions), 3)
+        win._set_compare_version("left", versions[0].id)
+        self._pump_until(lambda: win._compare_left_id == versions[0].id and win._comparison is not None)
+        self.assertEqual(win._compare_left_id, versions[0].id)
+        self.assertEqual(win._compare_right_id, versions[-1].id)
+        self.assertIsNotNone(win._comparison)
+
+    def _pump_until(self, ready, n=200):
+        for _ in range(n):
+            try:
+                self.root.update()
+            except tk.TclError:
+                return
+            if ready():
+                return
+            time.sleep(0.005)
+
+
 
 class SignalTests(_Base):
     def test_listen_shows_signal_and_esc_calls_stop(self):
@@ -256,6 +329,178 @@ class SignalTests(_Base):
         win._on_escape(type("E", (), {})())
         self.assertEqual(self.rec.stop_listening, 1)
         self.assertFalse(win._listening)
+
+
+class PreviewCompareTests(_Base):
+    def _labels(self, widget):
+        out = []
+        try:
+            if isinstance(widget, tk.Label):
+                out.append(widget.cget("text"))
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            out.extend(self._labels(child))
+        return out
+
+    def test_fake_compare_returns_real_changes(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        self.store.add_version(artifact.id, "C:/fake/Q3 review v2.pptx", note="Restyled")
+        versions = list(self.store.versions(artifact.id))
+        comp = self.previewer.compare(versions[0].path, versions[-1].path)
+        changed = [c for c in comp.changes if c.change == "changed"]
+        added = [c for c in comp.changes if c.change == "added"]
+        self.assertTrue(changed)
+        self.assertEqual(changed[0].ref.index, 2)
+        self.assertNotEqual(changed[0].before, changed[0].after)
+        self.assertEqual(len(added), 1)
+
+    def test_compare_view_shows_version_pickers_and_unit_chips(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        self.store.add_version(artifact.id, "C:/fake/Q3 review v2.pptx", note="Restyled")
+        win = self.show(thread.id)
+        win._toggle_compare()
+        self._pump_until(lambda: win._comparison is not None)
+        texts = self._labels(win._preview_col)
+        self.assertTrue(any(t.startswith("Before: v") for t in texts), texts)
+        self.assertTrue(any(t.startswith("After: v") for t in texts), texts)
+        self.assertIsNotNone(win._compare_selected_key)
+        changed_keys = {c.ref.key for c in win._comparison.changes if c.change != "same"}
+        self.assertIn(win._compare_selected_key, changed_keys)
+
+    def test_selecting_changed_unit_chip_changes_diff(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        self.store.add_version(artifact.id, "C:/fake/Q3 review v2.pptx", note="Restyled")
+        win = self.show(thread.id)
+        win._toggle_compare()
+        self._pump_until(lambda: win._comparison is not None)
+        changed = [c for c in win._comparison.changes if c.change != "same"]
+        self.assertGreaterEqual(len(changed), 2)
+        target = changed[-1].ref.key
+        win._select_compare_unit(target)
+        self._pump()
+        self.assertEqual(win._compare_selected_key, target)
+
+    def test_slide_stage_image_is_mapped(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self.show(thread.id)
+        self._pump_until(lambda: win._preview is not None)
+        win.select_unit("slide:2")
+        self._pump()
+        stage_photos = [k for k in win._photos if k == "stage"]
+        self.assertTrue(stage_photos, "stage photo was not created")
+        labels = self._image_labels(win._preview_col)
+        self.assertTrue(labels, "no image label on the slide stage")
+        mapped = [lbl for lbl in labels if lbl.winfo_ismapped()]
+        self.assertTrue(mapped, "slide stage image label is not mapped (invisible)")
+
+    def _image_labels(self, widget):
+        out = []
+        try:
+            if isinstance(widget, tk.Label) and widget.cget("image"):
+                out.append(widget)
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            out.extend(self._image_labels(child))
+        return out
+
+    def test_compare_side_resolves_selected_unit(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        self.store.add_version(artifact.id, "C:/fake/Q3 review v2.pptx", note="Restyled")
+        win = self.show(thread.id)
+        win._toggle_compare()
+        self._pump_until(lambda: win._comparison is not None)
+        # Select the changed slide 2: both sides must resolve to slide 2.
+        win._select_compare_unit("slide:2")
+        self._pump()
+        left_unit = win._compare_side_unit(win._comparison.left)
+        right_unit = win._compare_side_unit(win._comparison.right)
+        self.assertIsNotNone(left_unit)
+        self.assertIsNotNone(right_unit)
+        self.assertEqual(left_unit.ref.key, "slide:2")
+        self.assertEqual(right_unit.ref.key, "slide:2")
+        # Select the added slide: neither side has a rendered unit for it, so
+        # both fall back to the "not in this version" placeholder rather than
+        # showing a misleading slide 1.
+        added = [c for c in win._comparison.changes if c.change == "added"]
+        self.assertTrue(added)
+        win._select_compare_unit(added[0].ref.key)
+        self._pump()
+        self.assertIsNone(win._compare_side_unit(win._comparison.left))
+        self.assertIsNone(win._compare_side_unit(win._comparison.right))
+
+    def _pump_until(self, ready, n=200):
+        for _ in range(n):
+            try:
+                self.root.update()
+            except tk.TclError:
+                return
+            if ready():
+                return
+            time.sleep(0.005)
+
+
+class EmptyStateTests(_Base):
+    def _labels(self, widget):
+        out = []
+        try:
+            if isinstance(widget, tk.Label):
+                out.append(widget.cget("text"))
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            out.extend(self._labels(child))
+        return out
+
+    def test_empty_state_hides_activity_column_and_heading(self):
+        win = self.show()
+        self.assertTrue(win._is_empty())
+        self.assertFalse(win._conv_col.winfo_ismapped())
+        self.assertNotIn("Activity", self._labels(win._conv_col))
+        texts = self._labels(win._preview_col)
+        self.assertIn("Summarize this deck", texts)
+        self.assertIn("Make a chart of Q3 revenue", texts)
+        self.assertIn("Fix the typos in my report", texts)
+
+    def test_example_chip_fills_composer(self):
+        win = self.show()
+        win._fill_composer("Summarize this deck")
+        self.assertEqual(win._composer_text_value(), "Summarize this deck")
+
+
+class DocSheetTests(_Base):
+    def _labels(self, widget):
+        out = []
+        try:
+            if isinstance(widget, tk.Label):
+                out.append(widget.cget("text"))
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            out.extend(self._labels(child))
+        return out
+
+    def test_doc_renders_section_cards(self):
+        thread = self.store.create_thread("Launch memo", "work")
+        self.store.add_turn(thread.id, "user", "ask", "Tighten it")
+        self.store.add_artifact(thread.id, "C:/fake/Launch memo.docx")
+        win = self.show(thread.id)
+        self._pump_until(lambda: win._preview is not None)
+        texts = self._labels(win._preview_col)
+        self.assertIn("Summary", texts)
+        self.assertIn("Highlights", texts)
+        self.assertIn("Risks", texts)
+
+    def _pump_until(self, ready, n=200):
+        for _ in range(n):
+            try:
+                self.root.update()
+            except tk.TclError:
+                return
+            if ready():
+                return
+            time.sleep(0.005)
 
 
 class CompactTests(_Base):
