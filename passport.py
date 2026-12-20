@@ -2095,6 +2095,11 @@ class AskPanelController:
         self._schedule(work)
 
     def set_scope(self, scope_id: str) -> None:
+        previous = None
+        try:
+            previous = self.active_scope()
+        except Exception:
+            previous = None
         registry = self._scope_registry
         if registry is None:
             try:
@@ -2115,6 +2120,20 @@ class AskPanelController:
             except Exception:
                 pass
         self._apply_scope_label()
+        if previous == "temporary" and scope_id != "temporary":
+            engine = self._hermes_engine
+            if engine is not None:
+                try:
+                    engine.reset_scope("temporary")
+                except Exception:
+                    pass
+        if self._hermes_active():
+            engine = self._hermes_engine
+            if engine is not None:
+                try:
+                    engine.warm(scope_id, self._scope_persistent(scope_id))
+                except Exception:
+                    pass
 
     def _hermes_active(self) -> bool:
         engine = self._hermes_engine
@@ -2749,11 +2768,23 @@ class AskPanelController:
             self.interrupt()
             self._schedule(lambda: self._apply(("failed", None), False))
             return
-        if self._hermes_active() and callable(
-            getattr(pipeline, "submit_agent_typed", None)
-        ):
-            if self._submit_hermes(pipeline, question):
-                return
+        if self._hermes_active():
+            scope_id = self.active_scope()
+            engine = self._hermes_engine
+            persistent = self._scope_persistent(scope_id)
+            if (
+                self._conversation_has_no_context(pipeline)
+                and engine is not None
+                and self._engine_ready(engine, scope_id)
+                and callable(getattr(pipeline, "submit_agent_typed", None))
+            ):
+                if self._submit_hermes(pipeline, question):
+                    return
+            else:
+                try:
+                    engine.warm(scope_id, persistent)
+                except Exception:
+                    pass
         try:
             accepted = bool(pipeline.submit_typed(question))
         except Exception:
@@ -2762,12 +2793,25 @@ class AskPanelController:
             self.interrupt()
             self._schedule(lambda: self._apply(("failed", None), False))
 
-    def _submit_hermes(self, pipeline: Any, question: str) -> bool:
-        from bridge.ask import AskResult
-        from bridge.hermes_engine import HermesUnavailableError
+    def _conversation_has_no_context(self, pipeline: Any) -> bool:
+        try:
+            conversation = pipeline.conversation
+        except Exception:
+            return False
+        if conversation is None:
+            return False
+        text = getattr(conversation, "text", "")
+        rows = getattr(conversation, "rows", "")
+        image = getattr(conversation, "image", None)
+        return not text and not rows and image is None
 
-        engine = self._hermes_engine
-        scope_id = self.active_scope()
+    def _engine_ready(self, engine: Any, scope_id: str) -> bool:
+        try:
+            return bool(engine.ready(scope_id))
+        except Exception:
+            return False
+
+    def _scope_persistent(self, scope_id: str) -> bool:
         persistent = True
         registry = self._scope_registry
         if registry is not None:
@@ -2777,6 +2821,15 @@ class AskPanelController:
                     persistent = bool(scope.persistent)
             except Exception:
                 pass
+        return persistent
+
+    def _submit_hermes(self, pipeline: Any, question: str) -> bool:
+        from bridge.ask import AskResult
+        from bridge.hermes_engine import HermesUnavailableError
+
+        engine = self._hermes_engine
+        scope_id = self.active_scope()
+        persistent = self._scope_persistent(scope_id)
 
         def runner(conversation: Any, prompt: str) -> Any:
             try:
@@ -3098,6 +3151,15 @@ def run_tray(
             hermes_enabled=load_hermes_enabled,
         )
     ask_holder["controller"] = ask_controller
+    if hermes_engine is not None:
+        try:
+            if ask_controller._hermes_active():
+                startup_scope = ask_controller.active_scope()
+                hermes_engine.warm(
+                    startup_scope, ask_controller._scope_persistent(startup_scope)
+                )
+        except Exception:
+            pass
     set_speak_ask = getattr(ask_controller, "set_speak_ask", None)
     if callable(set_speak_ask):
         try:
@@ -3466,6 +3528,19 @@ def run_tray(
         if not enabled and engine is not None:
             try:
                 engine.set_enabled(False)
+            except Exception:
+                pass
+        if enabled and engine is not None:
+            scope_id = _active_scope_id()
+            persistent = True
+            scope_persistent = getattr(ask_controller, "_scope_persistent", None)
+            if callable(scope_persistent):
+                try:
+                    persistent = bool(scope_persistent(scope_id))
+                except Exception:
+                    persistent = True
+            try:
+                engine.warm(scope_id, persistent)
             except Exception:
                 pass
 

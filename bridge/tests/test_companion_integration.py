@@ -68,11 +68,14 @@ class _FakePipeline:
 
 
 class _FakeEngine:
-    def __init__(self, available=True, enabled=True, raises=None):
+    def __init__(self, available=True, enabled=True, raises=None, ready=True):
         self._available = available
         self._enabled = enabled
         self._raises = raises
+        self._ready = ready
         self.calls = []
+        self.warm_calls = []
+        self.reset_calls = []
         self.closed = False
 
     @property
@@ -84,6 +87,15 @@ class _FakeEngine:
 
     def available(self):
         return self._available
+
+    def ready(self, scope_id):
+        return self._ready
+
+    def warm(self, scope_id, persistent=True):
+        self.warm_calls.append((scope_id, persistent))
+
+    def reset_scope(self, scope_id):
+        self.reset_calls.append(scope_id)
 
     def ask(self, scope_id, prompt, *, persistent=True, on_chunk=None):
         self.calls.append((scope_id, prompt, persistent))
@@ -240,6 +252,127 @@ class HermesRoutingTests(unittest.TestCase):
             self.assertEqual(pipeline.typed, ["question"])
         finally:
             controller.close()
+
+
+class HermesContextRoutingTests(unittest.TestCase):
+    def _controller_with(self, pipeline, engine):
+        return _controller(
+            local_pipeline_factory=lambda: pipeline,
+            hermes_engine=engine,
+            hermes_enabled=lambda: True,
+        )
+
+    def test_selected_text_goes_to_quick_ask_even_when_ready(self):
+        pipeline = _FakePipeline()
+        engine = _FakeEngine(available=True, enabled=True, ready=True)
+        controller = self._controller_with(pipeline, engine)
+        try:
+            controller.trigger_companion()
+            pipeline.conversation = AskConversation.start(
+                type("Snap", (), {"text": "selected words", "editable": True})()
+            )
+            controller._submit("what does this mean")
+            self.assertEqual(pipeline.typed, ["what does this mean"])
+            self.assertEqual(pipeline.agent, [])
+        finally:
+            controller.close()
+
+    def test_screenshot_goes_to_quick_ask_even_when_ready(self):
+        from bridge.ask import AskImage
+
+        pipeline = _FakePipeline()
+        engine = _FakeEngine(available=True, enabled=True, ready=True)
+        controller = self._controller_with(pipeline, engine)
+        try:
+            controller.trigger_companion()
+            pipeline.conversation = AskConversation.from_image(
+                AskImage(mime="image/png", data=b"x")
+            )
+            controller._submit("describe this")
+            self.assertEqual(pipeline.typed, ["describe this"])
+            self.assertEqual(pipeline.agent, [])
+        finally:
+            controller.close()
+
+    def test_no_context_goes_to_hermes_when_ready(self):
+        pipeline = _FakePipeline()
+        engine = _FakeEngine(available=True, enabled=True, ready=True)
+        controller = self._controller_with(pipeline, engine)
+        try:
+            controller.trigger_companion()
+            controller._submit("hello")
+            self.assertEqual(len(pipeline.agent), 1)
+            self.assertEqual(pipeline.typed, [])
+            self.assertEqual(engine.warm_calls, [])
+        finally:
+            controller.close()
+
+    def test_not_ready_goes_to_quick_ask_and_warms(self):
+        pipeline = _FakePipeline()
+        engine = _FakeEngine(available=True, enabled=True, ready=False)
+        controller = self._controller_with(pipeline, engine)
+        try:
+            controller.trigger_companion()
+            controller._submit("hello")
+            self.assertEqual(pipeline.typed, ["hello"])
+            self.assertEqual(pipeline.agent, [])
+            self.assertEqual(len(engine.warm_calls), 1)
+        finally:
+            controller.close()
+
+    def test_switching_away_from_temporary_resets_scope(self):
+        with _ConfigSandbox() as sandbox:
+            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
+            pipeline = _FakePipeline()
+            engine = _FakeEngine(available=True, enabled=True, ready=True)
+            controller = _controller(
+                local_pipeline_factory=lambda: pipeline,
+                hermes_engine=engine,
+                hermes_enabled=lambda: True,
+                scope_registry=registry,
+            )
+            try:
+                controller.set_scope("temporary")
+                controller.set_scope("personal")
+                self.assertIn("temporary", engine.reset_calls)
+            finally:
+                controller.close()
+
+
+class HermesWarmStartupTests(unittest.TestCase):
+    def test_startup_warms_active_scope_when_enabled(self):
+        engine = _FakeEngine(available=True, enabled=True, ready=False)
+
+        def play(icon, ui):
+            pass
+
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(passport.cli, []),
+            play,
+            hermes_engine=engine,
+            load_hermes_enabled=lambda: True,
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(engine.warm_calls)
+
+    def test_toggle_on_warms_active_scope(self):
+        engine = _FakeEngine(available=True, enabled=False, ready=False)
+        state = {"enabled": False}
+
+        def play(icon, ui):
+            item = icon.menu.find("Advanced").action.find("Use Hermes memory")
+            item.action(icon, item)
+            self.assertTrue(wait_until(lambda: bool(engine.warm_calls)))
+
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(passport.cli, []),
+            play,
+            hermes_engine=engine,
+            load_hermes_enabled=lambda: state["enabled"],
+            save_hermes_enabled=lambda value: state.__setitem__("enabled", bool(value)),
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(engine.warm_calls)
 
 
 class _FakeTaskController:

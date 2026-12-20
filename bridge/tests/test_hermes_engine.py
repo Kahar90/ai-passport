@@ -248,6 +248,30 @@ class HermesEngineTests(unittest.TestCase):
         self.assertEqual(len(self.factory.spawned), 1)
         engine.close()
 
+    def test_warm_on_ready_session_does_not_start_again(self):
+        import time
+
+        engine = self._engine()
+        engine.warm("customer-a")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not engine.ready("customer-a"):
+            time.sleep(0.02)
+        self.assertTrue(engine.ready("customer-a"))
+        session = engine._sessions["customer-a"]
+        calls = []
+        original = session.start
+
+        def counting_start():
+            calls.append(1)
+            return original()
+
+        session.start = counting_start
+        engine.warm("customer-a")
+        time.sleep(0.2)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(self.factory.spawned), 1)
+        engine.close()
+
     def test_ready_false_before_true_after(self):
         import time
 

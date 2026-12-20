@@ -9,7 +9,6 @@ session id per scope. Raw model data is never logged here.
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 import shutil
@@ -40,14 +39,6 @@ _SK_RE = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
 _API_KEY_RE = re.compile(
     r"(?i)\b(api[_-]?key|apikey|secret|token)\b(\s*[:=]\s*)(['\"]?)([A-Za-z0-9_\-]{6,})\3"
 )
-
-_logger = logging.getLogger(__name__)
-
-
-def _log_warm_error(exc: BaseException) -> None:
-    """Log a warm-up failure by exception name only, never its data."""
-
-    _logger.warning("hermes_warm_error %s", type(exc).__name__)
 
 
 class HermesError(RuntimeError):
@@ -561,9 +552,10 @@ class HermesEngine:
             try:
                 with self._lock:
                     session = self._session_for(scope_id, persistent)
-                session.start()
+                if not session.ready():
+                    session.start()
             except Exception as exc:
-                _log_warm_error(exc)
+                print(f"hermes_warm_error {type(exc).__name__}", flush=True)
             finally:
                 with self._warming_lock:
                     self._warming.discard(scope_id)
