@@ -1,0 +1,281 @@
+import json
+import os
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from bridge import hermes_engine as he
+
+
+FAKE_SERVER = textwrap.dedent(
+    """
+    import json
+    import os
+    import sys
+
+    home = os.environ.get("HERMES_HOME", "")
+    resume_fail = os.environ.get("FAKE_RESUME_FAIL") == "1"
+    counter_path = os.path.join(home, "counter.txt")
+    try:
+        with open(counter_path) as fh:
+            counter = int(fh.read().strip() or "0")
+    except Exception:
+        counter = 0
+    counter += 1
+    try:
+        with open(counter_path, "w") as fh:
+            fh.write(str(counter))
+    except Exception:
+        pass
+
+    def send(obj):
+        sys.stdout.write(json.dumps(obj) + "\\n")
+        sys.stdout.flush()
+
+    prompt_id = None
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        method = msg.get("method")
+        req_id = msg.get("id")
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+        elif method == "session/new":
+            sid = "sess-%s-%d" % (os.path.basename(home.rstrip("/\\\\")), counter)
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+        elif method == "session/resume":
+            if resume_fail:
+                send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "no session"}})
+            else:
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": msg["params"]["sessionId"]}})
+        elif method == "session/prompt":
+            sid = msg["params"]["sessionId"]
+            blocks = msg["params"].get("prompt")
+            if not isinstance(blocks, list) or not blocks or not isinstance(blocks[0], dict) or blocks[0].get("type") != "text":
+                send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "prompt must be content blocks"}})
+                continue
+            if blocks[0].get("text") == "block":
+                prompt_id = req_id
+                continue
+            for piece in ("hello ", "world"):
+                send({"jsonrpc": "2.0", "method": "session/update",
+                      "params": {"sessionId": sid,
+                                 "update": {"sessionUpdate": "agent_message_chunk",
+                                            "content": {"type": "text", "text": piece}}}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        elif method == "session/cancel":
+            send({"jsonrpc": "2.0", "method": "session/update",
+                  "params": {"sessionId": msg["params"]["sessionId"],
+                             "update": {"sessionUpdate": "agent_message_chunk",
+                                        "content": {"type": "text", "text": "partial"}}}})
+            send({"jsonrpc": "2.0", "id": prompt_id, "error": {"code": "cancelled", "message": "cancelled"}})
+    """
+)
+
+
+def _write_fake_server(directory):
+    path = Path(directory) / "fake_hermes_acp.py"
+    path.write_text(FAKE_SERVER, encoding="utf-8")
+    return path
+
+
+class FakeProcessFactory:
+    """Spawns the fake ACP server as a real subprocess."""
+
+    def __init__(self, script_path):
+        self.script_path = str(script_path)
+        self.spawned = []
+
+    def __call__(self, cmd, **kwargs):
+        import subprocess
+
+        full = [sys.executable, self.script_path]
+        env = dict(kwargs.pop("env", os.environ))
+        process = subprocess.Popen(full, env=env, **kwargs)
+        self.spawned.append(process)
+        return process
+
+
+class HermesEngineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hermes-test-"))
+        self.addCleanup(self._cleanup)
+        self.script = _write_fake_server(self.tmp)
+        self.profiles = self.tmp / "profiles"
+        self.factory = FakeProcessFactory(self.script)
+
+    def _cleanup(self):
+        import shutil
+
+        for process in getattr(self.factory, "spawned", []):
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
+            except Exception:
+                pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _engine(self, enabled=True, **kwargs):
+        kwargs.setdefault("timeout", 5.0)
+        kwargs.setdefault("request_timeout", 5.0)
+        config = he.HermesConfig(enabled=enabled, profiles_root=self.profiles, **kwargs)
+        return he.HermesEngine(config, process_factory=self.factory)
+
+    def test_disabled_by_default(self):
+        engine = he.HermesEngine()
+        self.assertFalse(engine.enabled)
+        self.assertFalse(engine.available())
+        with self.assertRaises(he.HermesUnavailableError):
+            engine.ask("customer-a", "hi")
+
+    def test_prompt_streams_and_persists(self):
+        engine = self._engine()
+        self.assertTrue(engine.available())
+        chunks = []
+        reply = engine.ask("customer-a", "hi", on_chunk=chunks.append)
+        self.assertIsInstance(reply, he.HermesReply)
+        self.assertEqual(reply.text, "hello world")
+        self.assertEqual(chunks, ["hello ", "world"])
+        self.assertEqual(reply.scope_id, "customer-a")
+        self.assertEqual(reply.stop_reason, "end_turn")
+        self.assertTrue(reply.session_id)
+        saved = (self.profiles / "customer-a" / he.SESSION_ID_FILE).read_text(encoding="utf-8")
+        self.assertEqual(saved, reply.session_id)
+        engine.close()
+
+    def test_resume_uses_saved_session(self):
+        engine = self._engine()
+        first = engine.ask("customer-a", "hi")
+        engine.close()
+        engine2 = self._engine()
+        second = engine2.ask("customer-a", "again")
+        self.assertEqual(first.session_id, second.session_id)
+        engine2.close()
+
+    def test_resume_error_falls_back_to_new(self):
+        engine = self._engine()
+        first = engine.ask("customer-a", "hi")
+        engine.close()
+        os.environ["FAKE_RESUME_FAIL"] = "1"
+        try:
+            engine2 = self._engine()
+            second = engine2.ask("customer-a", "again")
+        finally:
+            del os.environ["FAKE_RESUME_FAIL"]
+        self.assertNotEqual(first.session_id, second.session_id)
+        engine2.close()
+
+    def test_two_scopes_isolated(self):
+        engine = self._engine()
+        a = engine.ask("customer-a", "hi")
+        b = engine.ask("customer-b", "hi")
+        self.assertNotEqual(a.session_id, b.session_id)
+        home_a = self.profiles / "customer-a"
+        home_b = self.profiles / "customer-b"
+        self.assertTrue(home_a.is_dir())
+        self.assertTrue(home_b.is_dir())
+        self.assertNotEqual(home_a, home_b)
+        engine.close()
+
+    def test_temporary_scope_removed_on_close(self):
+        engine = self._engine()
+        session = he.HermesSession(
+            engine.config,
+            "temp-scope",
+            executable=sys.executable,
+            persistent=False,
+            process_factory=self.factory,
+        )
+        home = session.home
+        self.assertTrue(home.is_dir())
+        self.assertFalse(str(home).startswith(str(self.profiles)))
+        session.prompt("hi")
+        readonly = home / "pack.idx"
+        readonly.write_text("locked", encoding="utf-8")
+        os.chmod(readonly, 0o444)
+        session.close()
+        self.assertFalse(home.exists())
+
+    def test_cancel_raises_cancelled(self):
+        import threading
+        import time
+
+        engine = self._engine()
+        result = {}
+
+        def run():
+            try:
+                engine.ask("customer-a", "block")
+            except he.HermesCancelledError:
+                result["cancelled"] = True
+            except Exception as exc:
+                result["error"] = exc
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            session = engine._sessions.get("customer-a")
+            if session is not None and session.session_id is not None:
+                break
+            time.sleep(0.02)
+        engine.cancel("customer-a")
+        thread.join(timeout=5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(result.get("cancelled"), result)
+        engine.close()
+
+    def test_redact_secrets(self):
+        text = "key sk-abcdef123456 and api_key: supersecretvalue"
+        redacted = he.redact_secrets(text)
+        self.assertNotIn("sk-abcdef123456", redacted)
+        self.assertNotIn("supersecretvalue", redacted)
+
+    def test_env_isolation_strips_providers(self):
+        captured = {}
+
+        def env_provider():
+            return {
+                "OPENAI_API_KEY": "x",
+                "ANTHROPIC_API_KEY": "y",
+                "HERMES_SECRET": "z",
+                "DEEPSEEK_BASE": "w",
+                "DEEPSEEK_API_KEY": "keep-me",
+                "PATH": os.environ.get("PATH", ""),
+            }
+
+        config = he.HermesConfig(enabled=True, profiles_root=self.profiles)
+        session = he.HermesSession(
+            config,
+            "customer-a",
+            executable=sys.executable,
+            persistent=True,
+            env_provider=env_provider,
+            process_factory=self.factory,
+        )
+        env = session._child_env()
+        captured.update(env)
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertNotIn("HERMES_SECRET", env)
+        self.assertNotIn("DEEPSEEK_BASE", env)
+        self.assertEqual(env["DEEPSEEK_API_KEY"], "keep-me")
+        self.assertEqual(env["PYTHONUTF8"], "1")
+        self.assertEqual(env["HERMES_NO_UPDATE_CHECK"], "1")
+        self.assertEqual(env["HERMES_DISABLE_TELEMETRY"], "1")
+        self.assertEqual(env["HERMES_HOME"], str(session.home))
+        self.assertIn("HERMES_GATEWAY_LOCK_DIR", env)
+
+
+if __name__ == "__main__":
+    unittest.main()

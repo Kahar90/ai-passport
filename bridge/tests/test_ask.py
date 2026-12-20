@@ -140,8 +140,11 @@ class AskConversationTests(unittest.TestCase):
                 "instruction": "next",
                 "editable": True,
                 "history": [
-                    {"question": f"q{index}", "answer": f"a{index}"}
-                    for index in range(2, 14)
+                    {"question": "q0", "answer": "a0"},
+                    *[
+                        {"question": f"q{index}", "answer": f"a{index}"}
+                        for index in range(3, 14)
+                    ],
                 ],
                 "web": True,
             },

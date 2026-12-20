@@ -1,0 +1,581 @@
+"""Optional Hermes ACP stdio engine, off by default.
+
+Each scope (a customer or workspace) gets its own warm Hermes subprocess with an
+isolated ``HERMES_HOME`` so sessions never leak between scopes. The engine speaks
+JSON-RPC 2.0 line-delimited ACP over stdin/stdout and can persist and resume a
+session id per scope. Raw model data is never logged here.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
+
+from bridge import config as _config
+
+CREATE_NO_WINDOW = 0x08000000
+
+PROTOCOL_VERSION = 1
+SESSION_ID_FILE = "passport_session.id"
+CONFIG_FILE = "config.yaml"
+
+# Provider env vars that must not leak into a scope's Hermes process. The
+# DeepSeek key is the one exception, because Hermes needs it to reach the model.
+_STRIP_PREFIXES = ("HERMES_", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_")
+_STRIP_EXCEPT = {"DEEPSEEK_API_KEY"}
+
+_SK_RE = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
+_API_KEY_RE = re.compile(
+    r"(?i)\b(api[_-]?key|apikey|secret|token)\b(\s*[:=]\s*)(['\"]?)([A-Za-z0-9_\-]{6,})\3"
+)
+
+
+class HermesError(RuntimeError):
+    """Base error for the Hermes engine."""
+
+
+class HermesUnavailableError(HermesError):
+    """Raised when the engine is disabled or no executable can be found."""
+
+
+class HermesCancelledError(HermesError):
+    """Raised when a prompt is cancelled before it finishes."""
+
+
+@dataclass(frozen=True)
+class HermesConfig:
+    enabled: bool = False
+    executable: Optional[str] = None
+    model: str = "deepseek-flash"
+    base_url: str = "https://api.deepseek.com/v1"
+    timeout: float = 65.0
+    request_timeout: float = 45.0
+    profiles_root: Optional[Path] = None
+
+
+@dataclass(frozen=True)
+class HermesReply:
+    text: str
+    session_id: str
+    scope_id: str
+    stop_reason: str
+    elapsed_s: float
+
+
+def find_hermes_executable(configured: Optional[str] = None) -> Optional[str]:
+    """An explicit path first, then ``hermes.exe`` and ``hermes`` on PATH."""
+
+    if configured:
+        candidate = Path(configured)
+        if candidate.is_file():
+            return str(candidate)
+        found = shutil.which(configured)
+        if found:
+            return found
+        return None
+    return shutil.which("hermes.exe") or shutil.which("hermes")
+
+
+def redact_secrets(text: str) -> str:
+    """Strip ``sk-...`` tokens and ``api_key: ...`` style values from text."""
+
+    if not isinstance(text, str):
+        return text
+    text = _SK_RE.sub("sk-***", text)
+    text = _API_KEY_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}***{m.group(3)}", text)
+    return text
+
+
+def _sanitized_env(base: Dict[str, str]) -> Dict[str, str]:
+    """Drop unrelated provider keys so one scope cannot see another's secrets."""
+
+    cleaned: Dict[str, str] = {}
+    for key, value in base.items():
+        if key in _STRIP_EXCEPT:
+            cleaned[key] = value
+            continue
+        if any(key.startswith(prefix) for prefix in _STRIP_PREFIXES):
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+class HermesSession:
+    """One warm ACP stdio subprocess for a single scope."""
+
+    def __init__(
+        self,
+        config: HermesConfig,
+        scope_id: str,
+        *,
+        executable: str,
+        persistent: bool = True,
+        env_provider: Optional[Callable[[], Dict[str, str]]] = None,
+        process_factory: Any = None,
+    ) -> None:
+        self.config = config
+        self.scope_id = scope_id
+        self.executable = executable
+        self.persistent = persistent
+        self._env_provider = env_provider
+        self._process_factory = process_factory
+        self._process: Any = None
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._next_id = 0
+        self._session_id: Optional[str] = None
+        self._temp_dir: Optional[Path] = None
+        self._home = self._resolve_home()
+        self._closed = False
+
+    def _resolve_home(self) -> Path:
+        if self.persistent:
+            root = self.config.profiles_root or (_config.app_dir() / "hermes_homes")
+            home = Path(root) / self.scope_id
+            home.mkdir(parents=True, exist_ok=True)
+            return home
+        self._temp_dir = Path(tempfile.mkdtemp(prefix=f"hermes-{self.scope_id}-"))
+        return self._temp_dir
+
+    @property
+    def home(self) -> Path:
+        return self._home
+
+    @property
+    def session_id(self) -> Optional[str]:
+        return self._session_id
+
+    def _session_id_path(self) -> Path:
+        return self._home / SESSION_ID_FILE
+
+    def _write_config_if_absent(self) -> None:
+        target = self._home / CONFIG_FILE
+        if target.exists():
+            return
+        mem_enabled = "true" if self.persistent else "false"
+        lines = [
+            "model:",
+            "  provider: deepseek",
+            f"  default: {self.config.model}",
+            f"  base_url: {self.config.base_url}",
+            "platform_toolsets:",
+            "  acp: [memory, session_search]",
+            "agent:",
+            "  max_turns: 6",
+            "  reasoning_effort: none",
+            "memory:",
+            f"  memory_enabled: {mem_enabled}",
+            "  user_profile_enabled: false",
+            "  write_approval: false",
+        ]
+        try:
+            target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def _load_persisted_session_id(self) -> Optional[str]:
+        if not self.persistent:
+            return None
+        path = self._session_id_path()
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if not raw or len(raw) > 512 or any(ch.isspace() for ch in raw):
+            return None
+        return raw
+
+    def _save_session_id(self) -> None:
+        if not self.persistent or not self._session_id:
+            return
+        try:
+            self._session_id_path().write_text(self._session_id, encoding="utf-8")
+        except OSError:
+            pass
+
+    def _child_env(self) -> Dict[str, str]:
+        base = dict(self._env_provider() if self._env_provider else os.environ)
+        env = _sanitized_env(base)
+        env["HERMES_HOME"] = str(self._home)
+        env["HERMES_GATEWAY_LOCK_DIR"] = str(self._home / "locks")
+        env["PYTHONUTF8"] = "1"
+        env["HERMES_NO_UPDATE_CHECK"] = "1"
+        env["HERMES_DISABLE_TELEMETRY"] = "1"
+        return env
+
+    def _spawn(self) -> Any:
+        self._write_config_if_absent()
+        kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "env": self._child_env(),
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        factory = self._process_factory if callable(self._process_factory) else subprocess.Popen
+        return factory([self.executable, "acp"], **kwargs)
+
+    def _ensure_process(self) -> Any:
+        if self._process is not None:
+            try:
+                if self._process.poll() is None:
+                    return self._process
+            except Exception:
+                pass
+            self._discard_process()
+        self._process = self._spawn()
+        self._start_reader()
+        return self._process
+
+    def _start_reader(self) -> None:
+        pass
+
+    def _discard_process(self) -> None:
+        process = self._process
+        self._process = None
+        if process is None:
+            return
+        try:
+            process.stdin.close()
+        except Exception:
+            pass
+        children = []
+        try:
+            import psutil
+
+            pid = getattr(process, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                children = psutil.Process(pid).children(recursive=True)
+        except Exception:
+            children = []
+        for child in reversed(children):
+            try:
+                child.terminate()
+            except Exception:
+                pass
+        try:
+            process.terminate()
+        except Exception:
+            pass
+        try:
+            process.wait(timeout=5)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+        for child in reversed(children):
+            try:
+                child.wait(timeout=3)
+            except Exception:
+                try:
+                    child.kill()
+                except Exception:
+                    pass
+
+    def _send(self, message: Dict[str, Any]) -> None:
+        with self._write_lock:
+            process = self._process
+            if process is None:
+                raise HermesError("Hermes process is not running")
+            line = json.dumps(message, ensure_ascii=False)
+            try:
+                process.stdin.write(line + "\n")
+                process.stdin.flush()
+            except (OSError, ValueError) as exc:
+                raise HermesError(f"Hermes write failed: {exc}") from exc
+
+    def _read_message(self, deadline: float) -> Dict[str, Any]:
+        process = self._process
+        if process is None:
+            raise HermesError("Hermes process is not running")
+        while True:
+            if time.monotonic() > deadline:
+                raise HermesError("Hermes request timed out")
+            try:
+                line = process.stdout.readline()
+            except (OSError, ValueError) as exc:
+                raise HermesError(f"Hermes read failed: {exc}") from exc
+            if not line:
+                raise HermesError("Hermes process closed its output")
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(message, dict):
+                return message
+
+    def _request(self, method: str, params: Dict[str, Any], *, timeout: Optional[float] = None) -> Dict[str, Any]:
+        self._next_id += 1
+        req_id = self._next_id
+        self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        deadline = time.monotonic() + (timeout if timeout is not None else self.config.request_timeout)
+        while True:
+            message = self._read_message(deadline)
+            if message.get("id") != req_id:
+                continue
+            if "error" in message:
+                raise HermesError(f"Hermes error for {method}")
+            result = message.get("result")
+            return result if isinstance(result, dict) else {}
+
+    def start(self) -> None:
+        """Spawn the process, initialize, and open or resume a session."""
+
+        with self._lock:
+            self._start_locked()
+
+    def _start_locked(self) -> None:
+        if self._closed:
+            raise HermesError("Hermes session is closed")
+        self._ensure_process()
+        self._request("initialize", {"protocolVersion": PROTOCOL_VERSION}, timeout=self.config.timeout)
+        self._open_session()
+
+    def _open_session(self) -> None:
+        workspace = self._home / "work"
+        workspace.mkdir(parents=True, exist_ok=True)
+        saved = self._load_persisted_session_id()
+        if saved:
+            try:
+                result = self._request(
+                    "session/resume",
+                    {"sessionId": saved, "cwd": str(workspace), "mcpServers": []},
+                    timeout=self.config.timeout,
+                )
+                self._session_id = str(result.get("sessionId") or saved)
+                return
+            except HermesError:
+                self._session_id = None
+        result = self._request(
+            "session/new",
+            {"cwd": str(workspace), "mcpServers": []},
+            timeout=self.config.timeout,
+        )
+        session_id = result.get("sessionId") or result.get("id")
+        if not session_id:
+            raise HermesError("Hermes did not return a session id")
+        self._session_id = str(session_id)
+        self._save_session_id()
+
+    def prompt(
+        self,
+        text: str,
+        *,
+        on_chunk: Optional[Callable[[str], None]] = None,
+    ) -> HermesReply:
+        with self._lock:
+            if self._closed:
+                raise HermesError("Hermes session is closed")
+            if self._process is None or self._session_id is None:
+                self._start_locked()
+            started = time.monotonic()
+            self._next_id += 1
+            req_id = self._next_id
+            self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": self._session_id,
+                        "prompt": [{"type": "text", "text": text}],
+                    },
+                }
+            )
+            deadline = time.monotonic() + self.config.timeout
+            chunks = []
+            stop_reason = "end_turn"
+            while True:
+                message = self._read_message(deadline)
+                method = message.get("method")
+                if method == "session/update":
+                    params = message.get("params") or {}
+                    update = params.get("update") or {}
+                    if update.get("sessionUpdate") == "agent_message_chunk":
+                        content = update.get("content") or {}
+                        piece = content.get("text") if isinstance(content, dict) else None
+                        if isinstance(piece, str) and piece:
+                            chunks.append(piece)
+                            if on_chunk is not None:
+                                on_chunk(piece)
+                    continue
+                if message.get("id") != req_id:
+                    continue
+                if "error" in message:
+                    err = message.get("error") or {}
+                    if isinstance(err, dict) and err.get("code") == "cancelled":
+                        raise HermesCancelledError("Hermes prompt was cancelled")
+                    detail = redact_secrets(str(err.get("message") or "")) if isinstance(err, dict) else ""
+                    raise HermesError(f"Hermes prompt failed: {detail}" if detail else "Hermes prompt failed")
+                result = message.get("result") or {}
+                if isinstance(result, dict) and result.get("stopReason"):
+                    stop_reason = str(result["stopReason"])
+                break
+            elapsed = time.monotonic() - started
+            return HermesReply(
+                text="".join(chunks),
+                session_id=self._session_id,
+                scope_id=self.scope_id,
+                stop_reason=stop_reason,
+                elapsed_s=elapsed,
+            )
+
+    def cancel(self) -> None:
+        if self._closed or self._process is None or self._session_id is None:
+            return
+        try:
+            self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": {"sessionId": self._session_id},
+                }
+            )
+        except HermesError:
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._discard_process()
+            if self._temp_dir is not None:
+                target = self._temp_dir
+                self._temp_dir = None
+
+                def _remove_readonly(func: Any, path: str, _exc: Any) -> None:
+                    try:
+                        os.chmod(path, stat.S_IWRITE)
+                        func(path)
+                    except OSError:
+                        pass
+
+                rm_kwargs: Dict[str, Any] = (
+                    {"onexc": _remove_readonly}
+                    if sys.version_info >= (3, 12)
+                    else {"onerror": _remove_readonly}
+                )
+                deadline = time.monotonic() + 2.0
+                while target.exists():
+                    try:
+                        shutil.rmtree(target, **rm_kwargs)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            shutil.rmtree(target, ignore_errors=True)
+                            break
+                        time.sleep(0.1)
+
+
+class HermesEngine:
+    """Owns one isolated Hermes session per scope."""
+
+    def __init__(
+        self,
+        config: Optional[HermesConfig] = None,
+        *,
+        process_factory: Any = None,
+        env_provider: Optional[Callable[[], Dict[str, str]]] = None,
+    ) -> None:
+        self.config = config or HermesConfig()
+        self._process_factory = process_factory
+        self._env_provider = env_provider
+        self._sessions: Dict[str, HermesSession] = {}
+        self._lock = threading.Lock()
+        self._enabled = bool(self.config.enabled)
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def set_enabled(self, value: bool) -> None:
+        self._enabled = bool(value)
+
+    def available(self) -> bool:
+        if not self._enabled:
+            return False
+        if callable(self._process_factory):
+            return True
+        return find_hermes_executable(self.config.executable) is not None
+
+    def _executable(self) -> str:
+        executable = find_hermes_executable(self.config.executable)
+        if executable:
+            return executable
+        raise HermesUnavailableError("Hermes executable not found")
+
+    def _session_for(self, scope_id: str, persistent: bool) -> HermesSession:
+        session = self._sessions.get(scope_id)
+        if session is not None and session.persistent == persistent:
+            return session
+        if session is not None:
+            session.close()
+            del self._sessions[scope_id]
+        session = HermesSession(
+            self.config,
+            scope_id,
+            executable=self._executable(),
+            persistent=persistent,
+            env_provider=self._env_provider,
+            process_factory=self._process_factory,
+        )
+        self._sessions[scope_id] = session
+        return session
+
+    def ask(
+        self,
+        scope_id: str,
+        prompt: str,
+        *,
+        persistent: bool = True,
+        on_chunk: Optional[Callable[[str], None]] = None,
+    ) -> HermesReply:
+        if not self._enabled:
+            raise HermesUnavailableError("Hermes engine is disabled")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise HermesError("Hermes prompt must be a non-empty string")
+        if not isinstance(scope_id, str) or not scope_id.strip():
+            raise HermesError("Hermes scope id must be a non-empty string")
+        with self._lock:
+            session = self._session_for(scope_id, persistent)
+        return session.prompt(prompt, on_chunk=on_chunk)
+
+    def cancel(self, scope_id: str) -> None:
+        with self._lock:
+            session = self._sessions.get(scope_id)
+        if session is not None:
+            session.cancel()
+
+    def reset_scope(self, scope_id: str) -> None:
+        with self._lock:
+            session = self._sessions.pop(scope_id, None)
+        if session is not None:
+            session.close()
+
+    def close(self) -> None:
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for session in sessions:
+            session.close()

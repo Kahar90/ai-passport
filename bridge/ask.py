@@ -210,9 +210,13 @@ class AskConversation:
                 notes.append(known)
             if notes:
                 instruction = f"{instruction}\n\n({' '.join(notes)})"
+        if len(self.turns) > MAX_ASK_HISTORY:
+            kept = (self.turns[0],) + self.turns[-(MAX_ASK_HISTORY - 1):]
+        else:
+            kept = self.turns
         history: List[Dict[str, str]] = [
             {"question": turn.question, "answer": turn.answer}
-            for turn in self.turns[-MAX_ASK_HISTORY:]
+            for turn in kept
         ]
         payload: Dict[str, Any] = {
             "text": self.text,

@@ -90,6 +90,9 @@ HOTKEY_LABEL = "Ctrl+Alt+/"
 HOTKEY_ID = 1
 ESCAPE_HOTKEY_ID = 2
 ESCAPE_VK = 0x1B
+COMPANION_HOTKEY_ID = 3
+COMPANION_HOTKEY_VK = 0x20
+COMPANION_HOTKEY_LABEL = "Ctrl+Alt+Space"
 STARTING_TEXT = "Passport is still starting."
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
@@ -1058,7 +1061,14 @@ def needs_setup() -> bool:
 
 
 ASK_CONFIG_KEYS = (
-    "ask", "ask_web", "ask_speak", "computer_use", "task_access", "default_skills"
+    "ask",
+    "ask_web",
+    "ask_speak",
+    "computer_use",
+    "task_access",
+    "default_skills",
+    "hermes_enabled",
+    "active_scope",
 )
 
 
@@ -1166,6 +1176,39 @@ def save_ask_web(enabled: bool) -> None:
 
 def save_ask_speak(enabled: bool) -> None:
     _save_ask_flag("ask_speak", bool(enabled))
+
+
+def load_hermes_enabled() -> bool:
+    try:
+        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    return data.get("hermes_enabled") is True
+
+
+def save_hermes_enabled(enabled: bool) -> None:
+    _save_ask_flag("hermes_enabled", bool(enabled))
+
+
+def load_active_scope() -> str:
+    try:
+        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
+    except Exception:
+        return "personal"
+    if not isinstance(data, dict):
+        return "personal"
+    value = data.get("active_scope")
+    if isinstance(value, str) and value.strip():
+        return value
+    return "personal"
+
+
+def save_active_scope(scope_id: str) -> None:
+    if not isinstance(scope_id, str) or not scope_id.strip():
+        return
+    _save_config_key("active_scope", scope_id)
 
 
 def save_computer_use(enabled: bool) -> None:
@@ -1537,6 +1580,29 @@ def _task_event(name: str, number: int) -> None:
 PRESS_SETTLE_MS = 300
 
 
+class _NullDecoder:
+    def reset(self) -> None:
+        pass
+
+    def decode(self, frame: Any) -> bytes:
+        return b""
+
+
+class _NullTranscriber:
+    def transcribe(self, path: Any) -> str:
+        return ""
+
+
+class _NullPaster:
+    def paste(self, text: str) -> None:
+        pass
+
+
+class _NullFocus:
+    def current(self) -> Any:
+        return None
+
+
 class AskPanelController:
     """Feeds the Tk Ask panel from pipeline callbacks and panel actions."""
 
@@ -1561,6 +1627,10 @@ class AskPanelController:
             Callable[[Callable[[str], str]], Any]
         ] = None,
         hands_free_clock: Optional[Callable[[], float]] = None,
+        scope_registry: Any = None,
+        hermes_engine: Any = None,
+        hermes_enabled: Optional[Callable[[], bool]] = None,
+        local_pipeline_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._root = root
         # An answer opens without the keyboard focus, so Escape is caught while it shows.
@@ -1594,6 +1664,11 @@ class AskPanelController:
         self._last_question: Optional[str] = None
         self._epoch = 0
         self._replacing = False
+        self._scope_registry = scope_registry
+        self._hermes_engine = hermes_engine
+        self._hermes_enabled = hermes_enabled
+        self._local_pipeline_factory = local_pipeline_factory
+        self._task_router: Any = None
 
     def web_enabled(self) -> bool:
         callback = self._web_enabled
@@ -1927,15 +2002,106 @@ class AskPanelController:
             return self._task_controller
         try:
             factory = self._task_controller_factory
-            if callable(factory):
+            if callable(factory) and self._factory_takes_scope(factory):
+                from bridge.scope import ScopedTaskRouter
+
+                router = ScopedTaskRouter(factory, self.active_scope)
+                self._task_router = router
+                controller = router
+            elif callable(factory):
                 controller = factory()
             else:
-                controller = self._build_task_controller()
+                from bridge.scope import ScopedTaskRouter
+
+                router = ScopedTaskRouter(
+                    self._build_scoped_task_controller, self.active_scope
+                )
+                self._task_router = router
+                controller = router
         except Exception:
             controller = None
         if controller is not None:
             self._task_controller = controller
         return controller
+
+    @staticmethod
+    def _factory_takes_scope(factory: Any) -> bool:
+        try:
+            parameters = inspect.signature(factory).parameters
+        except (TypeError, ValueError):
+            return False
+        return "scope_id" in parameters
+
+    def _build_scoped_task_controller(self, scope_id: str) -> Any:
+        from bridge.task_controller import TaskController
+
+        return TaskController(
+            self._root,
+            self._scale,
+            post=self._schedule,
+            load_consent=load_computer_use,
+            save_consent=save_computer_use,
+            on_event=self.task_event,
+            find_runtime=_task_runtime,
+            origin=self.wave_origin,
+            workbench_factory=build_task_workbench,
+            scope_id=scope_id,
+        )
+
+    def active_scope(self) -> str:
+        registry = self._scope_registry
+        if registry is None:
+            try:
+                from bridge.scope import ScopeRegistry
+
+                registry = ScopeRegistry()
+                self._scope_registry = registry
+            except Exception:
+                return "personal"
+        try:
+            return registry.active().id
+        except Exception:
+            return "personal"
+
+    def set_scope(self, scope_id: str) -> None:
+        registry = self._scope_registry
+        if registry is None:
+            try:
+                from bridge.scope import ScopeRegistry
+
+                registry = ScopeRegistry()
+                self._scope_registry = registry
+            except Exception:
+                return
+        try:
+            registry.select(scope_id)
+        except Exception:
+            return
+        router = self._task_router
+        if router is not None:
+            try:
+                router.switch_scope(scope_id)
+            except Exception:
+                pass
+
+    def _hermes_active(self) -> bool:
+        engine = self._hermes_engine
+        if engine is None:
+            return False
+        callback = self._hermes_enabled
+        if callback is None:
+            enabled = bool(getattr(engine, "enabled", False))
+        else:
+            try:
+                enabled = bool(callback())
+            except Exception:
+                return False
+        if not enabled:
+            return False
+        try:
+            return bool(engine.available())
+        except Exception:
+            return False
 
     def task_enabled(self) -> bool:
         controller = self._ensure_task_controller()
@@ -2407,6 +2573,78 @@ class AskPanelController:
             return
         self._schedule(lambda: self._open_snapshot(snapshot))
 
+    def trigger_companion(self) -> None:
+        self._schedule(self._open_companion)
+
+    def _open_companion(self) -> None:
+        self.interrupt()
+        pipeline = self._current_pipeline()
+        if pipeline is None:
+            pipeline = self._ensure_local_pipeline()
+        if pipeline is None:
+            self._apply(("notice", STARTING_TEXT), False)
+            return
+        starter = getattr(pipeline, "start_companion_conversation", None)
+        if not callable(starter):
+            return
+        try:
+            started = bool(
+                starter(window=0, allow_without_asker=bool(self._hermes_active()))
+            )
+        except Exception:
+            started = False
+        if not started:
+            return
+        conversation = getattr(pipeline, "conversation", None)
+        if conversation is None:
+            return
+        self._epoch += 1
+        self._apply(("open", conversation), True)
+
+    def _ensure_local_pipeline(self) -> Any:
+        factory = self._local_pipeline_factory
+        if factory is not None:
+            try:
+                pipeline = factory()
+            except Exception:
+                pipeline = None
+            if pipeline is not None:
+                self.attach_pipeline(pipeline)
+            return pipeline
+        return self._build_default_local_pipeline()
+
+    def _build_default_local_pipeline(self) -> Any:
+        try:
+            from bridge import direct
+        except Exception:
+            return None
+        asker = None
+        try:
+            exe = direct.find_minutes_exe(None)
+        except Exception:
+            exe = None
+        if exe:
+            try:
+                asker = direct.MinutesAsker(exe)
+            except Exception:
+                asker = None
+        if asker is None:
+            return None
+        try:
+            pipeline = direct.DirectPipeline(
+                _NullDecoder(),
+                _NullTranscriber(),
+                _NullPaster(),
+                _NullFocus(),
+                asker=asker,
+                on_conversation=self,
+                companion=True,
+            )
+        except Exception:
+            return None
+        self.attach_pipeline(pipeline)
+        return pipeline
+
     def _start_snip(self) -> None:
         if self._snip is not None:
             return
@@ -2476,6 +2714,11 @@ class AskPanelController:
             self.interrupt()
             self._schedule(lambda: self._apply(("failed", None), False))
             return
+        if self._hermes_active() and callable(
+            getattr(pipeline, "submit_agent_typed", None)
+        ):
+            if self._submit_hermes(pipeline, question):
+                return
         try:
             accepted = bool(pipeline.submit_typed(question))
         except Exception:
@@ -2483,6 +2726,53 @@ class AskPanelController:
         if not accepted:
             self.interrupt()
             self._schedule(lambda: self._apply(("failed", None), False))
+
+    def _submit_hermes(self, pipeline: Any, question: str) -> bool:
+        from bridge.ask import AskResult
+        from bridge.hermes_engine import HermesUnavailableError
+
+        engine = self._hermes_engine
+        scope_id = self.active_scope()
+        persistent = True
+        registry = self._scope_registry
+        if registry is not None:
+            try:
+                scope = registry.get(scope_id)
+                if scope is not None:
+                    persistent = bool(scope.persistent)
+            except Exception:
+                pass
+
+        def runner(conversation: Any, prompt: str) -> Any:
+            try:
+                reply = engine.ask(scope_id, prompt, persistent=persistent)
+            except HermesUnavailableError:
+                # The agent worker swallows exceptions, so fall back to Quick Ask
+                # here instead of letting the question silently drop.
+                try:
+                    accepted = bool(pipeline.submit_typed(prompt))
+                except Exception:
+                    accepted = False
+                if not accepted:
+                    self.interrupt()
+                    self._schedule(lambda: self._apply(("failed", None), False))
+                return None
+            return AskResult("answer", reply.text)
+
+        def on_cancel() -> None:
+            try:
+                engine.cancel(scope_id)
+            except Exception:
+                pass
+
+        try:
+            return bool(
+                pipeline.submit_agent_typed(question, runner, on_cancel=on_cancel)
+            )
+        except HermesUnavailableError:
+            return False
+        except Exception:
+            return False
 
     def _copy_text(self, text: str) -> bool:
         try:
@@ -2612,6 +2902,19 @@ class AskPanelController:
     def close(self) -> None:
         self.stop_task()
         self._catch_escape(False)
+        router = self._task_router
+        self._task_router = None
+        if router is not None:
+            try:
+                router.stop_all()
+            except Exception:
+                pass
+        engine = self._hermes_engine
+        if engine is not None:
+            try:
+                engine.close()
+            except Exception:
+                pass
         presenter = self._guide
         self._guide = None
         panel = self._panel
@@ -2681,6 +2984,11 @@ def run_tray(
     load_selection: Any = None,
     clipboard_factory: Any = None,
     last_window: Any = None,
+    companion_hotkey: Any = None,
+    scope_registry: Any = None,
+    hermes_engine: Any = None,
+    save_hermes_enabled: Callable[[bool], None] = save_hermes_enabled,
+    load_hermes_enabled: Callable[[], bool] = load_hermes_enabled,
 ) -> int:
     """Tk owns the main thread; the tray icon runs on its own thread."""
 
@@ -2720,7 +3028,7 @@ def run_tray(
         save_computer_use(value)
         consent["value"] = value
 
-    def build_task_controller() -> Any:
+    def build_task_controller(scope_id: str = "personal") -> Any:
         from bridge.task_controller import TaskController
 
         return TaskController(
@@ -2733,6 +3041,7 @@ def run_tray(
             find_runtime=_task_runtime,
             origin=getattr(ask_holder["controller"], "wave_origin", None),
             workbench_factory=build_task_workbench,
+            scope_id=scope_id,
         )
 
     if ask_controller is None:
@@ -2749,6 +3058,9 @@ def run_tray(
             escape_factory=lambda trigger: AskHotkey(
                 trigger, ESCAPE_HOTKEY_ID, HOTKEY_MOD_NOREPEAT, ESCAPE_VK
             ),
+            scope_registry=scope_registry,
+            hermes_engine=hermes_engine,
+            hermes_enabled=load_hermes_enabled,
         )
     ask_holder["controller"] = ask_controller
     set_speak_ask = getattr(ask_controller, "set_speak_ask", None)
@@ -2775,6 +3087,18 @@ def run_tray(
     if hotkey is not None and ask_enabled:
         try:
             hotkey.start()
+        except Exception:
+            pass
+    if companion_hotkey is None and ui_root is not None:
+        companion_hotkey = AskHotkey(
+            ask_controller.trigger_companion,
+            COMPANION_HOTKEY_ID,
+            HOTKEY_MOD_ALT | HOTKEY_MOD_CONTROL | HOTKEY_MOD_NOREPEAT,
+            COMPANION_HOTKEY_VK,
+        )
+    if companion_hotkey is not None and ask_enabled:
+        try:
+            companion_hotkey.start()
         except Exception:
             pass
     if sign_in is None:
@@ -3073,6 +3397,82 @@ def run_tray(
             return
         consent["value"] = enabled
 
+    def toggle_hermes() -> None:
+        try:
+            current = bool(load_hermes_enabled())
+        except Exception:
+            current = False
+        enabled = not current
+        engine = hermes_engine
+        if enabled:
+            available = False
+            if engine is not None:
+                try:
+                    engine.set_enabled(True)
+                    available = bool(engine.available())
+                    if not available:
+                        engine.set_enabled(False)
+                except Exception:
+                    available = False
+            if not available:
+                notify("The Hermes memory engine is not available on this computer.")
+                return
+        try:
+            save_hermes_enabled(enabled)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            if enabled and engine is not None:
+                try:
+                    engine.set_enabled(False)
+                except Exception:
+                    pass
+            notify("Could not save the Hermes setting.")
+            return
+        if not enabled and engine is not None:
+            try:
+                engine.set_enabled(False)
+            except Exception:
+                pass
+
+    def set_scope(scope_id: str) -> None:
+        setter = getattr(ask_controller, "set_scope", None)
+        if callable(setter):
+            try:
+                setter(scope_id)
+            except Exception:
+                pass
+        try:
+            save_active_scope(scope_id)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+
+    def scope_items() -> List[Any]:
+        registry = scope_registry
+        if registry is None:
+            return []
+        try:
+            scopes = list(registry.list_scopes())
+        except Exception:
+            return []
+        active_getter = getattr(ask_controller, "active_scope", None)
+        items: List[Any] = []
+        for scope in scopes:
+            scope_id = scope.id
+            items.append(
+                item(
+                    scope.label,
+                    lambda *_, s=scope_id: set_scope(s),
+                    checked=(
+                        lambda _, s=scope_id: (
+                            active_getter() if callable(active_getter) else None
+                        )
+                        == s
+                    ),
+                    radio=True,
+                )
+            )
+        return items
+
     def forget_allowed_apps() -> None:
         from bridge.dsh_profile import forget_permissions
 
@@ -3247,6 +3647,11 @@ def run_tray(
                          visible=lambda _: launcher.mode == "direct" and _task_runtime() is None),
                     item("Forget allowed apps", lambda *_: forget_allowed_apps(),
                          visible=lambda _: launcher.mode == "direct" and _task_runtime() is not None),
+                    item("Use Hermes memory engine (experimental)",
+                         lambda *_: toggle_hermes(),
+                         checked=lambda _: bool(load_hermes_enabled())),
+                    item("Scope", pystray_module.Menu(*scope_items()),
+                         visible=lambda _: bool(scope_items())),
                 ),
             ),
             item("Quit", on_quit),
@@ -3307,6 +3712,11 @@ def run_tray(
                 hotkey.stop()
             except Exception:
                 pass
+        if companion_hotkey is not None:
+            try:
+                companion_hotkey.stop()
+            except Exception:
+                pass
         try:
             ask_controller.close()
         except Exception:
@@ -3350,12 +3760,30 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
         print(f"lifecycle_error {type(exc).__name__}", flush=True)
     code = 1
     try:
+        scope_registry = None
+        try:
+            from bridge.scope import ScopeRegistry
+
+            scope_registry = ScopeRegistry()
+        except Exception as exc:
+            print(f"scope_error {type(exc).__name__}", flush=True)
+        hermes_engine = None
+        try:
+            from bridge.hermes_engine import HermesConfig, HermesEngine
+
+            hermes_engine = HermesEngine(
+                HermesConfig(enabled=load_hermes_enabled())
+            )
+        except Exception as exc:
+            print(f"hermes_error {type(exc).__name__}", flush=True)
         code = run_tray(
             args,
             reload_args=lambda: parse_tray_args(bridge_cli, routed),
             bridge_cli=bridge_cli,
             instance=instance,
             first_run=needs_setup(),
+            scope_registry=scope_registry,
+            hermes_engine=hermes_engine,
         )
         return code
     finally:

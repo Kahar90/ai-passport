@@ -74,6 +74,8 @@ def save_config_keep_ask(cfg: Any) -> None:
                 "computer_use",
                 "task_access",
                 "default_skills",
+                "hermes_enabled",
+                "active_scope",
             ):
                 if key in raw:
                     kept[key] = raw[key]

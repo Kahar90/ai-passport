@@ -107,7 +107,9 @@ class TaskController:
         opener: Callable[[TaskOutput], bool] = open_output,
         workbench_factory: Optional[Callable[[str], Any]] = None,
         now: Optional[Callable[[], Any]] = None,
+        scope_id: str = "personal",
     ) -> None:
+        self.scope_id = scope_id
         self._root = root
         self._scale = scale
         self._post = post
@@ -191,6 +193,13 @@ class TaskController:
             and ended is not None
             and time.monotonic() - ended < CONTEXT_SECONDS
         )
+
+    def reset_context(self) -> None:
+        """Drop all follow-up history so the next task starts with a clean slate."""
+        with self._lock:
+            self._turns = []
+            self._current_turn = None
+            self._chain_stopped = True
 
     def put_away_result(self) -> None:
         """The user moved on to something new: a finished card stops taking ▼."""
