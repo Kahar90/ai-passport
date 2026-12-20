@@ -810,5 +810,90 @@ class TableWidthTests(unittest.TestCase):
         self.assertEqual(table_widths([[10, 200], [10, 40]], 400, 48), [11, 389])
 
 
+class ScopeLabelTests(unittest.TestCase):
+    def test_default_scope_label_is_none(self):
+        self.assertIsNone(PanelView().scope_label)
+
+    def test_scope_sets_and_preserves_label(self):
+        view = reduce(PanelView(), ("scope", "Acme Cloud"))
+        self.assertEqual(view.scope_label, "Acme Cloud")
+        for event in (
+            "open",
+            "thinking",
+            "answered",
+            "expand",
+            "compact",
+        ):
+            view = reduce(view, event)
+            self.assertEqual(view.scope_label, "Acme Cloud", event)
+        cleared = reduce(view, "close")
+        self.assertIsNone(cleared.scope_label)
+
+    def test_scope_strips_and_clears_empty(self):
+        view = reduce(PanelView(), ("scope", "  Acme Cloud  "))
+        self.assertEqual(view.scope_label, "Acme Cloud")
+        blank = reduce(view, ("scope", "   "))
+        self.assertIsNone(blank.scope_label)
+        none_value = reduce(view, ("scope", None))
+        self.assertIsNone(none_value.scope_label)
+
+    def test_scope_does_not_change_mode(self):
+        view = PanelView(mode="expanded")
+        updated = reduce(view, ("scope", "Acme Cloud"))
+        self.assertEqual(updated.mode, "expanded")
+
+
+class ScopeRenderTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import tkinter as tk
+        except Exception:
+            self.skipTest("tkinter unavailable")
+        try:
+            self.root = tk.Tk()
+        except Exception:
+            self.skipTest("no display for tkinter")
+        self.root.withdraw()
+
+    def tearDown(self):
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _render(self, view):
+        panel = AskPanel(self.root, lambda name, payload: None, scale=1.0)
+        panel._ensure_window()
+        panel._build(view)
+        return panel
+
+    def test_renders_with_scope_label(self):
+        conversation = make_conversation()
+        view = PanelView(
+            mode="compact", conversation=conversation, scope_label="Acme Cloud"
+        )
+        panel = self._render(view)
+        self.assertIsNotNone(panel._scope_label)
+        self.assertEqual(panel._scope_label.cget("text"), "Acme Cloud")
+
+    def test_renders_without_scope_label(self):
+        conversation = make_conversation()
+        view = PanelView(mode="compact", conversation=conversation)
+        panel = self._render(view)
+        self.assertIsNotNone(panel._scope_label)
+        self.assertEqual(panel._scope_label.cget("text"), "")
+
+    def test_long_scope_label_is_truncated(self):
+        conversation = make_conversation()
+        long_label = "A" * 40
+        view = PanelView(
+            mode="compact", conversation=conversation, scope_label=long_label
+        )
+        panel = self._render(view)
+        shown = panel._scope_label.cget("text")
+        self.assertLessEqual(len(shown), 24)
+        self.assertTrue(shown.endswith("\u2026"))
+
+
 if __name__ == "__main__":
     unittest.main()
