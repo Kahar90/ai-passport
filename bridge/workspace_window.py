@@ -1994,25 +1994,40 @@ class WorkspaceWindow:
             self._signal, text="", bg=SIGNAL_BG, fg="#9aa0ae",
             font=self._font("signalctx", 12), anchor="w",
         )
-        self._signal_ctx.pack(fill="x", padx=self.px(40), pady=(self.px(28), 0))
+        self._signal_ctx.place(x=self.px(40), y=self.px(28), anchor="nw")
         self._signal_wave = tk.Canvas(self._signal, bg=SIGNAL_BG, highlightthickness=0, bd=0)
-        self._signal_wave.pack(fill="x", padx=self.px(40), pady=(self.px(20), self.px(10)))
         self._signal_words_label = tk.Label(
             self._signal, text="", bg=SIGNAL_BG, fg="#ffffff",
             font=self._font("signalwords", 30, bold=True, display=True),
             wraplength=self.px(760), justify="center",
         )
-        self._signal_words_label.pack(expand=True, padx=self.px(40))
-        stop_wrap = tk.Frame(self._signal, bg=SIGNAL_BG)
-        stop_wrap.pack(pady=(0, self.px(40)))
         self._signal_stop = tk.Label(
-            stop_wrap, text="Stop   Esc", bg=SIGNAL_BG, fg=MINT,
+            self._signal, text="", bg=SIGNAL_BG, fg=MINT,
             font=self._font("signalstop", 13, bold=True),
             padx=self.px(24), pady=self.px(10), cursor="hand2",
             highlightthickness=max(1, self.px(1.5)), highlightbackground=MINT,
         )
-        self._signal_stop.pack()
         self._signal_stop.bind("<Button-1>", lambda e: self._stop_listening_action())
+        self._signal.bind("<Configure>", lambda e: self._layout_signal())
+
+    def _layout_signal(self) -> None:
+        if not hasattr(self, "_signal"):
+            return
+        w = self._signal.winfo_width() or self.px(1200)
+        h = self._signal.winfo_height() or self.px(800)
+        wave_w = min(self.px(760), max(self.px(320), w - self.px(160)))
+        wave_h = self.px(140)
+        cx = w // 2
+        # Waveform centered a little above the middle.
+        wave_cy = int(h * 0.42)
+        self._signal_wave.place(x=cx, y=wave_cy, anchor="center", width=wave_w, height=wave_h)
+        # Live words directly under the waveform.
+        self._signal_words_label.place(
+            x=cx, y=wave_cy + wave_h // 2 + self.px(28), anchor="n",
+        )
+        # Stop pill centered, 48px from the bottom.
+        self._signal_stop.place(x=cx, y=h - self.px(48), anchor="s")
+        self._draw_signal_wave()
 
     def _render_signal(self) -> None:
         if not hasattr(self, "_signal"):
@@ -2025,9 +2040,10 @@ class WorkspaceWindow:
                     ctx += f"  /  {self._unit_label(self._selected_unit)}"
             self._signal_ctx.configure(text=ctx)
             self._signal_words_label.configure(text=self._signal_words_text())
+            self._signal_stop.configure(text="Stop    Esc")
             self._signal.place(relx=0, rely=0, relwidth=1, relheight=1)
             self._signal.lift()
-            self._draw_signal_wave()
+            self._layout_signal()
         else:
             self._signal.place_forget()
 
@@ -2046,17 +2062,24 @@ class WorkspaceWindow:
         c = self._signal_wave
         c.delete("all")
         w = c.winfo_width() or self.px(760)
-        h = self.px(140)
-        c.configure(height=h)
+        h = c.winfo_height() or self.px(140)
         bars = 32
         gap = self.px(6)
         bw = max(2, (w - gap * (bars - 1)) // bars)
         import math
+        level = self._signal_level
         for i in range(bars):
             phase = self._signal_phase + i * 0.35
-            amp = 0.15 + 0.85 * self._signal_level
+            # Gentle per-bar variation so neighbouring bars differ a little.
+            variation = 0.85 + 0.15 * math.sin(phase * 1.7 + i)
             env = math.sin((i / (bars - 1)) * math.pi)
-            value = abs(math.sin(phase)) * env * amp
+            if level <= 0.001:
+                # Idle breathing at level 0: a slow, small swell.
+                breath = 0.06 + 0.04 * (0.5 + 0.5 * math.sin(self._signal_phase * 0.6 + i * 0.4))
+                value = breath * env
+            else:
+                amp = 0.15 + 0.85 * level
+                value = abs(math.sin(phase)) * env * amp * variation
             bh = max(self.px(4), int(h * 0.85 * value))
             x = i * (bw + gap)
             y0 = (h - bh) // 2
@@ -2270,6 +2293,14 @@ class CompactStatus:
     def px(self, value: float) -> int:
         return int(round(float(value) * self.scale))
 
+    def _round_rect(self, canvas: tk.Canvas, x0: int, y0: int, x1: int, y1: int, r: int, **kw: Any) -> int:
+        r = max(0, min(r, (x1 - x0) // 2, (y1 - y0) // 2))
+        pts = [
+            x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
+            x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0,
+        ]
+        return canvas.create_polygon(pts, smooth=True, **kw)
+
     def _ensure(self) -> None:
         if self._top is not None:
             return
@@ -2299,7 +2330,7 @@ class CompactStatus:
 
     def _place(self) -> None:
         top = self._top
-        w, h = self.px(320), self.px(64)
+        w, h = self.px(340), self.px(64)
         top.geometry(f"{w}x{h}")
         try:
             sw = top.winfo_screenwidth()
@@ -2368,24 +2399,34 @@ class CompactStatus:
             return
         c = self._canvas
         c.delete("all")
-        w = c.winfo_width() or self.px(320)
+        w = c.winfo_width() or self.px(340)
         h = c.winfo_height() or self.px(64)
-        c.create_rectangle(0, 0, w, h, fill=SIGNAL_BG, outline="")
+        # Rounded near-black card.
+        self._round_rect(c, 0, 0, w, h, self.px(14), fill=SIGNAL_BG, outline="")
+        # Small Stop pill on the right.
+        stop_w = self.px(52)
+        stop_h = self.px(26)
+        sx = w - stop_w - self.px(14)
+        sy = (h - stop_h) // 2
+        self._round_rect(c, sx, sy, sx + stop_w, sy + stop_h, stop_h // 2,
+                         outline=MINT, width=max(1, self.px(1.4)))
+        c.create_text(sx + stop_w // 2, h // 2, text="Stop", fill=MINT,
+                      font=self._font("cstop", 10, bold=True))
+        content_right = sx - self.px(10)
         if self._listening:
-            self._draw_wave(c, w, h)
+            wave_w = self.px(120)
+            self._draw_wave(c, self.px(16), self.px(16), wave_w, h)
             words = self._words or "Listening\u2026"
-            c.create_text(self.px(20), h // 2, text=words, anchor="w", fill="#ffffff", font=self._font("cw", 11, bold=True))
+            c.create_text(self.px(16) + wave_w + self.px(12), h // 2, text=words,
+                          anchor="w", fill="#ffffff", font=self._font("cw", 11, bold=True))
         elif self._task is not None:
             done = sum(1 for s in self._task.steps if s.done)
             total = len(self._task.steps)
             title = self._task.title or self._task.goal
-            c.create_text(self.px(20), self.px(22), text=title, anchor="w", fill="#ffffff", font=self._font("ct", 11, bold=True))
-            c.create_text(self.px(20), self.px(42), text=f"{done} of {total} steps", anchor="w", fill="#9aa0ae", font=self._font("cs", 9))
-        stop_w = self.px(56)
-        sx = w - stop_w - self.px(14)
-        c.create_rectangle(sx, self.px(18), sx + stop_w, h - self.px(18), outline=MINT, width=max(1, self.px(1.4)))
-        c.create_text(sx + stop_w // 2, h // 2, text="Stop", fill=MINT, font=self._font("cstop", 10, bold=True))
-        c.tag_bind("all", "<Button-1>", lambda e: None)
+            c.create_text(self.px(20), self.px(22), text=title, anchor="w",
+                          fill="#ffffff", font=self._font("ct", 11, bold=True))
+            c.create_text(self.px(20), self.px(42), text=f"{done} of {total} steps",
+                          anchor="w", fill="#9aa0ae", font=self._font("cs", 9))
         c.bind("<Button-1>", self._on_click)
 
     def _on_click(self, event: tk.Event) -> None:
@@ -2394,16 +2435,16 @@ class CompactStatus:
         else:
             self._open()
 
-    def _draw_wave(self, c: tk.Canvas, w: int, h: int) -> None:
+    def _draw_wave(self, c: tk.Canvas, x0: int, y0: int, w: int, h: int) -> None:
         import math
-        bars = 10
-        gap = self.px(3)
-        start = self.px(16)
-        bw = self.px(3)
+        bars = 12
+        gap = self.px(2)
+        bw = max(2, (w - gap * (bars - 1)) // bars)
+        cy = h // 2
         for i in range(bars):
             phase = self._phase + i * 0.5
             value = abs(math.sin(phase)) * (0.2 + 0.8 * self._level)
             bh = max(self.px(3), int((h - self.px(24)) * value))
-            x = start + i * (bw + gap)
-            y0 = (h - bh) // 2
-            c.create_rectangle(x, y0, x + bw, y0 + bh, fill=MINT, outline="")
+            x = x0 + i * (bw + gap)
+            self._round_rect(c, x, cy - bh // 2, x + bw, cy + bh // 2,
+                             bw // 2, fill=MINT, outline="")
