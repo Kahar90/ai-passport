@@ -1,4 +1,4 @@
-"""Wire the workspace pieces into the running Passport app.
+﻿"""Wire the workspace pieces into the running Passport app.
 
 ``WorkspaceApp`` owns the lazily built window, store, previewer and the single
 workspace ``TaskController``. It routes a composer submit to either an Ask
@@ -367,6 +367,14 @@ class WorkspaceApp:
         except Exception:
             pass
 
+    def _safe_refresh(self, thread_id: str, done: bool = False) -> None:
+        refresh = getattr(self._window, "refresh_turns", None)
+        if callable(refresh):
+            try:
+                refresh(thread_id, done=done)
+            except Exception:
+                pass
+
     def _safe_scope(self) -> str:
         try:
             value = self._scope_id()
@@ -424,6 +432,8 @@ class WorkspaceApp:
         if opened:
             # A new conversation: show it, with the question, in the sidebar.
             self._post(lambda: self._safe_open(thread.id))
+        else:
+            self._post(lambda: self._safe_refresh(thread.id))
         if kind == "task":
             self._start_task(thread, text, artifact_id, target_unit)
         else:
@@ -817,6 +827,7 @@ class WorkspaceApp:
         with self._lock:
             self._stream_buf.pop(thread_id, None)
         self._post(lambda: self._window.append_stream(thread_id, ""))
+        self._post(lambda: self._safe_refresh(thread_id, done=True))
         self._post(lambda: self._set_status("error", ERR_NO_ANSWER))
 
     def _finish_ask(self, thread_id: str, turn_id: str, text: str) -> None:
@@ -827,6 +838,7 @@ class WorkspaceApp:
         with self._lock:
             self._stream_buf.pop(thread_id, None)
         self._post(lambda: self._window.append_stream(thread_id, text))
+        self._post(lambda: self._safe_refresh(thread_id, done=True))
 
     def _on_retry(self) -> None:
         thread = self._current_thread()

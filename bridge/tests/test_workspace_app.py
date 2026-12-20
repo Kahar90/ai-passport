@@ -23,6 +23,7 @@ class FakeWindow:
         self.listening = []
         self.visible = False
         self.opened = []
+        self.refreshed = []
 
     def show(self, thread_id=None):
         self.visible = True
@@ -40,6 +41,9 @@ class FakeWindow:
 
     def refresh_threads(self):
         pass
+
+    def refresh_turns(self, thread_id, done=False):
+        self.refreshed.append((thread_id, done))
 
     def set_task(self, task):
         self.tasks.append(task)
@@ -243,6 +247,8 @@ class WorkspaceAppTests(unittest.TestCase):
         self.assertEqual(window.opened, [thread.id])
         app.on_submit(ComposerRequest(thread_id=thread.id, text="and three?"))
         self.assertEqual(window.opened, [thread.id])
+        self.assertIn((thread.id, False), window.refreshed)
+        self.assertTrue(_wait_until(lambda: (thread.id, True) in window.refreshed))
 
     def test_add_file_cancelled_creates_nothing(self):
         app, store, window, controller = self._make()

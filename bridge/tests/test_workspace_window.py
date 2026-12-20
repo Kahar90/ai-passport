@@ -1,4 +1,4 @@
-import os
+﻿import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -75,6 +75,14 @@ def _actions(rec, **overrides):
     )
     base.update(overrides)
     return WorkspaceActions(**base)
+
+
+def _all_widgets(widget):
+    out = []
+    for child in widget.winfo_children():
+        out.append(child)
+        out.extend(_all_widgets(child))
+    return out
 
 
 class _Base(unittest.TestCase):
@@ -211,6 +219,32 @@ class ActionTests(_Base):
         self.assertIsNone(win._artifact)
         self.assertEqual(win._turns, [])
         self.assertIsNone(win._preview)
+
+    def test_refresh_turns_shows_new_turns_and_drops_the_stream(self):
+        thread = self.store.create_thread("Plain chat", "work")
+        self.store.add_turn(thread.id, "user", "ask", "first question")
+        win = self.show(thread.id)
+        self.assertFalse(win._conv_col.winfo_ismapped())  # no file, no task
+        self.store.add_turn(thread.id, "user", "ask", "second question")
+        win.append_stream(thread.id, "partial answer")
+        win.refresh_turns(thread.id)
+        self._pump()
+        self.assertEqual([t.text for t in win._turns], ["first question", "second question"])
+        self.assertEqual(win._stream_text.get(thread.id), "partial answer")
+        self.store.add_turn(thread.id, "assistant", "ask", "full answer")
+        win.refresh_turns(thread.id, done=True)
+        self._pump()
+        self.assertNotIn(thread.id, win._stream_text)
+        self.assertEqual(win._turns[-1].text, "full answer")
+
+    def test_stream_shows_in_activity_when_a_file_is_open(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self.show(thread.id)
+        win.append_stream(thread.id, "streaming words here")
+        time.sleep(0.12)
+        self._pump()
+        texts = [w.cget("text") for w in _all_widgets(win._conv_col) if isinstance(w, tk.Label)]
+        self.assertIn("streaming words here", texts)
 
     def test_open_thread_selects_the_newest_file(self):
         thread, artifact, version = self.make_thread_with_slides()

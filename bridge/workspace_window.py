@@ -318,6 +318,22 @@ class WorkspaceWindow:
         self._render_all()
         self._load_preview_async()
 
+    def refresh_turns(self, thread_id: str, done: bool = False) -> None:
+        """Reload the open thread's turns; done=True drops the live stream."""
+        if self._top is None or thread_id != self._thread_id:
+            return
+        try:
+            self._turns = list(self.store.turns(thread_id))
+            self._tasks = list(self.store.tasks(thread_id))
+        except Exception:
+            return
+        if done:
+            self._stream_text.pop(thread_id, None)
+        if self._artifact is None and not self._compare and self._status_kind not in ("loading", "error", "offline"):
+            self._render_transcript()
+        self._render_conversation()
+        self._apply_activity_visibility()
+
     def append_stream(self, thread_id: str, text: str) -> None:
         if self._thread_id != thread_id:
             return
@@ -357,6 +373,7 @@ class WorkspaceWindow:
             self._tasks.append(task)
         if self._top is not None:
             self._render_conversation()
+            self._apply_activity_visibility()
 
     def set_status(self, kind: str, message: str = "") -> None:
         self._status_kind = kind
@@ -971,7 +988,7 @@ class WorkspaceWindow:
         self._preview_col.pack_forget()
         self._conv_divider.pack_forget()
         self._conv_col.pack_forget()
-        if self._is_empty():
+        if self._activity_hidden():
             self._preview_col.pack(side="top", fill="both", expand=True)
             return
         if narrow:
@@ -1513,6 +1530,8 @@ class WorkspaceWindow:
             ).pack(pady=self.px(40))
             return
         for turn in turns:
+            if turn.role == "assistant" and not (turn.text or "").strip():
+                continue  # an answer still streaming, or one that failed
             self._render_turn(inner, turn)
         stream = self._stream_text.get(self._thread_id or "", "")
         if stream:
@@ -1597,7 +1616,12 @@ class WorkspaceWindow:
         active = self._active_task()
         if active is not None:
             self._render_task_card(body, active)
-        for turn in self._turns:
+        # Without a file the transcript fills the centre, so the turns are not
+        # repeated here; with a file this column is the conversation.
+        turns = self._turns if self._artifact is not None else []
+        for turn in turns:
+            if turn.role == "assistant" and not (turn.text or "").strip():
+                continue
             if turn.role == "user":
                 tk.Label(
                     body, text=turn.text, bg=COBALT_SOFT, fg=INK,
@@ -1610,6 +1634,13 @@ class WorkspaceWindow:
                     font=self._font("convassist", 13), wraplength=self.px(CONV_W - 20),
                     justify="left", anchor="w",
                 ).pack(fill="x", pady=self.px(4))
+        stream = self._stream_text.get(self._thread_id or "", "") if self._artifact is not None else ""
+        if stream:
+            tk.Label(
+                body, text=stream, bg=SURFACE, fg=INK,
+                font=self._font("convassist", 13), wraplength=self.px(CONV_W - 20),
+                justify="left", anchor="w",
+            ).pack(fill="x", pady=self.px(4))
         self._render_result_files(body)
 
     def _active_task(self) -> Optional[TaskRecord]:
@@ -2193,8 +2224,14 @@ class WorkspaceWindow:
         self._render_composer_chip()
         self._render_signal()
 
+    def _activity_hidden(self) -> bool:
+        # A plain conversation (no file, no task) lives in the centre alone.
+        return self._is_empty() or (
+            self._artifact is None and not self._artifacts and not self._tasks
+        )
+
     def _apply_activity_visibility(self) -> None:
-        empty = self._is_empty()
+        empty = self._activity_hidden()
         if empty:
             self._conv_col.pack_forget()
             self._conv_divider.pack_forget()
