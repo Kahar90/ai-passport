@@ -274,6 +274,7 @@ class HermesContextRoutingTests(unittest.TestCase):
             controller._submit("what does this mean")
             self.assertEqual(pipeline.typed, ["what does this mean"])
             self.assertEqual(pipeline.agent, [])
+            self.assertEqual(engine.warm_calls, [])
         finally:
             controller.close()
 
@@ -291,6 +292,7 @@ class HermesContextRoutingTests(unittest.TestCase):
             controller._submit("describe this")
             self.assertEqual(pipeline.typed, ["describe this"])
             self.assertEqual(pipeline.agent, [])
+            self.assertEqual(engine.warm_calls, [])
         finally:
             controller.close()
 

@@ -2772,15 +2772,15 @@ class AskPanelController:
             scope_id = self.active_scope()
             engine = self._hermes_engine
             persistent = self._scope_persistent(scope_id)
+            ready = engine is not None and self._engine_ready(engine, scope_id)
             if (
                 self._conversation_has_no_context(pipeline)
-                and engine is not None
-                and self._engine_ready(engine, scope_id)
+                and ready
                 and callable(getattr(pipeline, "submit_agent_typed", None))
             ):
                 if self._submit_hermes(pipeline, question):
                     return
-            else:
+            elif engine is not None and not ready:
                 try:
                     engine.warm(scope_id, persistent)
                 except Exception:

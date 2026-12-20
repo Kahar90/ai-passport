@@ -359,11 +359,26 @@ class HermesSession:
         with self._lock:
             self._start_locked()
 
+    def start_if_needed(self) -> None:
+        """Start under the session lock only when not already warm.
+
+        Holding the lock makes the ready check and the start atomic with the
+        lazy start in ``prompt``, so a warm-up never re-runs ``initialize`` or
+        persists a fresh session id alongside a concurrent prompt.
+        """
+
+        with self._lock:
+            if self.ready():
+                return
+            self._start_locked()
+
     def _start_locked(self) -> None:
         if self._closed:
             raise HermesError("Hermes session is closed")
         self._ensure_process()
         self._request("initialize", {"protocolVersion": PROTOCOL_VERSION}, timeout=self.config.timeout)
+        if self._closed:
+            raise HermesError("Hermes session is closed")
         self._open_session()
 
     def _open_session(self) -> None:
@@ -470,37 +485,56 @@ class HermesSession:
             pass
 
     def close(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
+        acquired = self._lock.acquire(timeout=0.05)
+        if not acquired:
+            # A warm-up holds the lock for the whole start. Do not block the
+            # caller (scope switch or quit) on it; signal the start to abort
+            # and finish the cleanup on a daemon thread once it releases.
             self._closed = True
-            self._discard_process()
-            if self._temp_dir is not None:
-                target = self._temp_dir
-                self._temp_dir = None
+            threading.Thread(
+                target=self._close_when_idle,
+                name=f"hermes-close-{self.scope_id}",
+                daemon=True,
+            ).start()
+            return
+        try:
+            self._close_locked()
+        finally:
+            self._lock.release()
 
-                def _remove_readonly(func: Any, path: str, _exc: Any) -> None:
-                    try:
-                        os.chmod(path, stat.S_IWRITE)
-                        func(path)
-                    except OSError:
-                        pass
+    def _close_when_idle(self) -> None:
+        with self._lock:
+            self._close_locked()
 
-                rm_kwargs: Dict[str, Any] = (
-                    {"onexc": _remove_readonly}
-                    if sys.version_info >= (3, 12)
-                    else {"onerror": _remove_readonly}
-                )
-                deadline = time.monotonic() + 2.0
-                while target.exists():
-                    try:
-                        shutil.rmtree(target, **rm_kwargs)
+    def _close_locked(self) -> None:
+        self._closed = True
+        self._discard_process()
+        if self._temp_dir is not None:
+            target = self._temp_dir
+            self._temp_dir = None
+
+            def _remove_readonly(func: Any, path: str, _exc: Any) -> None:
+                try:
+                    os.chmod(path, stat.S_IWRITE)
+                    func(path)
+                except OSError:
+                    pass
+
+            rm_kwargs: Dict[str, Any] = (
+                {"onexc": _remove_readonly}
+                if sys.version_info >= (3, 12)
+                else {"onerror": _remove_readonly}
+            )
+            deadline = time.monotonic() + 2.0
+            while target.exists():
+                try:
+                    shutil.rmtree(target, **rm_kwargs)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        shutil.rmtree(target, ignore_errors=True)
                         break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            shutil.rmtree(target, ignore_errors=True)
-                            break
-                        time.sleep(0.1)
+                    time.sleep(0.1)
 
 
 class HermesEngine:
@@ -552,8 +586,7 @@ class HermesEngine:
             try:
                 with self._lock:
                     session = self._session_for(scope_id, persistent)
-                if not session.ready():
-                    session.start()
+                session.start_if_needed()
             except Exception as exc:
                 print(f"hermes_warm_error {type(exc).__name__}", flush=True)
             finally:

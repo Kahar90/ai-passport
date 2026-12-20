@@ -259,13 +259,13 @@ class HermesEngineTests(unittest.TestCase):
         self.assertTrue(engine.ready("customer-a"))
         session = engine._sessions["customer-a"]
         calls = []
-        original = session.start
+        original = session._start_locked
 
         def counting_start():
             calls.append(1)
             return original()
 
-        session.start = counting_start
+        session._start_locked = counting_start
         engine.warm("customer-a")
         time.sleep(0.2)
         self.assertEqual(calls, [])
@@ -310,6 +310,47 @@ class HermesEngineTests(unittest.TestCase):
         time.sleep(0.2)
         self.assertFalse(engine.ready("customer-a"))
         self.assertEqual(len(self.factory.spawned), 0)
+        engine.close()
+
+    def test_close_does_not_block_on_warming_session(self):
+        import threading
+        import time
+
+        engine = self._engine()
+        with engine._lock:
+            session = engine._session_for("customer-a", True)
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_start():
+            started.set()
+            release.wait(timeout=5.0)
+
+        session._start_locked = slow_start
+        warmer = threading.Thread(target=session.start_if_needed)
+        warmer.start()
+        self.assertTrue(started.wait(timeout=5.0))
+        begin = time.monotonic()
+        engine.reset_scope("customer-a")
+        elapsed = time.monotonic() - begin
+        self.assertLess(elapsed, 1.0)
+        release.set()
+        warmer.join(timeout=5.0)
+        self.assertFalse(warmer.is_alive())
+        engine.close()
+
+    def test_warm_does_not_restart_when_prompt_already_started(self):
+        import time
+
+        engine = self._engine()
+        first = engine.ask("customer-a", "hi")
+        self.assertTrue(engine.ready("customer-a"))
+        spawned_before = len(self.factory.spawned)
+        engine.warm("customer-a")
+        time.sleep(0.2)
+        self.assertEqual(len(self.factory.spawned), spawned_before)
+        saved = (self.profiles / "customer-a" / he.SESSION_ID_FILE).read_text(encoding="utf-8")
+        self.assertEqual(saved, first.session_id)
         engine.close()
 
     def test_redact_secrets(self):
