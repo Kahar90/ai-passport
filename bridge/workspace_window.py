@@ -1006,6 +1006,7 @@ class WorkspaceWindow:
 
     def _white_card(self) -> tk.Frame:
         wrap = tk.Frame(self._preview_col, bg=DIVIDER)
+        wrap.pack(fill="both", expand=True)
         card = tk.Frame(wrap, bg=CARD)
         card.pack(fill="both", expand=True, padx=1, pady=1)
         return card
