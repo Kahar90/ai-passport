@@ -426,6 +426,22 @@ class WorkspaceAppTests(unittest.TestCase):
         self.assertTrue(_wait_until(lambda: len(hermes.asks) == 3))
         self.assertLessEqual(len(hermes.reset), 1)
 
+    def test_reset_scope_resends_context_on_return(self):
+        hermes = FakeHermes()
+        app, store, window, controller = self._make(hermes=hermes)
+        ids = []
+        for text in ("what is one?", "what is two?", "what is three?"):
+            app._thread_id = None
+            app.on_submit(ComposerRequest(thread_id=None, text=text))
+            ids.append(app._thread_id)
+            self.assertTrue(_wait_until(lambda n=len(ids): len(hermes.asks) == n))
+        self.assertEqual(hermes.reset, ["ws-" + ids[0]])
+        app.on_submit(ComposerRequest(thread_id=ids[0], text="and plus one?"))
+        self.assertTrue(_wait_until(lambda: len(hermes.asks) == 4))
+        scope, prompt, _persistent = hermes.asks[-1]
+        self.assertEqual(scope, "ws-" + ids[0])
+        self.assertIn("what is one?", prompt)
+
     def test_wants_voice_requires_foreground_or_listening(self):
         state = {"fg": True}
         app, store, window, controller = self._make(

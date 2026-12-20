@@ -761,6 +761,10 @@ class WorkspaceApp:
                 pass
             with self._lock:
                 self._hermes_scopes.pop(scope, None)
+            # The reset session forgot this thread: send its context again
+            # the next time it is asked.
+            if scope.startswith("ws-"):
+                self._context_sent.discard(scope[3:])
 
     def _remember_context_sent(self, thread_id: str) -> bool:
         """Record that a thread already got its context; True the first time.
