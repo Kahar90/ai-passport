@@ -1182,10 +1182,12 @@ def load_hermes_enabled() -> bool:
     try:
         data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
     except Exception:
-        return False
+        return True
     if not isinstance(data, dict):
-        return False
-    return data.get("hermes_enabled") is True
+        return True
+    if "hermes_enabled" not in data:
+        return True
+    return data.get("hermes_enabled") is not False
 
 
 def save_hermes_enabled(enabled: bool) -> None:
@@ -3765,7 +3767,7 @@ def run_tray(
                          visible=lambda _: launcher.mode == "direct" and _task_runtime() is None),
                     item("Forget allowed apps", lambda *_: forget_allowed_apps(),
                          visible=lambda _: launcher.mode == "direct" and _task_runtime() is not None),
-                    item("Use Hermes memory engine (experimental)",
+                    item("Use Hermes memory",
                          lambda *_: toggle_hermes(),
                          checked=lambda _: bool(load_hermes_enabled())),
                     item("Scope", pystray_module.Menu(*scope_items()),

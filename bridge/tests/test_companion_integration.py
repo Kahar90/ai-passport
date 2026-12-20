@@ -135,16 +135,21 @@ class TriggerCompanionTests(unittest.TestCase):
 
 
 class HermesDefaultAndFallbackTests(unittest.TestCase):
-    def test_load_hermes_enabled_defaults_false(self):
+    def test_load_hermes_enabled_defaults_true(self):
         with _ConfigSandbox():
-            self.assertFalse(passport.load_hermes_enabled())
+            self.assertTrue(passport.load_hermes_enabled())
             self.assertEqual(passport.load_active_scope(), "personal")
 
-    def test_load_hermes_enabled_malformed_fails_closed(self):
+    def test_load_hermes_enabled_malformed_defaults_true(self):
         with _ConfigSandbox() as sandbox:
             sandbox.path.write_text("{not json", encoding="utf-8")
-            self.assertFalse(passport.load_hermes_enabled())
+            self.assertTrue(passport.load_hermes_enabled())
             self.assertEqual(passport.load_active_scope(), "personal")
+
+    def test_load_hermes_enabled_explicit_false(self):
+        with _ConfigSandbox() as sandbox:
+            sandbox.path.write_text('{"hermes_enabled": false}', encoding="utf-8")
+            self.assertFalse(passport.load_hermes_enabled())
 
     def test_submit_uses_quick_ask_when_hermes_off(self):
         pipeline = _FakePipeline()
