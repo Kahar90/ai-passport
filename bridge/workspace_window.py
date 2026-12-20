@@ -1754,7 +1754,10 @@ class WorkspaceWindow:
         elif unit.image_path:
             try:
                 img = Image.open(unit.image_path)
-                w = max(self.px(100), (self._preview_col.winfo_width() // 2) - self.px(60))
+                # Both sides get the same width: half the column less the gap
+                # between them, less the card padding, so nothing is cropped.
+                side_w = (self._preview_col.winfo_width() - 2 * self.px(8)) // 2
+                w = max(self.px(100), side_w - 2 * self.px(10) - 4)
                 h = int(w * img.height / img.width)
                 photo = ImageTk.PhotoImage(img.resize((w, h), Image.LANCZOS), master=self._top)
                 self._photos[f"cmp-{label}"] = photo
