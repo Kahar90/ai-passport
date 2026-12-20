@@ -244,6 +244,79 @@ class StreamTests(_Base):
         self._pump()
         self.assertEqual(win._stream_text.get(thread.id), "partial answer")
 
+    def test_streaming_twenty_chunks_keeps_one_transcript_holder(self):
+        thread = self.store.create_thread("Stream", "work")
+        win = self.show(thread.id)
+        for i in range(20):
+            win.append_stream(thread.id, "chunk " + "x" * (i + 1))
+            self._pump(3)
+        self._pump()
+        holders = [
+            child for child in win._preview_col.winfo_children()
+            if isinstance(child, tk.Frame)
+        ]
+        self.assertEqual(len(holders), 1)
+        self.assertEqual(win._stream_text.get(thread.id), "chunk " + "x" * 20)
+
+
+class SkeletonTests(_Base):
+    def test_loading_skeleton_blocks_use_fraction_widths(self):
+        thread = self.store.create_thread("Loading", "work")
+        win = self.show(thread.id)
+        win.set_status("loading")
+        self._pump()
+        rows = [c for c in win._preview_col.winfo_children()]
+        self.assertTrue(rows)
+        blocks = []
+        for row in self._walk(win._preview_col):
+            if hasattr(row, "_fraction"):
+                blocks.append(row)
+        self.assertEqual(len(blocks), 4)
+        fractions = [b._fraction for b in blocks]
+        self.assertEqual(fractions, [0.4, 0.9, 0.85, 0.7])
+        for row in blocks:
+            block = row._block
+            self.assertNotEqual(block.pack_info().get("expand"), "1")
+            self.assertGreater(block.winfo_reqwidth(), 0)
+        widths = [b._block.winfo_reqwidth() for b in blocks]
+        self.assertLess(widths[0], widths[1])
+        self.assertLess(widths[3], widths[1])
+
+    def _walk(self, widget):
+        out = [widget]
+        for child in widget.winfo_children():
+            out.extend(self._walk(child))
+        return out
+
+
+class CompareVersionTests(_Base):
+    def test_picking_compare_version_reruns_comparison(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        self.store.add_version(artifact.id, "C:/fake/Q3 review v2.pptx", note="Restyled")
+        self.store.add_version(artifact.id, "C:/fake/Q3 review v3.pptx", note="More")
+        win = self.show(thread.id)
+        win._toggle_compare()
+        self._pump_until(lambda: win._comparison is not None)
+        self.assertIsNotNone(win._comparison)
+        versions = list(self.store.versions(artifact.id))
+        self.assertEqual(len(versions), 3)
+        win._set_compare_version("left", versions[0].id)
+        self._pump_until(lambda: win._compare_left_id == versions[0].id and win._comparison is not None)
+        self.assertEqual(win._compare_left_id, versions[0].id)
+        self.assertEqual(win._compare_right_id, versions[-1].id)
+        self.assertIsNotNone(win._comparison)
+
+    def _pump_until(self, ready, n=200):
+        for _ in range(n):
+            try:
+                self.root.update()
+            except tk.TclError:
+                return
+            if ready():
+                return
+            time.sleep(0.005)
+
+
 
 class SignalTests(_Base):
     def test_listen_shows_signal_and_esc_calls_stop(self):

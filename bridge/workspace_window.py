@@ -163,6 +163,8 @@ class WorkspaceWindow:
         self._status_message = ""
         self._compare = False
         self._comparison: Any = None
+        self._compare_left_id: Optional[str] = None
+        self._compare_right_id: Optional[str] = None
         self._listening = False
         self._search_hits: List[SearchHit] = []
         self._show_deleted = False
@@ -271,6 +273,8 @@ class WorkspaceWindow:
         self._confirm_delete_id = None
         self._compare = False
         self._comparison = None
+        self._compare_left_id = None
+        self._compare_right_id = None
         self._selected_unit = None
         self._stream_text.clear()
         try:
@@ -309,9 +313,21 @@ class WorkspaceWindow:
         if self._top is None:
             return
         if self._artifact is None:
-            self._render_transcript()
+            self._update_stream_transcript()
         else:
             self._render_conversation()
+
+    def _update_stream_transcript(self) -> None:
+        text = self._stream_text.get(self._thread_id or "", "")
+        label = getattr(self, "_stream_label", None)
+        if label is not None and self._stream_label_thread == self._thread_id:
+            try:
+                if label.winfo_exists():
+                    label.configure(text=text)
+                    return
+            except tk.TclError:
+                pass
+        self._render_transcript()
 
     def set_task(self, task: TaskRecord) -> None:
         if task.thread_id != self._thread_id:
@@ -367,8 +383,15 @@ class WorkspaceWindow:
             if self._top is not None:
                 self._render_center()
             return
-        left = self._versions[-2]
-        right = self._versions[-1]
+        left = self._compare_left_version()
+        right = self._compare_right_version()
+        if left is None or right is None or left.id == right.id:
+            self._comparison = None
+            if self._top is not None:
+                self._render_center()
+            return
+        self._compare_left_id = left.id
+        self._compare_right_id = right.id
         previewer = self.previewer
 
         def work() -> None:
@@ -379,6 +402,31 @@ class WorkspaceWindow:
             self._results.put(lambda: self._apply_compare(comp, gen))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _compare_left_version(self) -> Any:
+        if self._compare_left_id is not None:
+            for v in self._versions:
+                if v.id == self._compare_left_id:
+                    return v
+        return self._versions[-2] if len(self._versions) >= 2 else None
+
+    def _compare_right_version(self) -> Any:
+        if self._compare_right_id is not None:
+            for v in self._versions:
+                if v.id == self._compare_right_id:
+                    return v
+        return self._versions[-1] if self._versions else None
+
+    def _set_compare_version(self, side: str, version_id: str) -> None:
+        if side == "left":
+            if version_id == self._compare_right_id:
+                return
+            self._compare_left_id = version_id
+        else:
+            if version_id == self._compare_left_id:
+                return
+            self._compare_right_id = version_id
+        self._load_compare_async()
 
     def _apply_compare(self, comp: Any, gen: int) -> None:
         if gen != self._preview_gen:
@@ -957,6 +1005,8 @@ class WorkspaceWindow:
     def _toggle_compare(self) -> None:
         self._compare = not self._compare
         if self._compare:
+            self._compare_left_id = None
+            self._compare_right_id = None
             self._load_compare_async()
         self._render_center()
         self._render_header()
@@ -995,15 +1045,15 @@ class WorkspaceWindow:
         for w, h in ((0.4, 22), (0.9, 14), (0.85, 14), (0.7, 14)):
             row = tk.Frame(inner, bg=CARD)
             row.pack(fill="x", pady=self.px(6))
-            row.update_idletasks()
             block = tk.Frame(row, bg=HOVER, height=self.px(h))
-            block.pack(side="left", fill="x", expand=True)
+            block.pack(side="left")
             block.pack_propagate(False)
-            spacer = tk.Frame(row, bg=CARD)
-            spacer.configure(width=0)
             row._fraction = w
             row._block = block
             row.bind("<Configure>", lambda e, r=row: self._size_skeleton(r))
+        inner.update_idletasks()
+        for row in inner.winfo_children():
+            self._size_skeleton(row)
 
     def _size_skeleton(self, row: tk.Frame) -> None:
         block = getattr(row, "_block", None)
@@ -1241,8 +1291,13 @@ class WorkspaceWindow:
 
     # -- transcript ------------------------------------------------------
     def _render_transcript(self) -> None:
+        for child in self._preview_col.winfo_children():
+            child.destroy()
+        self._stream_label = None
+        self._stream_label_thread = None
         holder = tk.Frame(self._preview_col, bg=SURFACE)
         holder.pack(fill="both", expand=True)
+        self._transcript_holder = holder
         canvas = tk.Canvas(holder, bg=SURFACE, highlightthickness=0, bd=0)
         scroll = tk.Scrollbar(holder, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=scroll.set)
@@ -1269,12 +1324,13 @@ class WorkspaceWindow:
             self._render_turn(inner, turn)
         stream = self._stream_text.get(self._thread_id or "", "")
         if stream:
-            self._render_turn(inner, Turn(
+            self._stream_label = self._render_turn(inner, Turn(
                 id="stream", thread_id=self._thread_id or "", seq=0,
                 role="assistant", kind="ask", text=stream, created_at=0,
             ))
+            self._stream_label_thread = self._thread_id
 
-    def _render_turn(self, parent: tk.Frame, turn: Turn) -> None:
+    def _render_turn(self, parent: tk.Frame, turn: Turn) -> Optional[tk.Label]:
         if turn.role == "user":
             row = tk.Frame(parent, bg=SURFACE)
             row.pack(fill="x", pady=self.px(6))
@@ -1284,6 +1340,7 @@ class WorkspaceWindow:
                 justify="left", anchor="w", padx=self.px(12), pady=self.px(8),
             )
             bubble.pack(side="right")
+            return None
         else:
             lbl = tk.Label(
                 parent, text=turn.text, bg=SURFACE, fg=INK,
@@ -1291,6 +1348,7 @@ class WorkspaceWindow:
                 justify="left", anchor="w",
             )
             lbl.pack(fill="x", pady=self.px(6))
+            return lbl
 
     def _render_empty(self, parent: tk.Frame) -> None:
         box = tk.Frame(parent, bg=SURFACE)
@@ -1450,15 +1508,15 @@ class WorkspaceWindow:
         left.pack(side="left", fill="both", expand=True, padx=(0, self.px(8)))
         right = tk.Frame(cols, bg=SURFACE)
         right.pack(side="left", fill="both", expand=True, padx=(self.px(8), 0))
-        left_ver = self._versions[-2] if len(self._versions) >= 2 else None
-        right_ver = self._versions[-1] if self._versions else None
+        left_ver = self._compare_left_version()
+        right_ver = self._compare_right_version()
         changed_keys = {c.ref.key for c in comp.changes if c.change != "same"}
-        self._render_compare_side(left, comp.left, "Older", left_ver, changed_keys)
-        self._render_compare_side(right, comp.right, "Newer", right_ver, changed_keys)
+        self._render_compare_side(left, comp.left, "Before", left_ver, changed_keys, "left")
+        self._render_compare_side(right, comp.right, "After", right_ver, changed_keys, "right")
         self._render_diff(holder, comp)
 
     def _render_compare_side(self, parent: tk.Frame, preview: Preview, label: str,
-                             version: Any, changed_keys: set) -> None:
+                             version: Any, changed_keys: set, side: str) -> None:
         head = tk.Frame(parent, bg=SURFACE)
         head.pack(fill="x", pady=(0, self.px(6)))
         tk.Label(head, text=label, bg=SURFACE, fg=MUTED, font=self._font("cmplabel", 10, bold=True)).pack(side="left")
@@ -1469,7 +1527,7 @@ class WorkspaceWindow:
                 cursor="hand2",
             )
             picker.pack(side="right")
-            picker.bind("<Button-1>", lambda e: self._cycle_version())
+            picker.bind("<Button-1>", lambda e, s=side: self._compare_version_menu(e, s))
         card = tk.Frame(parent, bg=DIVIDER)
         card.pack(fill="both", expand=True)
         inner = tk.Frame(card, bg=CARD)
@@ -1492,6 +1550,21 @@ class WorkspaceWindow:
             dot.place(relx=1.0, rely=0.0, anchor="ne", x=-self.px(6), y=self.px(6))
             r = self.px(4)
             dot.create_oval(self.px(2), self.px(2), self.px(2) + 2 * r, self.px(2) + 2 * r, fill=COBALT, outline="")
+
+    def _compare_version_menu(self, event: tk.Event, side: str) -> None:
+        menu = tk.Menu(self._top, tearoff=0)
+        for version in self._versions:
+            label = f"v{version.number}"
+            if version.note:
+                label += f"  {version.note}"
+            menu.add_command(
+                label=label,
+                command=lambda vid=version.id, s=side: self._set_compare_version(s, vid),
+            )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     def _render_diff(self, parent: tk.Frame, comp: Any) -> None:
         changed = [c for c in comp.changes if c.change != "same"]
