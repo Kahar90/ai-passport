@@ -324,6 +324,79 @@ class WorkspaceAppTests(unittest.TestCase):
         app.close()
         self.assertEqual(controller.closed, 1)
 
+    def test_stop_keeps_thread_for_async_stopped_update(self):
+        app, store, window, controller = self._make(task_enabled=lambda: True)
+        app.on_submit(ComposerRequest(thread_id=None, text="make a deck about ponds"))
+        thread = store.recent_threads()[0]
+        app._on_stop()
+        self.assertEqual(controller.stopped, 1)
+        controller.observer({
+            "event": "update", "state": "stopped", "title": "Stopped",
+            "detail": "", "steps": [], "output_path": None,
+        })
+        assistant = [t for t in store.turns(thread.id) if t.role == "assistant"]
+        self.assertEqual(len(assistant), 1)
+        self.assertIsNotNone(assistant[0].task_id)
+
+    def test_consent_denied_task_does_not_lock_busy(self):
+        class DeniedController(FakeController):
+            def available(self):
+                return True
+
+            def consent(self):
+                return False
+
+        denied = DeniedController()
+        app, store, window, controller = self._make(
+            task_enabled=lambda: True, controller=denied)
+        app.on_submit(ComposerRequest(thread_id=None, text="make a deck about snow"))
+        self.assertEqual(denied.started, [])
+        self.assertIsNone(app._task_thread_id)
+        self.assertTrue(any(k == "error" for k, _m in window.status))
+
+    def test_failed_fallback_does_not_persist_error_text(self):
+        app, store, window, controller = self._make(ask_fallback=lambda q, c: None)
+        app.on_submit(ComposerRequest(thread_id=None, text="what is the moon made of?"))
+        thread = store.recent_threads()[0]
+        self.assertTrue(_wait_until(
+            lambda: any(k == "error" for k, _m in window.status)))
+        assistant = [t for t in store.turns(thread.id) if t.role == "assistant"]
+        for turn in assistant:
+            self.assertNotIn("couldn't answer", turn.text.lower())
+
+    def test_hermes_keeps_two_scopes(self):
+        hermes = FakeHermes()
+        app, store, window, controller = self._make(hermes=hermes)
+        for text in ("what is one?", "what is two?", "what is three?"):
+            app._thread_id = None
+            app.on_submit(ComposerRequest(thread_id=None, text=text))
+        self.assertTrue(_wait_until(lambda: len(hermes.asks) == 3))
+        self.assertLessEqual(len(hermes.reset), 1)
+
+    def test_wants_voice_requires_foreground_or_listening(self):
+        class FakeTop:
+            def __init__(self, state="normal", focused=True):
+                self._state = state
+                self._focused = focused
+
+            def state(self):
+                return self._state
+
+            def focus_displayof(self):
+                return "widget" if self._focused else None
+
+        app, store, window, controller = self._make()
+        window.visible = True
+        window._top = FakeTop(state="normal", focused=True)
+        self.assertTrue(app.wants_voice())
+        window._top = FakeTop(state="iconic", focused=True)
+        self.assertFalse(app.wants_voice())
+        window._top = FakeTop(state="normal", focused=False)
+        self.assertFalse(app.wants_voice())
+        window._top = FakeTop(state="iconic", focused=False)
+        app._listening = True
+        self.assertTrue(app.wants_voice())
+
     def test_second_task_refused_with_status(self):
         app, store, window, controller = self._make(task_enabled=lambda: True)
         app.on_submit(ComposerRequest(thread_id=None, text="make a deck about sun"))
@@ -335,6 +408,8 @@ class WorkspaceAppTests(unittest.TestCase):
         app.on_submit(ComposerRequest(thread_id=t2.id, text="make a deck about stars"))
         self.assertEqual(len(controller.started), 1)
         self.assertTrue(any(k == "error" and "finishing a task" in m for k, m in window.status))
+        self.assertFalse(any(
+            t.text == "make a deck about stars" for t in store.turns(t2.id)))
 
     def test_hermes_unavailable_falls_back(self):
         hermes = FakeHermes(fail=True)

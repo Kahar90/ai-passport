@@ -180,6 +180,7 @@ class WorkspaceApp:
         if not self._built:
             return
         self._window.hide()
+        self._update_compact()
 
     def toggle(self) -> None:
         self._build()
@@ -202,9 +203,25 @@ class WorkspaceApp:
         if self._listening:
             return True
         try:
-            return bool(self._window.is_visible())
+            if not self._window.is_visible():
+                return False
         except Exception:
             return False
+        return self._window_foreground()
+
+    def _window_foreground(self) -> bool:
+        top = getattr(self._window, "_top", None)
+        if top is None:
+            return True
+        try:
+            if top.state() == "iconic":
+                return False
+        except Exception:
+            return True
+        try:
+            return bool(top.focus_displayof())
+        except Exception:
+            return True
 
     def close(self) -> None:
         if not self._built:
@@ -295,6 +312,11 @@ class WorkspaceApp:
         artifact_id = req.artifact_id or self._artifact_id
         target_unit = req.target_unit or self._target_unit
         kind = self._route(thread, text, artifact_id, req.kind)
+        if kind == "task" and self._task_thread_id is not None:
+            other = self._store.get_thread(self._task_thread_id)
+            title = other.title if other is not None else "another thread"
+            self._set_status("error", STATUS_BUSY.format(title=title))
+            return
         self._store.add_turn(
             thread.id, "user", kind, text,
             input=req.input if req.input in ("keyboard", "voice") else "keyboard",
@@ -350,6 +372,13 @@ class WorkspaceApp:
             title = other.title if other is not None else "another thread"
             self._set_status("error", STATUS_BUSY.format(title=title))
             return
+        controller = self._ensure_controller()
+        if controller is None:
+            self._set_status("error", "Could not start the task.")
+            return
+        if not self._controller_ready(controller):
+            self._set_status("error", "Could not start the task.")
+            return
         self._emit("workspace_task", 1)
         try:
             context = build_followup_context(
@@ -358,10 +387,6 @@ class WorkspaceApp:
             )
         except Exception:
             context = text
-        controller = self._ensure_controller()
-        if controller is None:
-            self._set_status("error", "Could not start the task.")
-            return
         self._task_thread_id = thread.id
         self._consent_pending = False
         record = TaskRecord(
@@ -371,10 +396,28 @@ class WorkspaceApp:
         self._task_record = record
         self._store.save_task(record)
         self._window.set_task(record)
+        self._post(self._update_compact)
         try:
             controller.start(text, context=context)
         except Exception:
             self._finish_task(thread.id, "failed", "Could not start the task.", None)
+
+    def _controller_ready(self, controller: Any) -> bool:
+        available = getattr(controller, "available", None)
+        if callable(available):
+            try:
+                if not bool(available()):
+                    return False
+            except Exception:
+                return False
+        consent = getattr(controller, "consent", None)
+        if callable(consent):
+            try:
+                if consent() is False:
+                    return False
+            except Exception:
+                pass
+        return True
 
     def _on_task_event(self, thread_id: str, payload: Any) -> None:
         if not isinstance(payload, dict):
@@ -382,14 +425,18 @@ class WorkspaceApp:
         event = payload.get("event")
         if event == "consent":
             self._consent_pending = True
+            prior = self._task_record
             record = TaskRecord(
-                id=new_id(), thread_id=thread_id, goal=str(payload.get("goal", "")),
+                id=prior.id if prior is not None else new_id(),
+                thread_id=thread_id,
+                goal=str(payload.get("goal", "")) or (prior.goal if prior else ""),
                 state="confirm", title=CONSENT_TITLE, started_at=time.time(),
                 needs_approval=True,
             )
             self._task_record = record
             self._store.save_task(record)
             self._post(lambda: self._window.set_task(record))
+            self._post(self._update_compact)
             return
         if event != "update":
             return
@@ -411,15 +458,19 @@ class WorkspaceApp:
         self._task_record = record
         self._store.save_task(record)
         self._post(lambda: self._window.set_task(record))
+        self._post(self._update_compact)
         if state in ("done", "partial", "failed", "stopped"):
             self._finish_task(thread_id, state, title or detail, output_path)
 
     def _finish_task(self, thread_id: str, state: str, title: str,
                      output_path: Optional[str]) -> None:
         detail = self._task_record.detail if self._task_record else ""
+        summary = title or state
+        if detail and detail != summary:
+            summary = (summary + ": " + detail) if summary else detail
         try:
             self._store.add_turn(
-                thread_id, "assistant", "task", title or state,
+                thread_id, "assistant", "task", summary,
                 task_id=self._task_record.id if self._task_record else None,
             )
         except Exception:
@@ -429,6 +480,7 @@ class WorkspaceApp:
         self._task_thread_id = None
         self._consent_pending = False
         self._post(self._refresh_preview)
+        self._post(self._update_compact)
 
     def _record_output(self, thread_id: str, output_path: str) -> None:
         try:
@@ -478,13 +530,14 @@ class WorkspaceApp:
             except Exception:
                 pass
             self._consent_pending = False
-            self._task_thread_id = None
+            target = self._task_thread_id
+            if target is not None:
+                self._finish_task(target, "stopped", "Stopped", None)
             return
         try:
             controller.stop()
         except Exception:
             pass
-        self._task_thread_id = None
         self._consent_pending = False
 
     def _on_approve(self, thread_id: str = "", allow: bool = True) -> None:
@@ -550,7 +603,7 @@ class WorkspaceApp:
             return
         with self._lock:
             scopes = sorted(self._hermes_scopes.items(), key=lambda kv: kv[1])
-        while len(scopes) >= MAX_HERMES_SCOPES:
+        while len(scopes) > MAX_HERMES_SCOPES:
             scope, _ts = scopes.pop(0)
             if scope == keep:
                 scopes.append((scope, time.time()))
@@ -616,10 +669,19 @@ class WorkspaceApp:
             if isinstance(answer, str) and answer.strip():
                 self._finish_ask(thread.id, turn_id, answer.strip())
             else:
-                self._finish_ask(thread.id, turn_id, ERR_NO_ANSWER)
-                self._post(lambda: self._set_status("error", ERR_NO_ANSWER))
+                self._fail_ask(thread.id, turn_id)
 
         threading.Thread(target=work, name="workspace-ask-local", daemon=True).start()
+
+    def _fail_ask(self, thread_id: str, turn_id: str) -> None:
+        try:
+            self._store.update_turn_text(turn_id, "")
+        except Exception:
+            pass
+        with self._lock:
+            self._stream_buf.pop(thread_id, None)
+        self._post(lambda: self._window.append_stream(thread_id, ""))
+        self._post(lambda: self._set_status("error", ERR_NO_ANSWER))
 
     def _finish_ask(self, thread_id: str, turn_id: str, text: str) -> None:
         try:
@@ -748,6 +810,7 @@ class WorkspaceApp:
             self._window.listen()
         except Exception:
             pass
+        self._post(self._update_compact)
         try:
             listener.listen(self._on_mic_text, self._on_mic_error, self._on_mic_level)
         except Exception:
@@ -769,6 +832,7 @@ class WorkspaceApp:
         self._listening = False
         self._mic_active = False
         self._post(lambda: self._window.stop_listening())
+        self._post(self._update_compact)
         if not isinstance(text, str) or not text.strip():
             return
         self._post(lambda: self.on_submit(ComposerRequest(
@@ -781,6 +845,7 @@ class WorkspaceApp:
         self._mic_active = False
         self._post(lambda: self._window.stop_listening())
         self._post(lambda: self._window.set_status("error", ERR_NO_MIC))
+        self._post(self._update_compact)
 
     def _on_stop_listening(self) -> None:
         self._stop_listener()
@@ -790,6 +855,7 @@ class WorkspaceApp:
             self._window.stop_listening()
         except Exception:
             pass
+        self._update_compact()
 
     def _stop_listener(self) -> None:
         listener = self._listener
@@ -837,10 +903,10 @@ class WorkspaceApp:
         self.show()
 
     def _stop_from_compact(self) -> None:
-        if self._controller is not None:
-            self._on_stop()
-        elif self._listening:
+        if self._listening:
             self._on_stop_listening()
+        elif self._controller is not None:
+            self._on_stop()
 
     def _update_compact(self) -> None:
         if not self._built:

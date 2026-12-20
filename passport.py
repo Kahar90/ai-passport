@@ -1665,7 +1665,6 @@ class AskPanelController:
         self._lock = threading.Lock()
         self._panel: Any = None
         self._view: Any = None
-        self._last_activate = False
         self._pipeline: Any = None
         self._last_question: Optional[str] = None
         self._epoch = 0
@@ -2106,15 +2105,17 @@ class AskPanelController:
 
         def work() -> None:
             try:
-                self._apply(("scope", label), self._last_activate)
+                self._apply(("scope", label), False)
             except Exception:
                 pass
 
         self._schedule(work)
 
-    def _apply_scope_label_now(self) -> None:
+    def _seed_scope_label(self) -> None:
+        from bridge.ask_panel import reduce
+
         try:
-            self._apply(("scope", self.active_scope_label()), self._last_activate)
+            self._view = reduce(self._view_state(), ("scope", self.active_scope_label()))
         except Exception:
             pass
 
@@ -2499,7 +2500,6 @@ class AskPanelController:
         work()
 
     def _show(self, view: Any, activate: bool = False) -> None:
-        self._last_activate = bool(activate)
         self._view = view
         if view.mode == "closed":
             visuals = self._visuals
@@ -2701,8 +2701,8 @@ class AskPanelController:
         if conversation is None:
             return
         self._epoch += 1
+        self._seed_scope_label()
         self._apply(("open", conversation), True)
-        self._apply_scope_label_now()
 
     def _ensure_local_pipeline(self) -> Any:
         factory = self._local_pipeline_factory
@@ -2791,8 +2791,8 @@ class AskPanelController:
         if conversation is None:
             return
         self._epoch += 1
+        self._seed_scope_label()
         self._apply(("open", conversation), True)
-        self._apply_scope_label_now()
 
     def _open_snapshot(self, snapshot: Any) -> None:
         self.interrupt()
@@ -2810,8 +2810,8 @@ class AskPanelController:
         if conversation is None:
             return
         self._epoch += 1
+        self._seed_scope_label()
         self._apply(("open", conversation), True)
-        self._apply_scope_label_now()
 
     def _submit(self, question: str) -> None:
         pipeline = self._current_pipeline()
@@ -3361,17 +3361,32 @@ def run_tray(
                 pass
         return app
 
-    def open_workspace() -> None:
+    def _workspace_ui(work: Callable[[], None]) -> None:
         try:
-            get_workspace().show()
+            ask_controller._schedule(work)
         except Exception:
-            pass
+            try:
+                work()
+            except Exception:
+                _task_event("workspace_ui_error", 0)
+
+    def open_workspace() -> None:
+        def run() -> None:
+            try:
+                get_workspace().show()
+            except Exception:
+                _task_event("workspace_open_error", 0)
+
+        _workspace_ui(run)
 
     def toggle_workspace() -> None:
-        try:
-            get_workspace().toggle()
-        except Exception:
-            pass
+        def run() -> None:
+            try:
+                get_workspace().toggle()
+            except Exception:
+                _task_event("workspace_toggle_error", 0)
+
+        _workspace_ui(run)
 
     if hermes_engine is not None:
         try:
