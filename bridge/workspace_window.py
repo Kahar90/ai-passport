@@ -169,6 +169,7 @@ class WorkspaceWindow:
         self._confirm_delete_id: Optional[str] = None
         self._stream_text: Dict[str, str] = {}
         self._stream_job: Optional[str] = None
+        self._preview_gen = 0
         self._results: "queue.SimpleQueue[Callable[[], None]]" = queue.SimpleQueue()
         self._poll_job: Optional[str] = None
         self._signal_level = 0.0
@@ -307,9 +308,14 @@ class WorkspaceWindow:
         self._stream_job = None
         if self._top is None:
             return
-        self._render_transcript()
+        if self._artifact is None:
+            self._render_transcript()
+        else:
+            self._render_conversation()
 
     def set_task(self, task: TaskRecord) -> None:
+        if task.thread_id != self._thread_id:
+            return
         for i, existing in enumerate(self._tasks):
             if existing.id == task.id:
                 self._tasks[i] = task
@@ -327,6 +333,8 @@ class WorkspaceWindow:
 
     # -- preview worker --------------------------------------------------
     def _load_preview_async(self) -> None:
+        self._preview_gen += 1
+        gen = self._preview_gen
         if self._version is None or self._artifact is None:
             self._preview = None
             if self._top is not None:
@@ -340,16 +348,20 @@ class WorkspaceWindow:
                 preview = previewer.preview(path)
             except Exception:
                 preview = Preview(path=path, kind=self._artifact.kind, fallback="Open in app")
-            self._results.put(lambda: self._apply_preview(preview))
+            self._results.put(lambda: self._apply_preview(preview, gen))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _apply_preview(self, preview: Preview) -> None:
+    def _apply_preview(self, preview: Preview, gen: int) -> None:
+        if gen != self._preview_gen:
+            return
         self._preview = preview
         if self._top is not None:
             self._render_center()
 
     def _load_compare_async(self) -> None:
+        self._preview_gen += 1
+        gen = self._preview_gen
         if len(self._versions) < 2:
             self._comparison = None
             if self._top is not None:
@@ -364,11 +376,13 @@ class WorkspaceWindow:
                 comp = previewer.compare(left.path, right.path)
             except Exception:
                 comp = None
-            self._results.put(lambda: self._apply_compare(comp))
+            self._results.put(lambda: self._apply_compare(comp, gen))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _apply_compare(self, comp: Any) -> None:
+    def _apply_compare(self, comp: Any, gen: int) -> None:
+        if gen != self._preview_gen:
+            return
         self._comparison = comp
         if self._top is not None:
             self._render_center()
@@ -505,10 +519,12 @@ class WorkspaceWindow:
 
         new_row = tk.Frame(sb, bg=SIDEBAR_BG)
         new_row.pack(fill="x", padx=pad, pady=(0, self.px(10)))
-        self._new_btn = self._icon_button(
-            new_row, "plus", "New", command=self._on_new_thread,
-        )
-        self._new_btn.pack(fill="x")
+        self._new_btn = None
+        if self.actions.on_new_thread is not None:
+            self._new_btn = self._icon_button(
+                new_row, "plus", "New", command=self._on_new_thread,
+            )
+            self._new_btn.pack(fill="x")
 
         self._recent_label = tk.Label(
             sb, text="Recent", bg=SIDEBAR_BG, fg=MUTED,
@@ -677,9 +693,18 @@ class WorkspaceWindow:
 
         for widget in (row, right, title_row):
             widget.bind("<Button-1>", lambda e, t=thread.id: self._on_select_thread(t))
+        self._bind_recursive(row, "<Button-1>", lambda e, t=thread.id: self._on_select_thread(t))
+        self._bind_recursive(row, "<Button-3>", lambda e, t=thread.id: self._thread_menu(e, t))
         row.bind("<Enter>", lambda e, r=row, b=bg: self._hover_row(r, b, True, selected))
         row.bind("<Leave>", lambda e, r=row, b=bg: self._hover_row(r, b, False, selected))
-        row.bind("<Button-3>", lambda e, t=thread.id: self._thread_menu(e, t))
+
+    def _bind_recursive(self, widget: tk.Misc, sequence: str, callback: Callable[[tk.Event], None]) -> None:
+        try:
+            widget.bind(sequence, callback)
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            self._bind_recursive(child, sequence, callback)
 
     def _hover_row(self, row: tk.Frame, base: str, entering: bool, selected: bool) -> None:
         if selected:
@@ -747,10 +772,12 @@ class WorkspaceWindow:
         self._render_threads_with_confirm()
 
     def _render_threads_with_confirm(self) -> None:
+        self._clear_confirm_bars()
         self._render_sidebar()
         if self._confirm_delete_id is None:
             return
         bar = tk.Frame(self._sidebar, bg=COBALT_SOFT)
+        bar._is_confirm_bar = True
         bar.pack(side="bottom", fill="x", padx=self.px(8), pady=self.px(8))
         tk.Label(
             bar, text="Delete this conversation? Your files stay where they are.",
@@ -787,20 +814,18 @@ class WorkspaceWindow:
             self._thread = None
             self._turns = []
             self._preview = None
+        self._clear_confirm_bars()
         self._render_all()
 
     def _cancel_delete(self) -> None:
         self._confirm_delete_id = None
-        for child in self._sidebar.winfo_children():
-            if isinstance(child, tk.Frame) and child is not self._recent_label:
-                pass
-        self._rebuild_sidebar_confirm_clear()
+        self._clear_confirm_bars()
+        self._render_sidebar()
 
-    def _rebuild_sidebar_confirm_clear(self) -> None:
+    def _clear_confirm_bars(self) -> None:
         for child in list(self._sidebar.winfo_children()):
             if getattr(child, "_is_confirm_bar", False):
                 child.destroy()
-        self._render_sidebar()
 
     def _on_restore_thread(self, thread_id: str) -> None:
         if self.actions.on_restore_thread is not None:
@@ -829,14 +854,34 @@ class WorkspaceWindow:
         self._body.pack(fill="both", expand=True, padx=self.px(24), pady=(0, self.px(8)))
 
         self._preview_col = tk.Frame(self._body, bg=SURFACE)
-        self._preview_col.pack(side="left", fill="both", expand=True)
         self._conv_col = tk.Frame(self._body, bg=SURFACE, width=self.px(CONV_W))
-        self._conv_col.pack(side="right", fill="y", padx=(self.px(16), 0))
-        self._conv_col.pack_propagate(False)
+        self._narrow = None
+        self._layout_body(False)
+        self._body.bind("<Configure>", self._on_body_configure)
 
         self._composer = tk.Frame(main, bg=SURFACE)
         self._composer.pack(fill="x", padx=self.px(24), pady=(0, self.px(16)))
         self._build_composer()
+
+    def _on_body_configure(self, event: tk.Event) -> None:
+        narrow = event.width < self.px(NARROW_W)
+        if narrow != self._narrow:
+            self._layout_body(narrow)
+
+    def _layout_body(self, narrow: bool) -> None:
+        self._narrow = narrow
+        self._preview_col.pack_forget()
+        self._conv_col.pack_forget()
+        if narrow:
+            self._preview_col.pack(side="top", fill="both", expand=True)
+            self._conv_col.configure(width=self.px(CONV_W), height=self.px(180))
+            self._conv_col.pack(side="bottom", fill="x", pady=(self.px(8), 0))
+            self._conv_col.pack_propagate(False)
+        else:
+            self._conv_col.configure(width=self.px(CONV_W))
+            self._preview_col.pack(side="left", fill="both", expand=True)
+            self._conv_col.pack(side="right", fill="y", padx=(self.px(16), 0))
+            self._conv_col.pack_propagate(False)
 
     def _build_header(self) -> None:
         for child in self._header.winfo_children():
@@ -947,11 +992,26 @@ class WorkspaceWindow:
         card.pack(fill="both", expand=True)
         inner = tk.Frame(card, bg=CARD)
         inner.pack(fill="both", expand=True, padx=self.px(24), pady=self.px(24))
-        for i, (w, h) in enumerate(((0.4, 22), (0.9, 14), (0.85, 14), (0.7, 14))):
-            block = tk.Frame(inner, bg=HOVER, height=self.px(h))
-            block.pack(fill="x", pady=self.px(6))
+        for w, h in ((0.4, 22), (0.9, 14), (0.85, 14), (0.7, 14)):
+            row = tk.Frame(inner, bg=CARD)
+            row.pack(fill="x", pady=self.px(6))
+            row.update_idletasks()
+            block = tk.Frame(row, bg=HOVER, height=self.px(h))
+            block.pack(side="left", fill="x", expand=True)
             block.pack_propagate(False)
-            block.place(relwidth=w, relheight=None, height=self.px(h))
+            spacer = tk.Frame(row, bg=CARD)
+            spacer.configure(width=0)
+            row._fraction = w
+            row._block = block
+            row.bind("<Configure>", lambda e, r=row: self._size_skeleton(r))
+
+    def _size_skeleton(self, row: tk.Frame) -> None:
+        block = getattr(row, "_block", None)
+        if block is None:
+            return
+        width = int(row.winfo_width() * getattr(row, "_fraction", 1.0))
+        if width > 0:
+            block.configure(width=width)
 
     def _render_error(self) -> None:
         card = self._white_card()
@@ -1168,8 +1228,11 @@ class WorkspaceWindow:
             selected = current is not None and unit.ref.key == current.ref.key
             if selected:
                 text.tag_configure(f"sel-{unit.ref.key}", background=COBALT_SOFT)
+            start = text.index("end-1c")
             text.insert("end", f"{unit.ref.title}\n", ("head", f"unit-{unit.ref.key}"))
             text.insert("end", f"{unit.text}\n\n", (f"unit-{unit.ref.key}",))
+            if selected:
+                text.tag_add(f"sel-{unit.ref.key}", start, "end-1c")
         text.tag_configure("head", font=self._font("dochead", 13, bold=True), spacing1=self.px(8), spacing3=self.px(4))
         for unit in preview.units:
             tag = f"unit-{unit.ref.key}"
@@ -1387,14 +1450,26 @@ class WorkspaceWindow:
         left.pack(side="left", fill="both", expand=True, padx=(0, self.px(8)))
         right = tk.Frame(cols, bg=SURFACE)
         right.pack(side="left", fill="both", expand=True, padx=(self.px(8), 0))
-        self._render_compare_side(left, comp.left, "Older")
-        self._render_compare_side(right, comp.right, "Newer")
+        left_ver = self._versions[-2] if len(self._versions) >= 2 else None
+        right_ver = self._versions[-1] if self._versions else None
+        changed_keys = {c.ref.key for c in comp.changes if c.change != "same"}
+        self._render_compare_side(left, comp.left, "Older", left_ver, changed_keys)
+        self._render_compare_side(right, comp.right, "Newer", right_ver, changed_keys)
         self._render_diff(holder, comp)
 
-    def _render_compare_side(self, parent: tk.Frame, preview: Preview, label: str) -> None:
+    def _render_compare_side(self, parent: tk.Frame, preview: Preview, label: str,
+                             version: Any, changed_keys: set) -> None:
         head = tk.Frame(parent, bg=SURFACE)
         head.pack(fill="x", pady=(0, self.px(6)))
         tk.Label(head, text=label, bg=SURFACE, fg=MUTED, font=self._font("cmplabel", 10, bold=True)).pack(side="left")
+        if version is not None:
+            picker = tk.Label(
+                head, text=f"v{version.number}", bg=COBALT_SOFT, fg=COBALT,
+                font=self._font("cmpver", 9, bold=True), padx=self.px(8), pady=self.px(2),
+                cursor="hand2",
+            )
+            picker.pack(side="right")
+            picker.bind("<Button-1>", lambda e: self._cycle_version())
         card = tk.Frame(parent, bg=DIVIDER)
         card.pack(fill="both", expand=True)
         inner = tk.Frame(card, bg=CARD)
@@ -1412,6 +1487,11 @@ class WorkspaceWindow:
                 img_lbl.configure(image=photo)
             except Exception:
                 pass
+        if unit is not None and unit.ref.key in changed_keys:
+            dot = tk.Canvas(inner, width=self.px(12), height=self.px(12), bg=CARD, highlightthickness=0, bd=0)
+            dot.place(relx=1.0, rely=0.0, anchor="ne", x=-self.px(6), y=self.px(6))
+            r = self.px(4)
+            dot.create_oval(self.px(2), self.px(2), self.px(2) + 2 * r, self.px(2) + 2 * r, fill=COBALT, outline="")
 
     def _render_diff(self, parent: tk.Frame, comp: Any) -> None:
         changed = [c for c in comp.changes if c.change != "same"]
@@ -1424,6 +1504,15 @@ class WorkspaceWindow:
         inner.pack(fill="x", padx=self.px(12), pady=self.px(10))
         tk.Label(inner, text=f"{len(changed)} changed", bg=CARD, fg=MUTED, font=self._font("diffhead", 10, bold=True), anchor="w").pack(fill="x")
         for change in changed[:6]:
+            unit_row = tk.Frame(inner, bg=CARD)
+            unit_row.pack(fill="x", pady=(self.px(4), 0))
+            dot = tk.Canvas(unit_row, width=self.px(10), height=self.px(10), bg=CARD, highlightthickness=0, bd=0)
+            dot.pack(side="left", padx=(0, self.px(4)))
+            dot.create_oval(self.px(2), self.px(2), self.px(8), self.px(8), fill=COBALT, outline="")
+            tk.Label(
+                unit_row, text=self._unit_label(change.ref), bg=CARD, fg=INK,
+                font=self._font("diffunit", 9, bold=True), anchor="w",
+            ).pack(side="left")
             if change.change == "removed" or change.change == "changed":
                 if change.before:
                     self._diff_line(inner, "- " + change.before, REMOVED_BG, REMOVED_FG)
@@ -1466,14 +1555,18 @@ class WorkspaceWindow:
 
         actions = tk.Frame(text_row, bg=CARD)
         actions.pack(side="right", padx=(self.px(8), 0))
-        self._mic_btn = tk.Canvas(actions, width=self.px(30), height=self.px(30), bg=CARD, highlightthickness=0, bd=0, cursor="hand2")
-        self._mic_btn.pack(side="left", padx=(0, self.px(6)))
-        self._draw_mic_button()
-        self._mic_btn.bind("<Button-1>", lambda e: self._on_mic())
-        self._send_btn = tk.Canvas(actions, width=self.px(30), height=self.px(30), bg=CARD, highlightthickness=0, bd=0, cursor="hand2")
-        self._send_btn.pack(side="left")
-        self._draw_send_button()
-        self._send_btn.bind("<Button-1>", lambda e: self._send())
+        self._mic_btn = None
+        self._send_btn = None
+        if self.actions.on_mic is not None:
+            self._mic_btn = tk.Canvas(actions, width=self.px(30), height=self.px(30), bg=CARD, highlightthickness=0, bd=0, cursor="hand2")
+            self._mic_btn.pack(side="left", padx=(0, self.px(6)))
+            self._draw_mic_button()
+            self._mic_btn.bind("<Button-1>", lambda e: self._on_mic())
+        if self.actions.on_submit is not None:
+            self._send_btn = tk.Canvas(actions, width=self.px(30), height=self.px(30), bg=CARD, highlightthickness=0, bd=0, cursor="hand2")
+            self._send_btn.pack(side="left")
+            self._draw_send_button()
+            self._send_btn.bind("<Button-1>", lambda e: self._send())
 
     def _draw_mic_button(self) -> None:
         c = self._mic_btn
@@ -1756,7 +1849,7 @@ class WorkspaceWindow:
                 row, text=_ellipsize(hit.snippet, self._font("snippet", 9), self.px(SIDEBAR_W - 40)),
                 bg=SIDEBAR_BG, fg=MUTED_2, font=self._font("snippet", 9), anchor="w",
             ).pack(fill="x", padx=self.px(8))
-            row.bind("<Button-1>", lambda e, t=hit.thread_id: self._on_select_thread(t))
+            self._bind_recursive(row, "<Button-1>", lambda e, t=hit.thread_id: self._on_select_thread(t))
 
     def _clear_search(self) -> None:
         self._search_var.set("")
