@@ -83,6 +83,10 @@ a = Analysis(
     binaries=[],
     datas=[
         (str(ROOT / "assets" / "screens"), "assets/screens"),
+        (
+            str(ROOT / "integrations" / "hermes-desktop" / "plugin.js"),
+            "integrations/hermes-desktop",
+        ),
     ]
     + ([(str(ENGINE), ".")] if ENGINE.is_file() else []),
     hiddenimports=hiddenimports,

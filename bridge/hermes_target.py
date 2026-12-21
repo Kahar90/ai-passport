@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -32,6 +34,7 @@ DATA_DIRNAME = "plugin-files"
 DATA_SUBDIR = "data"
 TARGET_FILE = "target.json"
 FOCUS_FILE = "focus.json"
+PLUGIN_FILENAME = "plugin.js"
 
 # Only the local default agent is a supported route. Remote profiles and any
 # other agent name are rejected so Passport never hands off across machines.
@@ -61,6 +64,57 @@ def default_path() -> Path:
     """The ``target.json`` path under the plugin data vault."""
 
     return _user_data_root() / DATA_DIRNAME / DATA_SUBDIR / PLUGIN_ID / TARGET_FILE
+
+
+def default_plugin_source() -> Path:
+    """The bundled ``plugin.js`` inside the source tree or PyInstaller bundle."""
+
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+    return root / "integrations" / "hermes-desktop" / PLUGIN_FILENAME
+
+
+def default_plugin_target() -> Path:
+    """Where Hermes Desktop loads app-level disk plugins on this PC."""
+
+    local = os.environ.get("LOCALAPPDATA")
+    home = Path(local) / "hermes" if local else Path.home() / "AppData" / "Local" / "hermes"
+    return home / "desktop-plugins" / PLUGIN_ID / PLUGIN_FILENAME
+
+
+def ensure_plugin_installed(
+    source: Optional[os.PathLike | str] = None,
+    target: Optional[os.PathLike | str] = None,
+) -> Path:
+    """Copy Passport's Desktop plugin to Hermes when missing or outdated.
+
+    Only the plugin file is written; an existing Hermes plugin folder is never
+    removed. Returns the installed path. Raises ``OSError`` when the source is
+    missing or the write fails.
+    """
+
+    src = Path(source) if source is not None else default_plugin_source()
+    dst = Path(target) if target is not None else default_plugin_target()
+    data = src.read_bytes()
+    try:
+        if dst.is_file() and dst.read_bytes() == data:
+            return dst
+    except OSError:
+        pass
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=".plugin-", suffix=".tmp", dir=str(dst.parent)
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(temp_name, dst)
+    except BaseException:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+    return dst
 
 
 def _focus_path_for(target_path: Path) -> Path:

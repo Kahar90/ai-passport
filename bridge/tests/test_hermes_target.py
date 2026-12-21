@@ -135,6 +135,38 @@ class ResolveTargetTest(unittest.TestCase):
         # On any platform this must return a bool, never throw.
         self.assertIsInstance(ht._detect_foreground(), bool)
 
+    def test_default_plugin_source_exists_in_repo(self):
+        self.assertTrue(ht.default_plugin_source().is_file())
+
+    def test_default_plugin_target_is_hermes_home_desktop_plugins(self):
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.root)}):
+            self.assertEqual(
+                ht.default_plugin_target(),
+                self.root / "hermes" / "desktop-plugins" / "passport-voice" / "plugin.js",
+            )
+
+    def test_ensure_plugin_installed_copies_and_updates(self):
+        source = self.root / "plugin.js"
+        target = self.root / "hermes" / "desktop-plugins" / "passport-voice" / "plugin.js"
+        source.write_text("export default { id: 'passport-voice' }\n", encoding="utf-8")
+        installed = ht.ensure_plugin_installed(source, target)
+        self.assertEqual(installed, target)
+        self.assertEqual(target.read_text(encoding="utf-8"), source.read_text(encoding="utf-8"))
+        first_mtime = target.stat().st_mtime_ns
+        time.sleep(0.01)
+        ht.ensure_plugin_installed(source, target)
+        self.assertEqual(target.stat().st_mtime_ns, first_mtime)
+        source.write_text("export default { id: 'passport-voice', v: 2 }\n", encoding="utf-8")
+        ht.ensure_plugin_installed(source, target)
+        self.assertIn("v: 2", target.read_text(encoding="utf-8"))
+
+    def test_ensure_plugin_installed_missing_source_raises(self):
+        source = self.root / "missing.js"
+        target = self.root / "installed" / "plugin.js"
+        with self.assertRaises(OSError):
+            ht.ensure_plugin_installed(source, target)
+        self.assertFalse(target.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
