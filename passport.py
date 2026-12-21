@@ -3930,6 +3930,12 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
     # A start line without a matching exit line means the process was killed.
     print(f"tray_start {os.getpid()}", flush=True)
     try:
+        # A newer download started after quitting Passport updates the install.
+        if install.update_install():
+            print("install_updated", flush=True)
+    except Exception as exc:
+        print(f"install_update_error {type(exc).__name__}", flush=True)
+    try:
         print(f"engine {engine.unpack()}", flush=True)
     except Exception as exc:
         print(f"engine_error {type(exc).__name__}", flush=True)

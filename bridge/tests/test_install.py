@@ -27,6 +27,7 @@ from bridge.install import (
     set_start_at_signin,
     start_menu_shortcut,
     uninstall,
+    update_install,
 )
 
 
@@ -479,6 +480,32 @@ class InstallTests(unittest.TestCase):
             )
             self.assertEqual(target.read_bytes(), b"new")
             self.assertTrue(is_installed(env=env, registry=registry))
+
+    def test_update_install_replaces_an_installed_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = make_env(root)
+            target = write_file(installed_exe(env), b"old")
+            download = write_file(root / "download" / "Passport.exe", b"new")
+            self.assertTrue(update_install(download, env=env))
+            self.assertEqual(target.read_bytes(), b"new")
+            self.assertFalse(update_install(download, env=env))
+
+    def test_update_install_needs_an_existing_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = make_env(root)
+            download = write_file(root / "download" / "Passport.exe", b"new")
+            self.assertFalse(update_install(download, env=env))
+            self.assertFalse(installed_exe(env).exists())
+
+    def test_update_install_skips_the_installed_copy_itself(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = make_env(root)
+            target = write_file(installed_exe(env), b"same")
+            self.assertFalse(update_install(target, env=env))
+            self.assertEqual(target.read_bytes(), b"same")
 
     def test_install_requires_source_and_valid_shortcut(self):
         with tempfile.TemporaryDirectory() as tmp:

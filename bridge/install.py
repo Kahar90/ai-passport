@@ -414,6 +414,32 @@ def install(
     return target
 
 
+def update_install(
+    source_exe: Optional[Path] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Replace the installed copy with the one running now, when they differ.
+
+    A downloaded release started after quitting Passport updates the installed
+    app this way. Only the executable changes: the shortcut points at the same
+    path, and the start-at-sign-in choice stays as the user left it. Returns
+    True when the installed file changed. Before the first setup there is no
+    installed copy, and nothing happens.
+    """
+
+    source = Path(source_exe) if source_exe is not None else running_exe()
+    if source is None:
+        return False
+    target = installed_exe(env)
+    try:
+        if not target.is_file() or source.resolve() == target.resolve():
+            return False
+    except OSError:
+        return False
+    return copy_exe(source, target)
+
+
 def is_installed(
     *,
     env: Optional[Mapping[str, str]] = None,
@@ -487,6 +513,7 @@ __all__ = [
     "install_dir",
     "installed_exe",
     "is_installed",
+    "update_install",
     "run_command",
     "running_exe",
     "set_start_at_signin",
