@@ -320,6 +320,9 @@ class DesktopGateway:
         self._active_session: Optional[str] = None
         self._active_generation: Optional[Any] = None
         self._warm_thread: Optional[threading.Thread] = None
+        # Set after Passport registers its tools server in Hermes's config
+        # while the gateway already runs; the next turn reloads Hermes's tools.
+        self._tools_reload_pending = False
 
     def ready(self) -> bool:
         """True only while an open connection is held. Never blocks or starts."""
@@ -540,6 +543,11 @@ class DesktopGateway:
                 self._inflight = False
         return True
 
+    def reload_tools_on_next_turn(self) -> None:
+        """Ask Hermes to reload its tools before the next prompt is sent."""
+
+        self._tools_reload_pending = True
+
     def _ask_passport(
         self,
         text: str,
@@ -693,6 +701,18 @@ class DesktopGateway:
         submission_id = uuid.uuid4().hex
         submit_id = conn.next_id()
         try:
+            if self._tools_reload_pending:
+                # Sent ahead of the prompt without waiting: its reply is
+                # skipped like any answer that is not the submit receipt.
+                self._tools_reload_pending = False
+                conn.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": conn.next_id(),
+                        "method": "reload.mcp",
+                        "params": {"session_id": session_id, "confirm": True},
+                    }
+                )
             for image in images:
                 conn.request(
                     "image.attach_bytes",

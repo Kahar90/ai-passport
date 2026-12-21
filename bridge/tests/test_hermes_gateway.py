@@ -477,6 +477,26 @@ class DesktopGatewayTests(unittest.TestCase):
 
     # -- concurrency / no duplicates ---------------------------------------
 
+    def test_tools_reload_is_sent_before_the_prompt(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            {"jsonrpc": "2.0", "id": 0, "result": {}},
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
+        ])
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch("websockets.sync.client.connect", fake):
+            client = hg.DesktopGateway()
+            try:
+                client.reload_tools_on_next_turn()
+                self.assertEqual(client.ask("sess-1", "one"), "ok")
+                self.assertFalse(client._tools_reload_pending)
+            finally:
+                client.close()
+        methods = [m.get("method") for m in ws.sent]
+        self.assertEqual(methods.count("reload.mcp"), 1)
+        self.assertLess(methods.index("reload.mcp"), methods.index("prompt.submit"))
+
     def test_only_one_inflight_ask(self):
         ws = FakeWS([
             _resume_ok("sess-1"),
