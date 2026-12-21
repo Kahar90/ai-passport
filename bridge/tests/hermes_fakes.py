@@ -30,6 +30,7 @@ class SpyBrain:
         raise AssertionError("the old brain must not be asked")
 
     edit_selection = edit
+    polish = edit
 
     def cancel(self) -> None:
         return None

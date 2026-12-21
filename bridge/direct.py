@@ -1176,6 +1176,8 @@ class DirectPipeline:
         max_frames: int = MAX_OPUS_FRAMES,
         polisher: Optional[Any] = None,
         polish_enabled: Optional[Callable[[], bool]] = None,
+        # editor and asker are ignored: Hermes is the only brain. They stay so
+        # older callers and tests keep constructing the pipeline.
         editor: Optional[Any] = None,
         selection: Optional[Any] = None,
         on_edit_recovery: Optional[Callable[[str, Optional[str]], None]] = None,
@@ -2697,8 +2699,12 @@ class DirectPipeline:
                 if isinstance(exc, GatewayError):
                     hermes_unavailable(exc)
                     return True
+                # A first step falls back to a normal answer; a running
+                # walkthrough has no fallback, so its step fails.
+                if active is None:
+                    return False
                 fail()
-                return False
+                return True
             if not valid() or not guide_live():
                 emit("cancelled", 0)
                 return True

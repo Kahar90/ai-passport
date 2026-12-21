@@ -62,8 +62,13 @@ class FakeSelection:
         return True
 
 
-def make_pipeline(controller, *, transcriber=None, selection=None, statuses=None):
+def make_pipeline(
+    controller, *, transcriber=None, selection=None, statuses=None, polisher=None
+):
     sink = statuses if statuses is not None else []
+    extra = {}
+    if polisher is not None:
+        extra = {"polisher": polisher, "polish_enabled": lambda: True}
     return DirectPipeline(
         FakeDecoder(),
         transcriber or FakeTranscriber(),
@@ -75,6 +80,7 @@ def make_pipeline(controller, *, transcriber=None, selection=None, statuses=None
         on_ask_state=controller.on_ask_state,
         selection=selection,
         companion=True,
+        **extra,
     )
 
 
@@ -86,14 +92,25 @@ class HermesOnlyTests(unittest.TestCase):
     def test_gateway_down_on_spoken_selection_is_offline(self):
         asker = FakeHermesAsker(error=GatewayError("gateway unavailable"))
         controller = FakeController(asker=asker)
-        pipeline = make_pipeline(controller, selection=FakeSelection())
+        statuses = []
+        spy = SpyBrain()
+        pipeline = make_pipeline(
+            controller, selection=FakeSelection(), statuses=statuses, polisher=spy
+        )
         try:
             snapshot = SimpleNamespace(text="hello", editable=True)
-            self.assertTrue(pipeline.submit_edit([b"\x01"], 1, snapshot))
-            self.assertTrue(pipeline.wait_idle(5.0))
+            # No other model and no Minutes subprocess may answer instead.
+            with mock.patch(
+                "subprocess.Popen", side_effect=AssertionError("no subprocess brain")
+            ):
+                self.assertTrue(pipeline.submit_edit([b"\x01"], 1, snapshot))
+                self.assertTrue(pipeline.wait_idle(5.0))
         finally:
             pipeline.close()
         self.assertEqual(len(asker.calls), 1)
+        self.assertEqual(spy.calls, [])
+        self.assertIn(("hermes_unavailable", 2), statuses)
+        self.assertIn(("edit_failed", 0), [(n, 0) for n, _ in statuses])
         self.assertIn("failed", events_of(controller))
         failed = [q for s, q in controller.ask_states if s == "failed"]
         self.assertTrue(any("Hermes is offline" in (q or "") for q in failed))

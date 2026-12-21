@@ -283,8 +283,8 @@ computer use…**, Passport can't find the app. Files that a task makes go to th
 
 To test editing by voice, the user selects a word in Notepad, holds ▼, says
 "change this to hello", and lets go. The Passport shows **Updated**, and the
-word changes. If the Passport shows **Hermes is offline**, check the table
-above.
+word changes. If the screen shows **Hermes is offline**, go through
+[Set up Hermes](#set-up-hermes) again.
 
 ## If a step fails
 
