@@ -1075,8 +1075,9 @@ class CompanionEventTests(unittest.TestCase):
                 pipeline = self.make(quick, conversation=controller)
                 self.transcriber.text = words
                 try:
-                    with mock.patch("bridge.direct.capture_window", return_value=None) as capture:
-                        self.run_via_sink(pipeline, SimpleNamespace(text=selected), window=1234)
+                    with mock.patch.object(controller, "active_scope", return_value="customer"):
+                        with mock.patch("bridge.direct.capture_window", return_value=None) as capture:
+                            self.run_via_sink(pipeline, SimpleNamespace(text=selected), window=1234)
                     self.assertEqual(bool(engine.calls), remember, self.events)
                     self.assertEqual(bool(quick.payloads), not remember)
                     turn = pipeline.conversation.turns[-1]

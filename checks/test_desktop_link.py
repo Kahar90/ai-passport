@@ -32,10 +32,7 @@ class DesktopContract(unittest.TestCase):
 
     def test_talk(self):
         import passport
-        with tempfile.TemporaryDirectory() as root:
-            with patch.object(passport.config, "config_path", return_value=str(Path(root) / "test.json")):
-                self.assertFalse(passport.load_hermes_desktop())
-                passport.save_hermes_desktop(True)
-                self.assertTrue(passport.load_hermes_desktop())
-                passport.save_hermes_desktop(False)
-                self.assertFalse(passport.load_hermes_desktop())
+        with patch("bridge.hermes_engine.find_hermes_command", return_value=["hermes"]):
+            self.assertTrue(passport.hermes_desktop_installed())
+        with patch("bridge.hermes_engine.find_hermes_command", return_value=None):
+            self.assertFalse(passport.hermes_desktop_installed())

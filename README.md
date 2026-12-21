@@ -234,8 +234,9 @@ when nothing is selected.
 ### One memory for every Ask
 
 Plain questions spoken with ▼ and typed with Ctrl+Alt+Space share Hermes
-memory. In press-on/off mode, tap ▼ to start and tap again to send. In
-hold mode, release ▼ to send. Answers appear as Hermes writes them.
+memory. Hermes Desktop now holds that memory. In press-on/off mode, tap ▼ to
+start and tap again to send. In hold mode, release ▼ to send. Answers appear
+as Hermes writes them.
 ▲ dictation, selected text, screenshots, walkthroughs and computer tasks
 keep their existing routes. Passport uses the words in a voice question
 to decide whether it needs screen context.
@@ -253,22 +254,20 @@ back to the shared memory.
 
 ### Talk to Hermes Desktop
 
-Passport can hand spoken requests to the chat you have open in the installed
-Hermes Desktop app. This is opt-in: choose **Advanced → Talk to Hermes
-Desktop** in the tray. Passport copies its **Passport Voice** plugin into
-Hermes Desktop's plugins folder. In Hermes Desktop, turn **Passport Voice** on
-under **Capabilities → Plugins**, then open a chat and run **Passport: Link
-this chat** from the command palette (Ctrl+K).
+Plain personal questions go to the installed Hermes Desktop app when it is
+running. There is no setting to turn on. Passport copies its **Passport Voice**
+plugin into Hermes Desktop's plugins folder and sends the transcript through
+Hermes's local gateway, showing the answer as it streams. When Hermes Desktop
+is in front, Passport uses the focused chat. Otherwise it uses the chat you
+linked from the command palette (Ctrl+K, **Passport: Link this chat**). With
+no linked chat, Passport creates a chat named **Passport** once and keeps
+using it. Follow-ups, whether spoken with ▼ or typed in the Ask panel, stay in
+that chat. If Hermes Desktop is not running yet or the gateway fails, Passport
+answers with its quick answer path instead of showing an error.
 
-With **Talk to Hermes Desktop** on and personal scope, hold ▼ with nothing
-selected and say what you want. Passport sends the transcript to the linked
-chat through Hermes's local gateway and shows the answer as it streams.
-Follow-ups, whether spoken with ▼ or typed in the Ask panel, stay in that chat.
-When Hermes Desktop is in front, Passport uses the focused chat; the linked
-chat is used while Hermes is minimized or behind another window. ▲ dictation,
-selected-text edits, Excel cell questions, walkthroughs and off-the-record
-turns keep their existing routes. If Hermes Desktop is closed or no chat is
-linked, Passport tells you instead of falling back to another answer engine.
+▲ dictation, selected-text edits, Excel cell questions, walkthroughs and
+computer tasks keep their existing routes. Customer scopes and off-the-record
+turns stay out of Hermes Desktop.
 
 ### Work in the Passport workspace
 
