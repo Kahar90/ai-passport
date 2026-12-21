@@ -3546,6 +3546,15 @@ def run_tray(
             ensure_plugin_installed()
     except Exception:
         pass
+    # Discovering the Hermes gateway takes seconds; start it now so the
+    # first ▼ press does not pay for it.
+    try:
+        if load_hermes_desktop():
+            warm_desktop = getattr(ask_controller, "desktop_gateway", None)
+            if callable(warm_desktop):
+                warm_desktop()
+    except Exception:
+        pass
     set_speak_ask = getattr(ask_controller, "set_speak_ask", None)
     if callable(set_speak_ask):
         try:
@@ -3968,6 +3977,12 @@ def run_tray(
                 notify("Could not install Passport Voice in Hermes Desktop.")
                 return
             notify("Passport Voice is ready. Turn it on in Hermes Desktop plugins.")
+            warm_desktop = getattr(ask_controller, "desktop_gateway", None)
+            if callable(warm_desktop):
+                try:
+                    warm_desktop()
+                except Exception:
+                    pass
         else:
             closer = getattr(ask_controller, "_close_desktop_gateway", None)
             if callable(closer):

@@ -88,21 +88,34 @@ def find_hermes_executable(configured: Optional[str] = None) -> Optional[str]:
     return shutil.which("hermes.exe") or shutil.which("hermes")
 
 
-def _find_launcher() -> Optional[str]:
-    """Locate the official ``hermes`` launcher, on PATH or in LOCALAPPDATA."""
+def _launcher_candidates() -> List[str]:
+    """Every ``hermes`` launcher worth trying, PATH first, then LOCALAPPDATA.
 
-    found = shutil.which("hermes.exe") or shutil.which("hermes")
-    if found:
-        return found
+    Hermes Desktop registers a WindowsApps ``hermes.exe`` alias that wins on
+    PATH but has no ``installs`` folder beside it, so the LOCALAPPDATA launcher
+    is always checked too.
+    """
+
+    found: List[str] = []
+    on_path = shutil.which("hermes.exe") or shutil.which("hermes")
+    if on_path:
+        found.append(on_path)
     local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
     if local_appdata:
         candidate = Path(local_appdata) / "hermes" / "bin" / "hermes.exe"
         try:
-            if candidate.is_file():
-                return str(candidate)
+            if candidate.is_file() and str(candidate) not in found:
+                found.append(str(candidate))
         except OSError:
-            return None
-    return None
+            pass
+    return found
+
+
+def _find_launcher() -> Optional[str]:
+    """Locate the official ``hermes`` launcher, on PATH or in LOCALAPPDATA."""
+
+    candidates = _launcher_candidates()
+    return candidates[0] if candidates else None
 
 
 def _find_package_venv(launcher: str) -> Optional[str]:
@@ -169,13 +182,14 @@ def find_hermes_command(configured: Optional[str] = None) -> Optional[List[str]]
         if executable is None:
             return None
         return [executable, "acp"]
-    launcher = _find_launcher()
-    if launcher is None:
+    launchers = _launcher_candidates()
+    if not launchers:
         return None
-    python = _find_package_venv(launcher)
-    if python is not None:
-        return [python, "-m", "hermes_cli.main", "acp"]
-    return [launcher, "acp"]
+    for launcher in launchers:
+        python = _find_package_venv(launcher)
+        if python is not None:
+            return [python, "-m", "hermes_cli.main", "acp"]
+    return [launchers[0], "acp"]
 
 
 def redact_secrets(text: str) -> str:

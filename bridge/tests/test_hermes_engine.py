@@ -548,6 +548,27 @@ class FindHermesCommandTests(unittest.TestCase):
             command = he.find_hermes_command()
         self.assertEqual(command, [str(self.launcher), "acp"])
 
+    def test_desktop_alias_on_path_still_finds_local_venv(self):
+        python = self._make_venv("i1", "e1", 1000.0)
+        alias_dir = self.tmp / "Microsoft" / "WindowsApps"
+        alias_dir.mkdir(parents=True)
+        alias = alias_dir / "hermes.exe"
+        alias.write_text("", encoding="utf-8")
+        with mock.patch.object(he.shutil, "which", return_value=str(alias)), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.tmp)}):
+            command = he.find_hermes_command()
+        self.assertEqual(command, [str(python), "-m", "hermes_cli.main", "acp"])
+
+    def test_desktop_alias_without_any_venv_uses_alias(self):
+        alias_dir = self.tmp / "Microsoft" / "WindowsApps"
+        alias_dir.mkdir(parents=True)
+        alias = alias_dir / "hermes.exe"
+        alias.write_text("", encoding="utf-8")
+        with mock.patch.object(he.shutil, "which", return_value=str(alias)), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.tmp)}):
+            command = he.find_hermes_command()
+        self.assertEqual(command, [str(alias), "acp"])
+
     def test_configured_path_returns_path_command(self):
         configured = self.tmp / "custom-hermes.exe"
         configured.write_text("", encoding="utf-8")
