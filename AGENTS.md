@@ -49,7 +49,7 @@ Passport and chooses **Pair a computer**.
 ```powershell
 $dir = Join-Path "$env:USERPROFILE\Downloads" ("ai-passport-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
-$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.14.2"
+$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.15.0"
 $files = "Passport.exe", "ai-passport-firmware.bin"
 foreach ($file in ($files + "SHA256SUMS.txt")) {
 	Invoke-WebRequest "$base/$file" -OutFile "$dir\$file"
