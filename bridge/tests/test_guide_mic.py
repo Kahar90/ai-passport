@@ -21,6 +21,11 @@ from bridge.guide import (
 )
 
 
+def setUpModule():
+    unittest.enterModuleContext(mock.patch("bridge.guide_find.warm", lambda: None))
+    unittest.enterModuleContext(mock.patch("bridge.guide_find.cool", lambda: None))
+
+
 class FakeDecoder:
     def reset(self):
         pass
