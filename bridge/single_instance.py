@@ -27,6 +27,7 @@ class SingleInstance:
             )
             kernel32.SetEvent.argtypes = (wintypes.HANDLE,)
             kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
         self._kernel32: Any = kernel32
         self._event = kernel32.CreateEventW(None, False, False, name)
         if not self._event:

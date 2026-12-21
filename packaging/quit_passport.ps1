@@ -20,8 +20,13 @@ if ($running.Count -eq 0) {
     exit 0
 }
 
+# Passport.exe is a windowless app, so start it and wait for the asking copy to end.
 if (Test-Path -LiteralPath $Exe) {
-    & $Exe --quit | Out-Null
+    try {
+        $asker = Start-Process -FilePath $Exe -ArgumentList "--quit" -PassThru
+        $asker | Wait-Process -Timeout 15 -ErrorAction Stop
+    } catch {
+    }
 }
 
 try {
