@@ -1,5 +1,7 @@
 # Hermes for everything: migration plan
 
+> **Superseded.** This plan is not being followed. Passport now uses one Hermes brain with Passport as its hands: every spoken ▼ request goes to Hermes Desktop's Hermes, which calls Passport's tools to replace a selection, run a task or start a walkthrough. Passport keeps its own windows. See "Talk to Hermes Desktop" in the README.
+
 Hermes Agent becomes the only engine that answers, edits, plans and acts. Hermes Desktop becomes the only conversation window. Passport keeps the device, local dictation, and the Windows abilities that Hermes does not have. Hermes calls those abilities as tools.
 
 Today the opt-in **Talk to Hermes Desktop** setting sends ▼ to Hermes only when nothing is selected. Every other ▼ request goes to DeepSeek through Minutes or to DeepSeek Harness. Passport also has its own conversation windows: the workspace, the Ask panel and the task card.
