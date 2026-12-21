@@ -47,6 +47,7 @@ from .audio import (
     AudioError,
     MAX_PCM_BYTES,
     SAMPLE_RATE,
+    create_opus_decoder,
     write_wav,
 )
 from . import install
@@ -1635,6 +1636,7 @@ class DirectPipeline:
         companion: bool = False,
         screen_enabled: Optional[Callable[[], bool]] = None,
         clipboard: Optional[Any] = None,
+        decoder_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         if max_frames < 1:
             raise ValueError("max_frames must be >= 1")
@@ -1643,6 +1645,11 @@ class DirectPipeline:
         ):
             raise ValueError("failed_dir must be a non-empty path")
         self._decoder = decoder
+        # The edit/Ask lane runs on its own executor, so it needs its own
+        # decoder instance to avoid racing the dictation decoder. Prefer an
+        # explicit factory, then a fresh instance of the same type, then the
+        # standard Opus decoder used in production.
+        self._edit_decoder = self._build_edit_decoder(decoder, decoder_factory)
         self._transcriber = transcriber
         self._paster = paster
         self._polisher = polisher
@@ -1695,9 +1702,14 @@ class DirectPipeline:
         self._max_frames = max_frames
         self._lock = threading.Lock()
         self._busy = False
+        self._dictation_busy = False
         self._closed = False
         self._edit_active = False
         self._executor: Optional[ThreadPoolExecutor] = None
+        self._dictation_executor: Optional[ThreadPoolExecutor] = None
+        # Serializes only the final keystroke step (paste or replace selection)
+        # so the dictation lane and the Ask/edit lane never type at once.
+        self._keystroke_lock = threading.Lock()
         self._idle = threading.Event()
         self._idle.set()
         self._last_edit_original: Optional[str] = None
@@ -1709,12 +1721,71 @@ class DirectPipeline:
         self._guide_idle = 0
         self._ask_epoch = 0
         self._active_fast_session: Any = None
+        self._active_dictation_session: Any = None
         self._transcript_last = 0.0
+
+    @staticmethod
+    def _decoder_usable(decoder: Any) -> bool:
+        available = getattr(decoder, "available", None)
+        if available is None:
+            return True
+        try:
+            return bool(available)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _build_edit_decoder(
+        decoder: Any, decoder_factory: Optional[Callable[[], Any]]
+    ) -> Any:
+        if decoder_factory is not None:
+            try:
+                return decoder_factory()
+            except Exception:
+                pass
+        try:
+            fresh = type(decoder)()
+        except Exception:
+            fresh = None
+        if (
+            fresh is not None
+            and fresh is not decoder
+            and DirectPipeline._decoder_usable(fresh)
+        ):
+            return fresh
+        try:
+            fallback = create_opus_decoder()
+            if DirectPipeline._decoder_usable(fallback):
+                return fallback
+        except Exception:
+            pass
+        return decoder
 
     @property
     def busy(self) -> bool:
         with self._lock:
+            return self._dictation_busy
+
+    @property
+    def dictation_busy(self) -> bool:
+        with self._lock:
+            return self._dictation_busy
+
+    @property
+    def ask_busy(self) -> bool:
+        with self._lock:
             return self._busy
+
+    @property
+    def any_busy(self) -> bool:
+        with self._lock:
+            return self._busy or self._dictation_busy
+
+    def _refresh_idle_locked(self) -> None:
+        if self._busy or self._dictation_busy:
+            self._idle.clear()
+        else:
+            self._idle.set()
 
     @property
     def conversation(self) -> Optional[AskConversation]:
@@ -1948,6 +2019,44 @@ class DirectPipeline:
         except Exception:
             pass
 
+    def _keep_failed_frames(self, frames: tuple) -> None:
+        """Save one WAV built from the received frames when no temp WAV exists."""
+
+        if self._failed_dir is None or not frames:
+            return
+        path: Optional[str] = None
+        fd: Optional[int] = None
+        try:
+            pcm = bytearray()
+            self._decoder.reset()
+            for frame in frames:
+                chunk = self._decoder.decode(frame)
+                if len(pcm) + len(chunk) > MAX_PCM_BYTES:
+                    return
+                pcm.extend(chunk)
+            if not pcm:
+                return
+            fd, path = tempfile.mkstemp(
+                prefix="passport_", suffix=".wav", dir=self._temp_dir
+            )
+            os.close(fd)
+            fd = None
+            write_wav(path, bytes(pcm))
+            self._keep_failed_wav(path)
+        except Exception:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if path is not None:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
     @staticmethod
     def _cancel_session(session: Any) -> None:
         if session is None:
@@ -1962,8 +2071,9 @@ class DirectPipeline:
     def cancel_fast(self) -> None:
         self._progress_cancel_active()
         with self._lock:
-            session = self._active_fast_session
-        self._cancel_session(session)
+            sessions = (self._active_fast_session, self._active_dictation_session)
+        for session in sessions:
+            self._cancel_session(session)
 
     def submit(
         self,
@@ -1988,33 +2098,40 @@ class DirectPipeline:
             self._cancel_session(session)
             return False
         with self._lock:
-            if self._closed or self._busy:
+            if self._closed or self._dictation_busy:
                 rejected = True
             else:
                 rejected = False
-                if self._executor is None:
-                    self._executor = ThreadPoolExecutor(
-                        max_workers=1, thread_name_prefix="bridge-direct"
+                if self._dictation_executor is None:
+                    self._dictation_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="bridge-dictation"
                     )
-                self._busy = True
-                self._idle.clear()
+                self._dictation_busy = True
+                self._refresh_idle_locked()
         if rejected:
             self._status("overlap_skipped", 0)
             self._cancel_session(session)
             return False
+        started = time.monotonic()
         try:
             with self._lock:
-                executor = self._executor
+                executor = self._dictation_executor
             if executor is None:
                 raise RuntimeError("executor unavailable")
             executor.submit(
-                self._run_job, snapshot, token, expected_hwnd, validator, session
+                self._run_job,
+                snapshot,
+                token,
+                expected_hwnd,
+                validator,
+                session,
+                started,
             )
         except Exception:
             self._cancel_session(session)
             with self._lock:
-                self._busy = False
-                self._idle.set()
+                self._dictation_busy = False
+                self._refresh_idle_locked()
             return False
         return True
 
@@ -2057,7 +2174,7 @@ class DirectPipeline:
                 )
             self._busy = True
             self._edit_active = True
-            self._idle.clear()
+            self._refresh_idle_locked()
             self._active_fast_session = session
             try:
                 self._executor.submit(
@@ -2076,7 +2193,7 @@ class DirectPipeline:
                 self._active_fast_session = None
                 self._busy = False
                 self._edit_active = False
-                self._idle.set()
+                self._refresh_idle_locked()
                 self._cancel_session(session)
                 return False
         return True
@@ -2332,7 +2449,7 @@ class DirectPipeline:
                 return False
             self._busy = True
             self._edit_active = True
-            self._idle.clear()
+            self._refresh_idle_locked()
             epoch = self._ask_epoch
         try:
             with self._lock:
@@ -2340,7 +2457,8 @@ class DirectPipeline:
                     return False
             self._notify_edit_recovery(conversation.text, text)
             try:
-                applied = bool(self._selection.replace(conversation.snapshot, text))
+                with self._keystroke_lock:
+                    applied = bool(self._selection.replace(conversation.snapshot, text))
             except Exception:
                 applied = False
             if not applied:
@@ -2355,7 +2473,7 @@ class DirectPipeline:
             with self._lock:
                 self._busy = False
                 self._edit_active = False
-                self._idle.set()
+                self._refresh_idle_locked()
 
     def transcribe_guide(self, wav_path: str) -> str:
         """Transcribe a guide voice utterance locally only."""
@@ -2449,7 +2567,7 @@ class DirectPipeline:
                     )
                 self._busy = True
                 self._edit_active = True
-                self._idle.clear()
+                self._refresh_idle_locked()
                 epoch = self._ask_epoch
                 try:
                     self._executor.submit(
@@ -2467,7 +2585,7 @@ class DirectPipeline:
                 except Exception:
                     self._busy = False
                     self._edit_active = False
-                    self._idle.set()
+                    self._refresh_idle_locked()
                     return False
         if rejected:
             self._status("overlap_skipped", 0)
@@ -2714,12 +2832,18 @@ class DirectPipeline:
         temp_path: Optional[str] = None
         progress_job = self._progress_begin(edit=True)
         last_event = ""
+        answer_started = time.monotonic()
 
         def emit(event: str, number: int = 0) -> None:
             nonlocal last_event
             last_event = event
             # Edit failures are never saved to the normal dictation recovery folder.
             self._status(event, number)
+
+        def emit_answer(number: int) -> None:
+            emit("answered", number)
+            elapsed = max(0, int(round((time.monotonic() - answer_started) * 1000.0)))
+            emit("ms_answer", elapsed)
 
         def valid() -> bool:
             if self._closed:
@@ -2793,7 +2917,7 @@ class DirectPipeline:
             self._companion_event(
                 "answered", {"mode": "answer", "used_screen": used_screen}
             )
-            emit("answered", len(answer_text))
+            emit_answer(len(answer_text))
             self._ask_state("done", None)
             return True
 
@@ -3155,9 +3279,9 @@ class DirectPipeline:
                 pcm = bytearray()
                 decode_failed = False
                 try:
-                    self._decoder.reset()
+                    self._edit_decoder.reset()
                     for frame in frames:
-                        chunk = self._decoder.decode(frame)
+                        chunk = self._edit_decoder.decode(frame)
                         if len(pcm) + len(chunk) > MAX_PCM_BYTES:
                             raise AudioError("decoded audio too large")
                         pcm.extend(chunk)
@@ -3265,7 +3389,7 @@ class DirectPipeline:
                         self._companion_event("ended", {"reason": "done"})
                         self._ask_state("guide_end", None)
                         self._ask_state("done", None)
-                        emit("answered", 0)
+                        emit_answer(0)
                         return
                     goal = active_guide[0]
                     number = active_guide[1].number
@@ -3342,7 +3466,7 @@ class DirectPipeline:
                     self._companion_event(
                         "answered", {"mode": "answer", "used_screen": False}
                     )
-                    emit("answered", len(copy_value))
+                    emit_answer(len(copy_value))
                     self._ask_state("done", None)
                     return
                 # With text selected, "show me how to add a caption here" still wants the
@@ -3593,16 +3717,17 @@ class DirectPipeline:
                             "used_screen": getattr(ask_result, "used_screen", False) is True,
                         },
                     )
-                    emit("answered", len(text))
+                    emit_answer(len(text))
                     self._ask_state("done", None)
                     return
                 self._notify_edit_recovery(selected, text)
                 applied = False
                 if self._selection is not None:
                     try:
-                        applied = bool(
-                            self._selection.replace(conversation.snapshot, text)
-                        )
+                        with self._keystroke_lock:
+                            applied = bool(
+                                self._selection.replace(conversation.snapshot, text)
+                            )
                     except Exception:
                         applied = False
                 self._remember_conversation(next_conversation, ask_result, job_epoch)
@@ -3646,7 +3771,8 @@ class DirectPipeline:
             applied = False
             if self._selection is not None:
                 try:
-                    applied = bool(self._selection.replace(snapshot, result))
+                    with self._keystroke_lock:
+                        applied = bool(self._selection.replace(snapshot, result))
                 except Exception:
                     applied = False
             if applied:
@@ -3686,7 +3812,7 @@ class DirectPipeline:
                     self._active_fast_session = None
                 self._busy = False
                 self._edit_active = False
-                self._idle.set()
+                self._refresh_idle_locked()
 
     def _fast_instruction(self, session: Any) -> Optional[str]:
         """The instruction transcribed while the user spoke, or None to fall back."""
@@ -3712,8 +3838,23 @@ class DirectPipeline:
         expected_hwnd: int,
         validator: Optional[Callable[[int], bool]],
         session: Any = None,
+        started: Optional[float] = None,
     ) -> None:
         temp_path: Optional[str] = None
+        if started is None:
+            started = time.monotonic()
+        marks: Dict[str, Optional[float]] = {
+            "transcribed": None,
+            "polish_start": None,
+            "polish_end": None,
+            "paste_start": None,
+            "paste_end": None,
+        }
+
+        def ms_since(begin: Optional[float], end: Optional[float]) -> int:
+            if begin is None or end is None:
+                return 0
+            return max(0, int(round((end - begin) * 1000.0)))
 
         def cancel_session() -> None:
             self._cancel_session(session)
@@ -3730,6 +3871,17 @@ class DirectPipeline:
             return False
 
         last_event: Optional[str] = None
+        saved_failed = False
+
+        def save_failed_audio() -> None:
+            nonlocal saved_failed
+            if saved_failed or self._failed_dir is None:
+                return
+            saved_failed = True
+            if temp_path is not None:
+                self._keep_failed_wav(temp_path)
+                return
+            self._keep_failed_frames(frames)
 
         def emit(event: str, number: int = 0) -> None:
             nonlocal last_event
@@ -3738,12 +3890,8 @@ class DirectPipeline:
                 mapped = status_from_direct_event(event, number)
             except Exception:
                 mapped = None
-            if (
-                mapped is not None
-                and mapped.code == STATUS_FAILED
-                and temp_path is not None
-            ):
-                self._keep_failed_wav(temp_path)
+            if mapped is not None and mapped.code == STATUS_FAILED:
+                save_failed_audio()
             self._status(event, number)
 
         def create_temp_wav(data: bytes) -> bool:
@@ -3775,7 +3923,7 @@ class DirectPipeline:
         accepted = False
         progress_job: Optional[int] = None
         with self._lock:
-            self._active_fast_session = session
+            self._active_dictation_session = session
         try:
             if validator is not None and not validator(token):
                 emit("cancelled", 0)
@@ -3885,6 +4033,7 @@ class DirectPipeline:
                 emit("focus_changed", 0)
                 return
             original_text = text
+            marks["transcribed"] = time.monotonic()
             outcome = "off"
             if self._should_polish():
                 if validator is not None and not validator(token):
@@ -3907,13 +4056,17 @@ class DirectPipeline:
                     emit("cancelled", 0)
                     return
                 emit("polishing", 0)
+                marks["polish_start"] = time.monotonic()
                 polished, outcome = self._polish_text(
                     original_text, skip_event, progress_job is not None
                 )
+                marks["polish_end"] = time.monotonic()
                 skip_requested = self._progress_close_skip(progress_job)
                 if outcome == "skipped" or skip_requested:
                     text = original_text
                     outcome = "skipped"
+                    marks["polish_start"] = None
+                    marks["polish_end"] = None
                 elif outcome == "polished" and self._valid_polished(polished):
                     text = polished
                 elif outcome == "timeout":
@@ -3928,8 +4081,12 @@ class DirectPipeline:
                     emit("focus_changed", 0)
                     return
             try:
-                self._paster.paste(text)
+                marks["paste_start"] = time.monotonic()
+                with self._keystroke_lock:
+                    self._paster.paste(text)
+                marks["paste_end"] = time.monotonic()
             except Exception:
+                marks["paste_end"] = time.monotonic()
                 emit("paste_error", 0)
                 return
             accepted = True
@@ -3938,6 +4095,7 @@ class DirectPipeline:
         except Exception:
             emit("internal_error", 0)
         finally:
+            finished_at = time.monotonic()
             if not accepted:
                 cancel_session()
                 if progress_job is not None:
@@ -3948,16 +4106,22 @@ class DirectPipeline:
                         self._progress_finish(progress_job, "failed", failed_outcome)
                 elif self._progress is not None:
                     self._progress_cancel()
+            if last_event is not None and last_event != "cancelled":
+                end = marks["paste_end"] if marks["paste_end"] is not None else finished_at
+                emit("ms_transcribe", ms_since(started, marks["transcribed"]))
+                emit("ms_polish", ms_since(marks["polish_start"], marks["polish_end"]))
+                emit("ms_paste", ms_since(marks["paste_start"], marks["paste_end"]))
+                emit("ms_total", ms_since(started, end))
             if temp_path is not None:
                 try:
                     os.unlink(temp_path)
                 except OSError:
                     pass
             with self._lock:
-                if self._active_fast_session is session:
-                    self._active_fast_session = None
-                self._busy = False
-                self._idle.set()
+                if self._active_dictation_session is session:
+                    self._active_dictation_session = None
+                self._dictation_busy = False
+                self._refresh_idle_locked()
 
     def wait_idle(self, timeout: Optional[float] = None) -> bool:
         return self._idle.wait(timeout)
@@ -3967,6 +4131,7 @@ class DirectPipeline:
         with self._lock:
             self._closed = True
             executor = self._executor
+            dictation_executor = self._dictation_executor
             editor = self._editor
             asker = self._asker
             edit_active = self._edit_active
@@ -3988,6 +4153,8 @@ class DirectPipeline:
                         pass
         if executor is not None:
             executor.shutdown(wait=wait)
+        if dictation_executor is not None:
+            dictation_executor.shutdown(wait=wait)
 
 
 # Final edit events mapped to the (phase, outcome) the overlay shows.  Any other
@@ -4501,7 +4668,7 @@ class DirectControl:
             return False
         if not self.edit_available():
             return False
-        if self._pipeline is not None and self._pipeline.busy:
+        if self._pipeline is not None and self._pipeline_any_busy():
             raise OverlapError("previous dictation is still processing")
         self._epoch += 1
         try:
@@ -4561,12 +4728,28 @@ class DirectControl:
             except Exception:
                 pass
 
+    def _pipeline_any_busy(self) -> bool:
+        pipeline = self._pipeline
+        if pipeline is None:
+            return False
+        try:
+            value = getattr(pipeline, "any_busy", None)
+            if value is not None:
+                return bool(value)
+            return bool(pipeline.busy)
+        except Exception:
+            return False
+
     def link_lost(self) -> None:
-        self._epoch += 1
         with self._session_lock:
             self._session = None
+        # Abort only the recording still held by the sink. A dictation already
+        # handed to the pipeline (submit accepted it) must finish and paste or
+        # fail on its own, so a Bluetooth drop after release never cancels it.
+        # The epoch is deliberately not bumped here: the submitted job's
+        # validator is this control's is_valid, so bumping it would cancel the
+        # job. The sink abort already stops any recording still in progress.
         self._sink.abort()
-        self._cancel_fast()
 
     def force_release(self) -> None:
         self.link_lost()
@@ -4574,6 +4757,7 @@ class DirectControl:
     def shutdown(self) -> None:
         self._closed = True
         self.link_lost()
+        self._cancel_fast()
 
     def send(self, packet: Any) -> None:
         if getattr(packet, "type", None) == TYPE_DONE:

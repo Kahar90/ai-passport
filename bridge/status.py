@@ -34,7 +34,17 @@ def status_from_direct_event(event: str, number: int = 0) -> Optional[DictationS
     value = int(number)
     if name in ("transcribing", "polishing"):
         return DictationStatus.TRANSCRIBING
-    if name in ("cancelled", "edit_cancelled", "fast_segments", "fast_fallback"):
+    if name in (
+        "cancelled",
+        "edit_cancelled",
+        "fast_segments",
+        "fast_fallback",
+        "ms_transcribe",
+        "ms_polish",
+        "ms_paste",
+        "ms_total",
+        "ms_answer",
+    ):
         return None
     if name == "pasted":
         return DictationStatus.TYPED(value)
