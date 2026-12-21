@@ -133,18 +133,17 @@ def _accepts_kwarg(func: Any, name: str) -> bool:
     )
 
 
-def _config_defaults() -> Tuple[Optional[str], Optional[str], bool, bool]:
+def _config_defaults() -> Tuple[Optional[str], Optional[str], bool]:
     try:
         loaded = config.load()
     except Exception:
-        return None, None, False, False
+        return None, None, False
     if loaded is None:
-        return None, None, False, False
+        return None, None, False
     mode = loaded.mode if loaded.mode in ("direct", "cable") else None
     name = loaded.name if isinstance(loaded.name, str) and loaded.name else None
     polish = getattr(loaded, "polish", False) is True
-    edit = getattr(loaded, "edit", False) is True
-    return mode, name, polish, edit
+    return mode, name, polish
 
 
 def _edit_support_error(args: Any) -> Optional[str]:
@@ -159,29 +158,11 @@ def _edit_support_error(args: Any) -> Optional[str]:
             "Voice edit needs Windows text selection support, which is unavailable "
             "on this computer. Voice edit stays off."
         )
-    try:
-        from bridge import direct
-
-        exe = direct.find_minutes_exe(getattr(args, "minutes_exe", None))
-    except Exception:
-        return (
-            "Voice edit could not find Minutes and stays off. "
-            "Make sure Minutes is installed or check --minutes-exe, then try again."
-        )
-    try:
-        supported = bool(direct.minutes_supports(exe, "--edit-selection"))
-    except Exception:
-        supported = False
-    if not supported:
-        return (
-            "Voice edit is not supported by this Minutes version and stays off. "
-            "Update Minutes to a version with --edit-selection support, then try again."
-        )
     return None
 
 
 def with_tray_defaults(argv: List[str]) -> List[str]:
-    mode, name, polish, edit = _config_defaults()
+    mode, name, polish = _config_defaults()
     defaults = [
         "--fast-ac",
         "--mode",
@@ -191,8 +172,6 @@ def with_tray_defaults(argv: List[str]) -> List[str]:
     ]
     if polish:
         defaults = ["--polish"] + defaults
-    if edit:
-        defaults = ["--edit"] + defaults
     if name is not None:
         defaults = ["--name", name] + defaults
     return defaults + list(argv)

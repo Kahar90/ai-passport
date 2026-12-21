@@ -319,8 +319,6 @@ class RecordingWiringTests(unittest.TestCase):
                     "MinutesTranscriber",
                     lambda exe, timeout: SimpleNamespace(),
                 ), mock.patch.object(
-                    direct_module, "MinutesEditor", lambda exe: SimpleNamespace()
-                ), mock.patch.object(
                     direct_module, "MinutesPolisher", lambda exe: SimpleNamespace()
                 ), mock.patch.object(
                     direct_module,

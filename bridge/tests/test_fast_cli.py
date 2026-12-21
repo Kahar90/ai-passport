@@ -37,7 +37,6 @@ class FastCliTests(unittest.TestCase):
                 mock.patch.object(cli, "_load_selection_adapter", lambda: None), \
                 mock.patch.object(direct_module, "find_minutes_exe", lambda explicit: "C:/Minutes/Minutes.exe"), \
                 mock.patch.object(direct_module, "MinutesTranscriber", lambda exe, timeout: SimpleNamespace()), \
-                mock.patch.object(direct_module, "MinutesEditor", lambda exe: SimpleNamespace()), \
                 mock.patch.object(direct_module, "MinutesPolisher", lambda exe: SimpleNamespace()), \
                 mock.patch.object(direct_module, "WindowsClipboardPaster", lambda sink: SimpleNamespace()), \
                 mock.patch.object(direct_module, "WindowsForegroundTracker", lambda: SimpleNamespace(current=lambda: 7)), \

@@ -2003,12 +2003,13 @@ class GuidePipelineTests(unittest.TestCase):
         self.assertFalse(asker.payloads[1]["images"])
 
     def test_selection_becomes_material_for_a_file(self):
-        asker = FakeAsker([])
+        asker = FakeAsker([AskResult("task", "Turn this into a three slide deck.", (), False, True)])
         self.ask_with(asker, SimpleNamespace(text="EC2 runs at night"), "Turn this into a three slide deck.")
+        self.assertIn("task", asker.payloads[0]["allowed"])
+        self.assertIn("material.tsv", asker.payloads[0]["prompt"])
+        self.assertEqual(self.saved, ["EC2 runs at night"])
         goal, background = self.record.tasks[0]
-        self.assertTrue(goal.startswith("Turn this into a three slide deck."))
-        self.assertIn("material.tsv", goal)
-        self.assertEqual((self.saved, background), (["EC2 runs at night"], True))
+        self.assertEqual((goal, background), ("Turn this into a three slide deck.", True))
         asker = FakeAsker([AskResult("answer", "Slides: ...")])
         self.ask_with(asker, SimpleNamespace(text="x y z"), "Turn this into a three slide deck.", task_enabled=False)
         self.assertEqual(self.record.tasks, [])
