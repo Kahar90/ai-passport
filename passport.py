@@ -1645,7 +1645,6 @@ class AskPanelController:
         ] = None,
         hands_free_clock: Optional[Callable[[], float]] = None,
         scope_registry: Any = None,
-        hermes_engine: Any = None,
         hermes_enabled: Optional[Callable[[], bool]] = None,
         local_pipeline_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
@@ -1683,7 +1682,6 @@ class AskPanelController:
         self._replacing = False
         self._scope_registry = scope_registry
         self._voice_memory_cancel = None
-        self._hermes_engine = hermes_engine
         self._hermes_enabled = hermes_enabled
         self._local_pipeline_factory = local_pipeline_factory
         self._desktop_gateway: Any = None
@@ -2169,39 +2167,6 @@ class AskPanelController:
             self._schedule(self._close_conversation)
             self._close_desktop_gateway()
         self._apply_scope_label()
-        if previous == "temporary" and scope_id != "temporary":
-            engine = self._hermes_engine
-            if engine is not None:
-                try:
-                    engine.reset_scope("temporary")
-                except Exception:
-                    pass
-        if self._hermes_active():
-            engine = self._hermes_engine
-            if engine is not None:
-                try:
-                    engine.warm(scope_id, self._scope_persistent(scope_id))
-                except Exception:
-                    pass
-
-    def _hermes_active(self) -> bool:
-        engine = self._hermes_engine
-        if engine is None:
-            return False
-        callback = self._hermes_enabled
-        if callback is None:
-            enabled = bool(getattr(engine, "enabled", False))
-        else:
-            try:
-                enabled = bool(callback())
-            except Exception:
-                return False
-        if not enabled:
-            return False
-        try:
-            return bool(engine.available())
-        except Exception:
-            return False
 
     def task_enabled(self) -> bool:
         controller = self._ensure_task_controller()
@@ -2733,7 +2698,7 @@ class AskPanelController:
             return
         try:
             started = bool(
-                starter(window=0, allow_without_asker=bool(self._hermes_active()))
+                starter(window=0, allow_without_asker=bool(self._desktop_enabled()))
             )
         except Exception:
             started = False
@@ -2773,7 +2738,7 @@ class AskPanelController:
                 asker = direct.MinutesAsker(exe)
             except Exception:
                 asker = None
-        if asker is None and not self._hermes_active():
+        if asker is None and not self._desktop_enabled():
             return None
         try:
             pipeline = direct.DirectPipeline(
@@ -2871,26 +2836,6 @@ class AskPanelController:
                 desktop_target = pipeline.resolve_desktop_target(snapshot)
             except Exception:
                 desktop_target = None
-        if desktop_target is None and self._hermes_active():
-            scope_id = self.active_scope()
-            if scope_id == "personal":
-                pass
-            else:
-                engine = self._hermes_engine
-                persistent = self._scope_persistent(scope_id)
-                ready = engine is not None and self._engine_ready(engine, scope_id)
-                if (
-                    self._conversation_has_no_context(pipeline)
-                    and ready
-                    and callable(getattr(pipeline, "submit_agent_typed", None))
-                ):
-                    if self._submit_hermes(pipeline, question):
-                        return
-                elif engine is not None and not ready:
-                    try:
-                        engine.warm(scope_id, persistent)
-                    except Exception:
-                        pass
         try:
             if desktop_target is not None:
                 accepted = bool(
@@ -2904,26 +2849,6 @@ class AskPanelController:
             self.interrupt()
             self._schedule(lambda: self._apply(("failed", None), False))
 
-    def _conversation_has_no_context(self, pipeline: Any) -> bool:
-        try:
-            conversation = pipeline.conversation
-        except Exception:
-            return False
-        if conversation is None:
-            return False
-        text = getattr(conversation, "text", "")
-        rows = getattr(conversation, "rows", "")
-        image = getattr(conversation, "image", None)
-        return not (text or rows or image is not None or any(
-            turn.used_screen or turn.guide for turn in conversation.turns
-        ))
-
-    def _engine_ready(self, engine: Any, scope_id: str) -> bool:
-        try:
-            return bool(engine.ready(scope_id))
-        except Exception:
-            return False
-
     def _scope_persistent(self, scope_id: str) -> bool:
         persistent = True
         registry = self._scope_registry
@@ -2935,48 +2860,6 @@ class AskPanelController:
             except Exception:
                 pass
         return persistent
-
-    def ask_voice_memory(self, pipeline, conversation, question, live):
-        from bridge.hermes_engine import HermesUnavailableError
-
-        try:
-            if self.active_scope() == "personal":
-                return None
-        except Exception:
-            return None
-        if self._current_pipeline() is not pipeline or not self._hermes_active():
-            return None
-        engine = self._hermes_engine
-        scope = self.active_scope()
-        persistent = self._scope_persistent(scope)
-        if not self._engine_ready(engine, scope):
-            engine.warm(scope, persistent)
-            return None
-        epoch = self._epoch
-
-        def current():
-            return (self._epoch == epoch and self.active_scope() == scope
-                    and self._current_pipeline() is pipeline and live())
-
-        def start():
-            if current():
-                self._apply(("open", conversation))
-                self._apply(("thinking", question))
-
-        def cancel():
-            engine.cancel(scope)
-
-        self._voice_memory_cancel = cancel
-        self._schedule(start)
-        try:
-            if not current():
-                return None
-            return self._hermes_answer(engine, scope, persistent, question, current)
-        except HermesUnavailableError:
-            return None
-        finally:
-            if self._voice_memory_cancel is cancel:
-                self._voice_memory_cancel = None
 
     def _desktop_enabled(self) -> bool:
         try:
@@ -3068,74 +2951,6 @@ class AskPanelController:
                 close()
         except Exception:
             pass
-
-    def _hermes_answer(self, engine, scope_id, persistent, prompt, current):
-        from bridge.ask import AskResult
-
-        pieces = []
-        next_frame = 0.0
-
-        def stream(piece: str) -> None:
-            nonlocal next_frame
-            pieces.append(piece)
-            now = time.monotonic()
-            if now < next_frame:
-                return
-            next_frame = now + 0.06
-            preview = "".join(pieces)
-
-            def paint() -> None:
-                if current():
-                    self._apply(("stream", preview))
-
-            self._schedule(paint)
-
-        reply = engine.ask(scope_id, prompt, persistent=persistent, on_chunk=stream)
-        return AskResult("answer", reply.text)
-
-    def _submit_hermes(self, pipeline: Any, question: str) -> bool:
-        from bridge.hermes_engine import HermesUnavailableError
-
-        engine = self._hermes_engine
-        scope_id = self.active_scope()
-        persistent = self._scope_persistent(scope_id)
-        epoch = self._epoch
-
-        def runner(conversation: Any, prompt: str) -> Any:
-            def current():
-                return (self._epoch == epoch and pipeline.conversation is conversation
-                        and self._view_state().conversation is conversation)
-
-            try:
-                return self._hermes_answer(engine, scope_id, persistent, prompt, current)
-            except HermesUnavailableError:
-                if self._epoch != epoch or pipeline.conversation is not conversation:
-                    return None
-                # The agent worker swallows exceptions, so fall back to Quick Ask
-                # here instead of letting the question silently drop.
-                try:
-                    accepted = bool(pipeline.submit_typed(prompt))
-                except Exception:
-                    accepted = False
-                if not accepted:
-                    self.interrupt()
-                    self._schedule(lambda: self._apply(("failed", None), False))
-                return None
-
-        def on_cancel() -> None:
-            try:
-                engine.cancel(scope_id)
-            except Exception:
-                pass
-
-        try:
-            return bool(
-                pipeline.submit_agent_typed(question, runner, on_cancel=on_cancel)
-            )
-        except HermesUnavailableError:
-            return False
-        except Exception:
-            return False
 
     def _copy_text(self, text: str) -> bool:
         try:
@@ -3274,12 +3089,6 @@ class AskPanelController:
         if router is not None:
             try:
                 router.stop_all()
-            except Exception:
-                pass
-        engine = self._hermes_engine
-        if engine is not None:
-            try:
-                engine.close()
             except Exception:
                 pass
         presenter = self._guide
@@ -3427,7 +3236,6 @@ def run_tray(
                 trigger, ESCAPE_HOTKEY_ID, HOTKEY_MOD_NOREPEAT, ESCAPE_VK
             ),
             scope_registry=scope_registry,
-            hermes_engine=hermes_engine,
             hermes_enabled=load_hermes_enabled,
         )
     ask_holder["controller"] = ask_controller
@@ -3560,13 +3368,23 @@ def run_tray(
 
     if hermes_engine is not None:
         try:
-            if ask_controller._hermes_active():
+            enabled = bool(load_hermes_enabled())
+        except Exception:
+            enabled = False
+        available = False
+        if enabled:
+            try:
+                available = bool(hermes_engine.available())
+            except Exception:
+                available = False
+        if available:
+            try:
                 startup_scope = ask_controller.active_scope()
                 hermes_engine.warm(
                     startup_scope, ask_controller._scope_persistent(startup_scope)
                 )
-        except Exception:
-            pass
+            except Exception:
+                pass
     try:
         if hermes_desktop_installed():
             from bridge.hermes_target import ensure_plugin_installed
@@ -4277,6 +4095,11 @@ def run_tray(
             ask_controller.close()
         except Exception:
             pass
+        if hermes_engine is not None:
+            try:
+                hermes_engine.close()
+            except Exception:
+                pass
         icon.stop()
         tracker.stop()
         launcher.stop()

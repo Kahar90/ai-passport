@@ -3,7 +3,6 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import threading
 import unittest
 from types import SimpleNamespace
 
@@ -115,94 +114,6 @@ class StartCompanionTests(unittest.TestCase):
             self.assertIsNone(conversation.snapshot)
             self.assertIsNone(conversation.image)
             self.assertEqual(conversation.turns, ())
-        finally:
-            pipeline.close()
-
-
-class AgentWorkerTests(unittest.TestCase):
-    @staticmethod
-    def _drain_agent(pipeline):
-        executor = pipeline._agent_executor
-        if executor is not None:
-            executor.submit(lambda: None).result(5.0)
-
-    def test_quick_ask_answers_while_slow_agent_blocked(self):
-        asker = _FakeAsker([AskResult("answer", "quick answer")])
-        conversations = []
-        pipeline = _make_pipeline(asker, conversations)
-        gate = threading.Event()
-        started = threading.Event()
-        finished = threading.Event()
-        cancelled = threading.Event()
-
-        def slow_runner(conversation, text):
-            started.set()
-            gate.wait(5.0)
-            finished.set()
-            return AskResult("answer", "slow answer")
-
-        try:
-            self.assertTrue(pipeline.start_companion_conversation())
-            slow_conversation = pipeline.conversation
-
-            self.assertTrue(
-                pipeline.submit_agent_typed(
-                    "slow question",
-                    slow_runner,
-                    on_cancel=cancelled.set,
-                    expected_conversation=slow_conversation,
-                )
-            )
-            self.assertTrue(started.wait(5.0))
-
-            pipeline.end_conversation()
-            self.assertTrue(cancelled.wait(5.0))
-
-            self.assertTrue(pipeline.start_companion_conversation())
-            active = pipeline.conversation
-            self.assertTrue(pipeline.submit_typed("quick question"))
-            self.assertTrue(pipeline.wait_idle(5.0))
-
-            answered = pipeline.conversation
-            self.assertIsNotNone(answered)
-            self.assertEqual(len(answered.turns), 1)
-            self.assertEqual(answered.turns[0].question, "quick question")
-            self.assertEqual(answered.turns[0].answer, "quick answer")
-
-            before = len(conversations)
-            gate.set()
-            self.assertTrue(finished.wait(5.0))
-            self._drain_agent(pipeline)
-            self.assertIs(pipeline.conversation, answered)
-            self.assertEqual(len(conversations), before)
-            self.assertNotIn(
-                "slow answer",
-                [result.text for _conversation, result in conversations],
-            )
-        finally:
-            gate.set()
-            pipeline.close()
-
-    def test_agent_runner_exception_emits_failed_state(self):
-        states = []
-        pipeline = DirectPipeline(
-            _FakeDecoder(),
-            _FakeTranscriber(),
-            _FakePaster(),
-            _FakeFocus(),
-            asker=_FakeAsker(),
-            on_ask_state=lambda state, question=None: states.append(state),
-            companion=True,
-        )
-        try:
-            self.assertTrue(pipeline.start_companion_conversation())
-
-            def boom(_conversation, _text):
-                raise RuntimeError("agent error")
-
-            self.assertTrue(pipeline.submit_agent_typed("hello", boom))
-            self._drain_agent(pipeline)
-            self.assertIn("failed", states)
         finally:
             pipeline.close()
 

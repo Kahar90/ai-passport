@@ -1054,41 +1054,6 @@ class CompanionEventTests(unittest.TestCase):
         sink.flush()
         self.assertTrue(pipeline.wait_idle(5.0))
 
-    def test_button_routes_only_plain_questions_to_shared_memory(self):
-        from bridge.tests.test_companion_integration import _FakeEngine, _controller
-
-        for words, selected, ready, remember in (
-            ("What is my favorite color?", "", True, True),
-            ("Remember my favorite color is green", "", True, True),
-            ("Apa warna favorit saya?", "", True, True),
-            ("What is my favorite color?", "", False, False),
-            ("What is on my screen?", "", True, False),
-            ("What is this?", "", True, False),
-            ("Open Excel", "", True, False),
-            ("What is my favorite color?", "blue", True, False),
-            ("Rewrite this", "blue", True, False),
-        ):
-            with self.subTest(words=words, selected=selected, ready=ready):
-                engine = _FakeEngine(ready=ready)
-                controller = _controller(hermes_engine=engine, hermes_enabled=lambda: True)
-                quick = _FakeAsker([AskResult("answer", "quick")])
-                pipeline = self.make(quick, conversation=controller)
-                self.transcriber.text = words
-                try:
-                    with mock.patch.object(controller, "active_scope", return_value="customer"):
-                        with mock.patch("bridge.direct.capture_window", return_value=None) as capture:
-                            self.run_via_sink(pipeline, SimpleNamespace(text=selected), window=1234)
-                    self.assertEqual(bool(engine.calls), remember, self.events)
-                    self.assertEqual(bool(quick.payloads), not remember)
-                    turn = pipeline.conversation.turns[-1]
-                    self.assertEqual(turn.answer, "hermes:" + words if remember else "quick")
-                    self.assertFalse(turn.typed)
-                    if remember:
-                        capture.assert_not_called()
-                finally:
-                    pipeline.close()
-                    controller.close()
-
     def test_companion_turn_with_screen_event_order(self):
         conversation = _RecordingConversation()
         asker = _FakeAsker([AskResult("answer", "ok", used_screen=True)])

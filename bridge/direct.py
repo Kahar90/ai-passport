@@ -1704,8 +1704,6 @@ class DirectPipeline:
         # Presses in a row that changed nothing, with the same control pointed at again.
         self._guide_idle = 0
         self._ask_epoch = 0
-        self._agent_executor: Optional[ThreadPoolExecutor] = None
-        self._agent_cancel: Optional[Callable[[], None]] = None
         self._active_fast_session: Any = None
         self._transcript_last = 0.0
 
@@ -2085,13 +2083,6 @@ class DirectPipeline:
             self._guide_picture = self._guide_seen_in = None
             self._guide_idle = 0
             self._ask_epoch += 1
-            agent_cancel = self._agent_cancel
-            self._agent_cancel = None
-        if agent_cancel is not None:
-            try:
-                agent_cancel()
-            except Exception:
-                pass
         ready_controls(False)
 
     def _web_search_enabled(self) -> bool:
@@ -2311,99 +2302,6 @@ class DirectPipeline:
             self._conversation = conversation
             self._ask_epoch += 1
         return True
-
-    def submit_agent_typed(
-        self,
-        text: str,
-        runner: Callable[[AskConversation, str], AskResult],
-        *,
-        on_cancel: Optional[Callable[[], None]] = None,
-        expected_conversation: Optional[AskConversation] = None,
-    ) -> bool:
-        if not callable(runner):
-            return False
-        if not isinstance(text, str) or not text or len(text) > MAX_TEXT_CHARS:
-            return False
-        if expected_conversation is not None and not isinstance(
-            expected_conversation, AskConversation
-        ):
-            return False
-        with self._lock:
-            if self._closed:
-                return False
-            conversation = self._conversation
-            if conversation is None:
-                return False
-            if (
-                expected_conversation is not None
-                and conversation is not expected_conversation
-            ):
-                return False
-            if self._agent_executor is None:
-                self._agent_executor = ThreadPoolExecutor(
-                    max_workers=1, thread_name_prefix="bridge-agent"
-                )
-            epoch = self._ask_epoch
-            self._agent_cancel = on_cancel
-            executor = self._agent_executor
-        self._ask_state("thinking", text)
-        try:
-            executor.submit(
-                self._run_agent_job,
-                conversation,
-                text,
-                runner,
-                epoch,
-                on_cancel,
-            )
-        except Exception:
-            with self._lock:
-                if self._agent_cancel is on_cancel:
-                    self._agent_cancel = None
-            return False
-        return True
-
-    def _run_agent_job(
-        self,
-        conversation: AskConversation,
-        text: str,
-        runner: Callable[[AskConversation, str], AskResult],
-        epoch: int,
-        on_cancel: Optional[Callable[[], None]],
-    ) -> None:
-        try:
-            result = runner(conversation, text)
-        except Exception:
-            with self._lock:
-                live = (
-                    not self._closed
-                    and self._ask_epoch == epoch
-                    and self._conversation is conversation
-                )
-                if self._agent_cancel is on_cancel:
-                    self._agent_cancel = None
-            if live:
-                self._ask_state("failed", None)
-            return
-        if not isinstance(result, AskResult):
-            return
-        with self._lock:
-            if (
-                self._closed
-                or self._ask_epoch != epoch
-                or self._conversation is not conversation
-            ):
-                return
-            if self._agent_cancel is on_cancel:
-                self._agent_cancel = None
-            next_conversation = conversation.after(text, result, typed=True)
-            self._conversation = next_conversation
-        callback = self._on_conversation
-        if callback is not None:
-            try:
-                callback(next_conversation, result)
-            except Exception:
-                pass
 
     def apply_answer(self) -> bool:
         with self._lock:
@@ -3584,27 +3482,7 @@ class DirectPipeline:
                     self._progress_enter_polishing(
                         progress_job, "_enter_thinking"
                     )
-                memory = getattr(self._on_conversation, "ask_voice_memory", None)
                 result = None
-                if (
-                    typed_text is None and not voice_job and not wants_guide
-                    and conversation.is_companion and not selected and not conversation.rows
-                    and conversation.image is None and not picked
-                    and not any(turn.used_screen for turn in conversation.turns)
-                    and not self._asks_to_copy(instruction)
-                    and callable(memory) and plain_voice_question(instruction)
-                ):
-                    if not valid() or not ask_live():
-                        emit("cancelled", 0)
-                        return
-                    try:
-                        result = memory(self, conversation, instruction, ask_live)
-                    except Exception:
-                        fail()
-                        return
-                    if not valid() or not ask_live():
-                        emit("cancelled", 0)
-                        return
                 screen: Optional[AskImage] = None
                 if result is None and guide_ready and conversation.is_companion:
                     started = time.monotonic()
@@ -4099,18 +3977,10 @@ class DirectPipeline:
             editor = self._editor
             asker = self._asker
             edit_active = self._edit_active
-            agent_executor = self._agent_executor
-            agent_cancel = self._agent_cancel
-            self._agent_cancel = None
         detach = getattr(self._on_conversation, "detach_pipeline", None)
         if callable(detach):
             try:
                 detach(self)
-            except Exception:
-                pass
-        if agent_cancel is not None:
-            try:
-                agent_cancel()
             except Exception:
                 pass
         if edit_active:
@@ -4125,8 +3995,6 @@ class DirectPipeline:
                         pass
         if executor is not None:
             executor.shutdown(wait=wait)
-        if agent_executor is not None:
-            agent_executor.shutdown(wait=wait)
 
 
 # Final edit events mapped to the (phase, outcome) the overlay shows.  Any other

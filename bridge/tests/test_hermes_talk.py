@@ -260,7 +260,6 @@ class DesktopTalkTests(unittest.TestCase):
         gateway = FakeGateway(ready=False)
         controller = passport.AskPanelController()
         controller._desktop_gateway = gateway
-        controller._hermes_engine = None
         try:
             with mock.patch.object(passport, "hermes_desktop_installed", return_value=True):
                 target = controller.resolve_desktop_target(SimpleNamespace(text=""))
@@ -268,23 +267,6 @@ class DesktopTalkTests(unittest.TestCase):
             controller._desktop_gateway = None
         self.assertIsNone(target)
         self.assertEqual(gateway.warms, 1)
-
-    def test_personal_scope_never_calls_hermes_engine(self):
-        import passport
-
-        controller = passport.AskPanelController()
-        engine = mock.Mock()
-        controller._hermes_engine = engine
-        controller._hermes_enabled = lambda: True
-        try:
-            with mock.patch.object(passport, "hermes_desktop_installed", return_value=False):
-                result = controller.ask_voice_memory(
-                    object(), AskConversation.companion(55), "hello", lambda: True
-                )
-        finally:
-            controller._hermes_engine = None
-        self.assertIsNone(result)
-        self.assertEqual(engine.method_calls, [])
 
     def test_customer_scope_never_reaches_gateway(self):
         import passport

@@ -12,8 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import passport
 from bridge import config
 from bridge import scope as sc
-from bridge.ask import AskConversation, AskResult
-from bridge.hermes_engine import HermesUnavailableError
+from bridge.ask import AskConversation
 from bridge.tests.test_launcher_skills import run_fake_tray, wait_until
 
 
@@ -122,27 +121,14 @@ class TriggerCompanionTests(unittest.TestCase):
         snip_calls = []
         controller._snip_factory = lambda *a, **k: snip_calls.append(1)
         try:
-            controller.trigger_companion()
+            with patch.object(passport, "hermes_desktop_installed", return_value=False):
+                controller.trigger_companion()
             self.assertEqual(len(pipeline.companion_calls), 1)
             self.assertEqual(pipeline.companion_calls[0][0], 0)
             self.assertFalse(pipeline.companion_calls[0][1])
             self.assertEqual(snip_calls, [])
             self.assertIsNotNone(controller._current_pipeline())
             self.assertIsNotNone(controller._view_state().conversation)
-        finally:
-            controller.close()
-
-    def test_allow_without_asker_when_hermes_active(self):
-        pipeline = _FakePipeline()
-        engine = _FakeEngine(available=True, enabled=True)
-        controller = _controller(
-            local_pipeline_factory=lambda: pipeline,
-            hermes_engine=engine,
-            hermes_enabled=lambda: True,
-        )
-        try:
-            controller.trigger_companion()
-            self.assertTrue(pipeline.companion_calls[0][1])
         finally:
             controller.close()
 
@@ -163,247 +149,6 @@ class HermesDefaultAndFallbackTests(unittest.TestCase):
         with _ConfigSandbox() as sandbox:
             sandbox.path.write_text('{"hermes_enabled": false}', encoding="utf-8")
             self.assertFalse(passport.load_hermes_enabled())
-
-    def test_submit_uses_quick_ask_when_hermes_off(self):
-        pipeline = _FakePipeline()
-        engine = _FakeEngine(available=True, enabled=False)
-        controller = _controller(
-            local_pipeline_factory=lambda: pipeline,
-            hermes_engine=engine,
-            hermes_enabled=lambda: False,
-        )
-        try:
-            controller.trigger_companion()
-            controller._submit("hello")
-            self.assertEqual(pipeline.typed, ["hello"])
-            self.assertEqual(pipeline.agent, [])
-        finally:
-            controller.close()
-
-
-class _SwallowingPipeline(_FakePipeline):
-    def submit_agent_typed(self, text, runner, *, on_cancel=None):
-        self.agent.append((text, runner, on_cancel))
-        try:
-            result = runner(self.conversation, text)
-        except Exception:
-            result = None
-        if isinstance(result, AskResult):
-            self.conversation = self.conversation.after(text, result, typed=True)
-        return True
-
-
-class HermesRoutingTests(unittest.TestCase):
-    def test_stream_is_visible_before_completion_and_never_enters_history(self):
-        pipeline = _FakePipeline()
-        engine = _FakeEngine()
-        controller = _controller(
-            local_pipeline_factory=lambda: pipeline,
-            hermes_engine=engine,
-            hermes_enabled=lambda: True,
-        )
-        seen = []
-
-        def ask(scope_id, prompt, *, persistent, on_chunk):
-            on_chunk("first")
-            seen.append(controller._view_state())
-            on_chunk(" second")
-            return SimpleNamespace(text="first second")
-
-        engine.ask = ask
-        try:
-            controller.trigger_companion()
-            with patch.object(controller, "active_scope", return_value="customer"):
-                controller._ask_again("question")
-            self.assertEqual(seen[0].partial, "first")
-            self.assertTrue(seen[0].busy)
-            self.assertFalse(seen[0].conversation.turns)
-            controller.on_conversation(pipeline.conversation)
-            view = controller._view_state()
-            self.assertFalse(view.partial)
-            self.assertEqual([t.answer for t in view.conversation.turns], ["first second"])
-        finally:
-            controller.close()
-
-    def test_queued_stream_cannot_reopen_a_dismissed_panel(self):
-        pipeline = _FakePipeline()
-        engine = _FakeEngine()
-        controller = _controller(
-            local_pipeline_factory=lambda: pipeline,
-            hermes_engine=engine,
-            hermes_enabled=lambda: True,
-        )
-        queued = []
-        original = engine.ask
-
-        def ask(scope_id, prompt, *, persistent, on_chunk):
-            controller._post = queued.append
-            on_chunk("old answer")
-            controller._post = lambda work: work()
-            return original(scope_id, prompt, persistent=persistent)
-
-        engine.ask = ask
-        try:
-            controller.trigger_companion()
-            with patch.object(controller, "active_scope", return_value="customer"):
-                controller._ask_again("question")
-            controller._close_conversation()
-            self.assertTrue(queued)
-            for work in queued:
-                work()
-            self.assertEqual(controller._view_state().mode, "closed")
-            self.assertFalse(controller._view_state().partial)
-        finally:
-            controller.close()
-
-    def test_routes_via_agent_with_active_scope(self):
-        with _ConfigSandbox() as sandbox:
-            sandbox.write({"active_scope": "temporary"})
-            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
-            pipeline = _FakePipeline()
-            engine = _FakeEngine(available=True, enabled=True)
-            controller = _controller(
-                local_pipeline_factory=lambda: pipeline,
-                hermes_engine=engine,
-                hermes_enabled=lambda: True,
-                scope_registry=registry,
-            )
-            try:
-                controller.set_scope("temporary")
-                controller.trigger_companion()
-                controller._submit("question")
-                self.assertEqual(len(pipeline.agent), 1)
-                self.assertEqual(engine.calls, [("temporary", "question", False)])
-                self.assertEqual(pipeline.typed, [])
-            finally:
-                controller.close()
-
-    def test_falls_back_to_quick_ask_on_unavailable(self):
-        pipeline = _SwallowingPipeline()
-        engine = _FakeEngine(
-            available=True,
-            enabled=True,
-            raises=HermesUnavailableError("gone"),
-        )
-        controller = _controller(
-            local_pipeline_factory=lambda: pipeline,
-            hermes_engine=engine,
-            hermes_enabled=lambda: True,
-        )
-        try:
-            controller.trigger_companion()
-            controller._submit("question")
-            self.assertEqual(pipeline.typed, ["question"])
-        finally:
-            controller.close()
-
-    def test_falls_back_when_worker_swallows_exception(self):
-        pipeline = _SwallowingPipeline()
-        engine = _FakeEngine(
-            available=True,
-            enabled=True,
-            raises=HermesUnavailableError("gone"),
-        )
-        controller = _controller(
-            local_pipeline_factory=lambda: pipeline,
-            hermes_engine=engine,
-            hermes_enabled=lambda: True,
-        )
-        try:
-            controller.trigger_companion()
-            controller._submit("question")
-            self.assertEqual(pipeline.typed, ["question"])
-        finally:
-            controller.close()
-
-
-class HermesContextRoutingTests(unittest.TestCase):
-    def _controller_with(self, pipeline, engine):
-        return _controller(
-            local_pipeline_factory=lambda: pipeline,
-            hermes_engine=engine,
-            hermes_enabled=lambda: True,
-        )
-
-    def test_selected_text_goes_to_quick_ask_even_when_ready(self):
-        pipeline = _FakePipeline()
-        engine = _FakeEngine(available=True, enabled=True, ready=True)
-        controller = self._controller_with(pipeline, engine)
-        try:
-            controller.trigger_companion()
-            pipeline.conversation = AskConversation.start(
-                type("Snap", (), {"text": "selected words", "editable": True})()
-            )
-            controller._submit("what does this mean")
-            self.assertEqual(pipeline.typed, ["what does this mean"])
-            self.assertEqual(pipeline.agent, [])
-            self.assertEqual(engine.warm_calls, [])
-        finally:
-            controller.close()
-
-    def test_screenshot_goes_to_quick_ask_even_when_ready(self):
-        from bridge.ask import AskImage
-
-        pipeline = _FakePipeline()
-        engine = _FakeEngine(available=True, enabled=True, ready=True)
-        controller = self._controller_with(pipeline, engine)
-        try:
-            controller.trigger_companion()
-            pipeline.conversation = AskConversation.from_image(
-                AskImage(mime="image/png", data=b"x")
-            )
-            controller._submit("describe this")
-            self.assertEqual(pipeline.typed, ["describe this"])
-            self.assertEqual(pipeline.agent, [])
-            self.assertEqual(engine.warm_calls, [])
-        finally:
-            controller.close()
-
-    def test_no_context_goes_to_hermes_when_ready(self):
-        pipeline = _FakePipeline()
-        engine = _FakeEngine(available=True, enabled=True, ready=True)
-        controller = self._controller_with(pipeline, engine)
-        try:
-            controller.trigger_companion()
-            with patch.object(controller, "active_scope", return_value="customer"):
-                controller._submit("hello")
-            self.assertEqual(len(pipeline.agent), 1)
-            self.assertEqual(pipeline.typed, [])
-            self.assertEqual(engine.warm_calls, [])
-        finally:
-            controller.close()
-
-    def test_not_ready_goes_to_quick_ask_and_warms(self):
-        pipeline = _FakePipeline()
-        engine = _FakeEngine(available=True, enabled=True, ready=False)
-        controller = self._controller_with(pipeline, engine)
-        try:
-            controller.trigger_companion()
-            with patch.object(controller, "active_scope", return_value="customer"):
-                controller._submit("hello")
-            self.assertEqual(pipeline.typed, ["hello"])
-            self.assertEqual(pipeline.agent, [])
-            self.assertEqual(len(engine.warm_calls), 1)
-        finally:
-            controller.close()
-
-    def test_switching_away_from_temporary_resets_scope(self):
-        with _ConfigSandbox() as sandbox:
-            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
-            pipeline = _FakePipeline()
-            engine = _FakeEngine(available=True, enabled=True, ready=True)
-            controller = _controller(
-                local_pipeline_factory=lambda: pipeline,
-                hermes_engine=engine,
-                hermes_enabled=lambda: True,
-                scope_registry=registry,
-            )
-            try:
-                controller.set_scope("temporary")
-                controller.set_scope("personal")
-                self.assertIn("temporary", engine.reset_calls)
-            finally:
-                controller.close()
 
 
 class HermesWarmStartupTests(unittest.TestCase):
@@ -583,27 +328,6 @@ class RealHermesToggleAndFallbackTests(unittest.TestCase):
         self.assertTrue(engine.available())
         engine.set_enabled(False)
         self.assertFalse(engine.available())
-
-    def test_no_asker_fallback_marks_panel_failed(self):
-        from bridge import hermes_engine as he
-
-        class _RejectingPipeline(_SwallowingPipeline):
-            def submit_typed(self, text):
-                return False
-
-        pipeline = _RejectingPipeline()
-        engine = _FakeEngine(raises=he.HermesUnavailableError("down"))
-        controller = _controller(
-            hermes_engine=engine,
-            hermes_enabled=lambda: True,
-            local_pipeline_factory=lambda: pipeline,
-        )
-        try:
-            controller.trigger_companion()
-            controller._submit("question")
-            self.assertIsNotNone(controller._view_state().error)
-        finally:
-            controller.close()
 
 
 def _off_record_item(icon):
