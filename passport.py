@@ -1698,6 +1698,12 @@ class AskPanelController:
         except Exception:
             return None
 
+    def hermes_installed(self) -> bool:
+        try:
+            return bool(hermes_desktop_installed())
+        except Exception:
+            return False
+
     def web_enabled(self) -> bool:
         callback = self._web_enabled
         if callback is None:

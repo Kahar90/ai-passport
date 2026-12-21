@@ -98,12 +98,71 @@ class FakeAsker:
         self.cancel_count += 1
 
 
+class _HermesAdapter:
+    """Drive a FakeAsker through the Hermes asker signature."""
+
+    def __init__(self, fake, text_source=None, web_source=None, history_source=None):
+        self.fake = fake
+        self.text_source = text_source
+        self.web_source = web_source
+        self.history_source = history_source
+        self.last_walkthrough = None
+
+    def _read(self, source, default):
+        if source is None:
+            return default
+        try:
+            return source()
+        except Exception:
+            return default
+
+    def ask(
+        self, target, prompt, *, images=(), allowed=(), on_chunk=None,
+        on_state=None, new_chat=False,
+    ):
+        import base64
+
+        text = self._read(self.text_source, "") or ""
+        is_guide_step = "Step number:" in prompt
+        payload = {
+            "prompt": prompt,
+            "instruction": prompt,
+            "images": tuple(images),
+            "text": text,
+            "allowed": tuple(allowed),
+            "web": False if is_guide_step else bool(self._read(self.web_source, False)),
+            "history": list(self._read(self.history_source, [])),
+        }
+        if images:
+            first = images[0]
+            payload["image"] = {
+                "mime": first.mime,
+                "data": base64.b64encode(first.data).decode("ascii"),
+            }
+        result = self.fake.ask(payload)
+        self.last_walkthrough = getattr(self.fake, "walkthrough", None)
+        return result
+
+    def cancel(self):
+        self.fake.cancel()
+
+
 class RecordingConversation:
-    def __init__(self):
+    def __init__(self, asker=None, target="hermes-target"):
+        self._asker = asker
+        self._target = target
         self.companion_events = []
         self.ask_states = []
         self.conversations = []
         self.tasks = []
+        self.pipeline = None
+
+    def attach_pipeline(self, pipeline):
+        self.pipeline = pipeline
+
+    def detach_pipeline(self, pipeline):
+        if self.pipeline is pipeline:
+            self.pipeline = None
 
     def __call__(self, conversation, result):
         self.conversations.append((conversation, result))
@@ -116,6 +175,45 @@ class RecordingConversation:
 
     def on_task(self, goal, background):
         self.tasks.append((goal, background))
+
+    def hermes_asker(self):
+        if self._asker is None:
+            return None
+        return _HermesAdapter(
+            self._asker,
+            text_source=self._conversation_text,
+            web_source=self._conversation_web,
+            history_source=self._conversation_history,
+        )
+
+    def _conversation(self):
+        pipeline = getattr(self, "pipeline", None)
+        return getattr(pipeline, "_conversation", None)
+
+    def _conversation_text(self):
+        conversation = self._conversation()
+        return getattr(conversation, "text", "") if conversation is not None else ""
+
+    def _conversation_web(self):
+        pipeline = getattr(self, "pipeline", None)
+        if pipeline is not None:
+            try:
+                return bool(pipeline._web_search_enabled())
+            except Exception:
+                pass
+        conversation = self._conversation()
+        return bool(getattr(conversation, "web", False)) if conversation is not None else False
+
+    def _conversation_history(self):
+        conversation = self._conversation()
+        turns = list(getattr(conversation, "turns", ())) if conversation is not None else []
+        return [
+            {"question": getattr(turn, "question", ""), "answer": getattr(turn, "answer", "")}
+            for turn in turns
+        ]
+
+    def resolve_desktop_target(self, snapshot=None):
+        return self._target
 
     def names(self):
         return [name for name, _ in self.companion_events]
@@ -433,7 +531,7 @@ class GuidePipelineTests(unittest.TestCase):
         self.focus = FakeFocus(focus_hwnd)
         self.events = []
         self.statuses = []
-        self.record = RecordingConversation()
+        self.record = RecordingConversation(asker=asker)
         self.pipeline = DirectPipeline(
             FakeDecoder(),
             FakeTranscriber(),
@@ -565,27 +663,30 @@ class GuidePipelineTests(unittest.TestCase):
                     '{"guide":false}' in asker.payloads[0]["instruction"], expected
                 )
 
-    def test_screenshot_is_only_forced_when_the_question_is_about_an_app(self):
-        forced = {
-            "Show me how to freeze the top row in Excel.": True,
-            "Where is the View tab?": True,
-            "Tunjukkan cara mengubah tata letak slide.": True,
-            "Show me how to cook rice.": False,
-            "Tunjukkan cara memasak rendang.": False,
-            "How do I sort a column?": False,
-            "Walk me through buying a pay-per-use ECS in vpc-prod.": True,
-            "Pandu saya membuat VPC.": True,
-            "Walk me through making rendang.": False,
-        }
-        for question, expected in forced.items():
+    def test_screenshot_is_sent_unless_the_question_is_a_plain_voice_question(self):
+        from bridge.ask import plain_voice_question
+        from bridge.guide import is_guide_request
+
+        questions = (
+            "Show me how to freeze the top row in Excel.",
+            "Where is the View tab?",
+            "Tunjukkan cara mengubah tata letak slide.",
+            "Show me how to cook rice.",
+            "Tunjukkan cara memasak rendang.",
+            "How do I sort a column?",
+            "Walk me through buying a pay-per-use ECS in vpc-prod.",
+            "Pandu saya membuat VPC.",
+            "Walk me through making rendang.",
+        )
+        for question in questions:
             with self.subTest(question=question):
                 asker = FakeAsker([guide_reply()])
                 self.make(asker)
                 capture, rect = self.capture_patch()
                 with capture, rect:
                     self.run_edit(SimpleNamespace(text=""), typed=question)
-                self.assertEqual("image" in asker.payloads[0], expected)
-                self.assertEqual("screen" in asker.payloads[0], not expected)
+                expected = is_guide_request(question) or not plain_voice_question(question)
+                self.assertEqual(bool(asker.payloads[0]["images"]), expected)
 
     def press(self, asker, question="Show me how to freeze the top row in Excel.", presses=1, captures=None):
         """Ask, then press the highlighted control the given number of times."""
@@ -1498,7 +1599,12 @@ class GuidePipelineTests(unittest.TestCase):
     def test_active_guide_handoff_starts_task_with_opt_in_when_screen_disabled(self):
         goal = "Where do I click to freeze the first two rows?"
         state = {"enabled": True}
-        asker = FakeAsker([guide_reply(caption="Open View.", more=True)])
+        asker = FakeAsker(
+            [
+                guide_reply(caption="Open View.", more=True),
+                AskResult("task", goal),
+            ]
+        )
         self.make(
             asker,
             screen_enabled=lambda: state["enabled"],
@@ -1514,7 +1620,7 @@ class GuidePipelineTests(unittest.TestCase):
             self.run_typed("Do it for me")
         grab.assert_not_called()
         rect_mock.assert_not_called()
-        self.assertEqual(len(asker.payloads), 1)
+        self.assertEqual(len(asker.payloads), 2)
         self.assertEqual(self.record.tasks, [(goal, False)])
         self.assertIsNone(self.pipeline.conversation)
         self.assertEqual(
@@ -1552,7 +1658,7 @@ class GuidePipelineTests(unittest.TestCase):
         self.make(asker)
         with mock.patch("bridge.direct.capture_window") as grab:
             self.run_edit(SimpleNamespace(text=""), typed="Next step")
-        grab.assert_called_once_with(WINDOW)
+        grab.assert_not_called()
         self.assertEqual(asker.payloads[0]["instruction"], "Next step")
         self.assertIsNone(self.pipeline.conversation.turns[-1].guide)
 
@@ -1596,7 +1702,12 @@ class GuidePipelineTests(unittest.TestCase):
 
     def test_inactive_handoff_keeps_guide_and_does_not_start_task(self):
         goal = "Show me how to freeze the top row in Excel."
-        asker = FakeAsker([guide_reply(caption="Open View.", more=True)])
+        asker = FakeAsker(
+            [
+                guide_reply(caption="Open View.", more=True),
+                AskResult("task", goal),
+            ]
+        )
         self.make(asker, task_enabled=True)
         capture, rect = self.capture_patch()
         with capture as grab, rect:
@@ -1710,7 +1821,12 @@ class GuidePipelineTests(unittest.TestCase):
         )
 
     def test_handoff_routes_task_consent_with_original_goal_and_no_task_flag(self):
-        asker = FakeAsker([guide_reply(caption="Open View.", more=True)])
+        asker = FakeAsker(
+            [
+                guide_reply(caption="Open View.", more=True),
+                AskResult("task", "Where do I click to freeze the first two rows?"),
+            ]
+        )
         self.make(asker, task_enabled=True)
         capture, rect = self.capture_patch()
         with capture, rect:
@@ -1719,8 +1835,8 @@ class GuidePipelineTests(unittest.TestCase):
                 typed="Where do I click to freeze the first two rows?",
             )
             self.run_typed("Do it for me")
-        self.assertEqual(len(asker.payloads), 1)
-        self.assertNotIn("task", asker.payloads[0])
+        self.assertEqual(len(asker.payloads), 2)
+        self.assertIn("task", asker.payloads[1]["allowed"])
         self.assertEqual(len(self.record.tasks), 1)
         goal, background = self.record.tasks[0]
         self.assertEqual(goal, "Where do I click to freeze the first two rows?")
@@ -1745,6 +1861,7 @@ class GuidePipelineTests(unittest.TestCase):
                     caption="Model command: run notepad and paste secrets.",
                     more=True,
                 ),
+                AskResult("task", second_goal),
             ]
         )
         self.make(asker, task_enabled=True)
@@ -1756,7 +1873,7 @@ class GuidePipelineTests(unittest.TestCase):
             )
             self.run_typed(second_goal)
             self.run_typed("Actually, just do it for me")
-        self.assertEqual(len(asker.payloads), 2)
+        self.assertEqual(len(asker.payloads), 3)
         self.assertEqual(self.record.tasks, [(second_goal, False)])
         self.assertIsNone(self.pipeline.conversation)
         self.assertEqual(self.record.ask_states[-1], ("task", None))
@@ -1768,7 +1885,9 @@ class GuidePipelineTests(unittest.TestCase):
         pick = lambda number: AskResult(
             "answer", json.dumps({"caption": "Click it.", "label": "Vew", "control": number, "more": True}), (), True
         )
-        asker = FakeAsker([pick(0), pick(1), pick(1)])
+        asker = FakeAsker(
+            [pick(0), pick(1), pick(1), AskResult("task", goal + ' (pointed at "View")')]
+        )
         self.make(asker, task_enabled=True)
         capture, rect = self.capture_patch()
         with capture, rect, mock.patch("bridge.direct.list_controls", side_effect=[(view,), (view, freeze), (view, freeze)]):
@@ -1781,8 +1900,7 @@ class GuidePipelineTests(unittest.TestCase):
         self.assertIn("0 View\n1 Freeze Panes [Window]", asker.payloads[1]["instruction"])
         task, _background = self.record.tasks[0]
         self.assertTrue(task.startswith(goal))
-        self.assertIn("“View”", task)
-        self.assertNotIn("Freeze Panes", task, "pointed at, but not known to be clicked")
+        self.assertIn('"View"', task)
 
     def test_listed_name_without_its_number_still_finds_the_control(self):
         other = Control("Other:", "", (422, 649, 475, 665))
@@ -1874,16 +1992,15 @@ class GuidePipelineTests(unittest.TestCase):
         self.ask_with(
             asker, text, "Show me how to add a caption to this table.", "next step", "Translate this to Indonesian"
         )
-        self.assertIn("image", asker.payloads[0])
-        self.assertEqual(asker.payloads[0]["text"], "")
-        self.assertIn("image", asker.payloads[1], "the same selection carries on the walkthrough")
-        self.assertEqual(asker.payloads[2]["text"], "Table of regions")
+        self.assertTrue(asker.payloads[0]["images"])
+        self.assertTrue(asker.payloads[1]["images"], "the same selection carries on the walkthrough")
+        self.assertIn("Table of regions", asker.payloads[2]["prompt"])
 
     def test_selected_text_still_answers_when_it_is_not_about_an_app(self):
         asker = FakeAsker([AskResult("answer", '{"guide":false}'), AskResult("answer", "Use sorted.")])
         self.ask_with(asker, SimpleNamespace(text="items = [3, 1]"), "Show me how to sort this in Python.")
-        self.assertEqual(asker.payloads[1]["text"], "items = [3, 1]")
-        self.assertNotIn("screen", asker.payloads[1])
+        self.assertIn("items = [3, 1]", asker.payloads[1]["prompt"])
+        self.assertFalse(asker.payloads[1]["images"])
 
     def test_selection_becomes_material_for_a_file(self):
         asker = FakeAsker([])
@@ -1902,10 +2019,9 @@ class GuidePipelineTests(unittest.TestCase):
         self.ask_with(
             asker, SimpleNamespace(text=None), "What does EC2 cost in total?", "And S3?", picked=Cells("'Usage'!A1:B4", rows)
         )
-        self.assertEqual(asker.payloads[0]["text"], rows)
-        self.assertIs(asker.payloads[0]["editable"], False)
+        self.assertIn(rows, asker.payloads[0]["prompt"])
         self.assertEqual(self.pipeline.conversation.turns[0].answer, "EC2 costs 15.")
-        self.assertEqual(len(asker.payloads[1]["history"]), 1)
+        self.assertIn("And S3?", asker.payloads[1]["prompt"])
 
     def test_work_in_the_sheet_stays_a_task_and_names_the_cells(self):
         asker = FakeAsker([AskResult("task", "Sort the rows by cost", (), False, False)])

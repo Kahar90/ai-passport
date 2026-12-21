@@ -2367,17 +2367,27 @@ class DirectPipeline:
         return self._guide_voice_ready(conversation)
 
     def _has_brain(self) -> bool:
-        """True when any answer brain is wired (Hermes, or the legacy asker)."""
+        """True when the pipeline can start an Ask conversation.
 
-        if self._asker is not None:
-            return True
-        getter = getattr(self._on_conversation, "hermes_asker", None)
-        if not callable(getter):
-            return False
-        try:
-            return getter() is not None
-        except Exception:
-            return False
+        The entry gates must not depend on Hermes being reachable: the offline
+        decision happens only inside ``_run_edit_job``. A companion or
+        edit-capable pipeline always accepts a conversation; whether a turn can
+        be answered is decided when the turn runs.
+        """
+
+        return True
+
+    def _hermes_offline_code(self) -> int:
+        """Code 1 when Hermes Desktop is not installed, else 2 (not reachable)."""
+
+        check = getattr(self._on_conversation, "hermes_installed", None)
+        if callable(check):
+            try:
+                if check() is False:
+                    return 1
+            except Exception:
+                return 2
+        return 2
 
     def start_conversation(self, snapshot: Any) -> bool:
         if not self._has_brain():
@@ -2895,6 +2905,7 @@ class DirectPipeline:
                 self._ask_state("failed", None)
 
         hermes_offline = {"active": False, "code": 0}
+        guide_last = {"number": 0, "started": False}
 
         def hermes_unavailable(exc: Optional[BaseException] = None, code: int = 0) -> None:
             """Report Hermes as offline, then end the job like a failure."""
@@ -2918,6 +2929,13 @@ class DirectPipeline:
             if ask_job and ask_live():
                 self._ask_state("failed", message)
             fail()
+
+        def guide_done() -> None:
+            """Log the end of a walkthrough with the last step number shown."""
+
+            if guide_last["started"]:
+                guide_last["started"] = False
+                emit("guide_done", guide_last["number"])
 
         def announce_instruction(instruction_text: str) -> None:
             self._companion_event(
@@ -3071,17 +3089,23 @@ class DirectPipeline:
                 window=window_title(captured_hwnd),
             )
             must_see = active is not None or asks_to_show(instruction_text)
-            guide_payload = replace(conversation_obj, web=False).request(
-                augmented, captured_screen, must_see=must_see
-            )
             if must_see:
                 self._companion_event("screen", {"used": True})
+
             def ask_step() -> Any:
-                return self._asker.ask(
-                    guide_payload,
-                    on_progress=lambda word: self._companion_event(
-                        "screen", {"used": word == "screen"}
-                    ),
+                from bridge.hermes_gateway import GatewayError
+
+                if asker is None or not isinstance(target, str) or not target.strip():
+                    raise GatewayError("no target")
+                on_chunk, on_state = self._desktop_streamers(instruction_text)
+                return asker.ask(
+                    target,
+                    augmented,
+                    images=(captured_screen,),
+                    allowed=(),
+                    on_chunk=on_chunk,
+                    on_state=on_state,
+                    new_chat=False,
                 )
 
             try:
@@ -3100,13 +3124,16 @@ class DirectPipeline:
                         result = ask_step()
                     except Exception:
                         pass
-            except Exception:
-                # Only some models take pictures. The first question still gets
-                # an answer in words.
-                if active is None:
-                    return False
-                fail()
-                return True
+            except Exception as exc:
+                from bridge.hermes_gateway import GatewayCancelled, GatewayError
+
+                if isinstance(exc, GatewayCancelled):
+                    emit("cancelled", 0)
+                    return True
+                if isinstance(exc, GatewayError):
+                    hermes_unavailable(exc)
+                    return True
+                return False
             if not valid() or not guide_live():
                 emit("cancelled", 0)
                 return True
@@ -3170,6 +3197,7 @@ class DirectPipeline:
             if self._guide_idle >= GUIDE_IDLE_PRESSES:
                 plain = f"{no_effect_text(language)} {plain}"
                 self._guide_idle = 0
+            walkthrough_finished = False
             if (
                 kind == "finish"
                 and captured_hwnd == conversation_obj.window
@@ -3178,6 +3206,7 @@ class DirectPipeline:
                 plain = finished_text(language)
                 step = GuideStep("", step.style, False, step.number, goal=goal)
                 pointing = False
+                walkthrough_finished = True
             guide_frame = None
             if pointing:
                 if self._guide_screen_current(captured_hwnd, captured_bounds):
@@ -3211,6 +3240,13 @@ class DirectPipeline:
                 used_screen=used_screen,
                 typed=typed,
             )
+            # A new walkthrough's first step, then each step number shown.
+            if not guide_last["started"]:
+                guide_last["started"] = True
+                emit("guide_started", 1)
+            guide_last["number"] = step.number
+            if walkthrough_finished:
+                guide_done()
             ready_controls(guide_live())
             return True
 
@@ -3386,6 +3422,25 @@ class DirectPipeline:
                 return
             if use_asker:
                 turn_typed = typed_text is not None and not voice_job
+                # Resolve the Hermes brain once, before any guide or ask call,
+                # so walkthrough steps and follow-ups share it.
+                asker = None
+                getter = getattr(self._on_conversation, "hermes_asker", None)
+                if callable(getter):
+                    try:
+                        asker = getter()
+                    except Exception:
+                        asker = None
+                target = desktop_target
+                if (not isinstance(target, str) or not target.strip()) and callable(
+                    getattr(self._on_conversation, "resolve_desktop_target", None)
+                ):
+                    try:
+                        target = self._on_conversation.resolve_desktop_target(
+                            getattr(conversation, "snapshot", None)
+                        )
+                    except Exception:
+                        target = None
                 if (
                     active_guide is not None
                     and not voice_job
@@ -3419,10 +3474,43 @@ class DirectPipeline:
                             )
                             return
                         goal = handoff_goal(active_guide[0], conversation.turns)
+                        guide_done()
                         self.end_conversation()
-                        finish_task(goal, False)
+                        # Hermes decides and calls do_on_computer for the handoff.
+                        from bridge.hermes_gateway import GatewayCancelled, GatewayError
+
+                        if asker is None or not isinstance(target, str) or not target.strip():
+                            hermes_unavailable(None, self._hermes_offline_code())
+                            return
+                        on_chunk, on_state = self._desktop_streamers(instruction)
+                        try:
+                            handoff_result = asker.ask(
+                                target,
+                                goal,
+                                allowed={"task"},
+                                on_chunk=on_chunk,
+                                on_state=on_state,
+                                new_chat=False,
+                            )
+                        except GatewayCancelled:
+                            emit("cancelled", 0)
+                            return
+                        except GatewayError as exc:
+                            hermes_unavailable(exc)
+                            return
+                        except Exception:
+                            fail()
+                            return
+                        if getattr(handoff_result, "mode", None) == "task":
+                            task_goal = getattr(handoff_result, "text", "") or goal
+                            finish_task(
+                                task_goal, bool(getattr(handoff_result, "background", False))
+                            )
+                        else:
+                            fail()
                         return
                     if follow == "end":
+                        guide_done()
                         self.end_conversation()
                         self._companion_event("ended", {"reason": "done"})
                         self._ask_state("guide_end", None)
@@ -3543,26 +3631,9 @@ class DirectPipeline:
                         progress_job, "_enter_thinking"
                     )
                 result = None
-                asker = None
                 # Every brain call goes to Hermes. A conversation's first
                 # question starts its own chat; follow-ups continue it.
                 hermes_route = {"active": False, "new_chat": not conversation.turns}
-                getter = getattr(self._on_conversation, "hermes_asker", None)
-                if callable(getter):
-                    try:
-                        asker = getter()
-                    except Exception:
-                        asker = None
-                target = desktop_target
-                if (not isinstance(target, str) or not target.strip()) and callable(
-                    getattr(self._on_conversation, "resolve_desktop_target", None)
-                ):
-                    try:
-                        target = self._on_conversation.resolve_desktop_target(
-                            getattr(conversation, "snapshot", None)
-                        )
-                    except Exception:
-                        target = None
                 if (
                     asker is not None
                     and isinstance(target, str)
@@ -3571,12 +3642,13 @@ class DirectPipeline:
                 ):
                     hermes_route["active"] = True
                 if not hermes_route["active"]:
-                    hermes_unavailable(None, 2)
+                    hermes_unavailable(None, self._hermes_offline_code())
                     return
                 screen: Optional[AskImage] = None
                 capture_needed = (
                     not plain_voice_question(instruction)
                     and conversation.is_companion
+                    and self._guide_window(conversation.window)
                     and self._screen_capture_enabled()
                 )
                 if capture_needed:
@@ -3821,6 +3893,8 @@ class DirectPipeline:
                 if voice_job and reason == "cancelled" and ask_live():
                     # The conversation is still open, so its panel must stop waiting.
                     self._ask_state("failed", None)
+            # A walkthrough that did not end by "done" still logs its end.
+            guide_done()
             if progress_job is not None:
                 if hermes_offline["active"] and last_event == "edit_failed":
                     self._progress_finish(progress_job, "edit_failed", "hermes_offline")
