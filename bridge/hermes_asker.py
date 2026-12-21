@@ -79,6 +79,7 @@ class HermesAsker:
         allowed: Iterable[str] = (),
         on_chunk=None,
         on_state=None,
+        new_chat: bool = False,
     ) -> AskResult:
         self.last_walkthrough = None
         allowed = frozenset(allowed)
@@ -90,6 +91,7 @@ class HermesAsker:
                 on_chunk=on_chunk,
                 on_state=on_state,
                 images=images,
+                new_chat=new_chat,
             )
         finally:
             action = self._hands.close_turn(token)

@@ -131,10 +131,15 @@ class FakeHermesAsker:
         self.error = error
         self.walkthrough = walkthrough
         self.calls = []
+        self.new_chats = []
         self.last_walkthrough = None
 
-    def ask(self, target, prompt, *, images=(), allowed=(), on_chunk=None, on_state=None):
+    def ask(
+        self, target, prompt, *, images=(), allowed=(), on_chunk=None, on_state=None,
+        new_chat=False,
+    ):
         self.calls.append((target, prompt, tuple(images), tuple(allowed)))
+        self.new_chats.append(new_chat)
         self.last_walkthrough = None
         if on_state is not None:
             on_state("working")
@@ -756,6 +761,28 @@ class DesktopTalkTests(unittest.TestCase):
         self.assertIn(("answered", len("typed answer")), self.events)
         self.assertEqual(len(pipeline._asker.payloads), 0)
         self.assertTrue(pipeline.conversation.turns[-1].typed)
+
+    def test_conversation_starts_one_chat_and_follow_ups_continue_it(self):
+        asker = FakeHermesAsker(result=AskResult("answer", "typed answer"))
+        controller = FakeController(asker=asker)
+        pipeline = self.make(
+            controller, asker=FakeAsker([AskResult("answer", "legacy")])
+        )
+        try:
+            self.assertTrue(pipeline.start_companion_conversation(55))
+            for text in ("first question", "follow up"):
+                self.assertTrue(
+                    pipeline.submit_typed(text, desktop_target="passport-chat")
+                )
+                self.assertTrue(pipeline.wait_idle(5.0))
+            self.assertTrue(pipeline.start_companion_conversation(55))
+            self.assertTrue(
+                pipeline.submit_typed("new topic", desktop_target="passport-chat")
+            )
+            self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        self.assertEqual(asker.new_chats, [True, False, True])
 
     def test_controller_submit_passes_desktop_target(self):
         import passport

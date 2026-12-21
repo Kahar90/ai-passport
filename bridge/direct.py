@@ -3382,7 +3382,9 @@ class DirectPipeline:
                     )
                 result = None
                 asker = None
-                hermes_route = {"active": False}
+                # A conversation's first question starts its own Hermes chat;
+                # follow-ups, and a second ask in this job, continue it.
+                hermes_route = {"active": False, "new_chat": not conversation.turns}
                 if (
                     isinstance(desktop_target, str)
                     and desktop_target.strip()
@@ -3464,6 +3466,7 @@ class DirectPipeline:
                                 allowed=allowed,
                                 on_chunk=on_chunk,
                                 on_state=on_state,
+                                new_chat=hermes_route.pop("new_chat", False),
                             )
                         except GatewayCancelled:
                             emit("cancelled", 0)

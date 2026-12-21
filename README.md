@@ -271,9 +271,10 @@ copies its **Passport Voice** plugin into Hermes Desktop's plugins folder and
 sends the transcript through Hermes's local gateway, showing the answer as it
 streams. When Hermes Desktop is in front, Passport uses the focused chat.
 Otherwise it uses the chat you linked from the command palette (Ctrl+K,
-**Passport: Link this chat**). With no linked chat, Passport creates a chat
-named **Passport** once and keeps using it. Follow-ups, whether spoken with ▼
-or typed in the Ask panel, stay in that chat.
+**Passport: Link this chat**). With no linked chat, each new Passport
+conversation starts a new Hermes chat, and Hermes names it after the first
+question. Follow-ups, whether spoken with ▼ or typed in the Ask panel, stay
+in that conversation's chat. Hermes's memory carries across chats.
 
 Hermes decides what to do with the request. It can answer, replace the text
 you selected, run a task on your computer, or show you a walkthrough. When

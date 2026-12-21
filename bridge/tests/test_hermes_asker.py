@@ -18,9 +18,10 @@ class _FakeGateway:
         self.hands = None
         self.calls = []
 
-    def ask(self, target, prompt, *, on_chunk=None, on_state=None, images=()):
+    def ask(self, target, prompt, *, on_chunk=None, on_state=None, images=(), new_chat=False):
         self.calls.append(
             {
+                "new_chat": new_chat,
                 "target": target,
                 "prompt": prompt,
                 "images": list(images),
@@ -42,7 +43,7 @@ class _ErrorGateway:
         self.error = error
         self.hands = None
 
-    def ask(self, target, prompt, *, on_chunk=None, on_state=None, images=()):
+    def ask(self, target, prompt, *, on_chunk=None, on_state=None, images=(), new_chat=False):
         raise self.error
 
 
@@ -140,6 +141,13 @@ class HermesAskerTests(unittest.TestCase):
         result = asker.ask("sess", "look", images=[image])
         self.assertEqual(gateway.calls[0]["images"], [image])
         self.assertTrue(result.used_screen)
+
+    def test_new_chat_reaches_gateway(self):
+        gateway = _FakeGateway(reply="ok")
+        asker, _ = self._asker(gateway)
+        asker.ask("sess", "hi", new_chat=True)
+        asker.ask("sess", "again")
+        self.assertEqual([c["new_chat"] for c in gateway.calls], [True, False])
 
     def test_prompt_names_passport_tools_only_for_allowed_actions(self):
         gateway = _FakeGateway(reply="ok")

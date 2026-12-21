@@ -734,7 +734,7 @@ class DesktopGatewayTests(unittest.TestCase):
             self.assertEqual(methods[1], "prompt.submit")
             self.assertNotIn("session.resume", methods)
             create = ws.sent[0]["params"]
-            self.assertEqual(create["title"], "Passport")
+            self.assertNotIn("title", create)
             self.assertIsInstance(create["request_id"], str)
             self.assertTrue(create["request_id"])
             self.assertEqual(ws.sent[1]["params"]["session_id"], "new-sess")
@@ -807,6 +807,58 @@ class DesktopGatewayTests(unittest.TestCase):
             methods = [m.get("method") for m in ws.sent]
             self.assertEqual(methods[0], "session.resume")
             self.assertNotIn("session.create", methods)
+
+    def test_passport_new_chat_creates_instead_of_resuming(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as root:
+            chat_path = Path(root) / "hermes_chat.json"
+            chat_path.write_text(
+                json.dumps({"version": 1, "session": "stored-1", "pending": "old"}),
+                encoding="utf-8",
+            )
+            ws = FakeWS([
+                self._create_ok(session_id="new-sess", stored="stored-2"),
+                _submit_ok(),
+                _event("new-sess", "adm-1", "message.complete", {"text": "fresh"}),
+            ])
+            fake = FakeConnect(ws)
+            with self._patch_discovery(), mock.patch(
+                "websockets.sync.client.connect", fake
+            ):
+                client = hg.DesktopGateway(chat_path=chat_path)
+                try:
+                    reply = client.ask(hg.PASSPORT_CHAT, "hi", new_chat=True)
+                finally:
+                    client.close()
+            self.assertEqual(reply, "fresh")
+            methods = [m.get("method") for m in ws.sent]
+            self.assertEqual(methods[:2], ["session.create", "prompt.submit"])
+            self.assertNotIn("session.resume", methods)
+            self.assertNotEqual(ws.sent[0]["params"]["request_id"], "old")
+            saved = json.loads(chat_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved, {"version": 1, "session": "stored-2"})
+
+    def test_new_chat_is_ignored_for_a_named_session(self):
+        ws = FakeWS([
+            _resume_ok("kestrel-1"),
+            _submit_ok(),
+            _event("kestrel-1", "adm-1", "message.complete", {"text": "same"}),
+        ])
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", fake
+        ):
+            client = hg.DesktopGateway(chat_path=None)
+            try:
+                reply = client.ask("kestrel-1", "hi", new_chat=True)
+            finally:
+                client.close()
+        self.assertEqual(reply, "same")
+        methods = [m.get("method") for m in ws.sent]
+        self.assertEqual(methods[0], "session.resume")
+        self.assertNotIn("session.create", methods)
 
     def test_passport_chat_failing_resume_creates_once(self):
         import tempfile

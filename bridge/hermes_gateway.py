@@ -479,11 +479,14 @@ class DesktopGateway:
         on_chunk: Optional[Callable[[str], None]] = None,
         on_state: Optional[Callable[[str], None]] = None,
         images: Sequence[Any] = (),
+        new_chat: bool = False,
     ) -> str:
         """Resume a session, submit one prompt, and return the reply text.
 
         ``images`` is a sequence of ``bridge.ask.AskImage``; each is attached
-        before the prompt is submitted. Raises ``GatewayError`` for invalid
+        before the prompt is submitted. ``new_chat`` applies only to
+        ``PASSPORT_CHAT``: it starts a fresh Passport chat instead of resuming
+        the current one. Raises ``GatewayError`` for invalid
         input, a busy client, a failed resume, a failed or cancelled turn, a
         disconnect or a timeout. Never starts a new session and never resubmits.
         """
@@ -506,7 +509,9 @@ class DesktopGateway:
             self._active_generation = None
         try:
             if session_id == PASSPORT_CHAT:
-                return self._ask_passport(text, on_chunk, on_state, image_list)
+                return self._ask_passport(
+                    text, on_chunk, on_state, image_list, new_chat=new_chat
+                )
             return self._ask_locked(session_id, text, on_chunk, on_state, image_list)
         finally:
             with self._lock:
@@ -554,17 +559,24 @@ class DesktopGateway:
         on_chunk: Optional[Callable[[str], None]],
         on_state: Optional[Callable[[str], None]],
         images: List[Any],
+        *,
+        new_chat: bool = False,
     ) -> str:
-        """Ask Passport's own chat, creating it once and then resuming it.
+        """Ask the current Passport chat, or start a new one.
 
-        A stored id is resumed and submitted exactly like any other session. If
-        the gateway rejects that resume (the chat was deleted), or there is no
-        stored id, the chat is created once and the first prompt is submitted
-        without a resume. A busy chat or a dropped connection raises instead, so
-        a hiccup never forks a second Passport chat. The stored id is written
-        only after a successful turn.
+        Each Passport conversation gets its own Hermes chat: ``new_chat`` starts
+        one, and follow-ups resume the stored id like any other session. If the
+        gateway rejects that resume (the chat was deleted), or there is no
+        stored id, a chat is created and the prompt is submitted without a
+        resume. A busy chat or a dropped connection raises instead, so a hiccup
+        never forks a conversation into a second chat.
         """
 
+        if new_chat:
+            # A new request id, so the gateway mints a new chat rather than
+            # answering a retry of the previous create.
+            self._write_chat_state({"version": 1, "pending": uuid.uuid4().hex})
+            return self._create_and_ask(text, on_chunk, on_state, images)
         stored = self._read_chat_state().get("session")
         if isinstance(stored, str) and stored and stored != PASSPORT_CHAT:
             try:
@@ -590,7 +602,9 @@ class DesktopGateway:
         try:
             result = conn.request(
                 "session.create",
-                {"title": "Passport", "request_id": pending},
+                # No title: a titled create reopens the chat already holding
+                # that title. Hermes names the chat after its first turn.
+                {"request_id": pending},
                 timeout=RESUME_TIMEOUT,
             )
         except GatewayError:
