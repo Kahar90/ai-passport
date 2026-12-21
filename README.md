@@ -177,6 +177,11 @@ only with the official DeepSeek endpoint.
    Press ▲ or OK while recording to cancel. With **Talk** set to press mode,
    ▼ works like ▲: press ▼ once to start and again to apply.
 
+Spoken ▼ edits go to Hermes Desktop, which decides whether to replace the
+selected text or do something else with it. Passport carries out the
+replacement with its existing code. If Hermes Desktop is not running, Passport
+answers with its quick answer path instead.
+
 Minutes transcribes the instruction locally. It sends the selected text and
 the instruction along with saved Custom Words to DeepSeek. Avoid selecting sensitive material. Passport
 never presses Enter. The replacement is plain text and can lose formatting.
@@ -203,12 +208,15 @@ With Minutes set up for editing by voice (the Custom provider at
 `https://api.deepseek.com`), Passport can answer questions about your
 screen. Ask works only with **Type directly**.
 
-Select text in any app and hold ▼ to ask a question instead of saying an
-edit, or press Ctrl+Alt+/ to open the Ask panel for the selection. Type a
-question in the panel or hold ▼ and say it. The panel shows the answer.
-Follow-ups, spoken or typed, refer to the same selection until the panel
-closes. **Replace** puts the answer into the editable selection, **Copy**
-copies the answer, and Esc closes the panel.
+Spoken ▼ requests go to Hermes Desktop, which decides whether to answer,
+replace your selection, run a task or show a walkthrough. The quick answer
+path below handles keyboard questions about a selection or a screen snip.
+
+Press Ctrl+Alt+/ to open the Ask panel for the selection. Type a question in
+the panel or hold ▼ and say it. The panel shows the answer. Follow-ups,
+spoken or typed, refer to the same selection until the panel closes.
+**Replace** puts the answer into the editable selection, **Copy** copies the
+answer, and Esc closes the panel.
 
 To ask about a screen area instead of text, select nothing and press
 Ctrl+Alt+/. Drag a rectangle over the part of the screen you want to ask
@@ -233,13 +241,16 @@ when nothing is selected.
 
 ### One memory for every Ask
 
-Plain questions spoken with ▼ and typed with Ctrl+Alt+Space share Hermes
-memory. Hermes Desktop now holds that memory. In press-on/off mode, tap ▼ to
-start and tap again to send. In hold mode, release ▼ to send. Answers appear
-as Hermes writes them.
-▲ dictation, selected text, screenshots, walkthroughs and computer tasks
-keep their existing routes. Passport uses the words in a voice question
-to decide whether it needs screen context.
+Spoken ▼ requests go to Hermes Desktop, which holds the memory. In
+press-on/off mode, tap ▼ to start and tap again to send. In hold mode, release
+▼ to send. Answers appear as Hermes writes them.
+Hermes decides whether to answer, replace your selection, run a task or show a
+walkthrough. Passport uses the words in a voice question to decide whether it
+needs screen context.
+
+Keyboard questions about a selection or a screen snip (Ctrl+Alt+/) and
+off-the-record turns use the quick answer path instead.
+
 
 **Use Hermes memory** is on by default. It requires `hermes.exe` on PATH
 and a `DEEPSEEK_API_KEY` environment variable available to Passport.
@@ -254,20 +265,30 @@ back to the shared memory.
 
 ### Talk to Hermes Desktop
 
-Plain personal questions go to the installed Hermes Desktop app when it is
-running. There is no setting to turn on. Passport copies its **Passport Voice**
-plugin into Hermes Desktop's plugins folder and sends the transcript through
-Hermes's local gateway, showing the answer as it streams. When Hermes Desktop
-is in front, Passport uses the focused chat. Otherwise it uses the chat you
-linked from the command palette (Ctrl+K, **Passport: Link this chat**). With
-no linked chat, Passport creates a chat named **Passport** once and keeps
-using it. Follow-ups, whether spoken with ▼ or typed in the Ask panel, stay in
-that chat. If Hermes Desktop is not running yet or the gateway fails, Passport
-answers with its quick answer path instead of showing an error.
+Every spoken ▼ request in the personal scope goes to the installed Hermes
+Desktop app when it is running. There is no setting to turn on. Passport
+copies its **Passport Voice** plugin into Hermes Desktop's plugins folder and
+sends the transcript through Hermes's local gateway, showing the answer as it
+streams. When Hermes Desktop is in front, Passport uses the focused chat.
+Otherwise it uses the chat you linked from the command palette (Ctrl+K,
+**Passport: Link this chat**). With no linked chat, Passport creates a chat
+named **Passport** once and keeps using it. Follow-ups, whether spoken with ▼
+or typed in the Ask panel, stay in that chat.
 
-▲ dictation, selected-text edits, Excel cell questions, walkthroughs and
-computer tasks keep their existing routes. Customer scopes and off-the-record
-turns stay out of Hermes Desktop.
+Hermes decides what to do with the request. It can answer, replace the text
+you selected, run a task on your computer, or show you a walkthrough. When
+you selected text, Passport sends it along and lets Hermes replace it. When
+the request needs the screen, Passport sends a picture of the window. A plain
+question never sends a picture. Passport carries out whatever Hermes asks for
+with its existing code.
+
+Keyboard questions about a selection or a screen snip (Ctrl+Alt+/) and
+off-the-record turns use the quick answer path instead. If Hermes Desktop is
+not running yet or the gateway fails, Passport answers with its quick answer
+path instead of showing an error.
+
+▲ dictation keeps its existing route.
+
 
 ### Work in the Passport workspace
 
@@ -300,6 +321,10 @@ text by voice** under **Advanced**. Open the app you want help with and
 clear any text selection. Hold ▼ and say “Show me how to freeze the top
 row in Excel.” Release ▼ to see the first step. You can also ask in
 Indonesian.
+
+Spoken ▼ walkthrough requests go to Hermes Desktop. Hermes decides whether to
+show a walkthrough, and Passport starts it with its existing code. If Hermes
+Desktop is not running, Passport answers with its quick answer path instead.
 
 Passport reads the names of the controls in the window from Windows
 accessibility information, and DeepSeek picks the one to click. For a control
@@ -345,6 +370,11 @@ Hold ▼ and say what to do, for example "open Notepad and write a shopping
 list", or type it in the Ask panel. The first task asks for permission.
 Press ▲ or click **Stop** to end a task. Say "in the background" to keep
 working while Passport carries on.
+
+Spoken ▼ task requests go to Hermes Desktop. Hermes decides whether to run a
+task on your computer, and Passport carries it out with its existing code. If
+Hermes Desktop is not running, Passport answers with its quick answer path
+instead.
 
 When you ask for a comparison, a review or a report, the result appears on
 the task card. Click **Copy** to keep it. To get it in a document, name the
