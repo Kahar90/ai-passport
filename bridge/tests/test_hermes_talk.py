@@ -84,14 +84,18 @@ class FakeSelection:
 
 
 class FakeGateway:
-    def __init__(self, reply="desktop answer", error=None, block=None):
+    def __init__(self, reply="desktop answer", error=None, block=None, ready=True):
         self.reply = reply
         self.error = error
         self.block = block
+        self._ready = ready
         self.asks = []
         self.warms = 0
         self.cancels = 0
         self.closes = 0
+
+    def ready(self):
+        return self._ready
 
     def warm(self):
         self.warms += 1
@@ -200,6 +204,7 @@ class DesktopTalkTests(unittest.TestCase):
         gateway = FakeGateway("hello from desktop")
         controller = FakeController(gateway=gateway)
         pipeline = self.make(controller)
+        self.transcriber.text = "what is the capital of France"
         try:
             self.run_edit(
                 pipeline,
@@ -209,11 +214,92 @@ class DesktopTalkTests(unittest.TestCase):
             )
         finally:
             pipeline.close()
-        self.assertEqual(gateway.asks, [("kestrel-123", "what is on my screen")])
+        self.assertEqual(gateway.asks, [("kestrel-123", "what is the capital of France")])
         self.assertIn(("answered", len("hello from desktop")), self.events)
         self.assertNotIn(("select_text", 0), self.events)
         streams = [d for n, d in controller.companion_events if n == "stream"]
         self.assertTrue(any(d.get("text") == "hello from desktop" for d in streams))
+
+    def test_plain_spoken_question_goes_to_gateway(self):
+        gateway = FakeGateway("gateway answer")
+        controller = FakeController(gateway=gateway)
+        pipeline = self.make(controller, asker=FakeAsker([AskResult("answer", "quick")]))
+        self.transcriber.text = "what is the capital of France"
+        try:
+            self.run_edit(
+                pipeline,
+                SimpleNamespace(text=""),
+                window=55,
+                desktop_target="kestrel-123",
+            )
+        finally:
+            pipeline.close()
+        self.assertEqual(gateway.asks, [("kestrel-123", "what is the capital of France")])
+        self.assertEqual(len(pipeline._asker.payloads), 0)
+
+    def test_spoken_screen_question_skips_gateway(self):
+        gateway = FakeGateway()
+        controller = FakeController(gateway=gateway)
+        pipeline = self.make(controller, asker=FakeAsker([AskResult("answer", "quick")]))
+        self.transcriber.text = "what is on my screen"
+        try:
+            self.run_edit(
+                pipeline,
+                SimpleNamespace(text=""),
+                window=55,
+                desktop_target="kestrel-123",
+            )
+        finally:
+            pipeline.close()
+        self.assertEqual(gateway.asks, [])
+        self.assertEqual(len(pipeline._asker.payloads), 1)
+
+    def test_not_ready_gateway_gives_no_target_and_quick_answers(self):
+        import passport
+
+        gateway = FakeGateway(ready=False)
+        controller = passport.AskPanelController()
+        controller._desktop_gateway = gateway
+        controller._hermes_engine = None
+        try:
+            with mock.patch.object(passport, "hermes_desktop_installed", return_value=True):
+                target = controller.resolve_desktop_target(SimpleNamespace(text=""))
+        finally:
+            controller._desktop_gateway = None
+        self.assertIsNone(target)
+        self.assertEqual(gateway.warms, 1)
+
+    def test_personal_scope_never_calls_hermes_engine(self):
+        import passport
+
+        controller = passport.AskPanelController()
+        engine = mock.Mock()
+        controller._hermes_engine = engine
+        controller._hermes_enabled = lambda: True
+        try:
+            with mock.patch.object(passport, "hermes_desktop_installed", return_value=False):
+                result = controller.ask_voice_memory(
+                    object(), AskConversation.companion(55), "hello", lambda: True
+                )
+        finally:
+            controller._hermes_engine = None
+        self.assertIsNone(result)
+        self.assertEqual(engine.method_calls, [])
+
+    def test_customer_scope_never_reaches_gateway(self):
+        import passport
+
+        gateway = FakeGateway()
+        controller = passport.AskPanelController()
+        controller._desktop_gateway = gateway
+        try:
+            with mock.patch.object(passport, "hermes_desktop_installed", return_value=True):
+                with mock.patch.object(controller, "active_scope", return_value="customer"):
+                    target = controller.resolve_desktop_target(SimpleNamespace(text=""))
+        finally:
+            controller._desktop_gateway = None
+        self.assertIsNone(target)
+        self.assertEqual(gateway.asks, [])
 
     def test_disabled_target_none_uses_legacy_ask(self):
         controller = FakeController(target=None, gateway=FakeGateway())
@@ -240,9 +326,9 @@ class DesktopTalkTests(unittest.TestCase):
             pipeline.close()
         self.assertEqual(gateway.asks, [])
 
-    def test_unavailable_gateway_shows_actionable_error(self):
+    def test_unavailable_gateway_falls_back_to_quick_asker(self):
         controller = FakeController(gateway=None)
-        pipeline = self.make(controller)
+        pipeline = self.make(controller, asker=FakeAsker([AskResult("answer", "quick")]))
         try:
             self.run_edit(
                 pipeline,
@@ -252,14 +338,14 @@ class DesktopTalkTests(unittest.TestCase):
             )
         finally:
             pipeline.close()
-        self.assertIn(("answered", len(
-            "I couldn't reach Hermes Desktop. Open the app and try again."
-        )), self.events)
+        self.assertEqual(len(pipeline._asker.payloads), 1)
+        self.assertIn(("answered", len("quick")), self.events)
 
-    def test_gateway_error_shows_actionable_error(self):
+    def test_gateway_error_falls_back_to_quick_asker(self):
         gateway = FakeGateway(error=GatewayError("offline"))
         controller = FakeController(gateway=gateway)
-        pipeline = self.make(controller)
+        pipeline = self.make(controller, asker=FakeAsker([AskResult("answer", "quick")]))
+        self.transcriber.text = "what is the capital of France"
         try:
             self.run_edit(
                 pipeline,
@@ -270,14 +356,14 @@ class DesktopTalkTests(unittest.TestCase):
         finally:
             pipeline.close()
         self.assertEqual(len(gateway.asks), 1)
-        self.assertIn(("answered", len(
-            "I couldn't reach Hermes Desktop. Open the app and try again."
-        )), self.events)
+        self.assertEqual(len(pipeline._asker.payloads), 1)
+        self.assertIn(("answered", len("quick")), self.events)
 
     def test_no_duplicate_desktop_and_legacy(self):
         gateway = FakeGateway("only once")
         controller = FakeController(gateway=gateway)
         pipeline = self.make(controller)
+        self.transcriber.text = "what is the capital of France"
         try:
             self.run_edit(
                 pipeline,
@@ -321,7 +407,7 @@ class DesktopTalkTests(unittest.TestCase):
         self.assertEqual(gateway.asks, [])
         self.assertIn(("cancelled", 0), self.events)
 
-    def test_missing_target_sentinel_shows_error_not_legacy(self):
+    def test_missing_target_sentinel_falls_back_to_quick_asker(self):
         gateway = FakeGateway()
         controller = FakeController(target="", gateway=gateway)
         pipeline = self.make(controller, asker=FakeAsker([AskResult("answer", "legacy")]))
@@ -330,10 +416,8 @@ class DesktopTalkTests(unittest.TestCase):
         finally:
             pipeline.close()
         self.assertEqual(gateway.asks, [])
-        self.assertEqual(len(pipeline._asker.payloads), 0)
-        self.assertIn(("answered", len(
-            "I couldn't reach Hermes Desktop. Open the app and try again."
-        )), self.events)
+        self.assertEqual(len(pipeline._asker.payloads), 1)
+        self.assertIn(("answered", len("legacy")), self.events)
 
     def test_guide_request_skips_desktop(self):
         gateway = FakeGateway()
@@ -375,6 +459,7 @@ class DesktopTalkTests(unittest.TestCase):
         gateway = FakeGateway("pressed answer")
         controller = FakeController(gateway=gateway)
         pipeline = self.make(controller)
+        self.transcriber.text = "what is the capital of France"
         sink = DirectSink(pipeline)
         control = DirectControl(
             sink,
@@ -391,7 +476,7 @@ class DesktopTalkTests(unittest.TestCase):
             self.assertTrue(pipeline.wait_idle(5.0))
         finally:
             pipeline.close()
-        self.assertEqual(gateway.asks, [("kestrel-123", "what is on my screen")])
+        self.assertEqual(gateway.asks, [("kestrel-123", "what is the capital of France")])
         self.assertIn(("answered", len("pressed answer")), self.events)
 
     def test_cancelled_gateway_turn_does_not_show_offline_error(self):
@@ -404,6 +489,7 @@ class DesktopTalkTests(unittest.TestCase):
                 pipeline._ask_epoch += 1
 
         gateway.block = cancel_like
+        self.transcriber.text = "what is the capital of France"
         try:
             self.run_edit(
                 pipeline,
@@ -414,8 +500,8 @@ class DesktopTalkTests(unittest.TestCase):
         finally:
             pipeline.close()
         self.assertIn(("cancelled", 0), self.events)
-        offline_len = len("I couldn't reach Hermes Desktop. Open the app and try again.")
-        self.assertNotIn(("answered", offline_len), self.events)
+        answered = [e for e in self.events if e[0] == "answered"]
+        self.assertEqual(answered, [])
 
     def test_gateway_cancelled_exception_shows_cancelled(self):
         class Cancelled(GatewayError):
@@ -424,6 +510,7 @@ class DesktopTalkTests(unittest.TestCase):
         gateway = FakeGateway(error=Cancelled("gateway cancelled"))
         controller = FakeController(gateway=gateway)
         pipeline = self.make(controller)
+        self.transcriber.text = "what is the capital of France"
         try:
             self.run_edit(
                 pipeline,
@@ -434,8 +521,8 @@ class DesktopTalkTests(unittest.TestCase):
         finally:
             pipeline.close()
         self.assertIn(("cancelled", 0), self.events)
-        offline_len = len("I couldn't reach Hermes Desktop. Open the app and try again.")
-        self.assertNotIn(("answered", offline_len), self.events)
+        answered = [e for e in self.events if e[0] == "answered"]
+        self.assertEqual(answered, [])
 
     def test_controller_working_states_do_not_cancel_gateway(self):
         import passport
@@ -470,10 +557,6 @@ class DesktopTalkTests(unittest.TestCase):
         self.assertTrue(pipeline.conversation.turns[-1].typed)
 
     def test_controller_submit_passes_desktop_target(self):
-        import json
-        import pathlib
-        import tempfile
-
         import passport
 
         controller = passport.AskPanelController()
@@ -490,16 +573,8 @@ class DesktopTalkTests(unittest.TestCase):
                 return True
 
         controller.attach_pipeline(Pipe())
-        with tempfile.TemporaryDirectory() as root:
-            cfg = pathlib.Path(root) / "config.json"
-            cfg.write_text(
-                json.dumps({"name": "Test", "hermes_desktop": True}),
-                encoding="utf-8",
-            )
-            with mock.patch.object(
-                passport.config, "config_path", return_value=str(cfg)
-            ):
-                controller._submit("typed question")
+        with mock.patch.object(passport, "hermes_desktop_installed", return_value=True):
+            controller._submit("typed question")
         self.assertEqual(calls, [("typed question", "kestrel-123")])
 
 

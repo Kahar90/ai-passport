@@ -213,7 +213,8 @@ class HermesRoutingTests(unittest.TestCase):
         engine.ask = ask
         try:
             controller.trigger_companion()
-            controller._ask_again("question")
+            with patch.object(controller, "active_scope", return_value="customer"):
+                controller._ask_again("question")
             self.assertEqual(seen[0].partial, "first")
             self.assertTrue(seen[0].busy)
             self.assertFalse(seen[0].conversation.turns)
@@ -244,7 +245,8 @@ class HermesRoutingTests(unittest.TestCase):
         engine.ask = ask
         try:
             controller.trigger_companion()
-            controller._ask_again("question")
+            with patch.object(controller, "active_scope", return_value="customer"):
+                controller._ask_again("question")
             controller._close_conversation()
             self.assertTrue(queued)
             for work in queued:
@@ -363,7 +365,8 @@ class HermesContextRoutingTests(unittest.TestCase):
         controller = self._controller_with(pipeline, engine)
         try:
             controller.trigger_companion()
-            controller._submit("hello")
+            with patch.object(controller, "active_scope", return_value="customer"):
+                controller._submit("hello")
             self.assertEqual(len(pipeline.agent), 1)
             self.assertEqual(pipeline.typed, [])
             self.assertEqual(engine.warm_calls, [])
@@ -376,7 +379,8 @@ class HermesContextRoutingTests(unittest.TestCase):
         controller = self._controller_with(pipeline, engine)
         try:
             controller.trigger_companion()
-            controller._submit("hello")
+            with patch.object(controller, "active_scope", return_value="customer"):
+                controller._submit("hello")
             self.assertEqual(pipeline.typed, ["hello"])
             self.assertEqual(pipeline.agent, [])
             self.assertEqual(len(engine.warm_calls), 1)

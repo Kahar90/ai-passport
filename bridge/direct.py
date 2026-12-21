@@ -2801,12 +2801,12 @@ class DirectPipeline:
         try:
             from bridge.hermes_gateway import GatewayError
         except ImportError:
-            self._desktop_error(conversation, instruction, announce, deliver, typed=typed)
-            return True
+            self._status("hermes_fallback", 0)
+            return False
 
         if not isinstance(target, str) or not target.strip():
-            self._desktop_error(conversation, instruction, announce, deliver, typed=typed)
-            return True
+            self._status("hermes_fallback", 0)
+            return False
         if not valid() or not ask_live():
             emit("cancelled", 0)
             return True
@@ -2819,8 +2819,8 @@ class DirectPipeline:
             except Exception:
                 gateway = None
         if gateway is None:
-            self._desktop_error(conversation, instruction, None, deliver, typed=typed)
-            return True
+            self._status("hermes_fallback", 0)
+            return False
         pieces = []
         next_frame = 0.0
 
@@ -2852,8 +2852,8 @@ class DirectPipeline:
             ):
                 emit("cancelled", 0)
                 return True
-            self._desktop_error(conversation, instruction, None, deliver, typed=typed)
-            return True
+            self._status("hermes_fallback", 0)
+            return False
         except Exception:
             fail()
             return True
@@ -2862,8 +2862,8 @@ class DirectPipeline:
             return True
         text = reply if isinstance(reply, str) else ""
         if not text.strip() or len(text) > MAX_TEXT_CHARS or not _is_supported_text(text):
-            self._desktop_error(conversation, instruction, None, deliver, typed=typed)
-            return True
+            self._status("hermes_fallback", 0)
+            return False
         result = AskResult("answer", text)
         deliver(
             conversation,
@@ -2874,28 +2874,6 @@ class DirectPipeline:
             typed=typed,
         )
         return True
-
-    def _desktop_error(
-        self,
-        conversation: AskConversation,
-        instruction: str,
-        announce: Optional[Callable[[str], None]],
-        deliver: Callable[..., bool],
-        *,
-        typed: bool = False,
-    ) -> None:
-        if callable(announce):
-            announce(instruction)
-        words = "I couldn't reach Hermes Desktop. Open the app and try again."
-        result = AskResult("answer", words)
-        deliver(
-            conversation,
-            instruction,
-            result,
-            answer_text=words,
-            used_screen=False,
-            typed=typed,
-        )
 
     def _run_edit_job(
         self,
@@ -3522,6 +3500,7 @@ class DirectPipeline:
                     and not conversation.rows
                     and conversation.image is None
                     and self._desktop_eligible(conversation)
+                    and (typed_text is not None or plain_voice_question(instruction))
                 ):
                     if self._submit_desktop(
                         conversation,

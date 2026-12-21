@@ -1200,18 +1200,13 @@ def save_hermes_enabled(enabled: bool) -> None:
     _save_ask_flag("hermes_enabled", bool(enabled))
 
 
-def load_hermes_desktop() -> bool:
+def hermes_desktop_installed() -> bool:
     try:
-        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
+        from bridge.hermes_engine import find_hermes_command
+
+        return find_hermes_command() is not None
     except Exception:
         return False
-    if not isinstance(data, dict):
-        return False
-    return data.get("hermes_desktop") is True
-
-
-def save_hermes_desktop(enabled: bool) -> None:
-    _save_ask_flag("hermes_desktop", bool(enabled))
 
 
 def load_active_scope() -> str:
@@ -2878,21 +2873,24 @@ class AskPanelController:
                 desktop_target = None
         if desktop_target is None and self._hermes_active():
             scope_id = self.active_scope()
-            engine = self._hermes_engine
-            persistent = self._scope_persistent(scope_id)
-            ready = engine is not None and self._engine_ready(engine, scope_id)
-            if (
-                self._conversation_has_no_context(pipeline)
-                and ready
-                and callable(getattr(pipeline, "submit_agent_typed", None))
-            ):
-                if self._submit_hermes(pipeline, question):
-                    return
-            elif engine is not None and not ready:
-                try:
-                    engine.warm(scope_id, persistent)
-                except Exception:
-                    pass
+            if scope_id == "personal":
+                pass
+            else:
+                engine = self._hermes_engine
+                persistent = self._scope_persistent(scope_id)
+                ready = engine is not None and self._engine_ready(engine, scope_id)
+                if (
+                    self._conversation_has_no_context(pipeline)
+                    and ready
+                    and callable(getattr(pipeline, "submit_agent_typed", None))
+                ):
+                    if self._submit_hermes(pipeline, question):
+                        return
+                elif engine is not None and not ready:
+                    try:
+                        engine.warm(scope_id, persistent)
+                    except Exception:
+                        pass
         try:
             if desktop_target is not None:
                 accepted = bool(
@@ -2941,6 +2939,11 @@ class AskPanelController:
     def ask_voice_memory(self, pipeline, conversation, question, live):
         from bridge.hermes_engine import HermesUnavailableError
 
+        try:
+            if self.active_scope() == "personal":
+                return None
+        except Exception:
+            return None
         if self._current_pipeline() is not pipeline or not self._hermes_active():
             return None
         engine = self._hermes_engine
@@ -2977,7 +2980,15 @@ class AskPanelController:
 
     def _desktop_enabled(self) -> bool:
         try:
-            return bool(load_hermes_desktop())
+            if not hermes_desktop_installed():
+                return False
+        except Exception:
+            return False
+        callback = self._hermes_enabled
+        if callback is None:
+            return True
+        try:
+            return bool(callback())
         except Exception:
             return False
 
@@ -2993,19 +3004,28 @@ class AskPanelController:
             text = getattr(snapshot, "text", None)
             if isinstance(text, str) and text.strip():
                 return None
+        gateway = self.desktop_gateway()
+        if gateway is None:
+            return None
+        ready = getattr(gateway, "ready", None)
+        try:
+            is_ready = bool(ready()) if callable(ready) else False
+        except Exception:
+            is_ready = False
+        if not is_ready:
+            warm = getattr(gateway, "warm", None)
+            if callable(warm):
+                try:
+                    warm()
+                except Exception:
+                    pass
+            return None
         try:
             from bridge.hermes_target import resolve_target
 
-            target = resolve_target()
+            return resolve_target()
         except Exception:
-            return ""
-        if isinstance(target, str) and target.strip():
-            try:
-                self.desktop_gateway()
-            except Exception:
-                pass
-            return target
-        return ""
+            return None
 
     def desktop_gateway(self) -> Any:
         if not self._desktop_enabled():
@@ -3548,7 +3568,7 @@ def run_tray(
         except Exception:
             pass
     try:
-        if load_hermes_desktop():
+        if hermes_desktop_installed():
             from bridge.hermes_target import ensure_plugin_installed
 
             ensure_plugin_installed()
@@ -3557,7 +3577,7 @@ def run_tray(
     # Discovering the Hermes gateway takes seconds; start it now so the
     # first ▼ press does not pay for it.
     try:
-        if load_hermes_desktop():
+        if hermes_desktop_installed():
             warm_desktop = getattr(ask_controller, "desktop_gateway", None)
             if callable(warm_desktop):
                 warm_desktop()
@@ -3966,46 +3986,6 @@ def run_tray(
             except Exception:
                 pass
 
-    def toggle_hermes_desktop() -> None:
-        try:
-            current = bool(load_hermes_desktop())
-        except Exception:
-            current = False
-        enabled = not current
-        try:
-            save_hermes_desktop(enabled)
-        except Exception as exc:
-            print(f"config_error {type(exc).__name__}", flush=True)
-            notify("Could not save the Hermes Desktop setting.")
-            return
-        if enabled:
-            try:
-                from bridge.hermes_target import ensure_plugin_installed
-
-                ensure_plugin_installed()
-            except Exception as exc:
-                print(f"config_error {type(exc).__name__}", flush=True)
-                try:
-                    save_hermes_desktop(False)
-                except Exception:
-                    pass
-                notify("Could not install Passport Voice in Hermes Desktop.")
-                return
-            notify("Passport Voice is ready. Turn it on in Hermes Desktop plugins.")
-            warm_desktop = getattr(ask_controller, "desktop_gateway", None)
-            if callable(warm_desktop):
-                try:
-                    warm_desktop()
-                except Exception:
-                    pass
-        else:
-            closer = getattr(ask_controller, "_close_desktop_gateway", None)
-            if callable(closer):
-                try:
-                    closer()
-                except Exception:
-                    pass
-
     def set_scope(scope_id: str) -> None:
         setter = getattr(ask_controller, "set_scope", None)
         if callable(setter):
@@ -4214,9 +4194,6 @@ def run_tray(
                     item("Use Hermes memory",
                          lambda *_: toggle_hermes(),
                          checked=lambda _: bool(load_hermes_enabled())),
-                    item("Talk to Hermes Desktop",
-                         lambda *_: toggle_hermes_desktop(),
-                         checked=lambda _: bool(load_hermes_desktop())),
                     item("Off the record (don't remember)",
                          lambda *_: toggle_off_record(),
                          checked=lambda _: _active_scope_id() == "temporary"),
