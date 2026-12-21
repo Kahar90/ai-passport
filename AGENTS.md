@@ -17,11 +17,11 @@ explain a step to the user. For development work in this repository, see the
   flashing erases its paired computers. Flash only after they agree.
 - The user types the computer name and the pairing code in the **Set up
   Passport** window. Don't click through that window for them.
-- Turn on **Polish dictation with AI** or **Edit selected text by voice** only
-  when the user asks. Both send text to DeepSeek.
-- Ask is on by default. Ask sends the selected text, or the captured screen
-  area as an image, to DeepSeek. With **Ask can search the web** on, DeepSeek
-  may search the web or open links for the question.
+- Turn on **Polish dictation with AI** only when the user asks. It sends text
+  to DeepSeek.
+- Ask, ▼ requests, screen snips and walkthroughs need Hermes Desktop installed,
+  running, with a model set up. Without it Passport shows **Hermes is offline**.
+  ▲ dictation works without Hermes.
 - Don't print `hermes config show` or the Hermes `.env` file, which can
   contain keys.
 - Stop and report when a check fails. Don't skip a check.
@@ -193,8 +193,8 @@ if ((Split-Path -Parent $dir) -eq "$env:USERPROFILE\Downloads" -and
 
 ## 7. Optional: turn on the AI features
 
-Do this step only when the user asks for AI polishing or editing by voice.
-Both features need a DeepSeek API key.
+Do this step only when the user asks for AI polishing. It needs a DeepSeek
+API key.
 
 Explain that Custom Words may be sent with each AI request. Ask the user
 to right-click the Passport tray icon, choose **Dictation settings…**, enable **Settings → Advanced → Experimental Features**, turn on
@@ -210,19 +210,18 @@ to right-click the Passport tray icon, choose **Dictation settings…**, enable 
 | **API Key** | The user's DeepSeek key, typed by the user |
 
 Then ask the user to right-click the Passport tray icon, open **Advanced**,
-and check the features they want. Polishing sends each transcript to
-DeepSeek. Editing by voice sends the selected text and the spoken
-instruction. Ask sends the selected text, or the captured screen area as an
-image, to DeepSeek. With **Ask can search the web** on, DeepSeek may search
-the web or open links for the question. Audio never leaves the computer.
+and check **Polish dictation with AI**. Polishing sends each transcript to
+DeepSeek. Audio never leaves the computer.
 
-**Ask with Ctrl+Alt+/** is on by default in **Advanced**, and so is **Ask can
-search the web**. With text selected the user holds ▼ and asks a question, or
-presses Ctrl+Alt+/ to open the Ask panel and type or speak the question. With
-nothing selected, Ctrl+Alt+/ starts a drag-to-capture overlay for a screen
-area. Answers appear in a panel, with up to three clickable source sites when
-web search was used. Turn **Ask can search the web** off if the user does not
-want DeepSeek to search the web or open links.
+Ask, ▼ requests, screen snips and walkthroughs need Hermes Desktop installed,
+running, with a model set up (see [Set up Hermes](#set-up-hermes)). Without it
+Passport shows **Hermes is offline**. ▲ dictation works without Hermes.
+
+**Ask with Ctrl+Alt+/** is on by default in **Advanced**. With text selected
+the user holds ▼ and asks a question, or presses Ctrl+Alt+/ to open the Ask
+panel and type or speak the question. With nothing selected, Ctrl+Alt+/ starts
+a drag-to-capture overlay for a screen area. Answers appear in a panel, with up
+to three clickable source sites when web search was used.
 
 **Ask with Ctrl+Alt+Space** is the hardware-free companion. It opens the Ask
 panel without a Bluetooth Passport and without a text selection, so the user
@@ -237,18 +236,16 @@ hold mode, release ▼ to send. Answers appear as Hermes writes them.
 keep their existing routes. Passport uses the words in a voice question
 to decide whether it needs screen context.
 
-**Use Hermes memory** is on by default and needs Hermes Desktop installed.
 Hermes sends your requests and relevant history to the model you chose in
-Hermes and keeps its memory in Hermes Desktop. Quick Ask handles questions
-while the Hermes gateway starts or when it is unavailable. Those turns do not
-enter Hermes memory.
+Hermes and keeps its memory in Hermes Desktop. If Hermes is not running,
+Passport shows **Hermes is offline**.
 
 ### Set up Hermes
 
 Do this part when the user has Hermes Desktop or wants ▼ to use Hermes, even
-without the other AI features. Spoken ▼ requests go to Hermes only when Hermes
-has a default model that its provider accepts. Without one, every Hermes turn
-fails and Passport answers with Quick Ask instead.
+without the other AI features. Ask, ▼ requests, screen snips and walkthroughs
+go to Hermes Desktop. Without it installed, running, with a model set up,
+Passport shows **Hermes is offline**.
 
 Ask the user to install
 [Hermes Desktop](https://hermesagent.com/docs/user-guide/desktop), open it
@@ -277,10 +274,6 @@ Hermes Desktop doesn't need to stay open. Passport talks to Hermes's gateway
 and starts it when it isn't running. The first ▼ after a start takes about 15
 seconds.
 
-**Off the record (don't remember)** in **Advanced** stops Passport from
-remembering. Turn it on to keep an Ask out of memory, and turn it off to go
-back to the shared memory.
-
 For computer use, the user also installs the
 [DeepSeek Harness](https://www.deepseek.com/en/harness/) desktop app in the
 folder its installer suggests, opens it, and signs in or adds their key there.
@@ -290,7 +283,8 @@ computer use…**, Passport can't find the app. Files that a task makes go to th
 
 To test editing by voice, the user selects a word in Notepad, holds ▼, says
 "change this to hello", and lets go. The Passport shows **Updated**, and the
-word changes. If the Passport shows **Edit failed**, check the table above.
+word changes. If the screen shows **Hermes is offline**, go through
+[Set up Hermes](#set-up-hermes) again.
 
 ## If a step fails
 
@@ -301,7 +295,7 @@ word changes. If the Passport shows **Edit failed**, check the table above.
 | The setup window says Windows remembers an old pairing | In **Settings > Bluetooth & devices**, remove **Passport Minutes**. Select **Try again**. |
 | The log shows `connect_error` again and again | Ask the user to press a button on the Passport and keep it within a few metres. |
 | **Select text first** with text selected | Ask the user to click in the field again and reselect. Terminals never support editing by voice. |
-| ▼ answers come from Quick Ask, or the log shows `hermes_fallback` | Run the check in [Set up Hermes](#set-up-hermes). Fix the default model if it fails. |
+| ▼ answers don't show up, or the Passport shows **Hermes is offline** | Run the check in [Set up Hermes](#set-up-hermes). Fix the default model if it fails. |
 
 The log at `%LOCALAPPDATA%\Passport\bridge.log` holds event names and
 numbers, never the user's words. It's safe to read and quote.

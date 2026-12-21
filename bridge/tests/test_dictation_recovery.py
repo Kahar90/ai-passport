@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from bridge.ask import AskResult
 from bridge.direct import (
     DirectControl,
     DirectPipeline,
@@ -210,20 +211,56 @@ class _NullOutbound:
         pass
 
 
-class FakeEditor:
+class FakeEditAsker:
+    """A Hermes-style asker that can block and answers with a replace result."""
+
     def __init__(self, result="Edited.", block=None, release=None):
         self.result = result
         self.block = block
         self.release = release
         self.calls = []
+        self.last_walkthrough = None
 
-    def edit(self, selected, instruction):
-        self.calls.append((selected, instruction))
+    def ask(self, target, prompt, *, images=(), allowed=(), on_chunk=None,
+            on_state=None, new_chat=False):
+        self.calls.append((target, prompt))
         if self.block is not None:
             self.block.set()
             if self.release is not None:
                 self.release.wait(5.0)
-        return self.result
+        return AskResult("replace", self.result)
+
+    def cancel(self):
+        pass
+
+
+class EditController:
+    """The on_conversation object that serves the fake Hermes asker."""
+
+    def __init__(self, asker=None, target="hermes-target"):
+        self._asker = asker
+        self._target = target
+
+    def hermes_asker(self):
+        return self._asker
+
+    def resolve_desktop_target(self, snapshot=None):
+        return self._target
+
+    def web_enabled(self):
+        return False
+
+    def task_enabled(self):
+        return False
+
+    def on_ask_state(self, state, question=None):
+        pass
+
+    def on_companion_event(self, name, data=None):
+        pass
+
+    def __call__(self, conversation, result=None):
+        pass
 
 
 class FakeSelection:
@@ -251,8 +288,8 @@ class LaneTests(unittest.TestCase):
             FakeFocus(),
             on_status=lambda name, number: statuses.append((name, number)),
             temp_dir=str(temp_dir),
-            editor=editor,
             selection=selection,
+            on_conversation=EditController(editor),
         )
         self.addCleanup(pipeline.close)
         return pipeline, statuses
@@ -261,7 +298,7 @@ class LaneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             block = threading.Event()
             release = threading.Event()
-            editor = FakeEditor(block=block, release=release)
+            editor = FakeEditAsker(block=block, release=release)
             selection = FakeSelection()
             paster = FakePaster()
             pipeline, statuses = self.make(
@@ -360,15 +397,15 @@ class SeparateDecoderTests(unittest.TestCase):
             temp_dir.mkdir(exist_ok=True)
             dictation_decoder = TrackingDecoder()
             selection = FakeSelection()
-            editor = FakeEditor(result="Edited.")
+            editor = FakeEditAsker(result="Edited.")
             pipeline = DirectPipeline(
                 dictation_decoder,
                 FakeTranscriber(text="hello"),
                 FakePaster(),
                 FakeFocus(),
                 temp_dir=str(temp_dir),
-                editor=editor,
                 selection=selection,
+                on_conversation=EditController(editor),
             )
             self.addCleanup(pipeline.close)
             edit_decoder = pipeline._edit_decoder
@@ -380,7 +417,8 @@ class SeparateDecoderTests(unittest.TestCase):
             self.assertTrue(pipeline.wait_idle(5.0))
             self.assertEqual(edit_decoder.decodes, len(frames))
             self.assertEqual(dictation_decoder.decodes, 0)
-            self.assertEqual(editor.calls, [("hello", "hello")])
+            self.assertEqual(len(editor.calls), 1)
+            self.assertIn("hello", editor.calls[0][1])
 
 
 class EditDecoderFallbackTests(unittest.TestCase):

@@ -115,17 +115,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="direct mode: send text and Custom Words to the Minutes AI provider",
     )
     parser.add_argument(
-        "--edit",
-        "--edit-selection",
-        dest="edit",
-        action="store_true",
-        help=(
-            "direct mode: selected text, spoken instruction and Custom Words "
-            "are sent to DeepSeek through Minutes "
-            "--edit-selection"
-        ),
-    )
-    parser.add_argument(
         "--fast-ac",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -569,15 +558,12 @@ def _build_direct_runtime(
         DirectControl,
         DirectPipeline,
         DirectSink,
-        MinutesAsker,
-        MinutesEditor,
         MinutesPolisher,
         MinutesTranscriber,
         WindowsClipboardPaster,
         WindowsForegroundTracker,
         failed_wav_dir,
         find_minutes_exe,
-        minutes_supports,
     )
     from .keys import WindowsKeySink
 
@@ -587,53 +573,16 @@ def _build_direct_runtime(
     exe = find_minutes_exe(args.minutes_exe)
     transcriber = MinutesTranscriber(exe, timeout=args.timeout)
     polisher = MinutesPolisher(exe)
-    editor = MinutesEditor(exe)
     selection = _load_selection_adapter()
-    edit_supported = False
-    asker = None
-    if selection is not None:
-        try:
-            edit_supported = bool(minutes_supports(exe, "--edit-selection"))
-        except Exception:
-            edit_supported = False
-        if edit_supported:
-            try:
-                ask_supported = bool(minutes_supports(exe, "--ask-selection"))
-            except Exception:
-                ask_supported = False
-            if ask_supported:
-                asker = MinutesAsker(exe)
-    companion_supported = False
-    if asker is not None:
-        try:
-            companion_supported = bool(minutes_supports(exe, "screen-router"))
-        except Exception:
-            companion_supported = False
-    companion_progress = False
-    if companion_supported:
-        try:
-            companion_progress = bool(minutes_supports(exe, "screen-progress"))
-        except Exception:
-            companion_progress = False
-    task_supported = None
+    # Hermes is the only brain. Ask and walkthroughs are available whenever a
+    # selection adapter exists; Hermes decides whether a request is a task.
+    companion_supported = selection is not None
 
     def task_enabled() -> bool:
-        nonlocal task_supported
-        if task_supported is not None:
-            return task_supported
-        supported = False
-        if companion_supported:
-            try:
-                supported = bool(minutes_supports(exe, "task-router"))
-            except Exception:
-                supported = False
-        task_supported = supported
-        return task_supported
-    if asker is not None:
-        asker = MinutesAsker(exe, progress=companion_progress)
+        return companion_supported
 
     def edit_enabled() -> bool:
-        return bool(getattr(args, "edit", False)) and edit_supported
+        return selection is not None
 
     key_sink = WindowsKeySink()
     paster = WindowsClipboardPaster(key_sink)
@@ -668,8 +617,6 @@ def _build_direct_runtime(
         failed_dir=failed_wav_dir(),
         polisher=polisher,
         polish_enabled=lambda: _polish_enabled(args),
-        editor=editor,
-        asker=asker,
         selection=selection,
         on_edit_recovery=on_edit_recovery,
         progress=progress,
@@ -829,8 +776,6 @@ async def _run_bridge(
 
     def edit_enabled() -> bool:
         if getattr(args, "mode", "direct") != "direct":
-            return False
-        if not bool(getattr(args, "edit", False)):
             return False
         checker = getattr(control, "edit_available", None)
         if callable(checker):

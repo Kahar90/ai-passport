@@ -116,9 +116,44 @@ class FakeAsker:
         self.cancel_count += 1
 
 
+class _HermesAdapter:
+    """Drive a FakeAsker through the Hermes asker signature."""
+
+    def __init__(self, fake):
+        self.fake = fake
+        self.last_walkthrough = None
+
+    def ask(
+        self, target, prompt, *, images=(), allowed=(), on_chunk=None,
+        on_state=None, new_chat=False,
+    ):
+        import base64
+
+        payload = {
+            "prompt": prompt,
+            "instruction": prompt,
+            "images": tuple(images),
+            "web": False,
+        }
+        if images:
+            first = images[0]
+            payload["image"] = {
+                "mime": first.mime,
+                "data": base64.b64encode(first.data).decode("ascii"),
+            }
+        result = self.fake.ask(payload)
+        self.last_walkthrough = getattr(self.fake, "walkthrough", None)
+        return result
+
+    def cancel(self):
+        self.fake.cancel()
+
+
 class RecordingConversation:
-    def __init__(self, raise_callbacks=False):
+    def __init__(self, raise_callbacks=False, asker=None, target="hermes-target"):
         self.raise_callbacks = raise_callbacks
+        self._asker = asker
+        self._target = target
         self.companion_events = []
         self.ask_states = []
         self.conversations = []
@@ -149,6 +184,14 @@ class RecordingConversation:
         self.task_notes.append(text)
         if self.raise_callbacks:
             raise RuntimeError("task note callback failed")
+
+    def hermes_asker(self):
+        if self._asker is None:
+            return None
+        return _HermesAdapter(self._asker)
+
+    def resolve_desktop_target(self, snapshot=None):
+        return self._target
 
 
 def guide_reply(
@@ -235,7 +278,7 @@ class GuideMicBaseTests(unittest.TestCase):
         self.editor = editor if editor is not None else FakeEditor()
         self.paster = FakePaster()
         self.transcriber = transcriber if transcriber is not None else FakeTranscriber()
-        self.record = record if record is not None else RecordingConversation()
+        self.record = record if record is not None else RecordingConversation(asker=asker)
         screen_check = (
             screen_enabled if callable(screen_enabled) else (lambda: screen_enabled)
         )
@@ -441,11 +484,6 @@ class GuideVoiceGateTests(GuideMicBaseTests):
         finally:
             with self.pipeline._lock:
                 self.pipeline._edit_active = False
-        self.pipeline._asker = None
-        try:
-            self.assertFalse(self.submit_voice("next", conversation))
-        finally:
-            self.pipeline._asker = asker
         self.pipeline.close()
         self.assertFalse(self.submit_voice("next", conversation))
         self.assertEqual(len(asker.payloads), 1)
@@ -902,13 +940,13 @@ class GuideVoiceFlowTests(GuideMicBaseTests):
         )
 
     def test_voice_callbacks_raising_do_not_break_flow(self):
-        record = RecordingConversation(raise_callbacks=True)
         asker = FakeAsker(
             [
                 guide_reply(caption="Open View.", more=True),
                 guide_reply(caption="Click Freeze Panes.", label="Freeze Panes", more=False),
             ]
         )
+        record = RecordingConversation(raise_callbacks=True, asker=asker)
         self.make(asker, record=record)
         conversation = self.start_guide()
         with mock.patch("bridge.direct.capture_window", return_value=CAPTURED_2), mock.patch(

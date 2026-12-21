@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from bridge import cli
+from bridge.ask import AskResult
 from bridge.audio import AudioError
 from bridge.config import Config, default_name
 from bridge.direct import (
@@ -24,7 +25,6 @@ from bridge.direct import (
     EditError,
     MAX_EDIT_STDOUT_BYTES,
     MAX_TEXT_CHARS,
-    MinutesEditor,
     OverlapError,
     minutes_supports,
 )
@@ -167,89 +167,6 @@ class ProtocolEditTests(unittest.TestCase):
         self.assertIsNone(status_from_direct_event("edit_cancelled"))
 
 
-class MinutesEditorTests(unittest.TestCase):
-    def make(self, process, exe="C:/Apps/Minutes.exe"):
-        fake = FakePopen(process)
-        return fake, MinutesEditor(exe, popen=fake)
-
-    def test_success_sends_exact_utf8_json_and_returns_text(self):
-        process = FakeProcess(
-            stdout=json.dumps(
-                {"text": "Bonjour, Kubernetes."}, ensure_ascii=False
-            ).encode("utf-8")
-        )
-        fake, editor = self.make(process)
-        selected = "bonjour Kubernetes"
-        instruction = "corrige la phrase"
-        self.assertEqual(editor.edit(selected, instruction), "Bonjour, Kubernetes.")
-        argv, kwargs = fake.calls[0]
-        self.assertEqual(argv, ["C:/Apps/Minutes.exe", "--edit-selection", "--json"])
-        self.assertIs(kwargs["shell"], False)
-        self.assertIs(kwargs["stdin"], subprocess.PIPE)
-        self.assertIs(kwargs["stdout"], subprocess.PIPE)
-        self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
-        self.assertEqual(process.stdin.data, json.dumps(
-            {"text": selected, "instruction": instruction},
-            ensure_ascii=False,
-        ).encode("utf-8"))
-        self.assertTrue(process.stdin.closed)
-        self.assertNotIn("--post-process", argv)
-
-    def test_failures_are_fail_closed(self):
-        cases = (
-            (FakeProcess(stdout=b'{"text": "x"}', returncode=3), False),
-            (FakeProcess(stdout=b""), False),
-            (FakeProcess(stdout=b"not json"), False),
-            (FakeProcess(stdout=b"[]"), False),
-            (FakeProcess(stdout=b'{"other": "x"}'), False),
-            (FakeProcess(stdout=b'{"text": 5}'), False),
-            (FakeProcess(stdout=b'{"text": ""}'), False),
-            (FakeProcess(stdout=b'{"text": "   "}'), False),
-            (FakeProcess(stdout=b'{"text": "\xff"}'), False),
-            (FakeProcess(stdout=b'{"text": "a\\u0000b"}'), False),
-            (FakeProcess(stdout=b'{"text": "\\ud800"}'), False),
-            (FakeProcess(stdout=b"x" * (MAX_EDIT_STDOUT_BYTES + 100)), False),
-            (FakeProcess(wait_exc=subprocess.TimeoutExpired(["Minutes.exe"], 1.0)), True),
-        )
-        for process, should_kill in cases:
-            with self.subTest(process=process):
-                fake, editor = self.make(process)
-                with self.assertRaises(EditError):
-                    editor.edit("original", "instruction")
-                if should_kill:
-                    self.assertTrue(process.killed)
-
-    def test_launch_error_and_invalid_input_do_not_launch(self):
-        fake = FakePopen(launch_exc=OSError(2, "missing"))
-        editor = MinutesEditor("C:/missing.exe", popen=fake)
-        with self.assertRaises(EditError):
-            editor.edit("original", "instruction")
-        self.assertEqual(len(fake.calls), 1)
-
-        process = FakeProcess(stdout=b'{"text": "x"}')
-        fake, editor = self.make(process)
-        for selected, instruction in (
-            ("", "instruction"),
-            ("original", ""),
-            ("bad\x00text", "instruction"),
-            ("bad\ud800text", "instruction"),
-            ("x" * (MAX_TEXT_CHARS + 1), "instruction"),
-        ):
-            with self.subTest(selected=selected[:10], instruction=instruction[:10]):
-                with self.assertRaises(EditError):
-                    editor.edit(selected, instruction)
-        self.assertEqual(fake.calls, [])
-
-    def test_timeout_scales_and_caps(self):
-        self.assertEqual(MinutesEditor._timeout_for("", ""), EDIT_MIN_TIMEOUT)
-        self.assertEqual(MinutesEditor._timeout_for("a" * 4400, "b"), EDIT_MAX_TIMEOUT)
-        self.assertGreater(MinutesEditor._timeout_for("a" * 400, "b"), EDIT_MIN_TIMEOUT)
-
-    def test_validation(self):
-        with self.assertRaises(Exception):
-            MinutesEditor("")
-
-
 class SupportsEditTests(unittest.TestCase):
     def test_detects_edit_selection_in_help(self):
         process = FakeProcess(stdout=b"usage: Minutes.exe --edit-selection --json")
@@ -334,6 +251,52 @@ class FakeEditor:
         return self.result
 
 
+class EditController:
+    """A controller that serves a Hermes asker for the edit path."""
+
+    def __init__(self, asker=None, target="hermes-target"):
+        self._asker = asker
+        self._target = target
+        self.pipeline = None
+
+    def attach_pipeline(self, pipeline):
+        self.pipeline = pipeline
+
+    def detach_pipeline(self, pipeline):
+        if self.pipeline is pipeline:
+            self.pipeline = None
+
+    def hermes_asker(self):
+        return self._asker
+
+    def resolve_desktop_target(self, snapshot=None):
+        return self._target
+
+    def web_enabled(self):
+        return False
+
+    def task_enabled(self):
+        return False
+
+    def on_ask_state(self, state, question=None):
+        pass
+
+    def on_companion_event(self, name, data=None):
+        pass
+
+    def __call__(self, conversation, result=None):
+        pass
+
+
+def edit_asker(result="Hello.", error=None):
+    """A FakeHermesAsker that answers every edit with a replace result."""
+    from bridge.tests.hermes_fakes import FakeHermesAsker
+
+    if error is not None:
+        return FakeHermesAsker(error=error)
+    return FakeHermesAsker(result=AskResult("replace", result))
+
+
 class FakeSelection:
     def __init__(self, text="hello", replace_result=True, capture_error=None, replace_error=None):
         self.snapshot = SimpleNamespace(text=text)
@@ -391,7 +354,13 @@ class PipelineEditTests(unittest.TestCase):
         events=None,
     ):
         self.transcriber = transcriber or FakeTranscriber()
-        self.editor = editor or FakeEditor()
+        if editor is not None and hasattr(editor, "error") and editor.error is not None:
+            self.asker = edit_asker(error=editor.error)
+        elif editor is not None and hasattr(editor, "result"):
+            self.asker = edit_asker(result=editor.result)
+        else:
+            self.asker = edit_asker()
+        self.controller = EditController(asker=self.asker)
         self.selection = selection or FakeSelection()
         self.events = events if events is not None else []
         self.statuses = dictation_statuses if dictation_statuses is not None else []
@@ -404,9 +373,9 @@ class PipelineEditTests(unittest.TestCase):
             on_dictation_status=self.statuses.append,
             polisher=FakePolisher(),
             polish_enabled=lambda: True,
-            editor=self.editor,
             selection=self.selection,
             on_edit_recovery=recovery,
+            on_conversation=self.controller,
             decoder_factory=decoder_factory,
         )
         return pipeline
@@ -427,7 +396,8 @@ class PipelineEditTests(unittest.TestCase):
             pipeline.close()
         self.assertEqual(self.transcriber.existed, [True])
         self.assertFalse(os.path.exists(self.transcriber.paths[0]))
-        self.assertEqual(self.editor.calls, [("hello", "make it formal")])
+        self.assertEqual(len(self.asker.calls), 1)
+        self.assertIn("make it formal", self.asker.calls[0]["prompt"])
         self.assertEqual(self.selection.replaces, [(snapshot, "Hello.")])
         self.assertEqual(
             self.statuses,
@@ -448,7 +418,7 @@ class PipelineEditTests(unittest.TestCase):
                     pipeline.close()
                 self.assertEqual(self.statuses, [DictationStatus.SELECT_TEXT_FIRST])
                 self.assertEqual(self.transcriber.paths, [])
-                self.assertEqual(self.editor.calls, [])
+                self.assertEqual(self.asker.calls, [])
                 self.assertEqual(self.selection.replaces, [])
 
     def test_replace_false_keeps_result_ready_to_copy(self):
@@ -524,7 +494,7 @@ class PipelineEditTests(unittest.TestCase):
             pipeline.close()
         self.assertEqual(self.statuses, [DictationStatus.EDIT_FAILED(0)])
         self.assertEqual(self.transcriber.paths, [])
-        self.assertEqual(self.editor.calls, [])
+        self.assertEqual(self.asker.calls, [])
 
     def test_cancelled_edit_skips_transcription_and_has_no_status(self):
         pipeline = self.make()
@@ -534,7 +504,7 @@ class PipelineEditTests(unittest.TestCase):
             pipeline.close()
         self.assertEqual(self.statuses, [])
         self.assertEqual(self.transcriber.paths, [])
-        self.assertEqual(self.editor.calls, [])
+        self.assertEqual(self.asker.calls, [])
         self.assertEqual(self.selection.replaces, [])
         self.assertIn(("cancelled", 0), self.events)
 
@@ -545,7 +515,7 @@ class PipelineEditTests(unittest.TestCase):
         snapshot = SimpleNamespace(text=selected)
         selection = FakeSelection(text=selected)
         transcriber = FakeTranscriber(instruction)
-        editor = FakeEditor(result)
+        controller = EditController(asker=edit_asker(result=result))
         output = io.StringIO()
         pipeline = DirectPipeline(
             FakeDecoder(),
@@ -554,8 +524,8 @@ class PipelineEditTests(unittest.TestCase):
             FakeFocus(),
             on_status=cli._event_printer,
             on_dictation_status=lambda status: None,
-            editor=editor,
             selection=selection,
+            on_conversation=controller,
         )
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             try:
@@ -588,7 +558,7 @@ class PipelineEditTests(unittest.TestCase):
             )
         finally:
             pipeline.close()
-        self.assertEqual(self.editor.calls, [])
+        self.assertEqual(self.asker.calls, [])
         self.assertEqual(self.selection.replaces, [])
         self.assertEqual(self.statuses, [DictationStatus.EDITING])
 
@@ -605,7 +575,8 @@ class PipelineEditTests(unittest.TestCase):
             return result
 
         transcriber.transcribe = transcribe
-        editor = FakeEditor("Hello.")
+        asker = edit_asker(result="Hello.")
+        controller = EditController(asker=asker)
         events = []
         statuses = []
         recovery = []
@@ -616,8 +587,8 @@ class PipelineEditTests(unittest.TestCase):
             FakeFocus(),
             on_status=lambda name, number: events.append((name, number)),
             on_dictation_status=statuses.append,
-            editor=editor,
             selection=selection,
+            on_conversation=controller,
             on_edit_recovery=lambda original, result: recovery.append(
                 (original, result)
             ),
@@ -639,7 +610,7 @@ class PipelineEditTests(unittest.TestCase):
             self.assertTrue(pipeline.wait_idle(5.0))
         finally:
             pipeline.close()
-        self.assertEqual(editor.calls, [])
+        self.assertEqual(asker.calls, [])
         self.assertEqual(selection.replaces, [])
         self.assertEqual(statuses, [DictationStatus.EDITING])
         self.assertEqual(recovery, [(snapshot.text, None)])
@@ -649,15 +620,16 @@ class PipelineEditTests(unittest.TestCase):
         allowed = [True]
         selection = FakeSelection()
         snapshot = selection.snapshot
-        editor = FakeEditor("Hello.")
-        original_edit = editor.edit
+        from bridge.tests.hermes_fakes import FakeHermesAsker
 
-        def edit(selected, instruction):
-            result = original_edit(selected, instruction)
-            allowed[0] = False
-            return result
+        class _FlipAsker(FakeHermesAsker):
+            def ask(self, *args, **kwargs):
+                result = super().ask(*args, **kwargs)
+                allowed[0] = False
+                return result
 
-        editor.edit = edit
+        asker = _FlipAsker(result=AskResult("replace", "Hello."))
+        controller = EditController(asker=asker)
         events = []
         statuses = []
         recovery = []
@@ -668,8 +640,8 @@ class PipelineEditTests(unittest.TestCase):
             FakeFocus(),
             on_status=lambda name, number: events.append((name, number)),
             on_dictation_status=statuses.append,
-            editor=editor,
             selection=selection,
+            on_conversation=controller,
             on_edit_recovery=lambda original, result: recovery.append(
                 (original, result)
             ),
@@ -691,7 +663,8 @@ class PipelineEditTests(unittest.TestCase):
             self.assertTrue(pipeline.wait_idle(5.0))
         finally:
             pipeline.close()
-        self.assertEqual(editor.calls, [(snapshot.text, "make it formal")])
+        self.assertEqual(len(asker.calls), 1)
+        self.assertIn("make it formal", asker.calls[0]["prompt"])
         self.assertEqual(selection.replaces, [])
         self.assertEqual(statuses, [DictationStatus.EDITING])
         self.assertEqual(recovery, [(snapshot.text, None)])
@@ -1129,14 +1102,15 @@ class EndToEndEditTests(unittest.TestCase):
         selection = FakeSelection(text=selected)
         snapshot = selection.snapshot
         transcriber = FakeTranscriber("make it shorter")
-        editor = FakeEditor("final text")
+        asker = edit_asker(result="final text")
+        controller = EditController(asker=asker)
         pipeline = DirectPipeline(
             FakeDecoder(),
             transcriber,
             FakePaster(),
             FakeFocus(),
-            editor=editor,
             selection=selection,
+            on_conversation=controller,
             on_dictation_status=lambda status: control.send_status(status),
         )
         sink = DirectSink(pipeline)
@@ -1175,321 +1149,14 @@ class EndToEndEditTests(unittest.TestCase):
             )
             self.assertTrue(all(p.session == 12 for p in status_packets))
             self.assertEqual(selection.replaces, [(snapshot, "final text")])
-            self.assertEqual(editor.calls, [(selected, "make it shorter")])
+            self.assertEqual(len(asker.calls), 1)
+            self.assertIn("make it shorter", asker.calls[0]["prompt"])
             self.assertEqual(transcriber.existed, [True])
             self.assertFalse(os.path.exists(transcriber.paths[0]))
             self.assertEqual(pipeline.last_edit_original, selected)
             self.assertEqual(pipeline.last_edit_result, "final text")
         finally:
             pipeline.close()
-
-
-class CliEditTests(unittest.TestCase):
-    def test_parser_edit_flags(self):
-        args = cli.build_parser().parse_args(["--mode", "direct", "--edit"])
-        self.assertTrue(args.edit)
-        args = cli.build_parser().parse_args(
-            ["--mode", "direct", "--edit-selection"]
-        )
-        self.assertTrue(args.edit)
-        self.assertFalse(cli.build_parser().parse_args([]).edit)
-        self.assertIn("--edit-selection", cli.build_parser().format_help())
-
-    def test_config_edit_default_false_and_round_trip(self):
-        self.assertFalse(Config("Office", "direct").edit)
-        self.assertTrue(Config("Office", "direct", False, True).edit)
-
-    def test_run_bridge_sends_edit_enable_only_direct_with_edit(self):
-        class Outbound:
-            def __init__(self):
-                self.sent = []
-
-            def send(self, packet):
-                self.sent.append(packet)
-
-        class Control:
-            def __init__(self):
-                self.sent = []
-
-            def edit_available(self):
-                return True
-
-            def send(self, packet):
-                self.sent.append(packet)
-
-            def press(self):
-                pass
-
-            def release(self):
-                pass
-
-            def abort(self):
-                pass
-
-            def force_release(self):
-                pass
-
-        class Transport:
-            async def connect(self, address, on_packet, on_disconnect):
-                return 131
-
-            async def disconnect(self):
-                pass
-
-        class Sender:
-            def __init__(self):
-                self.failed = False
-                self.errors = 0
-                self.packets = []
-
-            def bind(self, loop, transport):
-                pass
-
-            def unbind(self):
-                pass
-
-            def send(self, packet):
-                self.packets.append(packet)
-
-            async def writer(self):
-                await asyncio.Event().wait()
-
-        for mode, should_enable in (("direct", True), ("cable", False)):
-            with self.subTest(mode=mode):
-                sender = Sender()
-                args = cli.build_parser().parse_args(
-                    [
-                        "--mode",
-                        mode,
-                        "--edit",
-                        "--device",
-                        "AA:BB:CC:DD:EE:FF",
-                    ]
-                )
-                stop = asyncio.Event()
-
-                def on_event(name, number):
-                    if name == "connected":
-                        stop.set()
-
-                code = asyncio.run(
-                    cli._run_bridge(
-                        args,
-                        transport=Transport(),
-                        sender=sender,
-                        on_event=on_event,
-                        runtime_factory=lambda a, s: (
-                            SimpleNamespace(write=lambda p: None, flush=lambda: None),
-                            Control(),
-                            lambda: None,
-                        ),
-                        stop_event=stop,
-                    )
-                )
-                self.assertEqual(code, 0)
-                expected = [hello_packet(default_name())]
-                if should_enable:
-                    expected.append(Packet(TYPE_EDIT_ENABLE, 1, 0))
-                self.assertEqual(sender.packets, expected)
-
-    def test_edit_opt_out_reconnects_via_outer_loop_without_reenable(self):
-        class Control(FakeControl):
-            def __init__(self, allowed):
-                super().__init__(edit=False)
-                self.allowed = allowed
-
-            def edit_available(self):
-                return self.allowed[0]
-
-        transport = FakeTransport()
-        sender = FakeSender()
-        allowed = [True]
-        control = Control(allowed)
-        stop = asyncio.Event()
-        events = []
-
-        def on_event(name, number):
-            events.append((name, number))
-            if name == "connected":
-                loop = asyncio.get_running_loop()
-                if transport.connects == 1:
-                    loop.call_later(0.02, lambda: allowed.__setitem__(0, False))
-                elif transport.connects == 2:
-                    loop.call_later(0.05, stop.set)
-
-        args = cli.build_parser().parse_args(
-            [
-                "--mode",
-                "direct",
-                "--edit",
-                "--device",
-                "AA:BB:CC:DD:EE:FF",
-                "--reconnect-delay",
-                "0",
-            ]
-        )
-        code = asyncio.run(
-            cli._run_bridge(
-                args,
-                transport=transport,
-                sender=sender,
-                on_event=on_event,
-                runtime_factory=lambda a, s: (
-                    FakeAudio(),
-                    control,
-                    lambda: None,
-                ),
-                stop_event=stop,
-            )
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(transport.connects, 2)
-        self.assertEqual(
-            sender.packets,
-            [
-                hello_packet(default_name()),
-                Packet(TYPE_EDIT_ENABLE, 1, 0),
-                hello_packet(default_name()),
-            ],
-        )
-
-    def _build_direct_runtime_patched(
-        self,
-        args,
-        *,
-        selection,
-        find_exe,
-        supports=lambda exe, flag: True,
-        calls=None,
-    ):
-        from bridge import direct as direct_module
-        from bridge import keys as keys_module
-
-        if calls is not None:
-            def support_probe(exe, flag):
-                calls.append(exe)
-                return supports(exe, flag)
-        else:
-            support_probe = supports
-        with mock.patch.object(cli, "create_opus_decoder", lambda: SimpleNamespace(available=True)), \
-                mock.patch.object(cli, "_event_printer", lambda name, number: None), \
-                mock.patch.object(cli, "_load_selection_adapter", lambda: selection), \
-                mock.patch.object(direct_module, "find_minutes_exe", lambda explicit: find_exe), \
-                mock.patch.object(direct_module, "MinutesTranscriber", lambda exe, timeout: FakeTranscriber()), \
-                mock.patch.object(direct_module, "MinutesEditor", lambda exe: FakeEditor()), \
-                mock.patch.object(direct_module, "MinutesPolisher", lambda exe: FakePolisher()), \
-                mock.patch.object(direct_module, "WindowsClipboardPaster", lambda sink: FakePaster()), \
-                mock.patch.object(direct_module, "WindowsForegroundTracker", lambda: FakeFocus()), \
-                mock.patch.object(direct_module, "minutes_supports", support_probe), \
-                mock.patch.object(keys_module, "WindowsKeySink", lambda: object()):
-            return cli._build_direct_runtime(
-                args, SimpleNamespace(send=lambda p: None)
-            )
-
-    def test_direct_runtime_precomputes_support_and_respects_live_opt_in(self):
-        selection = FakeSelection()
-        calls = []
-        args = cli.build_parser().parse_args(["--mode", "direct", "--edit"])
-        sink, control, close = self._build_direct_runtime_patched(
-            args,
-            selection=selection,
-            find_exe="C:/Minutes/Minutes.exe",
-            calls=calls,
-        )
-        try:
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
-            self.assertTrue(control.edit_available())
-            args.edit = False
-            self.assertFalse(control.edit_available())
-            args.edit = True
-            self.assertTrue(control.edit_available())
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
-        finally:
-            close()
-
-    def test_direct_runtime_precomputes_support_when_started_off(self):
-        selection = FakeSelection()
-        calls = []
-        args = cli.build_parser().parse_args(["--mode", "direct"])
-        sink, control, close = self._build_direct_runtime_patched(
-            args,
-            selection=selection,
-            find_exe="C:/Minutes/Minutes.exe",
-            calls=calls,
-        )
-        try:
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
-            self.assertFalse(control.edit_available())
-            args.edit = True
-            self.assertTrue(control.edit_available())
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"])
-        finally:
-            close()
-
-    def test_direct_runtime_unsupported_engine_stays_off(self):
-        selection = FakeSelection()
-        calls = []
-        args = cli.build_parser().parse_args(["--mode", "direct", "--edit"])
-        sink, control, close = self._build_direct_runtime_patched(
-            args,
-            selection=selection,
-            find_exe="C:/Minutes/Minutes.exe",
-            supports=lambda exe, flag: False,
-            calls=calls,
-        )
-        try:
-            self.assertEqual(calls, ["C:/Minutes/Minutes.exe"])
-            self.assertFalse(control.edit_available())
-        finally:
-            close()
-
-    def test_direct_runtime_without_selection_adapter_stays_off(self):
-        calls = []
-        args = cli.build_parser().parse_args(["--mode", "direct", "--edit"])
-        sink, control, close = self._build_direct_runtime_patched(
-            args,
-            selection=None,
-            find_exe="C:/Minutes/Minutes.exe",
-            calls=calls,
-        )
-        try:
-            self.assertEqual(calls, [])
-            self.assertFalse(control.edit_available())
-        finally:
-            close()
-
-    def test_direct_runtime_wires_asker_only_when_ask_supported(self):
-        selection = FakeSelection()
-        args = cli.build_parser().parse_args(["--mode", "direct", "--edit"])
-        calls = []
-        sink, control, close = self._build_direct_runtime_patched(
-            args,
-            selection=selection,
-            find_exe="C:/Minutes/Minutes.exe",
-            calls=calls,
-        )
-        try:
-            self.assertIsNotNone(control._pipeline._asker)
-            self.assertEqual(
-                calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"]
-            )
-        finally:
-            close()
-        calls = []
-        sink, control, close = self._build_direct_runtime_patched(
-            args,
-            selection=selection,
-            find_exe="C:/Minutes/Minutes.exe",
-            supports=lambda exe, flag: flag == "--edit-selection",
-            calls=calls,
-        )
-        try:
-            self.assertIsNone(control._pipeline._asker)
-            self.assertEqual(
-                calls, ["C:/Minutes/Minutes.exe", "C:/Minutes/Minutes.exe"]
-            )
-        finally:
-            close()
 
 
 if __name__ == "__main__":

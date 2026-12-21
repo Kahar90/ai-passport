@@ -44,6 +44,9 @@ def status_from_direct_event(event: str, number: int = 0) -> Optional[DictationS
         "ms_paste",
         "ms_total",
         "ms_answer",
+        "hermes_unavailable",
+        "guide_started",
+        "guide_done",
     ):
         return None
     if name == "pasted":

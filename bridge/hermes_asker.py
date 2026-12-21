@@ -13,6 +13,40 @@ from typing import Iterable, Optional, Sequence
 from .ask import AskImage, AskResult
 from .passport_mcp import Hands
 
+# Numeric reason codes for the ``hermes_unavailable`` status event.
+REASON_NOT_INSTALLED = 1
+REASON_NOT_REACHABLE = 2
+REASON_REJECTED = 3
+REASON_OTHER = 4
+
+_NOT_REACHABLE_WORDS = (
+    "no target",
+    "gateway unavailable",
+    "not ready",
+    "closed",
+    "disconnected",
+    "timeout",
+)
+
+
+def reason_code(exc: BaseException) -> int:
+    """Map a gateway failure to one of the numeric reason codes."""
+
+    try:
+        from .hermes_gateway import GatewayRejected
+    except Exception:
+        GatewayRejected = None  # type: ignore[assignment]
+    if GatewayRejected is not None:
+        try:
+            if isinstance(exc, GatewayRejected):
+                return REASON_REJECTED
+        except TypeError:
+            pass
+    message = str(exc).strip().lower()
+    if any(word in message for word in _NOT_REACHABLE_WORDS):
+        return REASON_NOT_REACHABLE
+    return REASON_OTHER
+
 
 def compose_prompt(
     instruction: str,
@@ -111,4 +145,4 @@ class HermesAsker:
         return AskResult("answer", reply, used_screen=used_screen)
 
 
-__all__ = ["HermesAsker", "compose_prompt"]
+__all__ = ["HermesAsker", "compose_prompt", "reason_code"]
