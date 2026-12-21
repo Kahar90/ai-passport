@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import subprocess
 import tempfile
@@ -28,6 +29,10 @@ from urllib.parse import urlsplit
 from bridge.hermes_command import find_hermes_command
 from bridge.hermes_target import PASSPORT_CHAT
 
+# A dropped loopback socket is handled quietly; never let the websockets
+# library print its own tracebacks to stdout/stderr.
+logging.getLogger("websockets").setLevel(logging.CRITICAL)
+
 CREATE_NO_WINDOW = 0x08000000
 
 PROTOCOL = "hermes-gateway-v1"
@@ -40,10 +45,9 @@ CONNECT_TIMEOUT = 15.0
 # How long ``gateway attach --recover`` may spend starting Hermes's gateway.
 # It stays under DISCOVERY_TIMEOUT, which bounds the whole attach call.
 START_TIMEOUT = 25
-# Hermes's own clients allow 45-60 s: the gateway can stall that long during
-# heavy work. The websockets default (20 s) dropped a healthy connection.
-PING_INTERVAL = 30.0
-PING_TIMEOUT = 60.0
+# No keepalive pings: Hermes's own local relay connects with ping_interval=None
+# and ping_timeout=None because its event loop stalls during heavy work. The
+# connection is loopback, so a dead gateway shows up as a closed socket.
 RESUME_TIMEOUT = 20.0
 SUBMIT_TIMEOUT = 20.0
 # A turn may run for minutes while Hermes works, so the wait ends only when
@@ -68,6 +72,10 @@ class GatewayCancelled(GatewayError):
 
 class GatewayRejected(GatewayError):
     """The gateway answered a request with a JSON-RPC error."""
+
+
+class _GatewayDisconnected(GatewayError):
+    """The loopback socket closed. Retried once with a fresh connection."""
 
 
 class _ResumeRejected(GatewayRejected):
@@ -253,7 +261,7 @@ class _Connection:
         try:
             self.ws.send(json.dumps(message, ensure_ascii=False))
         except Exception:
-            raise GatewayError("gateway disconnected")
+            raise _GatewayDisconnected("gateway disconnected")
 
     def recv(self, deadline: float) -> Dict[str, Any]:
         while True:
@@ -265,14 +273,14 @@ class _Connection:
             except TimeoutError:
                 raise GatewayError("gateway timeout")
             except Exception:
-                raise GatewayError("gateway disconnected")
+                raise _GatewayDisconnected("gateway disconnected")
             if isinstance(raw, bytes):
                 if len(raw) > MAX_MESSAGE_BYTES:
                     raise GatewayError("gateway message too large")
                 try:
                     raw = raw.decode("utf-8", "replace")
                 except Exception:
-                    raise GatewayError("gateway disconnected")
+                    raise _GatewayDisconnected("gateway disconnected")
             if not isinstance(raw, str):
                 continue
             if len(raw) > MAX_MESSAGE_BYTES:
@@ -386,8 +394,8 @@ class DesktopGateway:
                 proxy=None,
                 origin=None,
                 open_timeout=CONNECT_TIMEOUT,
-                ping_interval=PING_INTERVAL,
-                ping_timeout=PING_TIMEOUT,
+                ping_interval=None,
+                ping_timeout=None,
                 close_timeout=2,
                 max_size=MAX_MESSAGE_BYTES,
                 compression=None,
@@ -618,13 +626,24 @@ class DesktopGateway:
 
         conn = self._ensure_connection()
         try:
-            result = conn.request(
-                "session.create",
-                # No title: a titled create reopens the chat already holding
-                # that title. Hermes names the chat after its first turn.
-                {"request_id": pending},
-                timeout=RESUME_TIMEOUT,
-            )
+            try:
+                result = conn.request(
+                    "session.create",
+                    # No title: a titled create reopens the chat already holding
+                    # that title. Hermes names the chat after its first turn.
+                    {"request_id": pending},
+                    timeout=RESUME_TIMEOUT,
+                )
+            except _GatewayDisconnected:
+                # Before the prompt is submitted, so a closed idle socket is
+                # safe to retry once. The request_id makes the create idempotent.
+                self._drop_connection(conn)
+                conn = self._ensure_connection()
+                result = conn.request(
+                    "session.create",
+                    {"request_id": pending},
+                    timeout=RESUME_TIMEOUT,
+                )
         except GatewayError:
             self._drop_connection(conn)
             raise
@@ -695,11 +714,21 @@ class DesktopGateway:
     ) -> str:
         conn = self._ensure_connection()
 
-        # Resume the exact session; never silently create a new one.
+        # Resume the exact session; never silently create a new one. The resume
+        # runs before the prompt is submitted, so a closed idle socket here is
+        # safe to retry once with a fresh connection. A drop after submit is not
+        # retried (that would run the same turn twice).
         try:
-            result = conn.request(
-                "session.resume", {"session_id": session_id}, timeout=RESUME_TIMEOUT
-            )
+            try:
+                result = conn.request(
+                    "session.resume", {"session_id": session_id}, timeout=RESUME_TIMEOUT
+                )
+            except _GatewayDisconnected:
+                self._drop_connection(conn)
+                conn = self._ensure_connection()
+                result = conn.request(
+                    "session.resume", {"session_id": session_id}, timeout=RESUME_TIMEOUT
+                )
         except GatewayRejected:
             self._drop_connection(conn)
             raise _ResumeRejected("session resume rejected")

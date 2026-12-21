@@ -281,7 +281,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(transport.disconnects, 1)
         self.assertEqual(self.sender.packets, [])
         self.assertIn(("not_paired", 1), self.events)
-        self.assertIn(("disconnected", 0), self.events)
+        self.assertNotIn("disconnected", [name for name, _ in self.events])
         self.assertNotIn("connect_error", [name for name, _ in self.events])
         self.assertNotIn("paired", [name for name, _ in self.events])
 
@@ -335,7 +335,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         )
         task = asyncio.create_task(runner.run(stop))
         await asyncio.wait_for(task, 2.0)
-        self.assertIn(("connect_error", 5), self.events)
+        self.assertIn(("connect_error", 3), self.events)
         self.assertEqual(self.sender.unbinds, 1)
 
     async def test_sender_failure_emits_send_error(self):

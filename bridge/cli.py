@@ -854,17 +854,22 @@ async def _run_bridge(
     except (ValueError, OSError):
         handler_installed = False
     exit_code = 0
-    timeout_logged = [False]
+    # Reason codes already logged in this search streak, before any connection.
+    # A sleeping Passport fails the same way every cycle, so log each distinct
+    # reason once until a real connection resets the streak.
+    logged_codes: set = set()
+
+    reset_events = ("connected", "bluetooth_off", "elsewhere", "pairing", "not_paired")
 
     def runner_emit(name: str, number: int) -> None:
-        # A sleeping Passport makes a known-address connect time out every cycle.
-        # Log that timeout once per search streak, until a real connection resets it.
-        if name == "connected":
-            timeout_logged[0] = False
-        elif name == "connect_error" and number == 1:
-            if timeout_logged[0]:
+        # A state change (connected, Bluetooth back on, Passport left another
+        # computer) starts a fresh streak, so the next failure is logged again.
+        if name in reset_events:
+            logged_codes.clear()
+        elif name == "connect_error":
+            if number in logged_codes:
                 return
-            timeout_logged[0] = True
+            logged_codes.add(number)
         emit(name, number)
 
     try:
@@ -894,7 +899,7 @@ async def _run_bridge(
                 next_address = await _search_for_address(
                     args,
                     stop,
-                    emit,
+                    runner_emit,
                     discover=discover,
                     select=select,
                     local_address=local_address,

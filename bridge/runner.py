@@ -54,6 +54,11 @@ def _connect_reason_code(exc: BaseException) -> int:
 
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return 1
+    # Bleak often wraps a sleeping-device timeout in a BleakError or OSError
+    # whose message says "timeout"/"timed out" rather than raising TimeoutError.
+    message = str(exc).casefold()
+    if "timeout" in message or "timed out" in message:
+        return 1
     if type(exc).__name__ in ("BleDeviceNotFound", "BleDeviceError"):
         return 2
     if type(exc).__name__ in ("BleGattError", "BleProtocolError", "BlePairingError"):
