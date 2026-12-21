@@ -385,6 +385,7 @@ class PipelineEditTests(unittest.TestCase):
         editor=None,
         selection=None,
         decoder=None,
+        decoder_factory=None,
         recovery=None,
         dictation_statuses=None,
         events=None,
@@ -406,6 +407,7 @@ class PipelineEditTests(unittest.TestCase):
             editor=self.editor,
             selection=self.selection,
             on_edit_recovery=recovery,
+            decoder_factory=decoder_factory,
         )
         return pipeline
 
@@ -472,7 +474,7 @@ class PipelineEditTests(unittest.TestCase):
             {"transcriber": FakeTranscriber(error=RuntimeError("no"))},
             {"editor": FakeEditor(error=RuntimeError("no"))},
             {"editor": FakeEditor(result="   ")},
-            {"decoder": FakeDecoder(fail=True)},
+            {"decoder_factory": lambda: FakeDecoder(fail=True)},
         )
         for kwargs in cases:
             with self.subTest(kwargs=kwargs.keys()):

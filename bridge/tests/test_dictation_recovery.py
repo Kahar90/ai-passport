@@ -3,8 +3,10 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -12,9 +14,19 @@ from bridge.direct import (
     DirectControl,
     DirectPipeline,
     DirectSink,
+    OverlapError,
     list_failed_wavs,
 )
 from bridge.status import status_from_direct_event
+
+
+def _wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
 
 
 class FakeDecoder:
@@ -196,6 +208,179 @@ class LinkLossTests(RecoveryBase):
 class _NullOutbound:
     def send(self, packet):
         pass
+
+
+class FakeEditor:
+    def __init__(self, result="Edited.", block=None, release=None):
+        self.result = result
+        self.block = block
+        self.release = release
+        self.calls = []
+
+    def edit(self, selected, instruction):
+        self.calls.append((selected, instruction))
+        if self.block is not None:
+            self.block.set()
+            if self.release is not None:
+                self.release.wait(5.0)
+        return self.result
+
+
+class FakeSelection:
+    def __init__(self, text="hello"):
+        self.snapshot = SimpleNamespace(text=text)
+        self.replaces = []
+
+    def capture(self):
+        return self.snapshot
+
+    def replace(self, snapshot, text):
+        self.replaces.append((snapshot, text))
+        return True
+
+
+class LaneTests(unittest.TestCase):
+    def make(self, root, *, transcriber=None, paster=None, editor=None, selection=None):
+        temp_dir = Path(root) / "tmp"
+        temp_dir.mkdir(exist_ok=True)
+        statuses = []
+        pipeline = DirectPipeline(
+            FakeDecoder(),
+            transcriber or FakeTranscriber(),
+            paster or FakePaster(),
+            FakeFocus(),
+            on_status=lambda name, number: statuses.append((name, number)),
+            temp_dir=str(temp_dir),
+            editor=editor,
+            selection=selection,
+        )
+        self.addCleanup(pipeline.close)
+        return pipeline, statuses
+
+    def test_ten_dictations_paste_while_edit_job_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            block = threading.Event()
+            release = threading.Event()
+            editor = FakeEditor(block=block, release=release)
+            selection = FakeSelection()
+            paster = FakePaster()
+            pipeline, statuses = self.make(
+                tmp,
+                transcriber=FakeTranscriber(text="hello"),
+                paster=paster,
+                editor=editor,
+                selection=selection,
+            )
+            self.assertTrue(
+                pipeline.submit_edit([b"\x01"], 1, selection.snapshot, lambda t: True)
+            )
+            self.assertTrue(block.wait(5.0))
+            for index in range(10):
+                self.assertTrue(
+                    pipeline.submit([b"\x01"], 100 + index, 7, lambda t: True)
+                )
+                self.assertTrue(
+                    _wait_until(lambda count=index + 1: len(paster.texts) >= count)
+                )
+            self.assertEqual(paster.texts, ["hello"] * 10)
+            release.set()
+            self.assertTrue(pipeline.wait_idle(5.0))
+
+    def test_second_dictation_during_dictation_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            started = threading.Event()
+            release = threading.Event()
+            transcriber = FakeTranscriber(text="hello")
+
+            def transcribe(path):
+                transcriber.paths.append(path)
+                started.set()
+                release.wait(5.0)
+                return "hello"
+
+            transcriber.transcribe = transcribe
+            pipeline, statuses = self.make(tmp, transcriber=transcriber)
+            self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: True))
+            self.assertTrue(started.wait(5.0))
+            self.assertFalse(pipeline.submit([b"\x02"], 2, 7, lambda t: True))
+            self.assertIn("overlap_skipped", [name for name, _ in statuses])
+            release.set()
+            self.assertTrue(pipeline.wait_idle(5.0))
+
+    def test_edit_press_during_dictation_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            started = threading.Event()
+            release = threading.Event()
+            transcriber = FakeTranscriber(text="hello")
+
+            def transcribe(path):
+                transcriber.paths.append(path)
+                started.set()
+                release.wait(5.0)
+                return "hello"
+
+            transcriber.transcribe = transcribe
+            selection = FakeSelection()
+            pipeline, statuses = self.make(
+                tmp, transcriber=transcriber, selection=selection
+            )
+            sink = DirectSink(pipeline)
+            control = DirectControl(
+                sink,
+                FakeFocus(),
+                _NullOutbound(),
+                pipeline=pipeline,
+                selection=selection,
+                edit_enabled=lambda: True,
+            )
+            self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: True))
+            self.assertTrue(started.wait(5.0))
+            with self.assertRaises(OverlapError):
+                control.press_edit()
+            release.set()
+            self.assertTrue(pipeline.wait_idle(5.0))
+
+
+class SeparateDecoderTests(unittest.TestCase):
+    def test_edit_and_dictation_decode_on_separate_decoders(self):
+        class TrackingDecoder:
+            def __init__(self):
+                self.decodes = 0
+                self.chunk = struct.pack("<h", 1000)
+
+            def reset(self):
+                pass
+
+            def decode(self, payload):
+                self.decodes += 1
+                return self.chunk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp) / "tmp"
+            temp_dir.mkdir(exist_ok=True)
+            dictation_decoder = TrackingDecoder()
+            selection = FakeSelection()
+            editor = FakeEditor(result="Edited.")
+            pipeline = DirectPipeline(
+                dictation_decoder,
+                FakeTranscriber(text="hello"),
+                FakePaster(),
+                FakeFocus(),
+                temp_dir=str(temp_dir),
+                editor=editor,
+                selection=selection,
+            )
+            self.addCleanup(pipeline.close)
+            edit_decoder = pipeline._edit_decoder
+            self.assertIsNot(edit_decoder, dictation_decoder)
+            frames = [b"\x01", b"\x02", b"\x03"]
+            self.assertTrue(
+                pipeline.submit_edit(frames, 1, selection.snapshot, lambda t: True)
+            )
+            self.assertTrue(pipeline.wait_idle(5.0))
+            self.assertEqual(edit_decoder.decodes, len(frames))
+            self.assertEqual(dictation_decoder.decodes, 0)
+            self.assertEqual(editor.calls, [("hello", "hello")])
 
 
 if __name__ == "__main__":

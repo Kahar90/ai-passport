@@ -47,6 +47,7 @@ from .audio import (
     AudioError,
     MAX_PCM_BYTES,
     SAMPLE_RATE,
+    create_opus_decoder,
     write_wav,
 )
 from . import install
@@ -1635,6 +1636,7 @@ class DirectPipeline:
         companion: bool = False,
         screen_enabled: Optional[Callable[[], bool]] = None,
         clipboard: Optional[Any] = None,
+        decoder_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         if max_frames < 1:
             raise ValueError("max_frames must be >= 1")
@@ -1643,6 +1645,11 @@ class DirectPipeline:
         ):
             raise ValueError("failed_dir must be a non-empty path")
         self._decoder = decoder
+        # The edit/Ask lane runs on its own executor, so it needs its own
+        # decoder instance to avoid racing the dictation decoder. Prefer an
+        # explicit factory, then a fresh instance of the same type, then the
+        # standard Opus decoder used in production.
+        self._edit_decoder = self._build_edit_decoder(decoder, decoder_factory)
         self._transcriber = transcriber
         self._paster = paster
         self._polisher = polisher
@@ -1695,9 +1702,14 @@ class DirectPipeline:
         self._max_frames = max_frames
         self._lock = threading.Lock()
         self._busy = False
+        self._dictation_busy = False
         self._closed = False
         self._edit_active = False
         self._executor: Optional[ThreadPoolExecutor] = None
+        self._dictation_executor: Optional[ThreadPoolExecutor] = None
+        # Serializes only the final keystroke step (paste or replace selection)
+        # so the dictation lane and the Ask/edit lane never type at once.
+        self._keystroke_lock = threading.Lock()
         self._idle = threading.Event()
         self._idle.set()
         self._last_edit_original: Optional[str] = None
@@ -1711,10 +1723,51 @@ class DirectPipeline:
         self._active_fast_session: Any = None
         self._transcript_last = 0.0
 
+    @staticmethod
+    def _build_edit_decoder(
+        decoder: Any, decoder_factory: Optional[Callable[[], Any]]
+    ) -> Any:
+        if decoder_factory is not None:
+            try:
+                return decoder_factory()
+            except Exception:
+                pass
+        try:
+            fresh = type(decoder)()
+        except Exception:
+            fresh = None
+        if fresh is not None and fresh is not decoder:
+            return fresh
+        try:
+            return create_opus_decoder()
+        except Exception:
+            return decoder
+
     @property
     def busy(self) -> bool:
         with self._lock:
+            return self._dictation_busy
+
+    @property
+    def dictation_busy(self) -> bool:
+        with self._lock:
+            return self._dictation_busy
+
+    @property
+    def ask_busy(self) -> bool:
+        with self._lock:
             return self._busy
+
+    @property
+    def any_busy(self) -> bool:
+        with self._lock:
+            return self._busy or self._dictation_busy
+
+    def _refresh_idle_locked(self) -> None:
+        if self._busy or self._dictation_busy:
+            self._idle.clear()
+        else:
+            self._idle.set()
 
     @property
     def conversation(self) -> Optional[AskConversation]:
@@ -2026,23 +2079,23 @@ class DirectPipeline:
             self._cancel_session(session)
             return False
         with self._lock:
-            if self._closed or self._busy:
+            if self._closed or self._dictation_busy:
                 rejected = True
             else:
                 rejected = False
-                if self._executor is None:
-                    self._executor = ThreadPoolExecutor(
-                        max_workers=1, thread_name_prefix="bridge-direct"
+                if self._dictation_executor is None:
+                    self._dictation_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="bridge-dictation"
                     )
-                self._busy = True
-                self._idle.clear()
+                self._dictation_busy = True
+                self._refresh_idle_locked()
         if rejected:
             self._status("overlap_skipped", 0)
             self._cancel_session(session)
             return False
         try:
             with self._lock:
-                executor = self._executor
+                executor = self._dictation_executor
             if executor is None:
                 raise RuntimeError("executor unavailable")
             executor.submit(
@@ -2051,8 +2104,8 @@ class DirectPipeline:
         except Exception:
             self._cancel_session(session)
             with self._lock:
-                self._busy = False
-                self._idle.set()
+                self._dictation_busy = False
+                self._refresh_idle_locked()
             return False
         return True
 
@@ -2095,7 +2148,7 @@ class DirectPipeline:
                 )
             self._busy = True
             self._edit_active = True
-            self._idle.clear()
+            self._refresh_idle_locked()
             self._active_fast_session = session
             try:
                 self._executor.submit(
@@ -2114,7 +2167,7 @@ class DirectPipeline:
                 self._active_fast_session = None
                 self._busy = False
                 self._edit_active = False
-                self._idle.set()
+                self._refresh_idle_locked()
                 self._cancel_session(session)
                 return False
         return True
@@ -2370,7 +2423,7 @@ class DirectPipeline:
                 return False
             self._busy = True
             self._edit_active = True
-            self._idle.clear()
+            self._refresh_idle_locked()
             epoch = self._ask_epoch
         try:
             with self._lock:
@@ -2378,7 +2431,8 @@ class DirectPipeline:
                     return False
             self._notify_edit_recovery(conversation.text, text)
             try:
-                applied = bool(self._selection.replace(conversation.snapshot, text))
+                with self._keystroke_lock:
+                    applied = bool(self._selection.replace(conversation.snapshot, text))
             except Exception:
                 applied = False
             if not applied:
@@ -2393,7 +2447,7 @@ class DirectPipeline:
             with self._lock:
                 self._busy = False
                 self._edit_active = False
-                self._idle.set()
+                self._refresh_idle_locked()
 
     def transcribe_guide(self, wav_path: str) -> str:
         """Transcribe a guide voice utterance locally only."""
@@ -2487,7 +2541,7 @@ class DirectPipeline:
                     )
                 self._busy = True
                 self._edit_active = True
-                self._idle.clear()
+                self._refresh_idle_locked()
                 epoch = self._ask_epoch
                 try:
                     self._executor.submit(
@@ -2505,7 +2559,7 @@ class DirectPipeline:
                 except Exception:
                     self._busy = False
                     self._edit_active = False
-                    self._idle.set()
+                    self._refresh_idle_locked()
                     return False
         if rejected:
             self._status("overlap_skipped", 0)
@@ -3193,9 +3247,9 @@ class DirectPipeline:
                 pcm = bytearray()
                 decode_failed = False
                 try:
-                    self._decoder.reset()
+                    self._edit_decoder.reset()
                     for frame in frames:
-                        chunk = self._decoder.decode(frame)
+                        chunk = self._edit_decoder.decode(frame)
                         if len(pcm) + len(chunk) > MAX_PCM_BYTES:
                             raise AudioError("decoded audio too large")
                         pcm.extend(chunk)
@@ -3638,9 +3692,10 @@ class DirectPipeline:
                 applied = False
                 if self._selection is not None:
                     try:
-                        applied = bool(
-                            self._selection.replace(conversation.snapshot, text)
-                        )
+                        with self._keystroke_lock:
+                            applied = bool(
+                                self._selection.replace(conversation.snapshot, text)
+                            )
                     except Exception:
                         applied = False
                 self._remember_conversation(next_conversation, ask_result, job_epoch)
@@ -3684,7 +3739,8 @@ class DirectPipeline:
             applied = False
             if self._selection is not None:
                 try:
-                    applied = bool(self._selection.replace(snapshot, result))
+                    with self._keystroke_lock:
+                        applied = bool(self._selection.replace(snapshot, result))
                 except Exception:
                     applied = False
             if applied:
@@ -3724,7 +3780,7 @@ class DirectPipeline:
                     self._active_fast_session = None
                 self._busy = False
                 self._edit_active = False
-                self._idle.set()
+                self._refresh_idle_locked()
 
     def _fast_instruction(self, session: Any) -> Optional[str]:
         """The instruction transcribed while the user spoke, or None to fall back."""
@@ -3973,7 +4029,8 @@ class DirectPipeline:
                     emit("focus_changed", 0)
                     return
             try:
-                self._paster.paste(text)
+                with self._keystroke_lock:
+                    self._paster.paste(text)
             except Exception:
                 emit("paste_error", 0)
                 return
@@ -4001,8 +4058,8 @@ class DirectPipeline:
             with self._lock:
                 if self._active_fast_session is session:
                     self._active_fast_session = None
-                self._busy = False
-                self._idle.set()
+                self._dictation_busy = False
+                self._refresh_idle_locked()
 
     def wait_idle(self, timeout: Optional[float] = None) -> bool:
         return self._idle.wait(timeout)
@@ -4012,6 +4069,7 @@ class DirectPipeline:
         with self._lock:
             self._closed = True
             executor = self._executor
+            dictation_executor = self._dictation_executor
             editor = self._editor
             asker = self._asker
             edit_active = self._edit_active
@@ -4033,6 +4091,8 @@ class DirectPipeline:
                         pass
         if executor is not None:
             executor.shutdown(wait=wait)
+        if dictation_executor is not None:
+            dictation_executor.shutdown(wait=wait)
 
 
 # Final edit events mapped to the (phase, outcome) the overlay shows.  Any other
@@ -4546,7 +4606,7 @@ class DirectControl:
             return False
         if not self.edit_available():
             return False
-        if self._pipeline is not None and self._pipeline.busy:
+        if self._pipeline is not None and self._pipeline_any_busy():
             raise OverlapError("previous dictation is still processing")
         self._epoch += 1
         try:
@@ -4605,6 +4665,18 @@ class DirectControl:
                 cancel()
             except Exception:
                 pass
+
+    def _pipeline_any_busy(self) -> bool:
+        pipeline = self._pipeline
+        if pipeline is None:
+            return False
+        try:
+            value = getattr(pipeline, "any_busy", None)
+            if value is not None:
+                return bool(value)
+            return bool(pipeline.busy)
+        except Exception:
+            return False
 
     def link_lost(self) -> None:
         self._epoch += 1
