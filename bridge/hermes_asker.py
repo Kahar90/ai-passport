@@ -1,0 +1,93 @@
+"""Turn one Hermes Desktop turn into an AskResult.
+
+Hermes may call a Passport tool while it writes its reply. The asker opens a
+hands turn, sends the prompt (with an optional screen image) to the gateway,
+closes the turn, and maps the recorded action to an AskResult. Standard library
+plus ``bridge.ask`` and ``bridge.passport_mcp`` only.
+"""
+
+from __future__ import annotations
+
+from typing import Iterable, Optional, Sequence
+
+from .ask import AskImage, AskResult
+from .passport_mcp import Hands
+
+
+def compose_prompt(
+    instruction: str,
+    *,
+    selected: str = "",
+    rows: str = "",
+    where: str = "",
+    known: str = "",
+    editable: bool = False,
+    screen: bool = False,
+) -> str:
+    """The instruction plus the context lines that apply, in a fixed order."""
+
+    blocks = []
+    if selected:
+        blocks.append("Selected text:\n" + selected)
+    if rows:
+        header = "Selected cells in " + where + ":" if where else "Selected cells:"
+        blocks.append(header + "\n" + rows)
+    if editable and selected:
+        blocks.append("Passport can replace the selected text for the user.")
+    if screen:
+        blocks.append("A picture of the window the user is looking at is attached.")
+    if known:
+        blocks.append("Checked numbers:\n" + known)
+    body = instruction.strip()
+    if not blocks:
+        return body
+    return body + "\n\n" + "\n".join(blocks)
+
+
+class HermesAsker:
+    """Send one request to Hermes and map its tool call to an AskResult."""
+
+    def __init__(self, gateway, hands: Hands) -> None:
+        self._gateway = gateway
+        self._hands = hands
+        self.last_walkthrough: Optional[str] = None
+
+    def ask(
+        self,
+        target: str,
+        prompt: str,
+        *,
+        images: Sequence[AskImage] = (),
+        allowed: Iterable[str] = (),
+        on_chunk=None,
+        on_state=None,
+    ) -> AskResult:
+        self.last_walkthrough = None
+        token = self._hands.open_turn(allowed)
+        try:
+            reply = self._gateway.ask(
+                target,
+                prompt,
+                on_chunk=on_chunk,
+                on_state=on_state,
+                images=images,
+            )
+        finally:
+            action = self._hands.close_turn(token)
+
+        used_screen = bool(images)
+        if action is None:
+            return AskResult("answer", reply, used_screen=used_screen)
+        if action.kind == "replace":
+            return AskResult("replace", action.text, used_screen=used_screen)
+        if action.kind == "task":
+            return AskResult(
+                "task", action.text, background=action.background, used_screen=used_screen
+            )
+        if action.kind == "walkthrough":
+            self.last_walkthrough = action.text
+            return AskResult("answer", reply, used_screen=used_screen)
+        return AskResult("answer", reply, used_screen=used_screen)
+
+
+__all__ = ["HermesAsker", "compose_prompt"]

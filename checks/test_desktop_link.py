@@ -8,16 +8,16 @@ from unittest.mock import patch
 
 class DesktopContract(unittest.TestCase):
     def test_pin(self):
-        from bridge.hermes_target import resolve_target
+        from bridge.hermes_target import resolve_target, PASSPORT_CHAT
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "target.json"
-            self.assertIsNone(resolve_target(path, foreground=False))
+            self.assertEqual(resolve_target(path, foreground=False), PASSPORT_CHAT)
             record = {"version": 1, "profile": "default", "pinned": "kestrel-123"}
             path.write_text(json.dumps(record), encoding="utf-8")
             self.assertEqual(resolve_target(path, foreground=False), "kestrel-123")
             record["profile"] = "customer"
             path.write_text(json.dumps(record), encoding="utf-8")
-            self.assertIsNone(resolve_target(path, foreground=False))
+            self.assertEqual(resolve_target(path, foreground=False), PASSPORT_CHAT)
 
     def test_wire(self):
         from bridge.hermes_gateway import DesktopGateway, GatewayError

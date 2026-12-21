@@ -657,6 +657,354 @@ class DesktopGatewayTests(unittest.TestCase):
         self.assertNotIn("_PYI_APPLICATION_HOME_DIR", child_env)
         self.assertEqual(child_env["DEEPSEEK_API_KEY"], "keep")
 
+    # -- passport chat -----------------------------------------------------
+
+    def _create_ok(self, session_id="new-sess", stored="stored-1"):
+        return {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"session_id": session_id, "stored_session_id": stored},
+        }
+
+    def _run_passport_ask(self, ws, chat_path, text="hi"):
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", fake
+        ):
+            client = hg.DesktopGateway(chat_path=chat_path)
+            try:
+                return client.ask(hg.PASSPORT_CHAT, text)
+            finally:
+                client.close()
+
+    def test_passport_chat_first_ask_creates_submits_and_saves(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as root:
+            chat_path = Path(root) / "hermes_chat.json"
+            ws = FakeWS([
+                self._create_ok(session_id="new-sess", stored="stored-1"),
+                _submit_ok(),
+                _event("new-sess", "adm-1", "message.complete", {"text": "hello"}),
+            ])
+            self.assertEqual(self._run_passport_ask(ws, chat_path), "hello")
+            methods = [m.get("method") for m in ws.sent]
+            self.assertEqual(methods[0], "session.create")
+            self.assertEqual(methods[1], "prompt.submit")
+            self.assertNotIn("session.resume", methods)
+            create = ws.sent[0]["params"]
+            self.assertEqual(create["title"], "Passport")
+            self.assertIsInstance(create["idempotency_key"], str)
+            self.assertTrue(create["idempotency_key"])
+            self.assertEqual(ws.sent[1]["params"]["session_id"], "new-sess")
+            saved = json.loads(chat_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved, {"version": 1, "session": "stored-1"})
+
+    def test_passport_chat_cancel_interrupts_created_session(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as root:
+            chat_path = Path(root) / "hermes_chat.json"
+            ws = FakeWS([
+                self._create_ok(session_id="new-sess", stored="stored-1"),
+                _submit_ok(),
+            ])
+            fake = FakeConnect(ws)
+            with self._patch_discovery(), mock.patch(
+                "websockets.sync.client.connect", fake
+            ):
+                client = hg.DesktopGateway(chat_path=chat_path)
+                result = {}
+
+                def run():
+                    try:
+                        client.ask(hg.PASSPORT_CHAT, "block")
+                    except hg.GatewayError:
+                        result["raised"] = True
+
+                thread = threading.Thread(target=run)
+                thread.start()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not any(
+                    m.get("method") == "prompt.submit" for m in ws.sent
+                ):
+                    time.sleep(0.01)
+                client.cancel()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not any(
+                    m.get("method") == "session.interrupt" for m in ws.sent
+                ):
+                    time.sleep(0.01)
+                interrupt = [
+                    m for m in ws.sent if m.get("method") == "session.interrupt"
+                ]
+                self.assertEqual(len(interrupt), 1)
+                self.assertEqual(interrupt[0]["params"]["session_id"], "new-sess")
+                ws.push(_event("new-sess", "adm-1", "turn.cancelled", {}))
+                thread.join(timeout=5.0)
+                client.close()
+            self.assertTrue(result.get("raised"))
+            self.assertFalse(chat_path.exists() and "session" in json.loads(
+                chat_path.read_text(encoding="utf-8")))
+
+    def test_passport_chat_second_ask_resumes_saved_id(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as root:
+            chat_path = Path(root) / "hermes_chat.json"
+            chat_path.write_text(
+                json.dumps({"version": 1, "session": "stored-1"}), encoding="utf-8"
+            )
+            ws = FakeWS([
+                _resume_ok("stored-1"),
+                _submit_ok(),
+                _event("stored-1", "adm-1", "message.complete", {"text": "again"}),
+            ])
+            self.assertEqual(self._run_passport_ask(ws, chat_path), "again")
+            methods = [m.get("method") for m in ws.sent]
+            self.assertEqual(methods[0], "session.resume")
+            self.assertNotIn("session.create", methods)
+
+    def test_passport_chat_failing_resume_creates_once(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as root:
+            chat_path = Path(root) / "hermes_chat.json"
+            chat_path.write_text(
+                json.dumps({"version": 1, "session": "stored-1"}), encoding="utf-8"
+            )
+            ws = FakeWS([
+                {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "no"}},
+                self._create_ok(session_id="new-sess", stored="stored-2"),
+                _submit_ok(),
+                _event("new-sess", "adm-1", "message.complete", {"text": "made"}),
+            ])
+            self.assertEqual(self._run_passport_ask(ws, chat_path), "made")
+            methods = [m.get("method") for m in ws.sent]
+            self.assertEqual(methods.count("session.create"), 1)
+            self.assertEqual(methods.count("session.resume"), 1)
+            saved = json.loads(chat_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved, {"version": 1, "session": "stored-2"})
+
+    def test_passport_chat_busy_resume_raises_without_creating(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as root:
+            chat_path = Path(root) / "hermes_chat.json"
+            chat_path.write_text(
+                json.dumps({"version": 1, "session": "stored-1"}), encoding="utf-8"
+            )
+            busy = _resume_ok("stored-1")
+            busy["result"]["running"] = True
+            ws = FakeWS([busy])
+            with self.assertRaises(hg.GatewayError):
+                self._run_passport_ask(ws, chat_path)
+            methods = [m.get("method") for m in ws.sent]
+            self.assertNotIn("session.create", methods)
+            saved = json.loads(chat_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved, {"version": 1, "session": "stored-1"})
+
+    def test_passport_chat_corrupt_file_counts_as_missing(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as root:
+            chat_path = Path(root) / "hermes_chat.json"
+            chat_path.write_text("{not json", encoding="utf-8")
+            ws = FakeWS([
+                self._create_ok(session_id="new-sess", stored="stored-1"),
+                _submit_ok(),
+                _event("new-sess", "adm-1", "message.complete", {"text": "ok"}),
+            ])
+            self.assertEqual(self._run_passport_ask(ws, chat_path), "ok")
+            methods = [m.get("method") for m in ws.sent]
+            self.assertEqual(methods[0], "session.create")
+
+    def test_passport_chat_invalid_create_result_raises(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as root:
+            chat_path = Path(root) / "hermes_chat.json"
+            ws = FakeWS([
+                {"jsonrpc": "2.0", "id": 1, "result": {"session_id": "x"}},
+            ])
+            with self.assertRaises(hg.GatewayError):
+                self._run_passport_ask(ws, chat_path)
+            saved = json.loads(chat_path.read_text(encoding="utf-8"))
+            self.assertNotIn("session", saved)
+
+    def test_ready_false_before_and_true_after_connection(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
+        ])
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", fake
+        ):
+            client = hg.DesktopGateway()
+            try:
+                self.assertFalse(client.ready())
+                self.assertEqual(client.ask("sess-1", "hi"), "ok")
+                self.assertTrue(client.ready())
+            finally:
+                client.close()
+            self.assertFalse(client.ready())
+
+    def test_ready_never_starts_discovery(self):
+        with mock.patch.object(
+            hg.subprocess, "run", side_effect=AssertionError("no discovery")
+        ):
+            client = hg.DesktopGateway()
+            try:
+                self.assertFalse(client.ready())
+            finally:
+                client.close()
+
+    # -- images and tool reload --------------------------------------------
+
+    def _run_ask_images(self, ws, images, session_id="sess-1", text="hi"):
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", fake
+        ):
+            client = hg.DesktopGateway()
+            try:
+                return client.ask(session_id, text, images=images)
+            finally:
+                client.close()
+
+    def test_ask_with_png_image_attaches_before_submit(self):
+        from bridge.ask import AskImage
+
+        payload = b"\x89PNG\r\n\x1a\nDATA"
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}},
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
+        ])
+        result = self._run_ask_images(ws, [AskImage("image/png", payload)])
+        self.assertEqual(result, "ok")
+        methods = [m.get("method") for m in ws.sent]
+        self.assertEqual(methods.index("image.attach_bytes") + 1, methods.index("prompt.submit"))
+        attach = ws.sent[methods.index("image.attach_bytes")]["params"]
+        import base64 as _b64
+
+        self.assertEqual(attach["content_base64"], _b64.b64encode(payload).decode("ascii"))
+        self.assertEqual(attach["ext"], "png")
+        self.assertEqual(attach["session_id"], "sess-1")
+
+    def test_ask_with_jpeg_image_uses_jpg_ext(self):
+        from bridge.ask import AskImage
+
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}},
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
+        ])
+        self._run_ask_images(ws, [AskImage("image/jpeg", b"JPEGDATA")])
+        attach = [m for m in ws.sent if m.get("method") == "image.attach_bytes"][0]
+        self.assertEqual(attach["params"]["ext"], "jpg")
+
+    def test_ask_without_images_sends_no_attach(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
+        ])
+        self.assertEqual(self._run_ask_images(ws, []), "ok")
+        methods = [m.get("method") for m in ws.sent]
+        self.assertNotIn("image.attach_bytes", methods)
+
+    def test_ask_attach_error_raises_and_sends_no_submit(self):
+        from bridge.ask import AskImage
+
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "no"}},
+        ])
+        with self.assertRaises(hg.GatewayError):
+            self._run_ask_images(ws, [AskImage("image/png", b"DATA")])
+        methods = [m.get("method") for m in ws.sent]
+        self.assertNotIn("prompt.submit", methods)
+
+    def test_passport_chat_attach_rejected_raises_without_creating(self):
+        import tempfile
+        from pathlib import Path
+
+        from bridge.ask import AskImage
+
+        with tempfile.TemporaryDirectory() as root:
+            chat_path = Path(root) / "hermes_chat.json"
+            chat_path.write_text(
+                json.dumps({"version": 1, "session": "stored-1"}), encoding="utf-8"
+            )
+            ws = FakeWS([
+                _resume_ok("stored-1"),
+                {"jsonrpc": "2.0", "id": 2, "error": {"code": -32601, "message": "no"}},
+            ])
+            fake = FakeConnect(ws)
+            with self._patch_discovery(), mock.patch(
+                "websockets.sync.client.connect", fake
+            ):
+                client = hg.DesktopGateway(chat_path=chat_path)
+                try:
+                    with self.assertRaises(hg.GatewayError):
+                        client.ask(
+                            hg.PASSPORT_CHAT,
+                            "hi",
+                            images=[AskImage("image/png", b"DATA")],
+                        )
+                finally:
+                    client.close()
+            methods = [m.get("method") for m in ws.sent]
+            self.assertIn("image.attach_bytes", methods)
+            self.assertNotIn("session.create", methods)
+            self.assertNotIn("prompt.submit", methods)
+            saved = json.loads(chat_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved, {"version": 1, "session": "stored-1"})
+
+    def test_reload_tools_false_without_connection(self):
+        with mock.patch.object(
+            hg.subprocess, "run", side_effect=AssertionError("no discovery")
+        ):
+            client = hg.DesktopGateway()
+            try:
+                self.assertFalse(client.reload_tools("sess-1"))
+            finally:
+                client.close()
+
+    def test_reload_tools_sends_reload_when_connected(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
+            {"jsonrpc": "2.0", "id": 99, "result": {"ok": True}},
+        ])
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", fake
+        ):
+            client = hg.DesktopGateway()
+            try:
+                client.ask("sess-1", "hi")
+                self.assertTrue(client.reload_tools("sess-1"))
+            finally:
+                client.close()
+        methods = [m.get("method") for m in ws.sent]
+        self.assertIn("reload.mcp", methods)
+        reload_msg = [m for m in ws.sent if m.get("method") == "reload.mcp"][0]
+        self.assertEqual(reload_msg["params"], {"session_id": "sess-1", "confirm": True})
+
 
 if __name__ == "__main__":
     unittest.main()
