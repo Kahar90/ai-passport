@@ -1725,6 +1725,16 @@ class DirectPipeline:
         self._transcript_last = 0.0
 
     @staticmethod
+    def _decoder_usable(decoder: Any) -> bool:
+        available = getattr(decoder, "available", None)
+        if available is None:
+            return True
+        try:
+            return bool(available)
+        except Exception:
+            return False
+
+    @staticmethod
     def _build_edit_decoder(
         decoder: Any, decoder_factory: Optional[Callable[[], Any]]
     ) -> Any:
@@ -1737,12 +1747,19 @@ class DirectPipeline:
             fresh = type(decoder)()
         except Exception:
             fresh = None
-        if fresh is not None and fresh is not decoder:
+        if (
+            fresh is not None
+            and fresh is not decoder
+            and DirectPipeline._decoder_usable(fresh)
+        ):
             return fresh
         try:
-            return create_opus_decoder()
+            fallback = create_opus_decoder()
+            if DirectPipeline._decoder_usable(fallback):
+                return fallback
         except Exception:
-            return decoder
+            pass
+        return decoder
 
     @property
     def busy(self) -> bool:
@@ -4048,6 +4065,8 @@ class DirectPipeline:
                 if outcome == "skipped" or skip_requested:
                     text = original_text
                     outcome = "skipped"
+                    marks["polish_start"] = None
+                    marks["polish_end"] = None
                 elif outcome == "polished" and self._valid_polished(polished):
                     text = polished
                 elif outcome == "timeout":
@@ -4722,12 +4741,14 @@ class DirectControl:
             return False
 
     def link_lost(self) -> None:
-        self._epoch += 1
         with self._session_lock:
             self._session = None
         # Abort only the recording still held by the sink. A dictation already
         # handed to the pipeline (submit accepted it) must finish and paste or
         # fail on its own, so a Bluetooth drop after release never cancels it.
+        # The epoch is deliberately not bumped here: the submitted job's
+        # validator is this control's is_valid, so bumping it would cancel the
+        # job. The sink abort already stops any recording still in progress.
         self._sink.abort()
 
     def force_release(self) -> None:

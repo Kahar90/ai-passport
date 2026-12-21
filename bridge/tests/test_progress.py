@@ -744,34 +744,58 @@ class PipelineProgressTests(unittest.TestCase):
                 self.assertFalse(snap.can_skip)
 
     def test_abort_during_transcription_clears_live_progress_without_paste_or_revival(self):
-        for action in ("abort", "link_lost"):
-            with self.subTest(action=action):
-                progress = DictationProgress(clock=FakeClock())
-                paster = FakePaster()
-                transcriber = BlockingTranscriber()
-                self.addCleanup(transcriber.release.set)
-                pipeline, _events, _ = self.make(
-                    progress, transcriber=transcriber, paster=paster
-                )
-                sink = DirectSink(pipeline)
-                control = DirectControl(
-                    sink,
-                    FakeFocus(7),
-                    SimpleNamespace(send=lambda packet: None),
-                    pipeline=pipeline,
-                )
-                control.press()
-                sink.write(b"\x01")
-                sink.flush()
-                self.assertTrue(transcriber.started.wait(2.0))
-                self.assertEqual(progress.snapshot().phase, "transcribing")
-                getattr(control, action)()
-                self.assertEqual(progress.snapshot().phase, "idle")
-                self.assertFalse(progress.snapshot().can_skip)
-                transcriber.release.set()
-                self.assertTrue(pipeline.wait_idle(5.0))
-                self.assertEqual(paster.texts, [])
-                self.assertEqual(progress.snapshot().phase, "idle")
+        progress = DictationProgress(clock=FakeClock())
+        paster = FakePaster()
+        transcriber = BlockingTranscriber()
+        self.addCleanup(transcriber.release.set)
+        pipeline, _events, _ = self.make(
+            progress, transcriber=transcriber, paster=paster
+        )
+        sink = DirectSink(pipeline)
+        control = DirectControl(
+            sink,
+            FakeFocus(7),
+            SimpleNamespace(send=lambda packet: None),
+            pipeline=pipeline,
+        )
+        control.press()
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertTrue(transcriber.started.wait(2.0))
+        self.assertEqual(progress.snapshot().phase, "transcribing")
+        control.abort()
+        self.assertEqual(progress.snapshot().phase, "idle")
+        self.assertFalse(progress.snapshot().can_skip)
+        transcriber.release.set()
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual(paster.texts, [])
+        self.assertEqual(progress.snapshot().phase, "idle")
+
+    def test_link_lost_after_submit_finishes_and_pastes_once(self):
+        progress = DictationProgress(clock=FakeClock())
+        paster = FakePaster()
+        transcriber = BlockingTranscriber()
+        self.addCleanup(transcriber.release.set)
+        pipeline, _events, _ = self.make(
+            progress, transcriber=transcriber, paster=paster
+        )
+        sink = DirectSink(pipeline)
+        control = DirectControl(
+            sink,
+            FakeFocus(7),
+            SimpleNamespace(send=lambda packet: None),
+            pipeline=pipeline,
+        )
+        control.press()
+        sink.write(b"\x01")
+        sink.flush()
+        self.assertTrue(transcriber.started.wait(2.0))
+        self.assertEqual(progress.snapshot().phase, "transcribing")
+        control.link_lost()
+        transcriber.release.set()
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual(paster.texts, ["late text"])
+        self.assertEqual(progress.snapshot().phase, "typed")
 
     def test_abort_during_polishing_clears_live_progress_and_interrupts_promptly(self):
         clock = FakeClock()
