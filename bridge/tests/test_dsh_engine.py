@@ -1803,6 +1803,45 @@ class DshRunnerTests(unittest.TestCase):
         runner.approve(True)
         asking.join(timeout=3.0)
 
+    def test_the_passport_app_question_is_never_offered(self):
+        self.addCleanup(forget_permissions)
+        for name in ("Passport", "Passport.exe", "passport"):
+            runner, popen, updates, workspace = self._make(base_script())
+            question = (
+                f"Allow computer use to launch if needed, read, capture, and control "
+                f"{name}?\n\nOnce allowed, the agent can view and operate this app."
+            )
+            de.remember_allowed(question)
+            self.assertTrue(is_allowed(question))
+            self.assertIs(
+                runner._elicitation_question(
+                    question,
+                    ["Allow for this session", "Deny", "Always allow", "Always deny"],
+                ),
+                False,
+            )
+            self.assertEqual([u.state for u in updates].count("confirm"), 0)
+            forget_permissions()
+
+    def test_another_app_question_still_asks(self):
+        runner, popen, updates, workspace = self._make(base_script())
+        answers = []
+        asking = threading.Thread(
+            target=lambda: answers.append(
+                runner._elicitation_question(
+                    "Allow computer use to launch if needed, read, capture, and control "
+                    "Notepad?\n\nOnce allowed, the agent can view and operate this app.",
+                    ["Allow for this session", "Deny", "Always allow", "Always deny"],
+                )
+            )
+        )
+        asking.start()
+        self.assertTrue(wait_state(updates, "confirm"))
+        self.assertEqual(updates[-1].title, "Let Passport use Notepad?")
+        runner.approve(True)
+        asking.join(timeout=3.0)
+        self.assertEqual(answers, [True])
+
     def test_an_answer_the_harness_forgets_is_remembered_by_passport(self):
         question = (
             "Allow the agent to directly control your keyboard and mouse?\n\n"
