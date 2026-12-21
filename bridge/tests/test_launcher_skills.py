@@ -235,11 +235,8 @@ def run_fake_tray(args, play, **kwargs):
     kwargs.setdefault("sign_in", FakeSignIn())
     kwargs.setdefault("save_mode", lambda mode: None)
     kwargs.setdefault("save_polish", lambda enabled: None)
-    kwargs.setdefault("save_edit", lambda enabled: None)
     kwargs.setdefault("save_ask", lambda enabled: None)
     kwargs.setdefault("load_ask", lambda: True)
-    kwargs.setdefault("save_ask_web", lambda enabled: None)
-    kwargs.setdefault("load_ask_web", lambda: True)
     kwargs.setdefault("save_computer_use", lambda enabled: None)
     kwargs.setdefault("load_computer_use", lambda: None)
     kwargs.setdefault("last_window", FakeLastWindow())
@@ -309,7 +306,7 @@ class SaveModePreservesNewKeysTests(unittest.TestCase):
             data = sandbox.read()
             self.assertEqual(data["default_skills"], {"excel": "x"})
 
-    def test_save_polish_and_edit_preserve_new_keys(self):
+    def test_save_polish_preserves_new_keys(self):
         with _ConfigSandbox() as sandbox:
             sandbox.write(
                 {
@@ -319,9 +316,6 @@ class SaveModePreservesNewKeysTests(unittest.TestCase):
                 }
             )
             passport.save_polish(True)
-            data = sandbox.read()
-            self.assertEqual(data["default_skills"], {"excel": "x"})
-            passport.save_edit(True)
             data = sandbox.read()
             self.assertEqual(data["default_skills"], {"excel": "x"})
 
@@ -336,7 +330,6 @@ class SaveConfigKeepAskTests(unittest.TestCase):
                     "name": "PC",
                     "mode": "direct",
                     "ask": False,
-                    "ask_web": False,
                     "computer_use": True,
                     "default_skills": {"excel": "x"},
                 }
