@@ -95,9 +95,6 @@ ESCAPE_VK = 0x1B
 COMPANION_HOTKEY_ID = 3
 COMPANION_HOTKEY_VK = 0x20
 COMPANION_HOTKEY_LABEL = "Ctrl+Alt+Space"
-WORKSPACE_HOTKEY_ID = 4
-WORKSPACE_HOTKEY_VK = 0x57
-WORKSPACE_HOTKEY_LABEL = "Ctrl+Alt+W"
 STARTING_TEXT = "Passport is still starting."
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
@@ -1686,7 +1683,6 @@ class AskPanelController:
         self._local_pipeline_factory = local_pipeline_factory
         self._desktop_gateway: Any = None
         self._task_router: Any = None
-        self._workspace: Any = None
         self._hands = hands
 
     def hermes_asker(self) -> Any:
@@ -1700,18 +1696,6 @@ class AskPanelController:
             return HermesAsker(gateway, hands)
         except Exception:
             return None
-
-    def attach_workspace(self, app: Any) -> None:
-        self._workspace = app
-
-    def _workspace_wants_voice(self) -> bool:
-        app = self._workspace
-        if app is None:
-            return False
-        try:
-            return bool(app.wants_voice())
-        except Exception:
-            return False
 
     def web_enabled(self) -> bool:
         callback = self._web_enabled
@@ -2203,8 +2187,6 @@ class AskPanelController:
             return False
 
     def task_takes_notes(self) -> bool:
-        if self._workspace_wants_voice():
-            return True
         controller = self._task_controller
         if controller is None:
             return False
@@ -2233,13 +2215,6 @@ class AskPanelController:
             pass
 
     def on_task_note(self, text: Any) -> None:
-        if self._workspace_wants_voice():
-            app = self._workspace
-            try:
-                app.voice_text(text)
-            except Exception:
-                pass
-            return
         self.interrupt()
         controller = self._ensure_task_controller()
         if controller is None:
@@ -2444,21 +2419,6 @@ class AskPanelController:
                 pass
 
     def on_companion_event(self, name: str, data: Any = None) -> None:
-        if self._workspace_wants_voice():
-            app = self._workspace
-            if name == "level":
-                try:
-                    level = data if isinstance(data, (int, float)) else 0.0
-                    app.device_level(float(level))
-                except Exception:
-                    pass
-            elif name == "transcript":
-                payload = data if isinstance(data, dict) else {}
-                if payload.get("live"):
-                    try:
-                        app.device_words(str(payload.get("text", "")))
-                    except Exception:
-                        pass
         if name in ("press", "transcript", "ended"):
             payload = data if isinstance(data, dict) else {}
             keep_live = (
@@ -3167,7 +3127,6 @@ def run_tray(
     clipboard_factory: Any = None,
     last_window: Any = None,
     companion_hotkey: Any = None,
-    workspace_hotkey: Any = None,
     scope_registry: Any = None,
     hermes_engine: Any = None,
     save_hermes_enabled: Callable[[bool], None] = save_hermes_enabled,
@@ -3288,133 +3247,6 @@ def run_tray(
             hands=hands,
         )
     ask_holder["controller"] = ask_controller
-    workspace_holder: dict = {}
-
-    def _workspace_ask_fallback(question: str, context: str) -> Optional[str]:
-        pipeline = ask_controller._current_pipeline()
-        asker = getattr(pipeline, "_asker", None) if pipeline is not None else None
-        if asker is None:
-            # No Passport connected yet: ask Minutes directly, as the
-            # hardware-free Ask panel does.
-            asker = workspace_holder.get("asker")
-        if asker is None:
-            try:
-                from bridge import direct
-
-                exe = direct.find_minutes_exe(None)
-                asker = direct.MinutesAsker(exe) if exe else None
-            except Exception:
-                asker = None
-            if asker is None:
-                return None
-            workspace_holder["asker"] = asker
-        try:
-            result = asker.ask({
-                "text": context,
-                "instruction": question,
-                "editable": False,
-                "history": [],
-                "web": bool(getattr(launcher, "ask_web", True)),
-            })
-        except Exception:
-            return None
-        text = getattr(result, "text", None)
-        return text if isinstance(text, str) and text.strip() else None
-
-    def _workspace_listener_factory() -> Any:
-        from bridge.guide_listen import GuideListener
-
-        pipeline = ask_controller._current_pipeline()
-        if pipeline is None:
-            raise RuntimeError("no pipeline")
-        return GuideListener(pipeline.transcribe_guide)
-
-    def _workspace_task_controller_factory(*, observer: Any = None,
-                                           show_panel: bool = False) -> Any:
-        from bridge.task_controller import TaskController
-
-        return TaskController(
-            ui_root,
-            getattr(ui, "scale", None),
-            post=ask_holder["controller"]._schedule,
-            load_consent=lambda: consent["value"],
-            save_consent=save_live_consent,
-            on_event=getattr(ask_holder["controller"], "task_event", _task_event),
-            find_runtime=_task_runtime,
-            workbench_factory=build_task_workbench,
-            observer=observer,
-            show_panel=False,
-        )
-
-    def _workspace_task_enabled() -> bool:
-        if consent["value"] is False:
-            return False
-        try:
-            return _task_runtime() is not None
-        except Exception:
-            return False
-
-    def get_workspace() -> Any:
-        app = workspace_holder.get("app")
-        if app is not None:
-            return app
-        from bridge.workspace_app import WorkspaceApp
-        from bridge.doc_preview import DocumentPreviewer
-        from bridge.workspace_store import SqliteWorkspaceStore
-
-        root_dir = config.app_dir() / "workspace"
-        cache_dir = root_dir / "preview-cache"
-        app = WorkspaceApp(
-            ui_root,
-            getattr(ui, "scale", None),
-            post=ask_controller._schedule,
-            store_factory=lambda: SqliteWorkspaceStore(root_dir),
-            previewer_factory=lambda: DocumentPreviewer(cache_dir),
-            task_controller_factory=_workspace_task_controller_factory,
-            hermes_engine=hermes_engine,
-            hermes_enabled=load_hermes_enabled,
-            ask_fallback=_workspace_ask_fallback,
-            listener_factory=_workspace_listener_factory,
-            task_enabled=_workspace_task_enabled,
-            scope_id=ask_controller.active_scope,
-            on_event=_task_event,
-        )
-        workspace_holder["app"] = app
-        attach = getattr(ask_controller, "attach_workspace", None)
-        if callable(attach):
-            try:
-                attach(app)
-            except Exception:
-                pass
-        return app
-
-    def _workspace_ui(work: Callable[[], None]) -> None:
-        try:
-            ask_controller._schedule(work)
-        except Exception:
-            try:
-                work()
-            except Exception:
-                _task_event("workspace_ui_error", 0)
-
-    def open_workspace() -> None:
-        def run() -> None:
-            try:
-                get_workspace().show()
-            except Exception:
-                _task_event("workspace_open_error", 0)
-
-        _workspace_ui(run)
-
-    def toggle_workspace() -> None:
-        def run() -> None:
-            try:
-                get_workspace().toggle()
-            except Exception:
-                _task_event("workspace_toggle_error", 0)
-
-        _workspace_ui(run)
-
     if hermes_engine is not None:
         try:
             enabled = bool(load_hermes_enabled())
@@ -3486,18 +3318,6 @@ def run_tray(
     if companion_hotkey is not None and ask_enabled:
         try:
             companion_hotkey.start()
-        except Exception:
-            pass
-    if workspace_hotkey is None and ui_root is not None:
-        workspace_hotkey = AskHotkey(
-            toggle_workspace,
-            WORKSPACE_HOTKEY_ID,
-            HOTKEY_MOD_ALT | HOTKEY_MOD_CONTROL | HOTKEY_MOD_NOREPEAT,
-            WORKSPACE_HOTKEY_VK,
-        )
-    if workspace_hotkey is not None:
-        try:
-            workspace_hotkey.start()
         except Exception:
             pass
     if sign_in is None:
@@ -4014,7 +3834,6 @@ def run_tray(
         return pystray_module.Menu(
             item(lambda _: launcher.status, None, enabled=False),
             item("Open Passport", lambda *_: open_home(), default=True),
-            item("Open workspace", lambda *_: open_workspace()),
             item("Polish dictation with AI", lambda *_: toggle_polish(),
                  checked=lambda _: launcher.polish,
                  visible=lambda _: launcher.mode == "direct"),
@@ -4127,17 +3946,6 @@ def run_tray(
         if companion_hotkey is not None:
             try:
                 companion_hotkey.stop()
-            except Exception:
-                pass
-        if workspace_hotkey is not None:
-            try:
-                workspace_hotkey.stop()
-            except Exception:
-                pass
-        workspace_app = workspace_holder.get("app")
-        if workspace_app is not None:
-            try:
-                workspace_app.close()
             except Exception:
                 pass
         try:

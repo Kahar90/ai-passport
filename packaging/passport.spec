@@ -46,12 +46,6 @@ BASE_HIDDEN_IMPORTS = [
     "bridge.snip",
     "bridge.scope",
     "bridge.hermes_engine",
-    "bridge.workspace_app",
-    "bridge.workspace_window",
-    "bridge.workspace_store",
-    "bridge.doc_preview",
-    "sqlite3",
-    "_sqlite3",
 ]
 
 

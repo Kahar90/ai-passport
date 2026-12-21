@@ -256,8 +256,7 @@ off-the-record turns use the quick answer path instead.
 Hermes sends your requests and relevant history to the model you chose in
 Hermes and keeps its memory in Hermes Desktop. Quick Ask handles questions
 while the Hermes gateway starts or when it is unavailable. Those turns do not
-enter Hermes memory. Passport's workspace still keeps its own Hermes data
-under `%LOCALAPPDATA%\Passport\hermes_homes`.
+enter Hermes memory.
 
 **Off the record (don't remember)** in **Advanced** stops Passport from
 remembering. Turn it on to keep an Ask out of memory, and turn it off to go
@@ -290,30 +289,6 @@ path instead of showing an error.
 
 ▲ dictation keeps its existing route.
 
-
-### Work in the Passport workspace
-
-Press Ctrl+Alt+W, or choose **Open workspace** from the tray menu, to open
-the workspace. It keeps every conversation with Passport in one window, with
-your files beside it.
-
-- Type in the box at the bottom, or press the microphone button. While the
-  workspace is in front, ▼ speaks into it too. Answers appear as Hermes
-  writes them.
-- Each conversation has its own Hermes memory, so a follow-up days later
-  picks up where you left off. Conversations started with **Off the
-  record** on stay out of memory.
-- Add a file with the file button beside the box, or Ctrl+O. Passport
-  works on its own copy and never changes the original. PowerPoint, Excel
-  and Word files show a preview. When a task changes a file, each result is
-  kept as a new version, and **Compare** shows what changed.
-- Requests that change a file or need an app go to DeepSeek Harness, as in
-  [Do things on your PC](#do-things-on-your-pc). The task card shows each
-  step, asks before Passport uses an app, and has **Stop**.
-- Ctrl+N starts a new conversation and Ctrl+F searches all of them.
-  Deleted conversations wait under **Recently deleted**.
-
-The workspace keeps its history under `%LOCALAPPDATA%\Passport\workspace`.
 
 ### Walk through a task with Passport
 

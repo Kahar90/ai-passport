@@ -125,8 +125,8 @@ py -m esptool --chip esp32c3 --port COM5 write_flash 0x0 ai-passport-firmware.bi
    and let go.
 
 No Passport yet? Choose **Use without a Passport** while the window looks for
-it. Ask, walkthroughs, tasks and the workspace work from the keyboard and the
-computer's microphone. Dictation with ▲ starts once you pair a Passport.
+it. Ask, walkthroughs and tasks work from the keyboard and the computer's
+microphone. Dictation with ▲ starts once you pair a Passport.
 
 After setup, the app copies itself to `%LOCALAPPDATA%\Programs\Passport`,
 adds a Start menu shortcut, and starts when you sign in. You can turn off the
