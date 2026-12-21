@@ -13,9 +13,10 @@ import tkinter as tk
 import webbrowser
 from dataclasses import dataclass, replace
 from pathlib import Path
-from tkinter import ttk
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from . import kit as k
+from .kit import Button, Card, Device, Keycap, Kit, Spinner, Switch
 from .overlay import (
     EDIT_ACTIVE_PHASES,
     PROGRESS_TICK_MS,
@@ -41,22 +42,20 @@ from .onboarding import (
 POLL_MS = 30
 UI_HANG_SECONDS = 30
 UI_HANG_REARM_SECONDS = 5
-GREEN = "#2ea043"
-MUTED = "#5f6368"
-ERROR = "#b3261e"
-LINK = "#0b61a4"
-FONT = "Segoe UI"
 DOT = {
-    "ready": GREEN,
-    "transcribing": "#f59e0b",
-    "recording": "#dc2626",
-    "recording_edit": "#dc2626",
-    "failed": "#dc2626",
-    "edit_failed": "#dc2626",
-    "select_text": "#dc2626",
-    "elsewhere": "#185ea8",
-    "pairing": "#185ea8",
+    "ready": k.OK,
+    "transcribing": k.LIVE,
+    "recording": k.RECORDING,
+    "recording_edit": k.RECORDING,
+    "failed": k.RECORDING,
+    "edit_failed": k.RECORDING,
+    "select_text": k.WARN,
+    "elsewhere": k.MUTED,
+    "pairing": k.LIVE,
 }
+SCREEN_SIZE = (168, 224)
+HOME_WIDTH = 396
+SETUP_SIZE = (680, 380)
 
 
 def save_config_keep_ask(cfg: Any) -> None:
@@ -147,7 +146,6 @@ class Ui:
             self.root.iconphoto(True, self._icon)
         self.scale = self.root.winfo_fpixels("1i") / 96.0
         self._queue: "queue.SimpleQueue[Callable[[], None]]" = queue.SimpleQueue()
-        self._images: Dict[str, tk.PhotoImage] = {}
         self._home: Optional[HomeWindow] = None
         self._home_base: Optional[HomeView] = None
         self._setup: Optional[SetupWindow] = None
@@ -164,9 +162,8 @@ class Ui:
         self._typed_hide_after: Optional[str] = None
         self._poll_after: Optional[str] = None
         self._hang_rearm_at = 0.0
-        style = ttk.Style(self.root)
-        style.configure("TButton", font=(FONT, 10), padding=(12, 4))
-        style.configure("TCheckbutton", font=(FONT, 10))
+        self._screens: Dict[str, Any] = {}
+        self.kit = Kit(self.root, self.px)
         self._poll_after = self.root.after(POLL_MS, self._poll)
 
     def px(self, value: float) -> int:
@@ -233,29 +230,31 @@ class Ui:
     def screen_image(self, name: str) -> tk.PhotoImage:
         """A picture of the real Passport screen, rendered by checks/render_screens.py."""
 
-        if name not in self._images:
-            from PIL import Image, ImageTk
+        if name not in self._screens:
+            from PIL import Image
 
-            image = Image.open(screens_dir() / f"{name}.png").convert("RGB")
-            size = (self.px(168), self.px(224))
-            self._images[name] = ImageTk.PhotoImage(
-                image.resize(size, Image.LANCZOS), master=self.root
-            )
-        return self._images[name]
+            with Image.open(screens_dir() / f"{name}.png") as image:
+                self._screens[name] = image.convert("RGB")
+        width, height = SCREEN_SIZE
+        return self.kit.screen(self._screens[name], self.px(width), self.px(height))
 
-    def window(self, title: str, on_close: Callable[[], None]) -> Tuple[tk.Toplevel, ttk.Frame]:
-        top = tk.Toplevel(self.root)
+    def window(self, title: str, on_close: Callable[[], None]) -> Tuple[tk.Toplevel, tk.Frame]:
+        top = tk.Toplevel(self.root, bg=k.GROUND)
         top.withdraw()
         top.title(title)
         top.resizable(False, False)
         top.protocol("WM_DELETE_WINDOW", on_close)
-        frame = ttk.Frame(top, padding=self.px(24))
+        frame = tk.Frame(top, bg=k.GROUND, bd=0, highlightthickness=0,
+                         padx=self.px(32), pady=self.px(28))
         frame.pack(fill="both", expand=True)
         return top, frame
 
     def present(self, top: tk.Toplevel) -> None:
         top.update_idletasks()
         if top.state() == "withdrawn":
+            if not getattr(top, "_passport_dressed", False):
+                k.dress_window(top)
+                top._passport_dressed = True  # type: ignore[attr-defined]
             x = (top.winfo_screenwidth() - top.winfo_reqwidth()) // 2
             y = (top.winfo_screenheight() - top.winfo_reqheight()) // 3
             top.geometry(f"+{x}+{y}")
@@ -503,9 +502,29 @@ class Ui:
             self._hide_overlay()
 
 
-def _label(parent: Any, text: str = "", size: int = 10, **options: Any) -> ttk.Label:
-    weight = options.pop("weight", "normal")
-    return ttk.Label(parent, text=text, font=(FONT, size, weight), justify="left", **options)
+BREAKDOWN_ICONS = {
+    # breakdown icon name -> (drawn mark, colour)
+    "check": ("check", k.OK),
+    "spinner": ("live", k.LIVE),
+    "recording": ("recording", k.RECORDING),
+    "pending": ("pending", k.FAINT),
+    "off": ("off", k.FAINT),
+    "warning": ("warning", k.WARN),
+}
+# The text a screen reader or test sees for each mark.
+BREAKDOWN_GLYPHS = {
+    "check": "\u2713",
+    "spinner": "\u25d0",
+    "recording": "\u25cf",
+    "pending": "\u25cb",
+    "off": "\u25cb",
+    "warning": "!",
+}
+PASSPORT_KEYS = (
+    ("up", "Talk. Hold it while you speak, or press once to start and once to send."),
+    ("down", "Cancel. Nothing is typed."),
+    ("OK", "Menu. Switch computer, pair another one, or choose hold or press for \u25b2."),
+)
 
 
 class HomeWindow:
@@ -514,107 +533,97 @@ class HomeWindow:
     def __init__(self, ui: Ui, actions: HomeActions, on_closed: Callable[[], None]) -> None:
         self._ui = ui
         self._on_closed = on_closed
+        kit = ui.kit
         px = ui.px
         self.top, frame = ui.window("Passport", self.close)
         self.top.bind("<Escape>", lambda event: self.close())
-        wrap = px(380)
+        width = px(HOME_WIDTH)
+        frame.columnconfigure(0, minsize=width)
 
-        head = ttk.Frame(frame)
+        head = kit.frame(frame)
         head.grid(row=0, column=0, sticky="w")
-        self._dot = tk.Canvas(head, width=px(14), height=px(14), highlightthickness=0,
-                              background=ttk.Style().lookup("TFrame", "background"))
-        self._dot.grid(row=0, column=0, padx=(0, px(8)))
-        self._dot_item = self._dot.create_oval(1, 1, px(13), px(13), outline="", fill=MUTED)
-        self.title = _label(head, size=15, weight="bold")
-        self.title.grid(row=0, column=1)
-        self.detail = _label(frame, wraplength=wrap, foreground=MUTED)
-        self.detail.grid(row=1, column=0, sticky="w", pady=(px(6), 0))
+        dot = px(10)
+        self._dot = tk.Label(head, bg=k.GROUND, bd=0, image=kit.icon("dot", dot, k.FAINT))
+        self._dot.grid(row=0, column=0, padx=(px(2), px(12)))
+        self.title = kit.label(head, role="title", color=k.TEXT)
+        self.title.grid(row=0, column=1, sticky="w")
+        self.detail = kit.label(frame, role="body", color=k.MUTED, wraplength=width)
+        self.detail.grid(row=1, column=0, sticky="w", pady=(px(4), 0))
 
-        self.breakdown = ttk.Frame(frame)
-        self.breakdown.grid(row=2, column=0, sticky="ew", pady=(px(12), 0))
-        self.breakdown.columnconfigure(1, weight=1)
-        self._breakdown_heading = _label(self.breakdown, size=12, weight="bold")
-        self._breakdown_heading.grid(row=0, column=0, sticky="w")
-        self._breakdown_total = _label(self.breakdown, size=12, weight="bold")
+        self.breakdown = Card(frame, kit, width, (px(18), px(16)))
+        self.breakdown.grid(row=2, column=0, sticky="w", pady=(px(20), 0))
+        body = self.breakdown.body
+        inner = self.breakdown.inner_width
+        body.columnconfigure(1, weight=1)
+        self._breakdown_heading = kit.label(body, role="heading", color=k.TEXT)
+        self._breakdown_heading.grid(row=0, column=0, columnspan=2, sticky="w")
+        self._breakdown_total = kit.label(body, role="heading", color=k.TEXT, anchor="e")
         self._breakdown_total.grid(row=0, column=2, sticky="e")
-        self._breakdown_detail = _label(
-            self.breakdown, size=9, foreground=MUTED, wraplength=wrap
-        )
-        self._breakdown_detail.grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(px(2), px(6))
-        )
-        self._breakdown_icon = {
-            "transcription": _label(self.breakdown, size=10, width=2),
-            "polishing": _label(self.breakdown, size=10, width=2),
-        }
-        self._breakdown_time = {
-            "transcription": _label(self.breakdown, size=9, weight="bold"),
-            "polishing": _label(self.breakdown, size=9, weight="bold"),
-        }
-        self._breakdown_icon["transcription"].grid(row=2, column=0, sticky="w")
-        self._breakdown_label_transcription = _label(
-            self.breakdown, "Transcription \u00b7 Local", size=9
+        self._breakdown_detail = kit.label(body, role="small", color=k.MUTED, wraplength=inner)
+        self._breakdown_detail.grid(row=1, column=0, columnspan=3, sticky="w",
+                                    pady=(px(2), px(14)))
+        icon = px(16)
+        self._breakdown_icon: Dict[str, tk.Label] = {}
+        self._breakdown_time: Dict[str, tk.Label] = {}
+        for row, name in ((2, "transcription"), (3, "polishing")):
+            mark = tk.Label(body, bg=k.SURFACE, bd=0, image=kit.icon("pending", icon, k.FAINT))
+            mark.grid(row=row, column=0, sticky="w", padx=(0, px(10)), pady=px(3))
+            self._breakdown_icon[name] = mark
+            time_label = kit.label(body, role="small_strong", color=k.TEXT, anchor="e")
+            time_label.grid(row=row, column=2, sticky="e", pady=px(3))
+            self._breakdown_time[name] = time_label
+        self._breakdown_label_transcription = kit.label(
+            body, "Transcription \u00b7 Local", "small", k.BODY
         )
         self._breakdown_label_transcription.grid(row=2, column=1, sticky="w")
-        self._breakdown_time["transcription"].grid(row=2, column=2, sticky="e")
-        self._breakdown_icon["polishing"].grid(row=3, column=0, sticky="w")
-        self._breakdown_label_polishing = _label(
-            self.breakdown, "Polishing \u00b7 DeepSeek", size=9
+        self._breakdown_label_polishing = kit.label(
+            body, "Polishing \u00b7 DeepSeek", "small", k.BODY
         )
         self._breakdown_label_polishing.grid(row=3, column=1, sticky="w")
-        self._breakdown_time["polishing"].grid(row=3, column=2, sticky="e")
-        self._breakdown_outcome_name = _label(
-            self.breakdown, "Outcome", size=9, foreground=MUTED
-        )
-        self._breakdown_outcome_name.grid(row=4, column=1, sticky="w", pady=(px(4), 0))
-        self._breakdown_outcome = _label(
-            self.breakdown, size=9, foreground=MUTED
-        )
-        self._breakdown_outcome.grid(row=4, column=2, sticky="e", pady=(px(4), 0))
+        rule = tk.Frame(body, bg=k.SURFACE_BORDER, height=max(1, px(1)), bd=0)
+        rule.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(px(10), px(10)))
+        self._breakdown_outcome_name = kit.label(body, "Outcome", "small", k.MUTED)
+        self._breakdown_outcome_name.grid(row=5, column=0, columnspan=2, sticky="w")
+        self._breakdown_outcome = kit.label(body, role="small", color=k.MUTED, anchor="e")
+        self._breakdown_outcome.grid(row=5, column=2, sticky="e")
 
-        self._buttons = ttk.Frame(frame)
+        self._buttons = kit.frame(frame)
         self._buttons.grid(row=3, column=0, sticky="w")
-        self.retry = ttk.Button(self._buttons, text="Try again", command=actions.retry)
-        self.recover = ttk.Button(
-            self._buttons, text="Recover last dictation", command=actions.recover
-        )
+        self.retry = Button(self._buttons, kit, "Try again", actions.retry, "primary")
+        self.recover = Button(self._buttons, kit, "Recover last dictation", actions.recover)
 
-        ttk.Separator(frame).grid(row=4, column=0, sticky="ew", pady=px(16))
-        _label(frame, "Buttons on the Passport", 11, weight="bold").grid(
-            row=5, column=0, sticky="w"
+        kit.label(frame, "Buttons on the Passport", "heading", k.TEXT).grid(
+            row=4, column=0, sticky="w", pady=(px(28), px(4))
         )
-        keys = ttk.Frame(frame)
-        keys.grid(row=6, column=0, sticky="w", pady=(px(8), 0))
-        for row, (key, meaning) in enumerate((
-            ("\u25b2", "Talk. Hold it while you speak, or press once to start and once to send."),
-            ("\u25bc", "Cancel. Nothing is typed."),
-            ("OK", "Menu. Switch computer, pair another one, or choose hold or press for \u25b2."),
-        )):
-            _label(keys, key, 11, weight="bold", width=4).grid(
-                row=row, column=0, sticky="nw", pady=px(3)
-            )
-            _label(keys, meaning, wraplength=wrap - px(44)).grid(
-                row=row, column=1, sticky="w", pady=px(3)
+        keys = kit.frame(frame)
+        keys.grid(row=5, column=0, sticky="w")
+        for row, (key, meaning) in enumerate(PASSPORT_KEYS):
+            Keycap(keys, kit, key).grid(row=row, column=0, sticky="nw", pady=(px(8), 0))
+            kit.label(keys, meaning, "body", k.BODY, wraplength=width - px(48)).grid(
+                row=row, column=1, sticky="nw", padx=(px(14), 0), pady=(px(9), 0)
             )
 
-        ttk.Separator(frame).grid(row=7, column=0, sticky="ew", pady=px(16))
-        foot = ttk.Frame(frame)
-        foot.grid(row=8, column=0, sticky="ew")
+        kit.hairline(frame).grid(row=6, column=0, sticky="ew", pady=(px(24), px(18)))
+        foot = kit.frame(frame)
+        foot.grid(row=7, column=0, sticky="ew")
         foot.columnconfigure(0, weight=1)
         self._signin = tk.BooleanVar(self.top)
-        self._signin_box = ttk.Checkbutton(
+        self._signin_box = Switch(
             foot,
-            text="Start when I sign in",
-            variable=self._signin,
-            command=lambda: actions.set_start_at_signin(self._signin.get()),
+            kit,
+            "Start when I sign in",
+            self._signin,
+            lambda: actions.set_start_at_signin(self._signin.get()),
         )
         self._signin_box.grid(row=0, column=0, sticky="w")
-        self.set_up = ttk.Button(foot, text="Set up Passport\u2026", command=actions.set_up)
+        self.set_up = Button(foot, kit, "Set up Passport\u2026", actions.set_up)
         self.set_up.grid(row=0, column=1, sticky="e")
 
     def update(self, view: HomeView) -> None:
-        pad = (self._ui.px(12), 0)
-        self._dot.itemconfigure(self._dot_item, fill=DOT.get(view.state, "#8a8f98"))
+        px = self._ui.px
+        self._dot.configure(
+            image=self._ui.kit.icon("dot", px(10), DOT.get(view.state, k.FAINT))
+        )
         live = bool(
             view.breakdown
             and view.breakdown.live
@@ -631,13 +640,17 @@ class HomeWindow:
             self.detail.configure(text=view.detail)
             self.detail.grid()
         self._update_breakdown(view.breakdown)
+        shown_any = False
         for column, (button, shown) in enumerate(
             ((self.retry, view.can_retry), (self.recover, view.can_recover))
         ):
             if shown:
-                button.grid(row=0, column=column, padx=(0, self._ui.px(8)), pady=pad)
+                button.grid(row=0, column=column, padx=(0, px(8)), pady=(px(16), 0))
+                shown_any = True
             else:
                 button.grid_remove()
+        if not shown_any:
+            self._buttons.configure(height=1)
         if view.start_at_signin is None:
             self._signin_box.grid_remove()
         else:
@@ -655,34 +668,21 @@ class HomeWindow:
         self._breakdown_outcome.configure(text=breakdown.outcome_label)
         self._breakdown_label_transcription.configure(text=breakdown.transcription_label)
         self._breakdown_label_polishing.configure(text=breakdown.polishing_label)
-        colors = {
-            "check": GREEN,
-            "spinner": LINK,
-            "recording": DOT["recording"],
-            "pending": MUTED,
-            "off": MUTED,
-            "warning": "#975000",
-        }
-        glyphs = {
-            "check": "\u2713",
-            "spinner": "\u25d0",
-            "recording": "\u25cf",
-            "pending": "\u25cb",
-            "off": "\u25cb",
-            "warning": "!",
-        }
+        size = self._ui.px(16)
         for name, icon, time_text in (
-            (
-                "transcription",
-                breakdown.transcription_icon,
-                breakdown.transcription,
-            ),
+            ("transcription", breakdown.transcription_icon, breakdown.transcription),
             ("polishing", breakdown.polishing_icon, breakdown.polishing),
         ):
+            mark, color = BREAKDOWN_ICONS.get(icon, ("pending", k.FAINT))
+            if icon == "spinner" and name == "polishing":
+                color = k.POLISH
             self._breakdown_icon[name].configure(
-                text=glyphs.get(icon, ""), foreground=colors.get(icon, MUTED)
+                text=BREAKDOWN_GLYPHS.get(icon, ""),
+                foreground=color,
+                image=self._ui.kit.icon(mark, size, color),
             )
             self._breakdown_time[name].configure(text=time_text)
+        self.breakdown.refit()
 
     def close(self) -> None:
         self.top.destroy()
@@ -780,35 +780,51 @@ class SetupWindow:
     ) -> None:
         self._ui = ui
         self._on_closed = on_closed
+        kit = ui.kit
         px = ui.px
         self.top, frame = ui.window("Set up Passport", self.close)
-        frame.configure(width=px(600), height=px(340))
+        frame.configure(width=px(SETUP_SIZE[0]), height=px(SETUP_SIZE[1]))
         frame.grid_propagate(False)
         frame.columnconfigure(1, weight=1)
         frame.rowconfigure(0, weight=1)
 
-        self._image = ttk.Label(frame)
-        side = ttk.Frame(frame)
+        self._device = Device(frame, kit, (px(SCREEN_SIZE[0]), px(SCREEN_SIZE[1])))
+        side = kit.frame(frame)
         side.grid(row=0, column=1, sticky="nsew")
         side.columnconfigure(0, weight=1)
-        self.heading = _label(side, size=15, weight="bold")
+        self.heading = kit.label(side, role="title", color=k.TEXT)
         self.heading.grid(row=0, column=0, sticky="w")
-        self.body = _label(side, wraplength=px(540))
+        self.body = kit.label(side, role="body", color=k.BODY)
         self.body.grid(row=1, column=0, sticky="w", pady=(px(10), 0))
-        self._link = _label(side, MINUTES_URL, foreground=LINK, cursor="hand2")
+        self._link = kit.label(side, MINUTES_URL, "link", k.LINK, cursor="hand2")
         self._link.bind("<Button-1>", lambda event: webbrowser.open(MINUTES_URL))
-        self.entry = ttk.Entry(side, font=(FONT, 11))
-        self.box = tk.Text(side, height=4, width=10, wrap="word", font=(FONT, 11),
-                           relief="solid", borderwidth=1, padx=px(8), pady=px(6))
-        self.error = _label(side, foreground=ERROR, wraplength=px(540))
-        self.status = _label(side, foreground=MUTED, wraplength=px(340))
+        self._link.bind("<Enter>", lambda event: self._link.configure(fg=k.LINK_HOVER))
+        self._link.bind("<Leave>", lambda event: self._link.configure(fg=k.LINK))
+        self._entry_well, self.entry = kit.field(
+            side, lambda parent: tk.Entry(parent, font=kit.fonts["input"], width=26),
+            (px(12), px(9)),
+        )
+        self._box_well, self.box = kit.field(
+            side,
+            lambda parent: tk.Text(parent, height=4, width=10, wrap="word",
+                                   font=kit.fonts["input"], padx=0, pady=0),
+            (px(12), px(10)),
+            stretch=True,
+        )
+        icon = px(16)
+        self.error = kit.label(
+            side, role="small", color=k.ERROR, wraplength=px(520), compound="left",
+            image=kit.icon("warning", icon, k.ERROR),
+        )
+        self.status = kit.label(side, role="small", color=k.MUTED, compound="left",
+                                wraplength=px(340))
 
-        foot = ttk.Frame(frame)
-        foot.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(16), 0))
+        foot = kit.frame(frame)
+        foot.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(20), 0))
         foot.columnconfigure(1, weight=1)
-        self._bar = ttk.Progressbar(foot, mode="indeterminate", length=px(90))
-        self._busy = _label(foot, foreground=MUTED)
-        self.button = ttk.Button(foot, command=self._submit, default="active")
+        self._bar = Spinner(foot, kit, 16)
+        self._busy = kit.label(foot, role="body", color=k.MUTED)
+        self.button = Button(foot, kit, "Continue", self._submit, "primary")
         self.top.bind("<Return>", self._on_return)
 
         self._step: Optional[Step] = None
@@ -824,31 +840,37 @@ class SetupWindow:
     def _render(self, state: SetupState) -> None:
         page = page_for(state)
         px = self._ui.px
-        self.heading.configure(text=page.heading)
-        self.body.configure(text=page.body, wraplength=px(330 if page.image else 540))
+        text_width = px(SETUP_SIZE[0] - 64)
         if page.image:
-            self._image.configure(image=self._ui.screen_image(page.image))
-            self._image.grid(row=0, column=0, sticky="nw", padx=(0, px(24)))
+            text_width -= self._device.winfo_reqwidth() + px(32)
+        # Keep prose near 75 characters a line, even with the full width free.
+        text_width = min(text_width, px(560))
+        self.heading.configure(text=page.heading, wraplength=text_width)
+        self.body.configure(text=page.body, wraplength=text_width)
+        self.error.configure(wraplength=text_width - px(24))
+        if page.image:
+            self._device.show(self._ui.screen_image(page.image))
+            self._device.grid(row=0, column=0, sticky="nw", padx=(0, px(32)))
         else:
-            self._image.grid_remove()
+            self._device.grid_remove()
         self._show(self._link, page.link, 2, sticky="w")
-        self._show(self.entry, bool(page.entry), 3, sticky="w")
-        self._show(self.box, page.try_it, 4, sticky="ew")
+        self._show(self._entry_well, bool(page.entry), 3, sticky="w", top=20)
+        self._show(self._box_well, page.try_it, 4, sticky="ew", top=18)
         failed = state.step is Step.FAILED
-        self.error.configure(text="" if failed else state.error)
+        self.error.configure(text="" if failed or not state.error else "  " + state.error)
         self._show(self.error, bool(state.error) and not failed, 5, sticky="w")
         self._show(self.status, page.try_it, 6, sticky="w")
         if page.busy:
             self._busy.configure(text=page.busy)
             self._bar.grid(row=0, column=0)
             self._busy.grid(row=0, column=1, sticky="w", padx=(px(10), 0))
-            self._bar.start(12)
+            self._bar.start()
         else:
             self._bar.stop()
             self._bar.grid_remove()
             self._busy.grid_remove()
         if page.button:
-            self.button.configure(text=page.button)
+            self.button.set_text(page.button)
             self.button.grid(row=0, column=2, sticky="e")
         else:
             self.button.grid_remove()
@@ -857,14 +879,17 @@ class SetupWindow:
             self._enter(page, state)
 
     def _enter(self, page: Page, state: SetupState) -> None:
+        kit = self._ui.kit
         self.entry.delete(0, "end")
         if page.entry == "name":
-            self.entry.configure(width=26, font=(FONT, 11), justify="left")
+            self.entry.configure(width=26, font=kit.fonts["input"], justify="left")
+            self._entry_well.refit()
             self.entry.insert(0, state.name)
             self.entry.select_range(0, "end")
             self.entry.focus_set()
         elif page.entry == "code":
-            self.entry.configure(width=8, font=(FONT, 24), justify="center")
+            self.entry.configure(width=7, font=kit.fonts["code"], justify="center")
+            self._entry_well.refit()
             # The user's hands are on the Passport, so bring the box to them.
             self._ui.present(self.top)
             self.entry.focus_set()
@@ -872,9 +897,9 @@ class SetupWindow:
             self.box.focus_set()
             self._show_status()
 
-    def _show(self, widget: Any, shown: bool, row: int, sticky: str) -> None:
+    def _show(self, widget: Any, shown: bool, row: int, sticky: str, top: int = 12) -> None:
         if shown:
-            widget.grid(row=row, column=0, sticky=sticky, pady=(self._ui.px(12), 0))
+            widget.grid(row=row, column=0, sticky=sticky, pady=(self._ui.px(top), 0))
         else:
             widget.grid_remove()
 
@@ -884,9 +909,11 @@ class SetupWindow:
 
     def _show_status(self) -> None:
         ready = self._view is not None and self._view.state in ("ready", "transcribing", "failed")
+        color = DOT.get(self._view.state, k.FAINT) if ready and self._view else k.FAINT
         self.status.configure(
-            text=self._view.title if ready else "Connecting to the Passport\u2026",
-            foreground=GREEN if ready and self._view.state == "ready" else MUTED,
+            text="  " + (self._view.title if ready else "Connecting to the Passport\u2026"),
+            foreground=k.OK if ready and self._view.state == "ready" else k.MUTED,
+            image=self._ui.kit.icon("dot", self._ui.px(8), color),
         )
 
     def _on_return(self, event: Any) -> Optional[str]:
@@ -913,6 +940,7 @@ class SetupWindow:
 
     def close(self) -> None:
         paired = self._controller.state.step is Step.DONE
+        self._bar.stop()
         self._controller.close()
         self.top.destroy()
         self._on_closed(paired)

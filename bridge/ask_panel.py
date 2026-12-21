@@ -61,6 +61,20 @@ PRESSED_TEXT = "I clicked it"
 HANDS_FREE_TEXT = "Hands-free\u2026"
 HANDS_FREE_STOP_TEXT = "Stop"
 
+ICON_FAMILIES = ("Segoe Fluent Icons", "Segoe MDL2 Assets")
+ICON_GLYPHS = {
+    "expand": "\ue740",
+    "collapse": "\ue73f",
+    "close": "\ue8bb",
+    "typed": "\ue765",
+}
+SYMBOL_GLYPHS = {
+    "expand": "\u2922",
+    "collapse": "\u2921",
+    "close": "\u00d7",
+    "typed": "\u2328",
+}
+
 CARD_BG = "#142036"
 CARD_BORDER = "#2a3a55"
 DIVIDER = "#37445c"
@@ -901,6 +915,8 @@ class _PanelGuard:
 class AskPanel:
     """Tk panel driven only by PanelView; actions leave through on_action."""
 
+    _glyphs: Dict[str, str] = SYMBOL_GLYPHS
+
     def __init__(
         self,
         root: tk.Misc,
@@ -1045,6 +1061,13 @@ class AskPanel:
             else "Segoe UI"
         )
         symbol_family = "Segoe UI Symbol" if "Segoe UI Symbol" in families else "Segoe UI"
+        # Windows' own icon font draws the header and question icons. Without
+        # it, the panel falls back to plain symbols in Segoe UI Symbol.
+        icon_family = next(
+            (name for name in ICON_FAMILIES if name in families), None
+        )
+        self._glyphs = ICON_GLYPHS if icon_family else SYMBOL_GLYPHS
+        icon_family = icon_family or symbol_family
         families_map = {
             "title": (strong_family, 13, strong_weight, "roman"),
             "source": ("Segoe UI", 12, "normal", "roman"),
@@ -1059,8 +1082,8 @@ class AskPanel:
             "badge": (strong_family, 10, strong_weight, "roman"),
             "button": (strong_family, 12, strong_weight, "roman"),
             "input": ("Segoe UI", 14, "normal", "roman"),
-            "glyph": (symbol_family, 13, "normal", "roman"),
-            "icon": (symbol_family, 14, "normal", "roman"),
+            "glyph": (icon_family, 13, "normal", "roman"),
+            "icon": (icon_family, 11, "normal", "roman"),
         }
         fonts = {}
         for name, (family, size, weight, slant) in families_map.items():
@@ -2108,7 +2131,7 @@ class AskPanel:
         if turn.typed and not hide_glyph:
             glyph = tk.Label(
                 question_row,
-                text="\u2328",
+                text=self._glyphs["typed"],
                 font=self._fonts["glyph"],
                 bg=CARD_BG,
                 fg=QUESTION_TEXT,
@@ -2445,14 +2468,14 @@ class AskPanel:
         right.pack(side="right")
         self._expand_button = self._icon_button(
             right,
-            "\u2922",
+            self._glyphs["expand"],
             lambda: self._on_action(
                 "compact" if self._view.mode == "expanded" else "expand", None
             ),
         )
         self._expand_button.pack(side="left", padx=(0, self.px(4)))
         self._close_button = self._icon_button(
-            right, "\u00d7", lambda: self._on_action("close", None)
+            right, self._glyphs["close"], lambda: self._on_action("close", None)
         )
         self._close_button.pack(side="left")
         self._turns_host = tk.Frame(panel, bg=CARD_BG)
@@ -2920,7 +2943,7 @@ class AskPanel:
                 self._expand_button.pack_forget()
             else:
                 self._expand_button.configure(
-                    text="\u2921" if view.mode == "expanded" else "\u2922"
+                    text=self._glyphs["collapse" if view.mode == "expanded" else "expand"]
                 )
                 try:
                     managed = bool(self._expand_button.winfo_manager())

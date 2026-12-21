@@ -92,7 +92,6 @@ FINAL_TITLE_MAX_LINES = 6
 BLOCK_GAP = 9
 QUOTE_PAD_X = 12
 QUOTE_PAD_Y = 9
-QUOTE_BAR = 2
 QUOTE_LINE_H = 18
 QUOTE_MAX_LINES = 2
 DETAIL_LINE_H = 19
@@ -586,18 +585,18 @@ def panel_picture(
             )
             y += _px(TITLE_LINE_H, scale)
 
-    bar, quote_pad = _px(QUOTE_BAR, scale), _px(QUOTE_PAD_X, scale)
+    quote_pad = _px(QUOTE_PAD_X, scale)
     # What follows the first paragraph is for the task, such as where selected text is saved.
-    quote = _lines(view.goal.strip().split("\n\n")[0], body, False, content - 2 * quote_pad - bar, QUOTE_MAX_LINES)
+    quote = _lines(view.goal.strip().split("\n\n")[0], body, False, content - 2 * quote_pad, QUOTE_MAX_LINES)
     if quote:
         y += _px(BLOCK_GAP, scale)
         line_h, pad_y = _px(QUOTE_LINE_H, scale), _px(QUOTE_PAD_Y, scale)
         height = 2 * pad_y + len(quote) * line_h
-        put(("quote-box", height), _quote_box(content, height, bar, _px(BUTTON_RADIUS, scale)), 0, y)
+        put(("quote-box", height), _quote_box(content, height, _px(BUTTON_RADIUS, scale)), 0, y)
         for index, line in enumerate(quote):
             put(
                 ("quote", line, index), _text(line, body, False, line_h),
-                bar + quote_pad - _BEARING, y + pad_y + index * line_h,
+                quote_pad - _BEARING, y + pad_y + index * line_h,
             )
         y += height
 
@@ -689,12 +688,8 @@ def _buttons(view: TaskPanelView) -> Tuple[Tuple[str, str, str], ...]:
     return RESULT_BUTTONS if view.has_result else BUTTONS[view.state]
 
 
-def _quote_box(width: int, height: int, bar: int, radius: int) -> Image.Image:
-    image = _shape(width, height, radius, "#ffffff", EDGE_ALPHA).copy()
-    side = Image.new("RGBA", (bar, height), _rgba(LABEL))
-    side.putalpha(rounded_mask(width, height, radius).crop((0, 0, bar, height)))
-    image.paste(side, (0, 0))
-    return image
+def _quote_box(width: int, height: int, radius: int) -> Image.Image:
+    return _shape(width, height, radius, "#ffffff", EDGE_ALPHA)
 
 
 def render_panel(

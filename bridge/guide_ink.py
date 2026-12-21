@@ -239,12 +239,10 @@ def _caption_card(
     badge_w, badge_h, _badge_font, badge_text = _badge_metrics(step, scale)
     line_h = max(int(round(font_px * 1.46)), badge_h if badge_text else 0)
     pad_x, pad_y = _px(14, scale), _px(10, scale)
-    accent_w = max(2, int(round(3 * scale)))
-    accent_gap = _px(10, scale)
     badge_gap = _px(8, scale) if badge_text else 0
     edge = _edge_margin(work, scale)
     work_w = work[2] - work[0]
-    fixed = 2 * pad_x + accent_w + accent_gap + (badge_w + badge_gap if badge_text else 0)
+    fixed = 2 * pad_x + (badge_w + badge_gap if badge_text else 0)
     max_card_w = min(_px(342, scale), max(1, work_w - 2 * edge))
     max_text_w = max(1, max_card_w - fixed)
     font = text_font(caption, font_px, False)
@@ -769,14 +767,6 @@ def _vertical_gradient(width: int, height: int, top_color: str, bottom_color: st
 
 
 @lru_cache(maxsize=64)
-def _accent_image(width: int, height: int, radius: int) -> Image.Image:
-    image = _vertical_gradient(width, height, OPAL_1, OPAL_2)
-    mask = rounded_mask(width, height, max(1, min(radius, width, height)))
-    image.putalpha(mask)
-    return image
-
-
-@lru_cache(maxsize=64)
 def _badge_image(
     text: str, width: int, height: int, radius: int, font_px: int
 ) -> Image.Image:
@@ -997,19 +987,9 @@ def guide_picture(layout: GuideLayout, motion: bool = True) -> GuidePicture:
 
     left, top, right, bottom = layout.caption_rect
     pad_x, pad_y = _px(14, scale), _px(10, scale)
-    accent_w = max(2, int(round(3 * scale)))
-    accent_gap = _px(10, scale)
     x = left + pad_x
     y = top + pad_y
-    content_h = max(layout.line_height, (bottom - top) - 2 * pad_y)
     elements: List[Element] = []
-    accent = _accent_image(accent_w, content_h, max(1, accent_w // 2))
-    elements.append(
-        picture_element(
-            ("guide-accent", accent_w, content_h), accent, x, y, clip="guide-caption"
-        )
-    )
-    x += accent_w + accent_gap
     if layout.badge_text:
         badge_w, badge_h, badge_font, badge_text = _badge_metrics(layout.step, scale)
         badge = _badge_image(

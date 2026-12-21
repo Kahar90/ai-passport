@@ -192,7 +192,7 @@ class RenderTests(unittest.TestCase):
         work = (0, 0, 1280, 800)
         target = (500, 300, 760, 360)
         caption = "Click Save to keep your changes."
-        for name in ("_text_image", "_badge_image", "_accent_image", "_vertical_gradient"):
+        for name in ("_text_image", "_badge_image", "_vertical_gradient"):
             cached = getattr(guide_ink, name, None)
             clear = getattr(cached, "cache_clear", None)
             if callable(clear):
@@ -315,7 +315,7 @@ class LifecycleTests(unittest.TestCase):
             target, "Click Save.", work, style="ring", step=1, scale=1.25
         ).caption_rect)
         keys = {str(element.key) for element in window.elements}
-        self.assertTrue(any("caption" in key or "accent" in key for key in keys))
+        self.assertTrue(any("caption" in key or "guide-line" in key for key in keys))
         self.assertTrue(any("cue" in key for key in keys))
         self.assertTrue(any("pointer" in key for key in keys))
 

@@ -21,8 +21,9 @@ import numpy as np
 
 from .motion import IDLE_FPS, Spring
 
-PANEL_TOP = "#292a30"
-PANEL_BOTTOM = "#17181d"
+# Navy, the ground every Passport surface shares (see bridge/kit.py).
+PANEL_TOP = "#1d2c48"
+PANEL_BOTTOM = "#111b2e"
 INK = "#f8f8fc"
 LABEL = "#d6d8ff"
 OPAL_1 = "#b0f4ff"
