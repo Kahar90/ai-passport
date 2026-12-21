@@ -219,6 +219,15 @@ def wait_until(predicate, timeout=3.0):
     return predicate()
 
 
+def setUpModule():
+    # Never reach this machine's Hermes from a tray test.
+    from unittest import mock
+
+    unittest.enterModuleContext(
+        mock.patch.object(passport, "hermes_desktop_installed", return_value=False)
+    )
+
+
 def run_fake_tray(args, play, **kwargs):
     pystray = FakePystray()
     ui = FakeUi(None)

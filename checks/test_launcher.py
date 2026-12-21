@@ -38,6 +38,11 @@ def setUpModule():
     app_data = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
     unittest.addModuleCleanup(app_data.cleanup)
     unittest.enterModuleContext(patch.dict(os.environ, {"LOCALAPPDATA": app_data.name}))
+    # Never reach this machine's Hermes: with LOCALAPPDATA moved, its attach
+    # would start a gateway for a throwaway home. Hermes tests patch it back.
+    unittest.enterModuleContext(
+        patch.object(passport, "hermes_desktop_installed", return_value=False)
+    )
 
 
 def tearDownModule():

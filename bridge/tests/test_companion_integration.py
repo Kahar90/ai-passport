@@ -57,6 +57,13 @@ class _FakePipeline:
         self.conversation = None
 
 
+def setUpModule():
+    # Never reach this machine's Hermes; Hermes tests patch it back.
+    unittest.enterModuleContext(
+        patch.object(passport, "hermes_desktop_installed", return_value=False)
+    )
+
+
 def _controller(**kwargs):
     return passport.AskPanelController(post=lambda work: work(), **kwargs)
 
@@ -106,7 +113,10 @@ class HermesToggleTests(unittest.TestCase):
             item = icon.menu.find("Advanced").action.find("Use Hermes memory")
             item.action(icon, item)
 
-        with patch.object(passport, "hermes_desktop_installed", return_value=installed):
+        from bridge import hermes_gateway
+
+        with patch.object(passport, "hermes_desktop_installed", return_value=installed), \
+                patch.object(hermes_gateway.DesktopGateway, "warm", lambda self: None):
             code, _pystray, _ui = run_fake_tray(
                 passport.parse_tray_args(passport.cli, []),
                 play,
