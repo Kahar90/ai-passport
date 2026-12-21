@@ -355,21 +355,6 @@ class DesktopTalkTests(unittest.TestCase):
         self.assertEqual(target, "passport-chat")
         self.assertEqual(gateway.warms, 1)
 
-    def test_customer_scope_never_reaches_gateway(self):
-        import passport
-
-        gateway = FakeGateway()
-        controller = passport.AskPanelController()
-        controller._desktop_gateway = gateway
-        try:
-            with mock.patch.object(passport, "hermes_desktop_installed", return_value=True):
-                with mock.patch.object(controller, "active_scope", return_value="customer"):
-                    target = controller.resolve_desktop_target(SimpleNamespace(text=""))
-        finally:
-            controller._desktop_gateway = None
-        self.assertIsNone(target)
-        self.assertEqual(gateway.asks, [])
-
     def test_hermes_asker_none_without_hands(self):
         import passport
 

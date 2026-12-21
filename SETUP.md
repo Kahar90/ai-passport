@@ -156,9 +156,13 @@ To switch computers later, press **OK** on the Passport and pick one.
 
 ## 5. Optional: turn on the AI features
 
-AI polishing cleans up each dictation. Editing by voice rewrites text you've
-selected. Both send text and saved Custom Words to DeepSeek with the settings
-below. Audio stays local. Leave both features off to keep dictation local.
+AI polishing cleans up each dictation. It sends text and saved Custom Words to
+DeepSeek with the settings below. Audio stays local. Leave polishing off to
+keep dictation local.
+
+Ask, ▼ requests, screen snips and walkthroughs need Hermes Desktop installed,
+running, with a model set up (see [Set up Hermes](#set-up-hermes)). Without
+Hermes, Passport shows **Hermes is offline**. ▲ dictation works without Hermes.
 
 1. Right-click the Passport tray icon and choose **Dictation settings…**. In
    the Minutes window, open **Settings → Advanced**, enable **Experimental Features**,
@@ -170,11 +174,7 @@ below. Audio stays local. Leave both features off to keep dictation local.
 5. Under **API Key**, paste your DeepSeek API key.
 6. Right-click the Passport tray icon and open **Advanced**. Check that
    **Type directly** is selected.
-7. In the same menu, check **Polish dictation with AI**, **Edit selected text
-   by voice**, or both.
-
-Editing by voice works only with the official DeepSeek endpoint. If Minutes
-uses another provider, the edit fails and your text stays as it was.
+7. In the same menu, check **Polish dictation with AI**.
 
 Press Ctrl+Alt+Space for the hardware-free companion. It opens the Ask panel
 without a Bluetooth Passport and without a text selection, so you can ask a
@@ -189,16 +189,11 @@ hold mode, release ▼ to send. Answers appear as Hermes writes them.
 keep their existing routes. Passport uses the words in a voice question
 to decide whether it needs screen context.
 
-**Use Hermes memory** is on by default and needs Hermes Desktop installed.
-Hermes sends your requests and relevant history to the model you chose in
-Hermes and keeps its memory in Hermes Desktop. Quick Ask handles questions
-while the Hermes gateway starts or when it is unavailable. Those turns do not
-enter Hermes memory.
-
 ### Set up Hermes
 
-▼ goes to Hermes only when Hermes has a default model that its provider
-accepts. Otherwise Passport answers with Quick Ask.
+Ask, ▼ requests, screen snips and walkthroughs go to Hermes Desktop. Without
+Hermes Desktop installed, running, with a model set up, Passport shows
+**Hermes is offline**.
 
 1. Install [Hermes Desktop](https://hermesagent.com/docs/user-guide/desktop)
    and open it.
@@ -219,16 +214,14 @@ after you set it.
 You can close Hermes Desktop afterwards. Passport starts Hermes in the
 background when it needs it. The first ▼ after that takes about 15 seconds.
 
-**Off the record (don't remember)** in **Advanced** stops Passport from
-remembering. Turn it on to keep an Ask out of memory, and turn it off to go
-back to the shared memory.
-
 ## Let Passport walk you through a task
 
 Passport can show you where to click in Excel, PowerPoint, Word, draw.io or a
-cloud console, one step at a time. Finish step 5 with **Type directly** and
-**Edit selected text by voice** enabled. You can leave polishing off. No
-firmware update is needed.
+cloud console, one step at a time. This needs Hermes Desktop installed,
+running, with a model set up (see [Set up Hermes](#set-up-hermes)). Without
+Hermes, Passport shows **Hermes is offline**. Finish step 5 with **Type
+directly** selected. You can leave polishing off. No firmware update is
+needed.
 
 Move private content away from the app first. Passport may send DeepSeek
 your question and an image of that part of your desktop, including windows
@@ -294,12 +287,12 @@ see the [README](README.md#use-the-passport).
 |---|---|
 | The web flasher lists no port | Use a data cable. Try another USB port. |
 | **Install Minutes first** in the setup window | Your Passport.exe was built without Minutes. Download it again from the release page. |
-| **Edit failed** and **Original kept** on the Passport | Check the AI settings in step 5. Your text is unchanged. |
+| **Hermes is offline** on the Passport | Install and open Hermes Desktop, set a default model, and run the check in [Set up Hermes](#set-up-hermes). |
 | **Sign in to DeepSeek Harness first** | Open the DeepSeek Harness app, sign in or add your API key, and ask again. |
 | **Waiting for Passport** | Press any button on the Passport. Keep it within a few metres. |
 | Setup says Windows still remembers an old pairing | Open **Settings > Bluetooth & devices**, remove **Passport Minutes**, and select **Try again**. |
 | **Select text first** with text selected | Click in the text field again, select the text, and retry. In a terminal, voice editing is off on purpose. |
-| ▼ answers don't show up in Hermes, or the log shows `hermes_fallback` | Run the check in [Set up Hermes](#set-up-hermes) and fix the default model. |
+| ▼ answers don't show up, or the Passport shows **Hermes is offline** | Run the check in [Set up Hermes](#set-up-hermes) and fix the default model. |
 | Dictation text doesn't appear | Check that there is a speech model. Right-click the tray icon, choose **Dictation settings…** and look under **Models**. |
 | Long sentences still take a while | Plug in, check step 2 and dictate for 20 seconds. Look for `fast_segments` in the log. `fast_fallback` means Passport used the complete recording. The worker requires Vulkan0 and the standard Hugging Face download cache. |
 

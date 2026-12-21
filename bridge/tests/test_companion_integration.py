@@ -195,20 +195,5 @@ class ScopedRoutingTests(unittest.TestCase):
                 controller.close()
 
 
-class ActiveScopeLabelTests(unittest.TestCase):
-    def test_active_scope_label_only_when_off_record(self):
-        with _ConfigSandbox() as sandbox:
-            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
-            controller = _controller(scope_registry=registry)
-            try:
-                self.assertEqual(controller.active_scope_label(), "")
-                controller.set_scope("temporary")
-                self.assertEqual(controller.active_scope_label(), "Off the record")
-                controller.set_scope("personal")
-                self.assertEqual(controller.active_scope_label(), "")
-            finally:
-                controller.close()
-
-
 if __name__ == "__main__":
     unittest.main()

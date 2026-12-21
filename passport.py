@@ -1516,7 +1516,6 @@ class AskPanelController:
         ] = None,
         hands_free_clock: Optional[Callable[[], float]] = None,
         scope_registry: Any = None,
-        hermes_enabled: Optional[Callable[[], bool]] = None,
         local_pipeline_factory: Optional[Callable[[], Any]] = None,
         hands: Any = None,
     ) -> None:
@@ -1553,7 +1552,6 @@ class AskPanelController:
         self._epoch = 0
         self._replacing = False
         self._scope_registry = scope_registry
-        self._hermes_enabled = hermes_enabled
         self._local_pipeline_factory = local_pipeline_factory
         self._desktop_gateway: Any = None
         self._task_router: Any = None
@@ -1978,43 +1976,6 @@ class AskPanelController:
         except Exception:
             return "personal"
 
-    def active_scope_label(self) -> str:
-        registry = self._scope_registry
-        if registry is None:
-            try:
-                from bridge.scope import ScopeRegistry
-
-                registry = ScopeRegistry()
-                self._scope_registry = registry
-            except Exception:
-                return ""
-        try:
-            scope = registry.active()
-        except Exception:
-            return ""
-        if getattr(scope, "kind", None) == "temporary":
-            return "Off the record"
-        return ""
-
-    def _apply_scope_label(self) -> None:
-        label = self.active_scope_label()
-
-        def work() -> None:
-            try:
-                self._apply(("scope", label), False)
-            except Exception:
-                pass
-
-        self._schedule(work)
-
-    def _seed_scope_label(self) -> None:
-        from bridge.ask_panel import reduce
-
-        try:
-            self._view = reduce(self._view_state(), ("scope", self.active_scope_label()))
-        except Exception:
-            pass
-
     def set_scope(self, scope_id: str) -> None:
         previous = None
         try:
@@ -2043,7 +2004,6 @@ class AskPanelController:
         if previous != scope_id:
             self._schedule(self._close_conversation)
             self._close_desktop_gateway()
-        self._apply_scope_label()
 
     def task_enabled(self) -> bool:
         controller = self._ensure_task_controller()
@@ -2561,7 +2521,6 @@ class AskPanelController:
         if conversation is None:
             return
         self._epoch += 1
-        self._seed_scope_label()
         self._apply(("open", conversation), True)
 
     def _ensure_local_pipeline(self) -> Any:
@@ -2638,7 +2597,6 @@ class AskPanelController:
         if conversation is None:
             return
         self._epoch += 1
-        self._seed_scope_label()
         self._apply(("open", conversation), True)
 
     def _open_snapshot(self, snapshot: Any) -> None:
@@ -2657,7 +2615,6 @@ class AskPanelController:
         if conversation is None:
             return
         self._epoch += 1
-        self._seed_scope_label()
         self._apply(("open", conversation), True)
 
     def _submit(self, question: str) -> None:
@@ -2703,32 +2660,19 @@ class AskPanelController:
 
     def _desktop_enabled(self) -> bool:
         try:
-            if not hermes_desktop_installed():
-                return False
-        except Exception:
-            return False
-        callback = self._hermes_enabled
-        if callback is None:
-            return True
-        try:
-            return bool(callback())
+            return bool(hermes_desktop_installed())
         except Exception:
             return False
 
     def resolve_desktop_target(self, snapshot: Any) -> Optional[str]:
         if not self._desktop_enabled():
             return None
-        try:
-            if self.active_scope() != "personal":
-                return None
-        except Exception:
-            return None
         gateway = self.desktop_gateway()
         if gateway is None:
             return None
         # Hermes wins even before the connection is up: it reconnects, and if
-        # needed starts its gateway, while the user is still speaking. Only a
-        # failed Hermes turn falls back to Quick Ask.
+        # needed starts its gateway, while the user is still speaking. Passport
+        # shows "Hermes is offline" when Hermes cannot answer.
         warm = getattr(gateway, "warm", None)
         if callable(warm):
             try:
@@ -2744,11 +2688,6 @@ class AskPanelController:
 
     def desktop_gateway(self) -> Any:
         if not self._desktop_enabled():
-            return None
-        try:
-            if self.active_scope() != "personal":
-                return None
-        except Exception:
             return None
         gateway = self._desktop_gateway
         if gateway is None:
