@@ -1721,6 +1721,7 @@ class DirectPipeline:
         self._guide_idle = 0
         self._ask_epoch = 0
         self._active_fast_session: Any = None
+        self._active_dictation_session: Any = None
         self._transcript_last = 0.0
 
     @staticmethod
@@ -2053,8 +2054,9 @@ class DirectPipeline:
     def cancel_fast(self) -> None:
         self._progress_cancel_active()
         with self._lock:
-            session = self._active_fast_session
-        self._cancel_session(session)
+            sessions = (self._active_fast_session, self._active_dictation_session)
+        for session in sessions:
+            self._cancel_session(session)
 
     def submit(
         self,
@@ -2093,13 +2095,20 @@ class DirectPipeline:
             self._status("overlap_skipped", 0)
             self._cancel_session(session)
             return False
+        started = time.monotonic()
         try:
             with self._lock:
                 executor = self._dictation_executor
             if executor is None:
                 raise RuntimeError("executor unavailable")
             executor.submit(
-                self._run_job, snapshot, token, expected_hwnd, validator, session
+                self._run_job,
+                snapshot,
+                token,
+                expected_hwnd,
+                validator,
+                session,
+                started,
             )
         except Exception:
             self._cancel_session(session)
@@ -2806,12 +2815,18 @@ class DirectPipeline:
         temp_path: Optional[str] = None
         progress_job = self._progress_begin(edit=True)
         last_event = ""
+        answer_started = time.monotonic()
 
         def emit(event: str, number: int = 0) -> None:
             nonlocal last_event
             last_event = event
             # Edit failures are never saved to the normal dictation recovery folder.
             self._status(event, number)
+
+        def emit_answer(number: int) -> None:
+            emit("answered", number)
+            elapsed = max(0, int(round((time.monotonic() - answer_started) * 1000.0)))
+            emit("ms_answer", elapsed)
 
         def valid() -> bool:
             if self._closed:
@@ -2885,7 +2900,7 @@ class DirectPipeline:
             self._companion_event(
                 "answered", {"mode": "answer", "used_screen": used_screen}
             )
-            emit("answered", len(answer_text))
+            emit_answer(len(answer_text))
             self._ask_state("done", None)
             return True
 
@@ -3357,7 +3372,7 @@ class DirectPipeline:
                         self._companion_event("ended", {"reason": "done"})
                         self._ask_state("guide_end", None)
                         self._ask_state("done", None)
-                        emit("answered", 0)
+                        emit_answer(0)
                         return
                     goal = active_guide[0]
                     number = active_guide[1].number
@@ -3434,7 +3449,7 @@ class DirectPipeline:
                     self._companion_event(
                         "answered", {"mode": "answer", "used_screen": False}
                     )
-                    emit("answered", len(copy_value))
+                    emit_answer(len(copy_value))
                     self._ask_state("done", None)
                     return
                 # With text selected, "show me how to add a caption here" still wants the
@@ -3685,7 +3700,7 @@ class DirectPipeline:
                             "used_screen": getattr(ask_result, "used_screen", False) is True,
                         },
                     )
-                    emit("answered", len(text))
+                    emit_answer(len(text))
                     self._ask_state("done", None)
                     return
                 self._notify_edit_recovery(selected, text)
@@ -3806,8 +3821,23 @@ class DirectPipeline:
         expected_hwnd: int,
         validator: Optional[Callable[[int], bool]],
         session: Any = None,
+        started: Optional[float] = None,
     ) -> None:
         temp_path: Optional[str] = None
+        if started is None:
+            started = time.monotonic()
+        marks: Dict[str, Optional[float]] = {
+            "transcribed": None,
+            "polish_start": None,
+            "polish_end": None,
+            "paste_start": None,
+            "paste_end": None,
+        }
+
+        def ms_since(begin: Optional[float], end: Optional[float]) -> int:
+            if begin is None or end is None:
+                return 0
+            return max(0, int(round((end - begin) * 1000.0)))
 
         def cancel_session() -> None:
             self._cancel_session(session)
@@ -3876,7 +3906,7 @@ class DirectPipeline:
         accepted = False
         progress_job: Optional[int] = None
         with self._lock:
-            self._active_fast_session = session
+            self._active_dictation_session = session
         try:
             if validator is not None and not validator(token):
                 emit("cancelled", 0)
@@ -3986,6 +4016,7 @@ class DirectPipeline:
                 emit("focus_changed", 0)
                 return
             original_text = text
+            marks["transcribed"] = time.monotonic()
             outcome = "off"
             if self._should_polish():
                 if validator is not None and not validator(token):
@@ -4008,9 +4039,11 @@ class DirectPipeline:
                     emit("cancelled", 0)
                     return
                 emit("polishing", 0)
+                marks["polish_start"] = time.monotonic()
                 polished, outcome = self._polish_text(
                     original_text, skip_event, progress_job is not None
                 )
+                marks["polish_end"] = time.monotonic()
                 skip_requested = self._progress_close_skip(progress_job)
                 if outcome == "skipped" or skip_requested:
                     text = original_text
@@ -4029,9 +4062,12 @@ class DirectPipeline:
                     emit("focus_changed", 0)
                     return
             try:
+                marks["paste_start"] = time.monotonic()
                 with self._keystroke_lock:
                     self._paster.paste(text)
+                marks["paste_end"] = time.monotonic()
             except Exception:
+                marks["paste_end"] = time.monotonic()
                 emit("paste_error", 0)
                 return
             accepted = True
@@ -4040,6 +4076,7 @@ class DirectPipeline:
         except Exception:
             emit("internal_error", 0)
         finally:
+            finished_at = time.monotonic()
             if not accepted:
                 cancel_session()
                 if progress_job is not None:
@@ -4050,14 +4087,20 @@ class DirectPipeline:
                         self._progress_finish(progress_job, "failed", failed_outcome)
                 elif self._progress is not None:
                     self._progress_cancel()
+            if last_event is not None and last_event != "cancelled":
+                end = marks["paste_end"] if marks["paste_end"] is not None else finished_at
+                emit("ms_transcribe", ms_since(started, marks["transcribed"]))
+                emit("ms_polish", ms_since(marks["polish_start"], marks["polish_end"]))
+                emit("ms_paste", ms_since(marks["paste_start"], marks["paste_end"]))
+                emit("ms_total", ms_since(started, end))
             if temp_path is not None:
                 try:
                     os.unlink(temp_path)
                 except OSError:
                     pass
             with self._lock:
-                if self._active_fast_session is session:
-                    self._active_fast_session = None
+                if self._active_dictation_session is session:
+                    self._active_dictation_session = None
                 self._dictation_busy = False
                 self._refresh_idle_locked()
 

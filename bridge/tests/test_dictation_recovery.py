@@ -383,5 +383,48 @@ class SeparateDecoderTests(unittest.TestCase):
             self.assertEqual(editor.calls, [("hello", "hello")])
 
 
+class TimingTests(unittest.TestCase):
+    def test_dictation_emits_four_timing_events_in_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp) / "tmp"
+            temp_dir.mkdir(exist_ok=True)
+            statuses = []
+            pipeline = DirectPipeline(
+                FakeDecoder(),
+                FakeTranscriber(text="hello"),
+                FakePaster(),
+                FakeFocus(),
+                on_status=lambda name, number: statuses.append((name, number)),
+                temp_dir=str(temp_dir),
+            )
+            self.addCleanup(pipeline.close)
+            self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: True))
+            self.assertTrue(pipeline.wait_idle(5.0))
+            names = [name for name, _ in statuses]
+            timing = [
+                name
+                for name in names
+                if name in ("ms_transcribe", "ms_polish", "ms_paste", "ms_total")
+            ]
+            self.assertEqual(
+                timing, ["ms_transcribe", "ms_polish", "ms_paste", "ms_total"]
+            )
+            values = {name: number for name, number in statuses if name in timing}
+            for name in timing:
+                self.assertGreaterEqual(values[name], 0)
+            self.assertGreaterEqual(values["ms_total"], values["ms_transcribe"])
+
+    def test_timing_events_do_not_change_status(self):
+        for name in (
+            "ms_transcribe",
+            "ms_polish",
+            "ms_paste",
+            "ms_total",
+            "ms_answer",
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(status_from_direct_event(name, 5))
+
+
 if __name__ == "__main__":
     unittest.main()
