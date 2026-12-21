@@ -219,12 +219,16 @@ class DesktopGatewayTests(unittest.TestCase):
 
     # -- discovery / ready record -----------------------------------------
 
-    def test_discovery_command_swaps_acp_for_attach(self):
+    def test_discovery_command_attaches_and_recovers_the_gateway(self):
         with mock.patch.object(
             hg, "find_hermes_command", return_value=["hermes.exe", "acp"]
         ):
             command = hg._gateway_command()
-        self.assertEqual(command, ["hermes.exe", "gateway", "attach", "--json"])
+        self.assertEqual(
+            command,
+            ["hermes.exe", "gateway", "attach", "--json", "--recover", "--timeout", "25"],
+        )
+        self.assertLess(hg.START_TIMEOUT, hg.DISCOVERY_TIMEOUT)
 
     def test_discovery_unavailable_raises(self):
         with mock.patch.object(hg, "find_hermes_command", return_value=None):
@@ -561,6 +565,47 @@ class DesktopGatewayTests(unittest.TestCase):
             finally:
                 client.close()
         self.assertEqual(len(fake.calls), 1)
+
+    def test_connection_keepalive_tolerates_gateway_stalls(self):
+        ws = FakeWS([])
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch("websockets.sync.client.connect", fake):
+            client = hg.DesktopGateway()
+            try:
+                client._ensure_connection()
+            finally:
+                client.close()
+        kwargs = fake.calls[0][1]
+        self.assertGreaterEqual(kwargs["ping_timeout"], 45)
+
+    def test_warm_replaces_a_dropped_connection(self):
+        first, second = FakeWS([]), FakeWS([])
+        sockets = iter([first, second])
+        calls = []
+
+        def connect(uri, **kwargs):
+            calls.append(uri)
+            return next(sockets)
+
+        with self._patch_discovery(), mock.patch("websockets.sync.client.connect", connect):
+            client = hg.DesktopGateway()
+            try:
+                client.warm()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not client.ready():
+                    time.sleep(0.01)
+                self.assertTrue(client.ready())
+                first.state = "CLOSED"  # the gateway or a keepalive dropped it
+                self.assertFalse(client.ready())
+                client.warm()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not client.ready():
+                    time.sleep(0.01)
+                self.assertTrue(client.ready())
+                self.assertIs(client._conn.ws, second)
+            finally:
+                client.close()
+        self.assertEqual(len(calls), 2)
 
     def test_warm_is_nonblocking_when_discovery_hangs(self):
         release = threading.Event()

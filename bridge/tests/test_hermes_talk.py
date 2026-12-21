@@ -340,7 +340,7 @@ class DesktopTalkTests(unittest.TestCase):
         self.assertEqual(len(asker.calls), 1)
         self.assertEqual(len(asker.calls[0][2]), 0)
 
-    def test_not_ready_gateway_gives_no_target_and_quick_answers(self):
+    def test_not_ready_gateway_still_targets_hermes_and_warms(self):
         import passport
 
         gateway = FakeGateway(ready=False)
@@ -351,7 +351,7 @@ class DesktopTalkTests(unittest.TestCase):
                 target = controller.resolve_desktop_target(SimpleNamespace(text=""))
         finally:
             controller._desktop_gateway = None
-        self.assertIsNone(target)
+        self.assertEqual(target, "passport-chat")
         self.assertEqual(gateway.warms, 1)
 
     def test_customer_scope_never_reaches_gateway(self):

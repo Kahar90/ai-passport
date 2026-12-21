@@ -37,6 +37,13 @@ MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 MAX_SESSIONS = 64
 DISCOVERY_TIMEOUT = 30.0
 CONNECT_TIMEOUT = 15.0
+# How long ``gateway attach --recover`` may spend starting Hermes's gateway.
+# It stays under DISCOVERY_TIMEOUT, which bounds the whole attach call.
+START_TIMEOUT = 25
+# Hermes's own clients allow 45-60 s: the gateway can stall that long during
+# heavy work. The websockets default (20 s) dropped a healthy connection.
+PING_INTERVAL = 30.0
+PING_TIMEOUT = 60.0
 RESUME_TIMEOUT = 20.0
 SUBMIT_TIMEOUT = 20.0
 # A turn may run for minutes while Hermes works, so the wait ends only when
@@ -84,20 +91,22 @@ def _sanitized_env(base: Dict[str, str]) -> Dict[str, str]:
 
 
 def _gateway_command(configured: Optional[str] = None) -> List[str]:
-    """The ACP argv from the engine, with its ``acp`` suffix swapped for attach.
+    """The argv that attaches to the user's Hermes gateway.
 
-    ``find_hermes_command`` returns ``[... , "acp"]``; the gateway attach form
-    reuses the same launcher or package venv but asks for the JSON endpoint.
+    ``find_hermes_command`` returns ``[... , "acp"]``; the attach form reuses
+    the same launcher or package venv. ``--recover`` makes Hermes start its
+    gateway, or replace a stopped one, when none is ready, so Passport never
+    depends on Hermes Desktop being open.
     """
 
     command = find_hermes_command(configured)
     if not command:
         raise GatewayError("gateway unavailable")
-    if command and command[-1] == "acp":
-        command = command[:-1] + ["gateway", "attach", "--json"]
-    else:
-        command = command + ["gateway", "attach", "--json"]
-    return command
+    if command[-1] == "acp":
+        command = command[:-1]
+    return command + [
+        "gateway", "attach", "--json", "--recover", "--timeout", str(START_TIMEOUT)
+    ]
 
 
 def _default_profile_id() -> Optional[str]:
@@ -303,6 +312,11 @@ class _Connection:
             pass
 
 
+def _is_open(conn: _Connection) -> bool:
+    state = getattr(conn.ws, "state", None)
+    return state is None or getattr(state, "name", state) == "OPEN" or state == 1
+
+
 class DesktopGateway:
     """Synchronous, single-inflight client for the local Hermes gateway."""
 
@@ -331,10 +345,7 @@ class DesktopGateway:
             if self._closed:
                 return False
             conn = self._conn
-        if conn is None:
-            return False
-        state = getattr(conn.ws, "state", None)
-        return state is None or getattr(state, "name", state) == "OPEN" or state == 1
+        return conn is not None and _is_open(conn)
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -375,6 +386,8 @@ class DesktopGateway:
                 proxy=None,
                 origin=None,
                 open_timeout=CONNECT_TIMEOUT,
+                ping_interval=PING_INTERVAL,
+                ping_timeout=PING_TIMEOUT,
                 close_timeout=2,
                 max_size=MAX_MESSAGE_BYTES,
                 compression=None,
@@ -398,8 +411,7 @@ class DesktopGateway:
                 raise GatewayError("gateway closed")
             conn = self._conn
             if conn is not None:
-                state = getattr(conn.ws, "state", None)
-                if state is None or getattr(state, "name", state) == "OPEN" or state == 1:
+                if _is_open(conn):
                     return conn
                 self._conn = None
                 stale = conn
@@ -417,10 +429,8 @@ class DesktopGateway:
                 if self._closed:
                     raise GatewayError("gateway closed")
                 conn = self._conn
-                if conn is not None:
-                    state = getattr(conn.ws, "state", None)
-                    if state is None or getattr(state, "name", state) == "OPEN" or state == 1:
-                        return conn
+                if conn is not None and _is_open(conn):
+                    return conn
         conn = self._open()
         with self._lock:
             if self._closed:
@@ -428,27 +438,35 @@ class DesktopGateway:
                 raise GatewayError("gateway closed")
             if self._conn is not None:
                 existing = self._conn
-                state = getattr(existing.ws, "state", None)
-                if state is None or getattr(state, "name", state) == "OPEN" or state == 1:
+                if _is_open(existing):
                     conn.close()
                     return existing
             self._conn = conn
         return conn
 
     def warm(self) -> None:
-        """Best-effort, non-blocking: open the connection on a daemon thread."""
+        """Best-effort, non-blocking: open the connection on a daemon thread.
 
+        A connection that has closed counts as none, so a dropped connection
+        is replaced instead of blocking every later warm.
+        """
+
+        stale: Optional[_Connection] = None
         with self._lock:
             if self._closed:
                 return
             if self._conn is not None:
-                return
+                if _is_open(self._conn):
+                    return
+                stale, self._conn = self._conn, None
             if self._warm_thread is not None and self._warm_thread.is_alive():
                 return
             thread = threading.Thread(
                 target=self._warm_run, name="hermes-gateway-warm", daemon=True
             )
             self._warm_thread = thread
+        if stale is not None:
+            stale.close()
         thread.start()
 
     def _warm_run(self) -> None:

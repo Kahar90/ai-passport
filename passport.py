@@ -2859,19 +2859,15 @@ class AskPanelController:
         gateway = self.desktop_gateway()
         if gateway is None:
             return None
-        ready = getattr(gateway, "ready", None)
-        try:
-            is_ready = bool(ready()) if callable(ready) else False
-        except Exception:
-            is_ready = False
-        if not is_ready:
-            warm = getattr(gateway, "warm", None)
-            if callable(warm):
-                try:
-                    warm()
-                except Exception:
-                    pass
-            return None
+        # Hermes wins even before the connection is up: it reconnects, and if
+        # needed starts its gateway, while the user is still speaking. Only a
+        # failed Hermes turn falls back to Quick Ask.
+        warm = getattr(gateway, "warm", None)
+        if callable(warm):
+            try:
+                warm()
+            except Exception:
+                pass
         try:
             from bridge.hermes_target import resolve_target
 
