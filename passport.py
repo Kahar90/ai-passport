@@ -55,6 +55,7 @@ def __getattr__(name: str) -> Any:
 DEFAULT_MODE = "direct"
 DEFAULT_DEVICE = "Passport Minutes"
 DEFAULT_KEY = "f8"
+SHUTDOWN_DEADLINE_SECONDS = 5.0
 CONSOLE_ACTIONS = ("--self-test", "--list", "--diagnose", "-h", "--help", "--version")
 
 ICON_COLOURS = {
@@ -3089,6 +3090,40 @@ def _in_thread(work: Callable[[], Any], name: str) -> None:
     threading.Thread(target=run, name=f"passport-{name}", daemon=True).start()
 
 
+def _close_with_deadline(
+    steps: List[Tuple[str, Callable[[], Any]]], deadline: float
+) -> List[str]:
+    """Run shutdown steps in daemon threads against one shared deadline.
+
+    A step that blocks past ``deadline`` is left running on its daemon thread
+    and named in the returned list, so the caller can log ``shutdown_slow`` and
+    still return. Errors inside a step are swallowed: shutdown must not raise.
+    """
+
+    def run(work: Callable[[], Any]) -> None:
+        try:
+            work()
+        except Exception:
+            pass
+
+    threads: List[Tuple[str, threading.Thread]] = []
+    for name, work in steps:
+        thread = threading.Thread(target=run, args=(work,), name=f"passport-close-{name}", daemon=True)
+        thread.start()
+        threads.append((name, thread))
+    slow: List[str] = []
+    for name, thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not thread.is_alive():
+            if thread.is_alive():
+                slow.append(name)
+            continue
+        thread.join(remaining)
+        if thread.is_alive():
+            slow.append(name)
+    return slow
+
+
 def run_tray(
     args: Any,
     *,
@@ -3879,28 +3914,22 @@ def run_tray(
     try:
         ui.run()
     finally:
+        # Every close runs against one shared deadline so a stuck close cannot
+        # keep the process alive and stop main from marking the run clean.
+        deadline = time.monotonic() + SHUTDOWN_DEADLINE_SECONDS
+        steps: List[Tuple[str, Callable[[], Any]]] = []
         if hotkey is not None:
-            try:
-                hotkey.stop()
-            except Exception:
-                pass
+            steps.append(("hotkey", hotkey.stop))
         if companion_hotkey is not None:
-            try:
-                companion_hotkey.stop()
-            except Exception:
-                pass
-        try:
-            ask_controller.close()
-        except Exception:
-            pass
+            steps.append(("companion_hotkey", companion_hotkey.stop))
+        steps.append(("ask_controller", ask_controller.close))
         if mcp_server is not None:
-            try:
-                mcp_server.close()
-            except Exception:
-                pass
-        icon.stop()
-        tracker.stop()
-        launcher.stop()
+            steps.append(("mcp_server", mcp_server.close))
+        steps.append(("icon", icon.stop))
+        steps.append(("tracker", tracker.stop))
+        steps.append(("launcher", launcher.stop))
+        for name in _close_with_deadline(steps, deadline):
+            print(f"shutdown_slow {name}", flush=True)
     return 0
 
 
