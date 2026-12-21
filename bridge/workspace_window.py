@@ -1034,13 +1034,16 @@ class WorkspaceWindow:
             try:
                 self._conv_col.update_idletasks()
                 head_h = 0
-                card_h = 0
                 for child in self._conv_col.winfo_children():
                     if isinstance(child, tk.Label):
                         head_h = max(head_h, child.winfo_reqheight())
-                    elif isinstance(child, tk.Frame):
-                        # The first frame is the card body holding the pinned card.
-                        card_h = max(card_h, child.winfo_reqheight())
+                # Measure the pinned card frame itself, not the wrapper that
+                # also holds the scroll canvas (whose fixed default requested
+                # height would make the band overshoot to the cap).
+                card = getattr(self, "_task_card", None)
+                card_h = 0
+                if card is not None and card.winfo_exists():
+                    card_h = card.winfo_reqheight()
                 wanted = head_h + card_h + self.px(24)
                 cap = int(int(body_height) * 0.6)
                 band = max(normal, min(wanted, cap))
@@ -1076,6 +1079,9 @@ class WorkspaceWindow:
             self._conv_col.pack(side="bottom", fill="x", pady=(self.px(8), 0))
             self._conv_col.pack_propagate(False)
             self._preview_col.pack(side="top", fill="both", expand=True)
+            # Re-grow the band for a pinned card; the base height above would
+            # otherwise re-clip it on every relayout (set_task, refresh_turns).
+            self._fit_band()
         else:
             self._conv_col.configure(width=self.px(CONV_W))
             self._preview_col.pack(side="left", fill="both", expand=True)
@@ -1728,6 +1734,7 @@ class WorkspaceWindow:
     def _render_conversation(self) -> None:
         for child in self._conv_col.winfo_children():
             child.destroy()
+        self._task_card = None
         if self._is_empty():
             return
         head = tk.Label(
@@ -1811,6 +1818,7 @@ class WorkspaceWindow:
     def _render_task_card(self, parent: tk.Frame, task: TaskRecord) -> None:
         card = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=DIVIDER)
         card.pack(fill="x", pady=(0, self.px(8)))
+        self._task_card = card
         inner = tk.Frame(card, bg=CARD)
         inner.pack(fill="x", padx=self.px(14), pady=self.px(12))
         # The title and the action buttons share one row at the top, so the

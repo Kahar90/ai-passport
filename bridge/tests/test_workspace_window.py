@@ -333,12 +333,9 @@ class NarrowTaskCardTests(_Base):
         win = self._show_narrow(thread.id)
         win.set_task(self._task(thread.id, "confirm", 4))
         self._pump()
-        cards = [
-            child for child in win._conv_col.winfo_children()
-            if isinstance(child, tk.Frame)
-        ]
-        self.assertTrue(cards, "no card frame in the activity band")
-        card = cards[0]
+        card = getattr(win, "_task_card", None)
+        self.assertIsNotNone(card, "no pinned card frame")
+        self.assertTrue(card.winfo_exists())
         top = win._conv_col.winfo_rooty()
         bottom = top + win._conv_col.winfo_height()
         ctop = card.winfo_rooty()
