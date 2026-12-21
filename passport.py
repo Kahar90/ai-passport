@@ -3092,36 +3092,103 @@ def _in_thread(work: Callable[[], Any], name: str) -> None:
 
 def _close_with_deadline(
     steps: List[Tuple[str, Callable[[], Any]]], deadline: float
-) -> List[str]:
-    """Run shutdown steps in daemon threads against one shared deadline.
+) -> Optional[str]:
+    """Run shutdown steps one after another on a single daemon thread.
 
-    A step that blocks past ``deadline`` is left running on its daemon thread
-    and named in the returned list, so the caller can log ``shutdown_slow`` and
-    still return. Errors inside a step are swallowed: shutdown must not raise.
+    The caller joins that thread until ``deadline``. If a step is still
+    running when the deadline passes, the thread is left to finish on its own
+    and the name of the step in progress is returned, so the caller can log
+    ``shutdown_slow <name>`` and still return. Errors inside a step are
+    swallowed: shutdown must not raise. Returns None when every step finished.
     """
 
-    def run(work: Callable[[], Any]) -> None:
-        try:
-            work()
-        except Exception:
-            pass
+    current: List[str] = [steps[0][0] if steps else ""]
 
-    threads: List[Tuple[str, threading.Thread]] = []
-    for name, work in steps:
-        thread = threading.Thread(target=run, args=(work,), name=f"passport-close-{name}", daemon=True)
-        thread.start()
-        threads.append((name, thread))
-    slow: List[str] = []
-    for name, thread in threads:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not thread.is_alive():
-            if thread.is_alive():
-                slow.append(name)
-            continue
-        thread.join(remaining)
-        if thread.is_alive():
-            slow.append(name)
-    return slow
+    def run_all() -> None:
+        for name, work in steps:
+            current[0] = name
+            try:
+                work()
+            except Exception:
+                pass
+        current[0] = ""
+
+    thread = threading.Thread(target=run_all, name="passport-close", daemon=True)
+    thread.start()
+    thread.join(max(0.0, deadline - time.monotonic()))
+    if thread.is_alive():
+        return current[0] or None
+    return None
+
+
+# Console control events that mean Windows is ending this session.
+_CTRL_CLOSE_EVENT = 2
+_CTRL_LOGOFF_EVENT = 5
+_CTRL_SHUTDOWN_EVENT = 6
+_SESSION_END_EVENTS = frozenset(
+    (_CTRL_CLOSE_EVENT, _CTRL_LOGOFF_EVENT, _CTRL_SHUTDOWN_EVENT)
+)
+
+
+def _session_event_handles(event: int) -> bool:
+    """True when a console control event means Windows is ending the session."""
+
+    return event in _SESSION_END_EVENTS
+
+
+_session_end_lock = threading.Lock()
+_session_end_done = False
+
+
+def handle_session_end(run: Any, log: Callable[[str], None] = lambda line: print(line, flush=True)) -> None:
+    """Mark the run clean on sign-out or shutdown, doing only minimal work.
+
+    Windows gives a console control handler or a window message a couple of
+    seconds before it ends the process, so this prints ``tray_exit session_end``
+    and marks run.json clean without the slow closes. Idempotent, so the Tk
+    window message and the console fallback cannot both log. Safe in tests.
+    """
+
+    global _session_end_done
+    with _session_end_lock:
+        if _session_end_done:
+            return
+        _session_end_done = True
+    log("tray_exit session_end")
+    try:
+        run.finish()
+    except Exception as exc:
+        log(f"lifecycle_error {type(exc).__name__}")
+
+
+def install_session_end_handler(run: Any) -> Any:
+    """Register a Windows console control handler for logoff and shutdown.
+
+    Returns the handler reference to keep it alive, or None where the API is
+    missing (non-Windows, or a windowless process with no console). A windowless
+    tray gets no console events, so this is best effort and never raises.
+    """
+
+    if os.name != "nt":
+        return None
+    try:
+        handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+        kernel32.SetConsoleCtrlHandler.argtypes = (handler_type, wintypes.BOOL)
+
+        def on_event(event: int) -> bool:
+            if _session_event_handles(event):
+                handle_session_end(run)
+                return True
+            return False
+
+        handler = handler_type(on_event)
+        if not kernel32.SetConsoleCtrlHandler(handler, True):
+            return None
+        return handler
+    except Exception:
+        return None
 
 
 def run_tray(
@@ -3161,6 +3228,7 @@ def run_tray(
     scope_registry: Any = None,
     save_hermes_enabled: Callable[[bool], None] = save_hermes_enabled,
     load_hermes_enabled: Callable[[], bool] = load_hermes_enabled,
+    on_session_end: Optional[Callable[[], None]] = None,
 ) -> int:
     """Tk owns the main thread; the tray icon runs on its own thread."""
 
@@ -3175,6 +3243,20 @@ def run_tray(
     if launcher is None:
         launcher = TrayLauncher(bridge_cli)
     ui_root = getattr(ui, "root", None)
+    if ui_root is not None and on_session_end is not None:
+        # Tk on Windows turns WM_QUERYENDSESSION into the WM_SAVE_YOURSELF
+        # protocol on a top-level window, withdrawn included. A windowless tray
+        # gets no console events, so this is the real sign-out/shutdown hook.
+        def on_save_yourself(*_args: Any) -> None:
+            try:
+                on_session_end()
+            except Exception:
+                pass
+
+        try:
+            ui_root.protocol("WM_SAVE_YOURSELF", on_save_yourself)
+        except Exception:
+            pass
     saved_consent: Optional[bool] = None
     try:
         loaded = load_computer_use()
@@ -3914,22 +3996,32 @@ def run_tray(
     try:
         ui.run()
     finally:
-        # Every close runs against one shared deadline so a stuck close cannot
-        # keep the process alive and stop main from marking the run clean.
-        deadline = time.monotonic() + SHUTDOWN_DEADLINE_SECONDS
-        steps: List[Tuple[str, Callable[[], Any]]] = []
+        # Win32 hotkeys and the tray icon belong to the thread that created them,
+        # so stop them here, in order. Only the closes that can block go under a
+        # shared deadline so a stuck one cannot keep the process alive and stop
+        # main from marking the run clean.
         if hotkey is not None:
-            steps.append(("hotkey", hotkey.stop))
+            try:
+                hotkey.stop()
+            except Exception:
+                pass
         if companion_hotkey is not None:
-            steps.append(("companion_hotkey", companion_hotkey.stop))
-        steps.append(("ask_controller", ask_controller.close))
+            try:
+                companion_hotkey.stop()
+            except Exception:
+                pass
+        deadline = time.monotonic() + SHUTDOWN_DEADLINE_SECONDS
+        steps: List[Tuple[str, Callable[[], Any]]] = [
+            ("ask_controller", ask_controller.close),
+        ]
         if mcp_server is not None:
             steps.append(("mcp_server", mcp_server.close))
-        steps.append(("icon", icon.stop))
-        steps.append(("tracker", tracker.stop))
         steps.append(("launcher", launcher.stop))
-        for name in _close_with_deadline(steps, deadline):
-            print(f"shutdown_slow {name}", flush=True)
+        slow = _close_with_deadline(steps, deadline)
+        if slow is not None:
+            print(f"shutdown_slow {slow}", flush=True)
+        icon.stop()
+        tracker.stop()
     return 0
 
 
@@ -3970,6 +4062,8 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
         run.start_heartbeat()
     except Exception as exc:
         print(f"lifecycle_error {type(exc).__name__}", flush=True)
+    # Mark the run clean when Windows signs out or shuts down, before it ends us.
+    session_handler = install_session_end_handler(run)
     code = 1
     try:
         scope_registry = None
@@ -3986,6 +4080,7 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
             instance=instance,
             first_run=needs_setup(),
             scope_registry=scope_registry,
+            on_session_end=lambda: handle_session_end(run),
         )
         return code
     finally:

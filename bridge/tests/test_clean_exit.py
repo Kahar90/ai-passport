@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -44,16 +45,28 @@ class CloseWithDeadlineTests(unittest.TestCase):
         )
         elapsed = time.monotonic() - started
         self.addCleanup(blocker.unblock)
-        self.assertEqual(slow, ["mcp_server"])
+        self.assertEqual(slow, "mcp_server")
         self.assertLess(elapsed, 1.0)
         self.assertTrue(blocker.entered.is_set())
+
+    def test_a_later_step_waits_for_an_earlier_one_in_order(self):
+        order = []
+        slow = passport._close_with_deadline(
+            [
+                ("first", lambda: order.append("first")),
+                ("second", lambda: order.append("second")),
+            ],
+            time.monotonic() + 1.0,
+        )
+        self.assertIsNone(slow)
+        self.assertEqual(order, ["first", "second"])
 
     def test_fast_steps_are_not_named(self):
         seen = []
         slow = passport._close_with_deadline(
             [("icon", lambda: seen.append("icon"))], time.monotonic() + 1.0
         )
-        self.assertEqual(slow, [])
+        self.assertIsNone(slow)
         self.assertEqual(seen, ["icon"])
 
     def test_a_raising_step_does_not_escape(self):
@@ -61,7 +74,7 @@ class CloseWithDeadlineTests(unittest.TestCase):
             raise RuntimeError("close failed")
 
         slow = passport._close_with_deadline([("x", boom)], time.monotonic() + 1.0)
-        self.assertEqual(slow, [])
+        self.assertIsNone(slow)
 
 
 class RunTrayShutdownTests(unittest.TestCase):
@@ -99,6 +112,112 @@ class RunTrayShutdownTests(unittest.TestCase):
         self.assertLess(elapsed, passport.SHUTDOWN_DEADLINE_SECONDS + 2.0)
         self.assertIn("shutdown_slow launcher", captured.getvalue())
         self.assertTrue(blocker.entered.is_set())
+
+
+class SessionEndTests(unittest.TestCase):
+    def setUp(self):
+        passport._session_end_done = False
+        self.addCleanup(setattr, passport, "_session_end_done", False)
+
+    def _lifecycle(self, directory):
+        path = Path(directory) / "run.json"
+        run = lifecycle.Lifecycle(
+            path,
+            pid=4242,
+            clock=lambda: 1_000_000.0,
+            log=lambda line: None,
+            boot=lambda: 0.0,
+            parents=lambda _: "Passport.exe<explorer.exe",
+            crash_folders=lambda: [],
+            health=lambda: "health stub",
+        )
+        run.begin()
+        return run, path
+
+    def test_the_handler_prints_session_end_and_marks_the_run_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, path = self._lifecycle(tmp)
+            lines = []
+            passport.handle_session_end(run, log=lines.append)
+            self.assertIn("tray_exit session_end", lines)
+            saved = lifecycle.read_run(path)
+            self.assertIsNotNone(saved)
+            self.assertTrue(saved.clean)
+
+    def test_the_handler_does_not_raise_when_finish_fails(self):
+        class Broken:
+            def finish(self):
+                raise RuntimeError("disk gone")
+
+        lines = []
+        passport.handle_session_end(Broken(), log=lines.append)
+        self.assertIn("tray_exit session_end", lines)
+        self.assertTrue(any(line.startswith("lifecycle_error") for line in lines))
+
+    def test_only_session_end_events_are_handled(self):
+        self.assertFalse(passport._session_event_handles(0))
+        self.assertFalse(passport._session_event_handles(1))
+        self.assertTrue(passport._session_event_handles(2))
+        self.assertTrue(passport._session_event_handles(5))
+        self.assertTrue(passport._session_event_handles(6))
+
+    def test_the_handler_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, path = self._lifecycle(tmp)
+            lines = []
+            passport.handle_session_end(run, log=lines.append)
+            passport.handle_session_end(run, log=lines.append)
+            self.assertEqual(lines.count("tray_exit session_end"), 1)
+
+    def test_the_tk_protocol_marks_the_run_clean_once(self):
+        import checks.test_launcher as launcher_tests
+
+        class FakeRoot:
+            def __init__(self):
+                self.protocols = {}
+
+            def protocol(self, name, callback):
+                self.protocols[name] = callback
+
+        root = FakeRoot()
+
+        class RootedUi(launcher_tests.FakeUi):
+            def __init__(self, play):
+                super().__init__(play)
+                self.root = root
+
+        fake = launcher_tests.FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run, path = self._lifecycle(tmp)
+            lines = []
+
+            def play(icon, _ui):
+                _ui.quit()
+
+            original = launcher_tests.FakeUi
+            launcher_tests.FakeUi = RootedUi
+            try:
+                launcher_tests.run_fake_tray(
+                    passport.parse_tray_args(cli, []),
+                    play,
+                    bridge_cli=fake,
+                    launcher=launcher,
+                    on_session_end=lambda: passport.handle_session_end(run, log=lines.append),
+                )
+            finally:
+                launcher_tests.FakeUi = original
+
+            callback = root.protocols.get("WM_SAVE_YOURSELF")
+            self.assertIsNotNone(callback)
+            callback()
+            callback()
+            self.assertEqual(lines.count("tray_exit session_end"), 1)
+            saved = lifecycle.read_run(path)
+            self.assertIsNotNone(saved)
+            self.assertTrue(saved.clean)
 
 
 class MainCleanExitTests(unittest.TestCase):
