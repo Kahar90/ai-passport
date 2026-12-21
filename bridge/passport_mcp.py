@@ -330,6 +330,8 @@ class PassportMcpServer:
         self._requested_port = port
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
+        self._closed = False
+        self._lock = threading.Lock()
 
     def start(
         self,
@@ -342,11 +344,15 @@ class PassportMcpServer:
         Without SO_REUSEADDR the bind fails with address in use until the old
         process releases the port. Retry every ``retry_interval`` for up to
         ``retry_seconds`` so a quick restart keeps Hermes's tools, then raise
-        the last error so the caller logs one ``mcp_error port``.
+        the last error so the caller logs one ``mcp_error port``. If ``close``
+        runs during the retry, stop at once and close any late-bound socket.
         """
 
         deadline = time.monotonic() + retry_seconds
         while True:
+            with self._lock:
+                if self._closed:
+                    return
             try:
                 httpd = _Server((self._host, self._requested_port), _Handler)
                 break
@@ -356,15 +362,26 @@ class PassportMcpServer:
                 time.sleep(retry_interval)
         httpd.daemon_threads = True
         httpd.hands = self._hands
-        self._httpd = httpd
-        self._thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._closed:
+                try:
+                    httpd.server_close()
+                except Exception:
+                    pass
+                return
+            self._httpd = httpd
+            self._thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            self._thread.start()
 
     def close(self) -> None:
-        httpd = self._httpd
+        with self._lock:
+            self._closed = True
+            httpd = self._httpd
+            self._httpd = None
+            thread = self._thread
+            self._thread = None
         if httpd is None:
             return
-        self._httpd = None
         try:
             httpd.shutdown()
         except Exception:
@@ -373,8 +390,6 @@ class PassportMcpServer:
             httpd.server_close()
         except Exception:
             pass
-        thread = self._thread
-        self._thread = None
         if thread is not None:
             thread.join(timeout=5)
 

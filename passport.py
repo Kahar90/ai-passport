@@ -3311,31 +3311,35 @@ def run_tray(
 
             hands = Hands()
             mcp_server = PassportMcpServer(hands)
-            try:
-                mcp_server.start()
-            except OSError:
-                print("mcp_error port", flush=True)
-                hands = None
-                mcp_server = None
-            else:
-                def register_tools(port: int) -> None:
-                    fresh = not is_registered(port)
-                    if not register_with_hermes(port) or not fresh:
-                        return
-                    # A gateway that already runs learns of the new server
-                    # only when it reloads its tools.
-                    controller = ask_holder.get("controller")
-                    opener = getattr(controller, "desktop_gateway", None)
-                    gateway = opener() if callable(opener) else None
-                    if gateway is not None:
-                        gateway.reload_tools_on_next_turn()
 
-                threading.Thread(
-                    target=register_tools,
-                    args=(mcp_server.port,),
-                    name="passport-mcp-register",
-                    daemon=True,
-                ).start()
+            def start_mcp() -> None:
+                # The bind can retry for up to 10 s while a just-exited copy
+                # still holds the port, so never block the tray or dictation on it.
+                try:
+                    mcp_server.start()
+                except OSError:
+                    print("mcp_error port", flush=True)
+                    return
+                except Exception as exc:
+                    print(f"mcp_error {type(exc).__name__}", flush=True)
+                    return
+                port = mcp_server.port
+                fresh = not is_registered(port)
+                if not register_with_hermes(port) or not fresh:
+                    return
+                # A gateway that already runs learns of the new server only
+                # when it reloads its tools.
+                controller = ask_holder.get("controller")
+                opener = getattr(controller, "desktop_gateway", None)
+                gateway = opener() if callable(opener) else None
+                if gateway is not None:
+                    gateway.reload_tools_on_next_turn()
+
+            threading.Thread(
+                target=start_mcp,
+                name="passport-mcp-start",
+                daemon=True,
+            ).start()
     except Exception:
         hands = None
         mcp_server = None

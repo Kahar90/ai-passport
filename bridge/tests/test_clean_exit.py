@@ -88,6 +88,45 @@ class CloseWithDeadlineTests(unittest.TestCase):
         self.assertIsNone(slow)
 
 
+class McpCloseDuringRetryTests(unittest.TestCase):
+    def test_close_during_a_retrying_start_aborts_promptly(self):
+        import socket
+
+        from bridge import passport_mcp as pm
+
+        held = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        held.bind(("127.0.0.1", 0))
+        held.listen(1)
+        self.addCleanup(held.close)
+        port = held.getsockname()[1]
+
+        server = pm.PassportMcpServer(pm.Hands(), port=port)
+        finished = threading.Event()
+
+        def run_start():
+            try:
+                server.start(retry_interval=0.05, retry_seconds=10.0)
+            except OSError:
+                pass
+            finished.set()
+
+        worker = threading.Thread(target=run_start, daemon=True)
+        worker.start()
+        time.sleep(0.2)
+        started = time.monotonic()
+        server.close()
+        self.assertTrue(finished.wait(timeout=2.0))
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_a_blocking_mcp_close_is_named_by_the_deadline(self):
+        blocker = _Forever()
+        self.addCleanup(blocker.unblock)
+        slow = passport._close_with_deadline(
+            [("mcp_server", blocker)], time.monotonic() + 0.3
+        )
+        self.assertEqual(slow, "mcp_server")
+
+
 class RunTrayShutdownTests(unittest.TestCase):
     def _run_with_blocking_launcher_stop(self):
         import checks.test_launcher as launcher_tests
