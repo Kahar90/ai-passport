@@ -283,6 +283,57 @@ class DesktopTalkTests(unittest.TestCase):
         self.assertIsNone(target)
         self.assertEqual(gateway.asks, [])
 
+    def test_hermes_asker_none_without_hands(self):
+        import passport
+
+        gateway = FakeGateway()
+        controller = passport.AskPanelController()
+        controller._desktop_gateway = gateway
+        try:
+            with mock.patch.object(passport, "hermes_desktop_installed", return_value=True):
+                self.assertIsNone(controller.hermes_asker())
+        finally:
+            controller._desktop_gateway = None
+
+    def test_hermes_asker_none_without_gateway(self):
+        import passport
+
+        controller = passport.AskPanelController(hands=SimpleNamespace())
+        with mock.patch.object(passport, "hermes_desktop_installed", return_value=False):
+            self.assertIsNone(controller.hermes_asker())
+
+    def test_hermes_asker_with_gateway_and_hands(self):
+        import passport
+        from bridge.hermes_asker import HermesAsker
+
+        gateway = FakeGateway()
+        controller = passport.AskPanelController(hands=SimpleNamespace())
+        controller._desktop_gateway = gateway
+        try:
+            with mock.patch.object(passport, "hermes_desktop_installed", return_value=True):
+                asker = controller.hermes_asker()
+        finally:
+            controller._desktop_gateway = None
+        self.assertIsInstance(asker, HermesAsker)
+
+    def test_resolve_target_for_selection_when_ready(self):
+        import passport
+
+        gateway = FakeGateway(ready=True)
+        controller = passport.AskPanelController()
+        controller._desktop_gateway = gateway
+        try:
+            with mock.patch.object(passport, "hermes_desktop_installed", return_value=True):
+                with mock.patch(
+                    "bridge.hermes_target.resolve_target", return_value="kestrel-123"
+                ):
+                    target = controller.resolve_desktop_target(
+                        SimpleNamespace(text="selected words")
+                    )
+        finally:
+            controller._desktop_gateway = None
+        self.assertEqual(target, "kestrel-123")
+
     def test_disabled_target_none_uses_legacy_ask(self):
         controller = FakeController(target=None, gateway=FakeGateway())
         pipeline = self.make(controller, asker=FakeAsker([AskResult("answer", "legacy")]))

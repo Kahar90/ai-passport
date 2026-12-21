@@ -1647,6 +1647,7 @@ class AskPanelController:
         scope_registry: Any = None,
         hermes_enabled: Optional[Callable[[], bool]] = None,
         local_pipeline_factory: Optional[Callable[[], Any]] = None,
+        hands: Any = None,
     ) -> None:
         self._root = root
         # An answer opens without the keyboard focus, so Escape is caught while it shows.
@@ -1687,6 +1688,19 @@ class AskPanelController:
         self._desktop_gateway: Any = None
         self._task_router: Any = None
         self._workspace: Any = None
+        self._hands = hands
+
+    def hermes_asker(self) -> Any:
+        gateway = self.desktop_gateway()
+        hands = self._hands
+        if gateway is None or hands is None:
+            return None
+        try:
+            from bridge.hermes_asker import HermesAsker
+
+            return HermesAsker(gateway, hands)
+        except Exception:
+            return None
 
     def attach_workspace(self, app: Any) -> None:
         self._workspace = app
@@ -2883,10 +2897,6 @@ class AskPanelController:
                 return None
         except Exception:
             return None
-        if snapshot is not None:
-            text = getattr(snapshot, "text", None)
-            if isinstance(text, str) and text.strip():
-                return None
         gateway = self.desktop_gateway()
         if gateway is None:
             return None
@@ -3221,6 +3231,31 @@ def run_tray(
             scope_id=scope_id,
         )
 
+    hands = None
+    mcp_server = None
+    try:
+        if hermes_desktop_installed():
+            from bridge.passport_mcp import Hands, PassportMcpServer, register_with_hermes
+
+            hands = Hands()
+            mcp_server = PassportMcpServer(hands)
+            try:
+                mcp_server.start()
+            except OSError:
+                print("mcp_error port", flush=True)
+                hands = None
+                mcp_server = None
+            else:
+                threading.Thread(
+                    target=register_with_hermes,
+                    args=(mcp_server.port,),
+                    name="passport-mcp-register",
+                    daemon=True,
+                ).start()
+    except Exception:
+        hands = None
+        mcp_server = None
+
     if ask_controller is None:
         ask_controller = AskPanelController(
             ui_root,
@@ -3237,6 +3272,7 @@ def run_tray(
             ),
             scope_registry=scope_registry,
             hermes_enabled=load_hermes_enabled,
+            hands=hands,
         )
     ask_holder["controller"] = ask_controller
     workspace_holder: dict = {}
@@ -4098,6 +4134,11 @@ def run_tray(
         if hermes_engine is not None:
             try:
                 hermes_engine.close()
+            except Exception:
+                pass
+        if mcp_server is not None:
+            try:
+                mcp_server.close()
             except Exception:
                 pass
         icon.stop()
