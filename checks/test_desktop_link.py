@@ -32,7 +32,7 @@ class DesktopContract(unittest.TestCase):
 
     def test_talk(self):
         import passport
-        with patch("bridge.hermes_engine.find_hermes_command", return_value=["hermes"]):
+        with patch("bridge.hermes_command.find_hermes_command", return_value=["hermes"]):
             self.assertTrue(passport.hermes_desktop_installed())
-        with patch("bridge.hermes_engine.find_hermes_command", return_value=None):
+        with patch("bridge.hermes_command.find_hermes_command", return_value=None):
             self.assertFalse(passport.hermes_desktop_installed())

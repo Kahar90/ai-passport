@@ -1199,7 +1199,7 @@ def save_hermes_enabled(enabled: bool) -> None:
 
 def hermes_desktop_installed() -> bool:
     try:
-        from bridge.hermes_engine import find_hermes_command
+        from bridge.hermes_command import find_hermes_command
 
         return find_hermes_command() is not None
     except Exception:
@@ -3128,7 +3128,6 @@ def run_tray(
     last_window: Any = None,
     companion_hotkey: Any = None,
     scope_registry: Any = None,
-    hermes_engine: Any = None,
     save_hermes_enabled: Callable[[bool], None] = save_hermes_enabled,
     load_hermes_enabled: Callable[[], bool] = load_hermes_enabled,
 ) -> int:
@@ -3247,25 +3246,6 @@ def run_tray(
             hands=hands,
         )
     ask_holder["controller"] = ask_controller
-    if hermes_engine is not None:
-        try:
-            enabled = bool(load_hermes_enabled())
-        except Exception:
-            enabled = False
-        available = False
-        if enabled:
-            try:
-                available = bool(hermes_engine.available())
-            except Exception:
-                available = False
-        if available:
-            try:
-                startup_scope = ask_controller.active_scope()
-                hermes_engine.warm(
-                    startup_scope, ask_controller._scope_persistent(startup_scope)
-                )
-            except Exception:
-                pass
     try:
         if hermes_desktop_installed():
             from bridge.hermes_target import ensure_plugin_installed
@@ -3629,49 +3609,14 @@ def run_tray(
         except Exception:
             current = False
         enabled = not current
-        engine = hermes_engine
-        if enabled:
-            available = False
-            if engine is not None:
-                try:
-                    engine.set_enabled(True)
-                    available = bool(engine.available())
-                    if not available:
-                        engine.set_enabled(False)
-                except Exception:
-                    available = False
-            if not available:
-                notify("The Hermes memory engine is not available on this computer.")
-                return
+        if enabled and not hermes_desktop_installed():
+            notify("Install Hermes Desktop to use Hermes memory.")
+            return
         try:
             save_hermes_enabled(enabled)
         except Exception as exc:
             print(f"config_error {type(exc).__name__}", flush=True)
-            if enabled and engine is not None:
-                try:
-                    engine.set_enabled(False)
-                except Exception:
-                    pass
             notify("Could not save the Hermes setting.")
-            return
-        if not enabled and engine is not None:
-            try:
-                engine.set_enabled(False)
-            except Exception:
-                pass
-        if enabled and engine is not None:
-            scope_id = _active_scope_id()
-            persistent = True
-            scope_persistent = getattr(ask_controller, "_scope_persistent", None)
-            if callable(scope_persistent):
-                try:
-                    persistent = bool(scope_persistent(scope_id))
-                except Exception:
-                    persistent = True
-            try:
-                engine.warm(scope_id, persistent)
-            except Exception:
-                pass
 
     def set_scope(scope_id: str) -> None:
         setter = getattr(ask_controller, "set_scope", None)
@@ -3952,11 +3897,6 @@ def run_tray(
             ask_controller.close()
         except Exception:
             pass
-        if hermes_engine is not None:
-            try:
-                hermes_engine.close()
-            except Exception:
-                pass
         if mcp_server is not None:
             try:
                 mcp_server.close()
@@ -4008,15 +3948,6 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
             scope_registry = ScopeRegistry()
         except Exception as exc:
             print(f"scope_error {type(exc).__name__}", flush=True)
-        hermes_engine = None
-        try:
-            from bridge.hermes_engine import HermesConfig, HermesEngine
-
-            hermes_engine = HermesEngine(
-                HermesConfig(enabled=load_hermes_enabled())
-            )
-        except Exception as exc:
-            print(f"hermes_error {type(exc).__name__}", flush=True)
         code = run_tray(
             args,
             reload_args=lambda: parse_tray_args(bridge_cli, routed),
@@ -4024,7 +3955,6 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
             instance=instance,
             first_run=needs_setup(),
             scope_registry=scope_registry,
-            hermes_engine=hermes_engine,
         )
         return code
     finally:

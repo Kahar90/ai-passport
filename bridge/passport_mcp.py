@@ -17,7 +17,7 @@ from typing import Iterable, Optional
 
 from . import __version__
 from .config import app_dir
-from .hermes_engine import find_hermes_command
+from .hermes_command import find_hermes_command
 
 DEFAULT_PORT = 47821
 

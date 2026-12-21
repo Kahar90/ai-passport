@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlsplit
 
-from bridge.hermes_engine import find_hermes_command
+from bridge.hermes_command import find_hermes_command
 from bridge.hermes_target import PASSPORT_CHAT
 
 CREATE_NO_WINDOW = 0x08000000

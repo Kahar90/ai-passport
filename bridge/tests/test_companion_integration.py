@@ -57,49 +57,6 @@ class _FakePipeline:
         self.conversation = None
 
 
-class _FakeEngine:
-    def __init__(self, available=True, enabled=True, raises=None, ready=True):
-        self._available = available
-        self._enabled = enabled
-        self._raises = raises
-        self._ready = ready
-        self.calls = []
-        self.warm_calls = []
-        self.reset_calls = []
-        self.closed = False
-
-    @property
-    def enabled(self):
-        return self._enabled
-
-    def set_enabled(self, value):
-        self._enabled = bool(value)
-
-    def available(self):
-        return self._available
-
-    def ready(self, scope_id):
-        return self._ready
-
-    def warm(self, scope_id, persistent=True):
-        self.warm_calls.append((scope_id, persistent))
-
-    def reset_scope(self, scope_id):
-        self.reset_calls.append(scope_id)
-
-    def ask(self, scope_id, prompt, *, persistent=True, on_chunk=None):
-        self.calls.append((scope_id, prompt, persistent))
-        if self._raises is not None:
-            raise self._raises
-        return type("Reply", (), {"text": f"hermes:{prompt}"})()
-
-    def cancel(self, scope_id):
-        pass
-
-    def close(self):
-        self.closed = True
-
-
 def _controller(**kwargs):
     return passport.AskPanelController(post=lambda work: work(), **kwargs)
 
@@ -141,40 +98,29 @@ class HermesDefaultAndFallbackTests(unittest.TestCase):
             self.assertFalse(passport.load_hermes_enabled())
 
 
-class HermesWarmStartupTests(unittest.TestCase):
-    def test_startup_warms_active_scope_when_enabled(self):
-        engine = _FakeEngine(available=True, enabled=True, ready=False)
-
-        def play(icon, ui):
-            pass
-
-        code, _pystray, _ui = run_fake_tray(
-            passport.parse_tray_args(passport.cli, []),
-            play,
-            hermes_engine=engine,
-            load_hermes_enabled=lambda: True,
-        )
-        self.assertEqual(code, 0)
-        self.assertTrue(engine.warm_calls)
-
-    def test_toggle_on_warms_active_scope(self):
-        engine = _FakeEngine(available=True, enabled=False, ready=False)
+class HermesToggleTests(unittest.TestCase):
+    def _toggle(self, installed):
         state = {"enabled": False}
 
         def play(icon, ui):
             item = icon.menu.find("Advanced").action.find("Use Hermes memory")
             item.action(icon, item)
-            self.assertTrue(wait_until(lambda: bool(engine.warm_calls)))
 
-        code, _pystray, _ui = run_fake_tray(
-            passport.parse_tray_args(passport.cli, []),
-            play,
-            hermes_engine=engine,
-            load_hermes_enabled=lambda: state["enabled"],
-            save_hermes_enabled=lambda value: state.__setitem__("enabled", bool(value)),
-        )
+        with patch.object(passport, "hermes_desktop_installed", return_value=installed):
+            code, _pystray, _ui = run_fake_tray(
+                passport.parse_tray_args(passport.cli, []),
+                play,
+                load_hermes_enabled=lambda: state["enabled"],
+                save_hermes_enabled=lambda value: state.__setitem__("enabled", bool(value)),
+            )
         self.assertEqual(code, 0)
-        self.assertTrue(engine.warm_calls)
+        return state["enabled"]
+
+    def test_toggle_on_with_hermes_desktop_installed(self):
+        self.assertTrue(self._toggle(installed=True))
+
+    def test_toggle_on_without_hermes_desktop_stays_off(self):
+        self.assertFalse(self._toggle(installed=False))
 
 
 class _FakeTaskController:
@@ -303,21 +249,6 @@ class SaveConfigKeepAskTests(unittest.TestCase):
             data = sandbox.read()
             self.assertEqual(data["hermes_enabled"], True)
             self.assertEqual(data["active_scope"], "acme")
-
-
-class RealHermesToggleAndFallbackTests(unittest.TestCase):
-    def test_real_default_off_engine_can_be_enabled(self):
-        from bridge import hermes_engine as he
-
-        engine = he.HermesEngine(
-            he.HermesConfig(enabled=False),
-            process_factory=lambda *a, **k: None,
-        )
-        self.assertFalse(engine.available())
-        engine.set_enabled(True)
-        self.assertTrue(engine.available())
-        engine.set_enabled(False)
-        self.assertFalse(engine.available())
 
 
 def _off_record_item(icon):
