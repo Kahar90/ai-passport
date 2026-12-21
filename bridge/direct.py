@@ -2775,7 +2775,7 @@ class DirectPipeline:
             target = resolver(snapshot)
         except Exception:
             return None
-        if isinstance(target, str) and target.strip():
+        if isinstance(target, str):
             return target
         return None
 
@@ -2800,10 +2800,12 @@ class DirectPipeline:
             return True
 
         if not isinstance(target, str) or not target.strip():
-            return False
+            self._desktop_error(conversation, instruction, announce, deliver)
+            return True
         if not valid() or not ask_live():
             emit("cancelled", 0)
             return True
+        announce(instruction)
         gateway = None
         opener = getattr(self._on_conversation, "desktop_gateway", None)
         if callable(opener):
@@ -2812,9 +2814,8 @@ class DirectPipeline:
             except Exception:
                 gateway = None
         if gateway is None:
-            self._desktop_error(conversation, instruction, announce, deliver)
+            self._desktop_error(conversation, instruction, None, deliver)
             return True
-        announce(instruction)
         pieces = []
         next_frame = 0.0
 
@@ -2828,7 +2829,7 @@ class DirectPipeline:
                 return
             next_frame = now + 0.06
             preview = "".join(pieces)
-            self._companion_event("stream", {"text": preview})
+            self._companion_event("transcript", {"text": preview, "live": False})
 
         def on_state(state: str) -> None:
             if state in ("working", "waiting"):
@@ -2839,7 +2840,7 @@ class DirectPipeline:
                 target, instruction, on_chunk=on_chunk, on_state=on_state
             )
         except GatewayError:
-            self._desktop_error(conversation, instruction, announce, deliver)
+            self._desktop_error(conversation, instruction, None, deliver)
             return True
         except Exception:
             fail()
@@ -2849,7 +2850,7 @@ class DirectPipeline:
             return True
         text = reply if isinstance(reply, str) else ""
         if not text.strip() or len(text) > MAX_TEXT_CHARS or not _is_supported_text(text):
-            self._desktop_error(conversation, instruction, announce, deliver)
+            self._desktop_error(conversation, instruction, None, deliver)
             return True
         result = AskResult("answer", text)
         deliver(
@@ -2866,10 +2867,11 @@ class DirectPipeline:
         self,
         conversation: AskConversation,
         instruction: str,
-        announce: Callable[[str], None],
+        announce: Optional[Callable[[str], None]],
         deliver: Callable[..., bool],
     ) -> None:
-        announce(instruction)
+        if callable(announce):
+            announce(instruction)
         words = "I couldn't reach Hermes Desktop. Open the app and try again."
         result = AskResult("answer", words)
         deliver(
@@ -3410,25 +3412,6 @@ class DirectPipeline:
             if use_asker:
                 turn_typed = typed_text is not None and not voice_job
                 if (
-                    not voice_job
-                    and typed_text is None
-                    and desktop_target is not None
-                    and self._desktop_eligible(conversation)
-                ):
-                    if self._submit_desktop(
-                        conversation,
-                        instruction,
-                        desktop_target,
-                        emit=emit,
-                        valid=valid,
-                        ask_live=ask_live,
-                        guide_live=guide_live,
-                        announce=announce_instruction,
-                        deliver=deliver_answer,
-                        fail=fail,
-                    ):
-                        return
-                if (
                     active_guide is not None
                     and not voice_job
                     and (reading is not None or getattr(snapshot, "text", None))
@@ -3516,6 +3499,30 @@ class DirectPipeline:
                     conversation, instruction, snapshot, picked, window, self._task_mode_enabled()
                 )
                 selected = conversation.text
+                if (
+                    not voice_job
+                    and typed_text is None
+                    and desktop_target is not None
+                    and not wants_guide
+                    and not picked
+                    and not selected
+                    and not conversation.rows
+                    and conversation.image is None
+                    and self._desktop_eligible(conversation)
+                ):
+                    if self._submit_desktop(
+                        conversation,
+                        instruction,
+                        desktop_target,
+                        emit=emit,
+                        valid=valid,
+                        ask_live=ask_live,
+                        guide_live=guide_live,
+                        announce=announce_instruction,
+                        deliver=deliver_answer,
+                        fail=fail,
+                    ):
+                        return
                 if (
                     selected
                     and not wants_guide

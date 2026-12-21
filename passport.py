@@ -2650,6 +2650,8 @@ class AskPanelController:
         self.on_conversation(conversation, result)
 
     def on_ask_state(self, state: str, question: Optional[str] = None) -> None:
+        if state in ("working", "waiting"):
+            state = "thinking"
         if state == "thinking":
             live = self._live
             keep_live = bool(
@@ -2960,10 +2962,10 @@ class AskPanelController:
 
             target = resolve_target()
         except Exception:
-            return None
+            return ""
         if isinstance(target, str) and target.strip():
             return target
-        return None
+        return ""
 
     def desktop_gateway(self) -> Any:
         if not self._desktop_enabled():
@@ -3206,6 +3208,7 @@ class AskPanelController:
     def close(self) -> None:
         self.stop_task()
         self._catch_escape(False)
+        self._close_desktop_gateway()
         router = self._task_router
         self._task_router = None
         if router is not None:

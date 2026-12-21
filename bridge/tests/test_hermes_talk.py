@@ -115,7 +115,20 @@ class FakeGateway:
         self.closes += 1
 
 
-_install_fake_gateway_module()
+_ORIGINAL_GATEWAY_MODULE = sys.modules.get("bridge.hermes_gateway")
+_FAKE_GATEWAY_MODULE = None
+
+
+def setUpModule():
+    global _FAKE_GATEWAY_MODULE
+    _FAKE_GATEWAY_MODULE = _install_fake_gateway_module()
+
+
+def tearDownModule():
+    if _ORIGINAL_GATEWAY_MODULE is not None:
+        sys.modules["bridge.hermes_gateway"] = _ORIGINAL_GATEWAY_MODULE
+    else:
+        sys.modules.pop("bridge.hermes_gateway", None)
 
 
 class FakeController:
@@ -199,7 +212,8 @@ class DesktopTalkTests(unittest.TestCase):
         self.assertEqual(gateway.asks, [("kestrel-123", "what is on my screen")])
         self.assertIn(("answered", len("hello from desktop")), self.events)
         self.assertNotIn(("select_text", 0), self.events)
-        self.assertIn("stream", controller.names())
+        transcripts = [d for n, d in controller.companion_events if n == "transcript"]
+        self.assertTrue(any(d.get("text") == "hello from desktop" for d in transcripts))
 
     def test_disabled_target_none_uses_legacy_ask(self):
         controller = FakeController(target=None, gateway=FakeGateway())
@@ -306,6 +320,79 @@ class DesktopTalkTests(unittest.TestCase):
             pipeline.close()
         self.assertEqual(gateway.asks, [])
         self.assertIn(("cancelled", 0), self.events)
+
+    def test_missing_target_sentinel_shows_error_not_legacy(self):
+        gateway = FakeGateway()
+        controller = FakeController(target="", gateway=gateway)
+        pipeline = self.make(controller, asker=FakeAsker([AskResult("answer", "legacy")]))
+        try:
+            self.run_edit(pipeline, SimpleNamespace(text=""), window=55, desktop_target="")
+        finally:
+            pipeline.close()
+        self.assertEqual(gateway.asks, [])
+        self.assertEqual(len(pipeline._asker.payloads), 0)
+        self.assertIn(("answered", len(
+            "I couldn't reach Hermes Desktop. Open the app and try again."
+        )), self.events)
+
+    def test_guide_request_skips_desktop(self):
+        gateway = FakeGateway()
+        controller = FakeController(gateway=gateway)
+        pipeline = self.make(controller, asker=FakeAsker([AskResult("answer", "step")]))
+        self.transcriber.text = "show me how to add a caption"
+        try:
+            self.run_edit(
+                pipeline,
+                SimpleNamespace(text=""),
+                window=55,
+                desktop_target="kestrel-123",
+            )
+        finally:
+            pipeline.close()
+        self.assertEqual(gateway.asks, [])
+
+    def test_voice_handoff_skips_desktop(self):
+        gateway = FakeGateway()
+        controller = FakeController(gateway=gateway)
+        pipeline = self.make(controller)
+        try:
+            pipeline._run_edit_job(
+                (b"\x01",),
+                1,
+                SimpleNamespace(text=""),
+                lambda token: True,
+                window=55,
+                desktop_target="kestrel-123",
+                voice=True,
+            )
+        finally:
+            pipeline.close()
+        self.assertEqual(gateway.asks, [])
+
+    def test_press_edit_flush_routes_to_desktop(self):
+        from bridge.direct import DirectControl, DirectSink
+
+        gateway = FakeGateway("pressed answer")
+        controller = FakeController(gateway=gateway)
+        pipeline = self.make(controller)
+        sink = DirectSink(pipeline)
+        control = DirectControl(
+            sink,
+            FakeFocus(),
+            outbound=SimpleNamespace(send=lambda packet: None),
+            pipeline=pipeline,
+            selection=FakeSelection(),
+            edit_enabled=lambda: True,
+        )
+        try:
+            self.assertTrue(control.press_edit())
+            sink.write(b"\x01")
+            sink.flush()
+            self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        self.assertEqual(gateway.asks, [("kestrel-123", "what is on my screen")])
+        self.assertIn(("answered", len("pressed answer")), self.events)
 
 
 class DesktopTargetTests(unittest.TestCase):
