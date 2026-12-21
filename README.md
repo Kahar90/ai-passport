@@ -484,6 +484,10 @@ and prints a line each time the screen, menu row, talk mode or connection
 changes. The example opens the menu, chooses **Talk**, waits, and presses ▼.
 Use the port that Device Manager shows for the Passport.
 
+To quit a running Passport from a script (before an update, release or
+rebuild), run `.\packaging\quit_passport.ps1`. It asks Passport to quit like
+the tray's Quit and forces it only after 15 s.
+
 ## License
 
 `firmware/` includes the FoloToy board support code under the MIT license in
