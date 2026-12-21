@@ -21,7 +21,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from bridge import config as _config
 
@@ -537,6 +537,11 @@ class HermesSession:
                 return
             except HermesError:
                 self._session_id = None
+                if self._process is None:
+                    # A timed-out resume discarded the process: start a fresh one
+                    # before opening a new session on it.
+                    self._ensure_process()
+                    self._request("initialize", {"protocolVersion": PROTOCOL_VERSION}, timeout=self.config.timeout)
         result = self._request(
             "session/new",
             {"cwd": str(workspace), "mcpServers": []},
