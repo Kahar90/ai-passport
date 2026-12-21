@@ -142,6 +142,11 @@ DSH_PROMPT_PREFIX = (
     "switch to alternate tools; stop and report. Verify results before reporting. "
     "For Notepad, use setValue and read back the text to verify. "
     "Never look at or control Passport's own windows. "
+    "On Windows, typing, pasting, key presses and clicks can report dispatched:true "
+    "without reaching the app. After you type, read the field back from the "
+    "accessibility tree. If the text did not arrive, try once more with a click on the "
+    "field first; if it still did not arrive, stop and say the app did not accept the "
+    "input, instead of trying other input methods. "
     "Start the final reply with the answer itself in one short sentence."
 )
 

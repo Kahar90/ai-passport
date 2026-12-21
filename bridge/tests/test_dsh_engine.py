@@ -1842,6 +1842,10 @@ class DshRunnerTests(unittest.TestCase):
         asking.join(timeout=3.0)
         self.assertEqual(answers, [True])
 
+    def test_the_prompt_warns_about_input_that_does_not_arrive(self):
+        self.assertIn("read the field back", de.DSH_PROMPT_PREFIX)
+        self.assertIn("Never look at or control Passport's own windows", de.DSH_PROMPT_PREFIX)
+
     def test_an_answer_the_harness_forgets_is_remembered_by_passport(self):
         question = (
             "Allow the agent to directly control your keyboard and mouse?\n\n"
