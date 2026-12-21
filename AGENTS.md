@@ -22,6 +22,8 @@ explain a step to the user. For development work in this repository, see the
 - Ask is on by default. Ask sends the selected text, or the captured screen
   area as an image, to DeepSeek. With **Ask can search the web** on, DeepSeek
   may search the web or open links for the question.
+- Don't print `hermes config show` or the Hermes `.env` file, which can
+  contain keys.
 - Stop and report when a check fails. Don't skip a check.
 
 ## 1. Check the computer
@@ -241,6 +243,40 @@ Hermes and keeps its memory in Hermes Desktop. Quick Ask handles questions
 while the Hermes gateway starts or when it is unavailable. Those turns do not
 enter Hermes memory.
 
+### Set up Hermes
+
+Do this part when the user has Hermes Desktop or wants ▼ to use Hermes, even
+without the other AI features. Spoken ▼ requests go to Hermes only when Hermes
+has a default model that its provider accepts. Without one, every Hermes turn
+fails and Passport answers with Quick Ask instead.
+
+Ask the user to install
+[Hermes Desktop](https://hermesagent.com/docs/user-guide/desktop), open it
+once, connect a provider and choose a default model there. The user types any
+key into Hermes, never into the chat. Hermes Desktop adds the `hermes` command.
+Check the model from a new PowerShell window:
+
+```powershell
+hermes config get model.default
+hermes -z "Reply with the single word OK."
+```
+
+Continue when the second command prints `OK`. It sends this one prompt to the
+provider and can take 20 seconds. Don't print `hermes config show` or the
+Hermes `.env` file, which can contain keys.
+
+If the check fails with a message that the provider rejected the model, the
+default model belongs to another provider. The message lists the model names
+the provider accepts. Ask the user to choose one in Hermes Desktop or with
+`hermes model`, or set it with `hermes config set model.default <name>`, and
+run the check again. If the provider key is an environment variable, the user
+signs out of Windows and back in after setting it, so that Hermes's gateway and
+Passport both see it.
+
+Hermes Desktop doesn't need to stay open. Passport talks to Hermes's gateway
+and starts it when it isn't running. The first ▼ after a start takes about 15
+seconds.
+
 **Off the record (don't remember)** in **Advanced** stops Passport from
 remembering. Turn it on to keep an Ask out of memory, and turn it off to go
 back to the shared memory.
@@ -265,6 +301,7 @@ word changes. If the Passport shows **Edit failed**, check the table above.
 | The setup window says Windows remembers an old pairing | In **Settings > Bluetooth & devices**, remove **Passport Minutes**. Select **Try again**. |
 | The log shows `connect_error` again and again | Ask the user to press a button on the Passport and keep it within a few metres. |
 | **Select text first** with text selected | Ask the user to click in the field again and reselect. Terminals never support editing by voice. |
+| ▼ answers come from Quick Ask, or the log shows `hermes_fallback` | Run the check in [Set up Hermes](#set-up-hermes). Fix the default model if it fails. |
 
 The log at `%LOCALAPPDATA%\Passport\bridge.log` holds event names and
 numbers, never the user's words. It's safe to read and quote.

@@ -17,6 +17,9 @@ pairing code yourself.
   AI polishing, editing by voice, questions and computer use.
 - Optional: the [DeepSeek Harness](https://www.deepseek.com/en/harness/)
   desktop app, for computer use.
+- Optional: [Hermes Desktop](https://hermesagent.com/docs/user-guide/desktop)
+  with a working default model, so ▼ requests go to Hermes and its memory.
+  See [Set up Hermes](#set-up-hermes).
 
 **Adding a second computer?** Follow [Add another computer](#add-another-computer)
 instead of steps 1 to 4.
@@ -192,6 +195,30 @@ Hermes and keeps its memory in Hermes Desktop. Quick Ask handles questions
 while the Hermes gateway starts or when it is unavailable. Those turns do not
 enter Hermes memory.
 
+### Set up Hermes
+
+▼ goes to Hermes only when Hermes has a default model that its provider
+accepts. Otherwise Passport answers with Quick Ask.
+
+1. Install [Hermes Desktop](https://hermesagent.com/docs/user-guide/desktop)
+   and open it.
+2. Connect a provider, such as DeepSeek, and choose a default model.
+3. Open a new PowerShell window and run:
+
+   ```powershell
+   hermes -z "Reply with the single word OK."
+   ```
+
+   Hermes answers `OK` within about 20 seconds.
+
+If Hermes says the provider rejected the model, choose one of the model names
+it lists, in Hermes Desktop or with `hermes model`, and run the check again. If
+you keep your key in an environment variable, sign out of Windows and back in
+after you set it.
+
+You can close Hermes Desktop afterwards. Passport starts Hermes in the
+background when it needs it. The first ▼ after that takes about 15 seconds.
+
 **Off the record (don't remember)** in **Advanced** stops Passport from
 remembering. Turn it on to keep an Ask out of memory, and turn it off to go
 back to the shared memory.
@@ -272,6 +299,7 @@ see the [README](README.md#use-the-passport).
 | **Waiting for Passport** | Press any button on the Passport. Keep it within a few metres. |
 | Setup says Windows still remembers an old pairing | Open **Settings > Bluetooth & devices**, remove **Passport Minutes**, and select **Try again**. |
 | **Select text first** with text selected | Click in the text field again, select the text, and retry. In a terminal, voice editing is off on purpose. |
+| ▼ answers don't show up in Hermes, or the log shows `hermes_fallback` | Run the check in [Set up Hermes](#set-up-hermes) and fix the default model. |
 | Dictation text doesn't appear | Check that there is a speech model. Right-click the tray icon, choose **Dictation settings…** and look under **Models**. |
 | Long sentences still take a while | Plug in, check step 2 and dictate for 20 seconds. Look for `fast_segments` in the log. `fast_fallback` means Passport used the complete recording. The worker requires Vulkan0 and the standard Hugging Face download cache. |
 
