@@ -2345,7 +2345,7 @@ class DirectPipeline:
     def _guide_voice_ready(self, conversation: Any) -> bool:
         if (
             not isinstance(conversation, AskConversation)
-            or self._asker is None
+            or not self._has_brain()
             or not conversation.is_companion
             or not self._guide_window(conversation.window)
             or guide_state(conversation.turns) is None
@@ -2366,8 +2366,21 @@ class DirectPipeline:
                 return False
         return self._guide_voice_ready(conversation)
 
+    def _has_brain(self) -> bool:
+        """True when any answer brain is wired (Hermes, or the legacy asker)."""
+
+        if self._asker is not None:
+            return True
+        getter = getattr(self._on_conversation, "hermes_asker", None)
+        if not callable(getter):
+            return False
+        try:
+            return getter() is not None
+        except Exception:
+            return False
+
     def start_conversation(self, snapshot: Any) -> bool:
-        if self._asker is None:
+        if not self._has_brain():
             return False
         selected = getattr(snapshot, "text", None)
         if (
@@ -2391,7 +2404,7 @@ class DirectPipeline:
         return True
 
     def start_image_conversation(self, image: AskImage) -> bool:
-        if self._asker is None or not isinstance(image, AskImage):
+        if not self._has_brain() or not isinstance(image, AskImage):
             return False
         try:
             conversation = AskConversation.from_image(
@@ -2409,7 +2422,7 @@ class DirectPipeline:
     def start_companion_conversation(
         self, window: int = 0, *, allow_without_asker: bool = False
     ) -> bool:
-        if self._asker is None and not allow_without_asker:
+        if not self._has_brain() and not allow_without_asker:
             return False
         try:
             conversation = AskConversation.companion(
@@ -2531,7 +2544,7 @@ class DirectPipeline:
             expected_conversation, AskConversation
         ):
             return False
-        if self._asker is None:
+        if not self._has_brain():
             return False
         if (
             not isinstance(text, str)
@@ -2746,7 +2759,7 @@ class DirectPipeline:
         self._companion_event("transcript", {"text": text, "live": True})
 
     def _emit_press(self, snapshot: Any, window: int) -> None:
-        if self._asker is None:
+        if not self._has_brain():
             return
         selected = getattr(snapshot, "text", None)
         has_text = isinstance(selected, str) and bool(selected)
@@ -2880,6 +2893,31 @@ class DirectPipeline:
             emit("edit_failed", 0)
             if ask_job and ask_live():
                 self._ask_state("failed", None)
+
+        hermes_offline = {"active": False, "code": 0}
+
+        def hermes_unavailable(exc: Optional[BaseException] = None, code: int = 0) -> None:
+            """Report Hermes as offline, then end the job like a failure."""
+
+            if code == 0:
+                try:
+                    from bridge.hermes_asker import reason_code
+
+                    code = reason_code(exc) if exc is not None else 4
+                except Exception:
+                    code = 4
+            hermes_offline["active"] = True
+            hermes_offline["code"] = code
+            emit("hermes_unavailable", code)
+            if code == 3:
+                message = "Hermes couldn't answer. Check its model setup in Hermes Desktop."
+            elif code == 1:
+                message = "Hermes is offline. Install Hermes Desktop, then try again."
+            else:
+                message = "Hermes is offline. Start Hermes Desktop, then try again."
+            if ask_job and ask_live():
+                self._ask_state("failed", message)
+            fail()
 
         def announce_instruction(instruction_text: str) -> None:
             self._companion_event(
@@ -3180,7 +3218,7 @@ class DirectPipeline:
             if not valid():
                 emit("cancelled", 0)
                 return
-            use_asker = self._asker is not None and not task_note
+            use_asker = not task_note
             ask_job = use_asker
             active_guide: Optional[tuple[str, GuideStep]] = None
             if use_asker:
@@ -3217,7 +3255,7 @@ class DirectPipeline:
                     else:
                         selected = getattr(snapshot, "text", None)
                         if not isinstance(selected, str) or not selected:
-                            if self._companion and self._asker is not None:
+                            if self._companion and self._has_brain():
                                 try:
                                     conversation = replace(
                                         AskConversation.companion(window),
@@ -3506,42 +3544,41 @@ class DirectPipeline:
                     )
                 result = None
                 asker = None
-                # A conversation's first question starts its own Hermes chat;
-                # follow-ups, and a second ask in this job, continue it.
+                # Every brain call goes to Hermes. A conversation's first
+                # question starts its own chat; follow-ups continue it.
                 hermes_route = {"active": False, "new_chat": not conversation.turns}
-                if (
-                    isinstance(desktop_target, str)
-                    and desktop_target.strip()
-                    and not voice_job
-                    and (conversation.is_companion or bool(conversation.text))
+                getter = getattr(self._on_conversation, "hermes_asker", None)
+                if callable(getter):
+                    try:
+                        asker = getter()
+                    except Exception:
+                        asker = None
+                target = desktop_target
+                if (not isinstance(target, str) or not target.strip()) and callable(
+                    getattr(self._on_conversation, "resolve_desktop_target", None)
                 ):
-                    spoken = typed_text is None
-                    typed_plain = (
-                        typed_text is not None
-                        and not conversation.text
-                        and not conversation.rows
-                        and conversation.image is None
-                    )
-                    if spoken or typed_plain:
-                        getter = getattr(self._on_conversation, "hermes_asker", None)
-                        if callable(getter):
-                            try:
-                                asker = getter()
-                            except Exception:
-                                asker = None
-                            if asker is not None:
-                                hermes_route["active"] = True
+                    try:
+                        target = self._on_conversation.resolve_desktop_target(
+                            getattr(conversation, "snapshot", None)
+                        )
+                    except Exception:
+                        target = None
+                if (
+                    asker is not None
+                    and isinstance(target, str)
+                    and target.strip()
+                    and not voice_job
+                ):
+                    hermes_route["active"] = True
+                if not hermes_route["active"]:
+                    hermes_unavailable(None, 2)
+                    return
                 screen: Optional[AskImage] = None
-                if hermes_route["active"]:
-                    capture_needed = (
-                        not plain_voice_question(instruction)
-                        and conversation.is_companion
-                        and self._screen_capture_enabled()
-                    )
-                else:
-                    capture_needed = (
-                        result is None and guide_ready and conversation.is_companion
-                    )
+                capture_needed = (
+                    not plain_voice_question(instruction)
+                    and conversation.is_companion
+                    and self._screen_capture_enabled()
+                )
                 if capture_needed:
                     started = time.monotonic()
                     try:
@@ -3564,53 +3601,42 @@ class DirectPipeline:
                     allowed.append("task")
                 if guide_ready:
                     allowed.append("walkthrough")
+                # A snip image conversation sends the picture to Hermes.
+                if conversation.image is not None and screen is None:
+                    screen = conversation.image
 
                 def ask(words: str, known: str = "") -> Any:
-                    if hermes_route["active"] and asker is not None:
-                        from bridge.hermes_asker import compose_prompt
-                        from bridge.hermes_gateway import (
-                            GatewayCancelled,
-                            GatewayError,
-                        )
-
-                        on_chunk, on_state = self._desktop_streamers(instruction)
-                        try:
-                            return asker.ask(
-                                desktop_target,
-                                compose_prompt(
-                                    words,
-                                    selected=conversation.text or "",
-                                    rows=conversation.rows or "",
-                                    where=picked.where if picked else "",
-                                    known=known,
-                                    editable=conversation.editable,
-                                    screen=screen is not None,
-                                ),
-                                images=(screen,) if screen else (),
-                                allowed=allowed,
-                                on_chunk=on_chunk,
-                                on_state=on_state,
-                                new_chat=hermes_route.pop("new_chat", False),
-                            )
-                        except GatewayCancelled:
-                            emit("cancelled", 0)
-                            raise _DesktopCancelled()
-                        except GatewayError:
-                            self._status("hermes_fallback", 0)
-                            hermes_route["active"] = False
-                    return self._asker.ask(
-                        conversation.request(
-                            words,
-                            screen,
-                            task=task_requested,
-                            rules=True,
-                            known=known,
-                            table=parsed_table,
-                        ),
-                        on_progress=lambda word: self._companion_event(
-                            "screen", {"used": word == "screen"}
-                        ),
+                    from bridge.hermes_asker import compose_prompt
+                    from bridge.hermes_gateway import (
+                        GatewayCancelled,
+                        GatewayError,
                     )
+
+                    on_chunk, on_state = self._desktop_streamers(instruction)
+                    try:
+                        return asker.ask(
+                            target,
+                            compose_prompt(
+                                words,
+                                selected=conversation.text or "",
+                                rows=conversation.rows or "",
+                                where=picked.where if picked else "",
+                                known=known,
+                                editable=conversation.editable,
+                                screen=screen is not None,
+                            ),
+                            images=(screen,) if screen else (),
+                            allowed=allowed,
+                            on_chunk=on_chunk,
+                            on_state=on_state,
+                            new_chat=hermes_route.pop("new_chat", False),
+                        )
+                    except GatewayCancelled:
+                        emit("cancelled", 0)
+                        raise _DesktopCancelled()
+                    except GatewayError as exc:
+                        hermes_unavailable(exc)
+                        raise _DesktopCancelled()
 
                 try:
                     if result is None:
@@ -3796,11 +3822,14 @@ class DirectPipeline:
                     # The conversation is still open, so its panel must stop waiting.
                     self._ask_state("failed", None)
             if progress_job is not None:
-                terminal = _EDIT_PROGRESS_OUTCOMES.get(last_event)
-                if terminal is None:
-                    self._progress_cancel(progress_job)
+                if hermes_offline["active"] and last_event == "edit_failed":
+                    self._progress_finish(progress_job, "edit_failed", "hermes_offline")
                 else:
-                    self._progress_finish(progress_job, *terminal)
+                    terminal = _EDIT_PROGRESS_OUTCOMES.get(last_event)
+                    if terminal is None:
+                        self._progress_cancel(progress_job)
+                    else:
+                        self._progress_finish(progress_job, *terminal)
             if temp_path is not None:
                 try:
                     os.unlink(temp_path)

@@ -1,0 +1,180 @@
+"""Hermes is the only brain: offline state, no fallback, snips and Ask.
+
+Fakes only. No real gateway, Minutes, Hermes settings or network.
+"""
+
+import os
+import sys
+import unittest
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from bridge.ask import AskImage, AskResult
+from bridge.direct import DirectPipeline
+from bridge.hermes_gateway import GatewayError, GatewayRejected
+from bridge.status import status_from_direct_event
+from bridge.tests.hermes_fakes import FakeController, FakeHermesAsker, SpyBrain
+
+
+class FakeDecoder:
+    def reset(self):
+        pass
+
+    def decode(self, payload):
+        return b"\x00\x00"
+
+
+class FakeTranscriber:
+    def __init__(self, text="make it formal"):
+        self.text = text
+
+    def transcribe(self, path):
+        return self.text
+
+
+class FakePaster:
+    def __init__(self):
+        self.texts = []
+
+    def paste(self, text):
+        self.texts.append(text)
+
+
+class FakeFocus:
+    def current(self):
+        return 7
+
+
+class FakeSelection:
+    def __init__(self, text="hello"):
+        self.snapshot = SimpleNamespace(text=text, editable=True)
+        self.replaces = []
+
+    def capture(self):
+        return self.snapshot
+
+    def replace(self, snapshot, text):
+        self.replaces.append((snapshot, text))
+        return True
+
+
+def make_pipeline(controller, *, transcriber=None, selection=None):
+    return DirectPipeline(
+        FakeDecoder(),
+        transcriber or FakeTranscriber(),
+        FakePaster(),
+        FakeFocus(),
+        on_status=lambda name, number: None,
+        on_dictation_status=lambda status: None,
+        on_conversation=controller,
+        on_ask_state=controller.on_ask_state,
+        selection=selection,
+        companion=True,
+    )
+
+
+def events_of(controller):
+    return [state for state, _q in controller.ask_states]
+
+
+class HermesOnlyTests(unittest.TestCase):
+    def test_gateway_down_on_spoken_selection_is_offline(self):
+        asker = FakeHermesAsker(error=GatewayError("gateway unavailable"))
+        controller = FakeController(asker=asker)
+        pipeline = make_pipeline(controller, selection=FakeSelection())
+        try:
+            snapshot = SimpleNamespace(text="hello", editable=True)
+            self.assertTrue(pipeline.submit_edit([b"\x01"], 1, snapshot))
+            self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        self.assertEqual(len(asker.calls), 1)
+        self.assertIn("failed", events_of(controller))
+        failed = [q for s, q in controller.ask_states if s == "failed"]
+        self.assertTrue(any("Hermes is offline" in (q or "") for q in failed))
+
+    def test_rejected_turn_reports_model_setup(self):
+        asker = FakeHermesAsker(error=GatewayRejected("bad model"))
+        controller = FakeController(asker=asker)
+        pipeline = make_pipeline(controller, selection=FakeSelection())
+        try:
+            snapshot = SimpleNamespace(text="hello", editable=True)
+            self.assertTrue(pipeline.submit_edit([b"\x01"], 1, snapshot))
+            self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        failed = [q for s, q in controller.ask_states if s == "failed"]
+        self.assertTrue(any("model setup" in (q or "") for q in failed))
+
+    def test_spoken_typed_and_snip_reach_hermes(self):
+        asker = FakeHermesAsker(result=AskResult("answer", "done"))
+        controller = FakeController(asker=asker)
+        pipeline = make_pipeline(controller, selection=FakeSelection())
+        try:
+            snapshot = SimpleNamespace(text="hello", editable=True)
+            self.assertTrue(pipeline.submit_edit([b"\x01"], 1, snapshot))
+            self.assertTrue(pipeline.wait_idle(5.0))
+            self.assertEqual(len(asker.calls), 1)
+
+            self.assertTrue(pipeline.start_conversation(snapshot))
+            self.assertTrue(pipeline.submit_typed("summarize this"))
+            self.assertTrue(pipeline.wait_idle(5.0))
+            self.assertEqual(len(asker.calls), 2)
+
+            image = AskImage("image/png", b"\x89PNG\r\n")
+            self.assertTrue(pipeline.start_image_conversation(image))
+            self.assertTrue(pipeline.submit_typed("what is this"))
+            self.assertTrue(pipeline.wait_idle(5.0))
+            self.assertEqual(len(asker.calls), 3)
+            self.assertEqual(len(asker.calls[2]["images"]), 1)
+        finally:
+            pipeline.close()
+
+    def test_dictation_pastes_while_gateway_down(self):
+        asker = FakeHermesAsker(error=GatewayError("gateway unavailable"))
+        controller = FakeController(asker=asker)
+        transcriber = FakeTranscriber("hello there")
+        pipeline = make_pipeline(controller, transcriber=transcriber)
+        paster = pipeline._paster
+        try:
+            self.assertTrue(pipeline.submit([b"\x01"], 1, 7))
+            self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        self.assertEqual(paster.texts, ["hello there"])
+        self.assertEqual(asker.calls, [])
+
+    def test_ask_without_passport_uses_local_pipeline(self):
+        asker = FakeHermesAsker(result=AskResult("answer", "hi"))
+        controller = FakeController(asker=asker)
+        pipeline = make_pipeline(controller)
+        try:
+            self.assertTrue(pipeline.start_companion_conversation(window=0))
+            self.assertTrue(pipeline.submit_typed("hello"))
+            self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        self.assertEqual(len(asker.calls), 1)
+
+    def test_hermes_unavailable_sends_no_device_status(self):
+        self.assertIsNone(status_from_direct_event("hermes_unavailable", 2))
+
+    def test_offline_pill_state(self):
+        from bridge.overlay import pill_view
+
+        view = pill_view(
+            SimpleNamespace(
+                phase="edit_failed",
+                outcome="hermes_offline",
+                job_id=1,
+                total_s=1.0,
+                polishing_s=0.0,
+            )
+        )
+        self.assertEqual(view.label, "Hermes is offline")
+        self.assertTrue(view.warning)
+
+
+if __name__ == "__main__":
+    unittest.main()

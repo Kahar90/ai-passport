@@ -2702,25 +2702,12 @@ class AskPanelController:
             from bridge import direct
         except Exception:
             return None
-        asker = None
-        try:
-            exe = direct.find_minutes_exe(None)
-        except Exception:
-            exe = None
-        if exe:
-            try:
-                asker = direct.MinutesAsker(exe)
-            except Exception:
-                asker = None
-        if asker is None and not self._desktop_enabled():
-            return None
         try:
             pipeline = direct.DirectPipeline(
                 _NullDecoder(),
                 _NullTranscriber(),
                 _NullPaster(),
                 _NullFocus(),
-                asker=asker,
                 on_conversation=self,
                 companion=True,
             )
