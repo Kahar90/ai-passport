@@ -995,14 +995,7 @@ class WorkspaceWindow:
         if narrow != self._narrow:
             self._layout_body(narrow)
         if self._narrow:
-            # The stacked activity band takes at most a quarter of the body,
-            # so a short window still shows the slide and its thumbnails.
-            band = max(self.px(96), min(self.px(180), event.height // 4))
-            try:
-                if int(self._conv_col.cget("height")) != band:
-                    self._conv_col.configure(height=band)
-            except (tk.TclError, ValueError):
-                pass
+            self._fit_band(event.height)
         # Pictures are sized to the column: re-fit them once a resize settles.
         size = (event.width // self.px(24), event.height // self.px(24))
         if size == getattr(self, "_fitted_size", None):
@@ -1015,6 +1008,52 @@ class WorkspaceWindow:
             except tk.TclError:
                 pass
         self._refit_job = self.root.after(180, self._refit)
+
+    def _fit_band(self, body_height: Optional[int] = None) -> None:
+        """Size the narrow Activity band so a pinned task card is never clipped.
+
+        The normal band is a quarter of the body, bounded to px(96)..px(180).
+        When a task is pinned, the band grows to fit the head label plus the
+        card plus px(24), capped at 60% of the body height. Without a pinned
+        task the band returns to the normal height.
+        """
+        if not self._narrow:
+            return
+        try:
+            if body_height is None:
+                body_height = self._body.winfo_height()
+        except tk.TclError:
+            return
+        try:
+            normal = max(self.px(96), min(self.px(180), int(body_height) // 4))
+        except (tk.TclError, ValueError):
+            return
+        band = normal
+        task = self._active_task()
+        if task is not None and task.state in ("starting", "working", "waiting", "confirm"):
+            try:
+                self._conv_col.update_idletasks()
+                head_h = 0
+                for child in self._conv_col.winfo_children():
+                    if isinstance(child, tk.Label):
+                        head_h = max(head_h, child.winfo_reqheight())
+                # Measure the pinned card frame itself, not the wrapper that
+                # also holds the scroll canvas (whose fixed default requested
+                # height would make the band overshoot to the cap).
+                card = getattr(self, "_task_card", None)
+                card_h = 0
+                if card is not None and card.winfo_exists():
+                    card_h = card.winfo_reqheight()
+                wanted = head_h + card_h + self.px(24)
+                cap = int(int(body_height) * 0.6)
+                band = max(normal, min(wanted, cap))
+            except tk.TclError:
+                band = normal
+        try:
+            if int(self._conv_col.cget("height")) != band:
+                self._conv_col.configure(height=band)
+        except (tk.TclError, ValueError):
+            pass
 
     def _refit(self) -> None:
         self._refit_job = None
@@ -1040,6 +1079,9 @@ class WorkspaceWindow:
             self._conv_col.pack(side="bottom", fill="x", pady=(self.px(8), 0))
             self._conv_col.pack_propagate(False)
             self._preview_col.pack(side="top", fill="both", expand=True)
+            # Re-grow the band for a pinned card; the base height above would
+            # otherwise re-clip it on every relayout (set_task, refresh_turns).
+            self._fit_band()
         else:
             self._conv_col.configure(width=self.px(CONV_W))
             self._preview_col.pack(side="left", fill="both", expand=True)
@@ -1692,6 +1734,7 @@ class WorkspaceWindow:
     def _render_conversation(self) -> None:
         for child in self._conv_col.winfo_children():
             child.destroy()
+        self._task_card = None
         if self._is_empty():
             return
         head = tk.Label(
@@ -1733,6 +1776,7 @@ class WorkspaceWindow:
             ).pack(fill="x", pady=self.px(4))
         self._render_result_files(body)
         self._bind_conv_wheel(body)
+        self._fit_band()
 
     def _conv_scroll_area(self, parent: tk.Frame) -> tk.Frame:
         """A vertically scrolling area that opens on its newest line."""
@@ -1774,30 +1818,22 @@ class WorkspaceWindow:
     def _render_task_card(self, parent: tk.Frame, task: TaskRecord) -> None:
         card = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=DIVIDER)
         card.pack(fill="x", pady=(0, self.px(8)))
+        self._task_card = card
         inner = tk.Frame(card, bg=CARD)
         inner.pack(fill="x", padx=self.px(14), pady=self.px(12))
-        tk.Label(
-            inner, text=task.title or task.goal, bg=CARD, fg=INK,
+        # The title and the action buttons share one row at the top, so the
+        # buttons can never be pushed below the band and clipped. The title
+        # takes the space left of the buttons and wraps inside it.
+        top = tk.Frame(inner, bg=CARD)
+        top.pack(fill="x")
+        btns = tk.Frame(top, bg=CARD)
+        btns.pack(side="right", anchor="n")
+        title = tk.Label(
+            top, text=task.title or task.goal, bg=CARD, fg=INK,
             font=self._font("tasktitle", 13, bold=True), anchor="w",
             wraplength=self.px(CONV_W - 60), justify="left",
-        ).pack(fill="x")
-        for step in task.steps:
-            row = tk.Frame(inner, bg=CARD)
-            row.pack(fill="x", pady=self.px(2))
-            mark = tk.Canvas(row, width=self.px(16), height=self.px(16), bg=CARD, highlightthickness=0, bd=0)
-            mark.pack(side="left")
-            if step.done:
-                mark.create_line(self.px(3), self.px(8), self.px(7), self.px(12), fill=ADDED_FG, width=max(1, self.px(1.6)))
-                mark.create_line(self.px(7), self.px(12), self.px(13), self.px(4), fill=ADDED_FG, width=max(1, self.px(1.6)))
-            else:
-                mark.create_oval(self.px(4), self.px(4), self.px(12), self.px(12), outline=MUTED_2)
-            tk.Label(
-                row, text=step.label, bg=CARD, fg=(MUTED if step.done else INK),
-                font=self._font("step", 12), anchor="w",
-            ).pack(side="left", padx=(self.px(6), 0))
-
-        btns = tk.Frame(inner, bg=CARD)
-        btns.pack(fill="x", pady=(self.px(10), 0))
+        )
+        title.pack(side="left", fill="x", expand=True)
         if task.state == "confirm":
             if self.actions.on_approve is not None:
                 allow = self._pill(btns, "Allow", primary=True, command=lambda: self._approve(task.thread_id, True))
@@ -1816,6 +1852,35 @@ class WorkspaceWindow:
             if self.actions.on_stop is not None:
                 stop = self._pill(btns, "Stop", primary=False, command=lambda: self._stop(task.thread_id))
                 stop.pack(side="left")
+        # Keep the title wrap inside the width left by the buttons, never
+        # narrower than px(160), so a long title wraps instead of shoving the
+        # buttons off the card.
+        def _fit_title(_e: Any = None) -> None:
+            try:
+                avail = top.winfo_width() - btns.winfo_reqwidth() - self.px(8)
+            except tk.TclError:
+                return
+            wrap = max(self.px(160), avail)
+            try:
+                if int(title.cget("wraplength")) != wrap:
+                    title.configure(wraplength=wrap)
+            except (tk.TclError, ValueError):
+                pass
+        top.bind("<Configure>", _fit_title)
+        for step in task.steps:
+            row = tk.Frame(inner, bg=CARD)
+            row.pack(fill="x", pady=self.px(2))
+            mark = tk.Canvas(row, width=self.px(16), height=self.px(16), bg=CARD, highlightthickness=0, bd=0)
+            mark.pack(side="left")
+            if step.done:
+                mark.create_line(self.px(3), self.px(8), self.px(7), self.px(12), fill=ADDED_FG, width=max(1, self.px(1.6)))
+                mark.create_line(self.px(7), self.px(12), self.px(13), self.px(4), fill=ADDED_FG, width=max(1, self.px(1.6)))
+            else:
+                mark.create_oval(self.px(4), self.px(4), self.px(12), self.px(12), outline=MUTED_2)
+            tk.Label(
+                row, text=step.label, bg=CARD, fg=(MUTED if step.done else INK),
+                font=self._font("step", 12), anchor="w",
+            ).pack(side="left", padx=(self.px(6), 0))
 
     def _render_result_files(self, parent: tk.Frame) -> None:
         if not self._artifacts:
