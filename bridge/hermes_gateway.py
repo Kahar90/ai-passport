@@ -1,0 +1,696 @@
+"""Local Hermes gateway transport for the opt-in desktop path.
+
+The gateway is a loopback WebSocket that the official Hermes CLI exposes. This
+module discovers it with ``hermes gateway attach --json``, verifies the ready
+record, opens a single ``ws://127.0.0.1`` connection, resumes one session and
+submits one prompt at a time. Errors are opaque: no prompt text, key or
+diagnostic detail ever leaves this module.
+
+The public surface is synchronous. ``ask`` blocks the caller; callers that must
+not block run it on their own thread. ``warm``, ``cancel`` and ``close`` never
+block on the network.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+import time
+import uuid
+from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlsplit
+
+from bridge.hermes_engine import find_hermes_command
+
+CREATE_NO_WINDOW = 0x08000000
+
+PROTOCOL = "hermes-gateway-v1"
+TICKET_PROTOCOL_PREFIX = "hermes-gateway-ticket."
+RUNTIME_PROTOCOL = 1
+MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+MAX_SESSIONS = 64
+DISCOVERY_TIMEOUT = 20.0
+CONNECT_TIMEOUT = 15.0
+RESUME_TIMEOUT = 20.0
+SUBMIT_TIMEOUT = 20.0
+TURN_TIMEOUT = 120.0
+
+# Provider env vars that must not leak into the discovery subprocess.
+_STRIP_PREFIXES = ("HERMES_", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_")
+_STRIP_EXCEPT = {"DEEPSEEK_API_KEY"}
+
+
+class GatewayError(RuntimeError):
+    """Opaque gateway failure. Never carries prompt text or secrets."""
+
+
+def _sanitized_env(base: Dict[str, str]) -> Dict[str, str]:
+    """Drop provider keys and PyInstaller bootstrap vars from the child env."""
+
+    cleaned: Dict[str, str] = {}
+    for key, value in base.items():
+        if key in _STRIP_EXCEPT:
+            cleaned[key] = value
+            continue
+        if key.startswith("_PYI"):
+            continue
+        if any(key.startswith(prefix) for prefix in _STRIP_PREFIXES):
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def _gateway_command(configured: Optional[str] = None) -> List[str]:
+    """The ACP argv from the engine, with its ``acp`` suffix swapped for attach.
+
+    ``find_hermes_command`` returns ``[... , "acp"]``; the gateway attach form
+    reuses the same launcher or package venv but asks for the JSON endpoint.
+    """
+
+    command = find_hermes_command(configured)
+    if not command:
+        raise GatewayError("gateway unavailable")
+    if command and command[-1] == "acp":
+        command = command[:-1] + ["gateway", "attach", "--json"]
+    else:
+        command = command + ["gateway", "attach", "--json"]
+    return command
+
+
+def _default_profile_id() -> Optional[str]:
+    """The absolute ``%LOCALAPPDATA%/hermes`` default profile on this PC."""
+
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local:
+        return None
+    try:
+        return os.path.normcase(os.path.abspath(os.path.join(local, "hermes")))
+    except (OSError, ValueError):
+        return None
+
+
+def _same_path(left: str, right: str) -> bool:
+    try:
+        return os.path.normcase(os.path.abspath(left)) == os.path.normcase(
+            os.path.abspath(right)
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _parse_ready(raw: str) -> Dict[str, Any]:
+    """Parse and validate the ``gateway attach --json`` ready record.
+
+    The record must describe the local default-profile endpoint on
+    ``ws://127.0.0.1``, its client and gateway code identities must agree, and
+    it must carry the session ticket subprotocol. Anything else fails closed.
+    """
+
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        raise GatewayError("gateway not ready")
+    try:
+        record = json.loads(text)
+    except ValueError:
+        raise GatewayError("gateway not ready")
+    if not isinstance(record, dict) or record.get("state") != "ready":
+        raise GatewayError("gateway not ready")
+
+    expected_profile = _default_profile_id()
+    if expected_profile is None:
+        raise GatewayError("gateway not ready")
+
+    endpoint = record.get("endpoint")
+    if not isinstance(endpoint, dict):
+        raise GatewayError("gateway not ready")
+
+    profile_id = endpoint.get("profile_id")
+    if not isinstance(profile_id, str) or not profile_id.strip():
+        raise GatewayError("gateway not ready")
+    if not os.path.isabs(profile_id) or not _same_path(profile_id, expected_profile):
+        raise GatewayError("gateway not ready")
+
+    runtime_protocol = endpoint.get("runtime_protocol")
+    if (
+        isinstance(runtime_protocol, bool)
+        or not isinstance(runtime_protocol, int)
+        or runtime_protocol != RUNTIME_PROTOCOL
+    ):
+        raise GatewayError("gateway not ready")
+
+    client_sha = record.get("client_code_sha")
+    endpoint_sha = endpoint.get("code_sha")
+    if (
+        not isinstance(client_sha, str)
+        or not client_sha.strip()
+        or not isinstance(endpoint_sha, str)
+        or client_sha != endpoint_sha
+    ):
+        raise GatewayError("gateway not ready")
+
+    if record.get("protocol") != PROTOCOL:
+        raise GatewayError("gateway not ready")
+
+    origin = endpoint.get("api_origin")
+    if not isinstance(origin, str):
+        raise GatewayError("gateway not ready")
+    try:
+        parsed_origin = urlsplit(origin)
+        port = parsed_origin.port
+    except ValueError:
+        raise GatewayError("gateway not ready")
+    if (
+        parsed_origin.scheme != "http"
+        or parsed_origin.hostname != "127.0.0.1"
+        or parsed_origin.path not in ("", "/")
+        or parsed_origin.query
+        or parsed_origin.fragment
+        or port is None
+        or port <= 0
+        or port > 65535
+    ):
+        raise GatewayError("gateway not ready")
+
+    expected_url = f"ws://127.0.0.1:{port}/api/ws"
+    if record.get("url") != expected_url:
+        raise GatewayError("gateway not ready")
+
+    protocols = record.get("protocols")
+    if (
+        not isinstance(protocols, list)
+        or not all(isinstance(item, str) and item for item in protocols)
+        or protocols.count(PROTOCOL) != 1
+    ):
+        raise GatewayError("gateway not ready")
+    tickets = [item for item in protocols if item.startswith(TICKET_PROTOCOL_PREFIX)]
+    if len(tickets) != 1 or len(tickets[0]) <= len(TICKET_PROTOCOL_PREFIX):
+        raise GatewayError("gateway not ready")
+    ticket = record.get("ticket")
+    if (
+        not isinstance(ticket, str)
+        or not ticket.strip()
+        or tickets[0] != TICKET_PROTOCOL_PREFIX + ticket
+    ):
+        raise GatewayError("gateway not ready")
+
+    return {
+        "url": expected_url,
+        "protocols": list(protocols),
+        "profile_id": profile_id,
+    }
+
+
+class _Connection:
+    """One warm loopback WebSocket plus its session binding."""
+
+    def __init__(self, url: str, protocols: List[str], ws: Any) -> None:
+        self.url = url
+        self.protocols = protocols
+        self.ws = ws
+        self.session_id: Optional[str] = None
+        self.generation: Optional[Any] = None
+        self._next_id = 0
+        self._id_lock = threading.Lock()
+
+    def next_id(self) -> int:
+        with self._id_lock:
+            self._next_id += 1
+            return self._next_id
+
+    def send(self, message: Dict[str, Any]) -> None:
+        try:
+            self.ws.send(json.dumps(message, ensure_ascii=False))
+        except Exception:
+            raise GatewayError("gateway disconnected")
+
+    def recv(self, deadline: float) -> Dict[str, Any]:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise GatewayError("gateway timeout")
+            try:
+                raw = self.ws.recv(timeout=remaining)
+            except TimeoutError:
+                raise GatewayError("gateway timeout")
+            except Exception:
+                raise GatewayError("gateway disconnected")
+            if isinstance(raw, bytes):
+                if len(raw) > MAX_MESSAGE_BYTES:
+                    raise GatewayError("gateway message too large")
+                try:
+                    raw = raw.decode("utf-8", "replace")
+                except Exception:
+                    raise GatewayError("gateway disconnected")
+            if not isinstance(raw, str):
+                continue
+            if len(raw) > MAX_MESSAGE_BYTES:
+                raise GatewayError("gateway message too large")
+            try:
+                message = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(message, dict):
+                return message
+
+    def request(
+        self,
+        method: str,
+        params: Dict[str, Any],
+        *,
+        timeout: float,
+    ) -> Dict[str, Any]:
+        req_id = self.next_id()
+        self.send(
+            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+        )
+        deadline = time.monotonic() + timeout
+        while True:
+            message = self.recv(deadline)
+            if message.get("id") != req_id:
+                continue
+            if "error" in message:
+                raise GatewayError("gateway error")
+            result = message.get("result")
+            return result if isinstance(result, dict) else {}
+
+    def close(self) -> None:
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+
+class DesktopGateway:
+    """Synchronous, single-inflight client for the local Hermes gateway."""
+
+    def __init__(self, configured: Optional[str] = None) -> None:
+        self._configured = configured
+        self._lock = threading.Lock()
+        self._conn: Optional[_Connection] = None
+        self._inflight = False
+        self._closed = False
+        self._active_session: Optional[str] = None
+        self._active_generation: Optional[Any] = None
+        self._warm_thread: Optional[threading.Thread] = None
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def _discover(self) -> Dict[str, Any]:
+        command = _gateway_command(self._configured)
+        kwargs: Dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "stdin": subprocess.DEVNULL,
+            "env": _sanitized_env(dict(os.environ)),
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": DISCOVERY_TIMEOUT,
+            "check": False,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        try:
+            completed = subprocess.run(list(command), **kwargs)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise GatewayError("gateway unavailable")
+        if getattr(completed, "returncode", 1) != 0:
+            raise GatewayError("gateway unavailable")
+        raw = getattr(completed, "stdout", "") or ""
+        return _parse_ready(raw)
+
+    def _open(self) -> _Connection:
+        ready = self._discover()
+        try:
+            from websockets.sync.client import connect
+        except Exception:
+            raise GatewayError("gateway unavailable")
+        try:
+            ws = connect(
+                ready["url"],
+                subprotocols=ready["protocols"],
+                proxy=None,
+                origin=None,
+                open_timeout=CONNECT_TIMEOUT,
+                close_timeout=2,
+                max_size=MAX_MESSAGE_BYTES,
+                compression=None,
+            )
+        except Exception:
+            raise GatewayError("gateway unavailable")
+        negotiated = getattr(ws, "subprotocol", None)
+        if negotiated != PROTOCOL:
+            try:
+                ws.close()
+            except Exception:
+                pass
+            raise GatewayError("gateway unavailable")
+        return _Connection(ready["url"], ready["protocols"], ws)
+
+    def _ensure_connection(self) -> _Connection:
+        stale: Optional[_Connection] = None
+        warm: Optional[threading.Thread] = None
+        with self._lock:
+            if self._closed:
+                raise GatewayError("gateway closed")
+            conn = self._conn
+            if conn is not None:
+                state = getattr(conn.ws, "state", None)
+                if state is None or getattr(state, "name", state) == "OPEN" or state == 1:
+                    return conn
+                self._conn = None
+                stale = conn
+            if (
+                self._warm_thread is not None
+                and self._warm_thread.is_alive()
+                and self._warm_thread is not threading.current_thread()
+            ):
+                warm = self._warm_thread
+        if stale is not None:
+            stale.close()
+        if warm is not None:
+            warm.join(timeout=DISCOVERY_TIMEOUT + CONNECT_TIMEOUT + 2.0)
+            with self._lock:
+                if self._closed:
+                    raise GatewayError("gateway closed")
+                conn = self._conn
+                if conn is not None:
+                    state = getattr(conn.ws, "state", None)
+                    if state is None or getattr(state, "name", state) == "OPEN" or state == 1:
+                        return conn
+        conn = self._open()
+        with self._lock:
+            if self._closed:
+                conn.close()
+                raise GatewayError("gateway closed")
+            if self._conn is not None:
+                existing = self._conn
+                state = getattr(existing.ws, "state", None)
+                if state is None or getattr(state, "name", state) == "OPEN" or state == 1:
+                    conn.close()
+                    return existing
+            self._conn = conn
+        return conn
+
+    def warm(self) -> None:
+        """Best-effort, non-blocking: open the connection on a daemon thread."""
+
+        with self._lock:
+            if self._closed:
+                return
+            if self._conn is not None:
+                return
+            if self._warm_thread is not None and self._warm_thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._warm_run, name="hermes-gateway-warm", daemon=True
+            )
+            self._warm_thread = thread
+        thread.start()
+
+    def _warm_run(self) -> None:
+        try:
+            conn = self._open()
+        except Exception:
+            return
+        with self._lock:
+            if self._closed or self._conn is not None:
+                conn.close()
+                return
+            self._conn = conn
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            conn = self._conn
+            self._conn = None
+        if conn is not None:
+            conn.close()
+
+    # -- ask ---------------------------------------------------------------
+
+    def ask(
+        self,
+        session_id: str,
+        text: str,
+        on_chunk: Optional[Callable[[str], None]] = None,
+        on_state: Optional[Callable[[str], None]] = None,
+    ) -> str:
+        """Resume a session, submit one prompt, and return the reply text.
+
+        Raises ``GatewayError`` for invalid input, a busy client, a failed
+        resume, a failed or cancelled turn, a disconnect or a timeout. Never
+        starts a new session and never resubmits.
+        """
+
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise GatewayError("invalid session")
+        if not isinstance(text, str) or not text.strip():
+            raise GatewayError("invalid prompt")
+        if len(session_id) > 512:
+            raise GatewayError("invalid session")
+
+        with self._lock:
+            if self._closed:
+                raise GatewayError("gateway closed")
+            if self._inflight:
+                raise GatewayError("gateway busy")
+            self._inflight = True
+            self._active_session = session_id
+            self._active_generation = None
+        try:
+            return self._ask_locked(session_id, text, on_chunk, on_state)
+        finally:
+            with self._lock:
+                self._inflight = False
+                self._active_session = None
+                self._active_generation = None
+
+    def _ask_locked(
+        self,
+        session_id: str,
+        text: str,
+        on_chunk: Optional[Callable[[str], None]],
+        on_state: Optional[Callable[[str], None]],
+    ) -> str:
+        conn = self._ensure_connection()
+
+        # Resume the exact session; never silently create a new one.
+        try:
+            result = conn.request(
+                "session.resume", {"session_id": session_id}, timeout=RESUME_TIMEOUT
+            )
+        except GatewayError:
+            self._drop_connection(conn)
+            raise
+        resumed = result.get("session_id")
+        if not isinstance(resumed, str) or resumed != session_id:
+            self._drop_connection(conn)
+            raise GatewayError("session resume mismatch")
+        if result.get("running") is True or result.get("pending"):
+            raise GatewayError("session busy")
+        generation = result.get("execution_generation")
+        with self._lock:
+            self._active_generation = generation
+        conn.session_id = session_id
+        conn.generation = generation
+
+        submission_id = uuid.uuid4().hex
+        submit_id = conn.next_id()
+        try:
+            conn.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": submit_id,
+                    "method": "prompt.submit",
+                    "params": {
+                        "session_id": session_id,
+                        "submission_id": submission_id,
+                        "text": text,
+                    },
+                }
+            )
+        except GatewayError:
+            self._drop_connection(conn)
+            raise
+
+        deadline = time.monotonic() + TURN_TIMEOUT
+        admission_id: Optional[str] = None
+        submit_received = False
+        chunks: List[str] = []
+        early: List[Dict[str, Any]] = []
+
+        def handle_event(params: Dict[str, Any]) -> Optional[str]:
+            event_type = params.get("type")
+            payload = params.get("payload")
+            if not isinstance(payload, dict):
+                payload = {}
+            if event_type == "message.delta":
+                delta = payload.get("text")
+                if isinstance(delta, str) and delta:
+                    chunks.append(delta)
+                    if on_chunk is not None:
+                        on_chunk(delta)
+                return None
+            if event_type in (
+                "approval.request",
+                "clarify.request",
+                "tool.needs_approval",
+                "tool.approval_required",
+                "approval.needed",
+            ):
+                if on_state is not None:
+                    on_state("waiting")
+                return None
+            if event_type in (
+                "tool.generating",
+                "tool.start",
+                "tool.progress",
+                "tool.complete",
+                "tool.call",
+                "tool.started",
+                "tool.running",
+                "tool.use",
+                "agent.step",
+            ):
+                if on_state is not None:
+                    on_state("working")
+                return None
+            if event_type in ("message.complete", "turn.complete"):
+                status = payload.get("status")
+                outcome = payload.get("outcome")
+                if status in ("error", "failed") or outcome == "error":
+                    raise GatewayError("gateway error")
+                if status in ("interrupted", "cancelled") or outcome == "cancelled":
+                    raise GatewayError("gateway cancelled")
+                final = payload.get("text")
+                if not isinstance(final, str):
+                    final = payload.get("content")
+                if isinstance(final, str):
+                    if final == "" and chunks:
+                        return "".join(chunks)
+                    return final
+                return "".join(chunks)
+            if event_type in ("error", "turn.error", "message.error", "session.replay_gap"):
+                raise GatewayError("gateway error")
+            if event_type in ("cancel", "turn.cancelled", "message.cancelled"):
+                raise GatewayError("gateway cancelled")
+            return None
+
+        def process_event(params: Dict[str, Any]) -> Optional[str]:
+            event_admission = params.get("admission_id")
+            payload = params.get("payload")
+            if not event_admission and isinstance(payload, dict):
+                event_admission = payload.get("admission_id")
+            if admission_id is not None and event_admission and event_admission != admission_id:
+                return None
+            event_generation = params.get("execution_generation")
+            if (
+                event_generation is not None
+                and self._active_generation is None
+            ):
+                with self._lock:
+                    if self._active_generation is None:
+                        self._active_generation = event_generation
+            return handle_event(params)
+
+        try:
+            while True:
+                message = conn.recv(deadline)
+                method = message.get("method")
+                if method != "event":
+                    if message.get("id") == submit_id and (
+                        "result" in message or "error" in message
+                    ):
+                        if "error" in message:
+                            raise GatewayError("gateway error")
+                        receipt = message.get("result")
+                        if not isinstance(receipt, dict):
+                            raise GatewayError("gateway error")
+                        if receipt.get("voice_stopped") is True:
+                            raise GatewayError("gateway error")
+                        admission = receipt.get("admission_id")
+                        if not isinstance(admission, str) or not admission:
+                            raise GatewayError("gateway error")
+                        receipt_status = receipt.get("status")
+                        if receipt_status in ("unknown", "terminal"):
+                            raise GatewayError("gateway error")
+                        admission_id = admission
+                        receipt_generation = receipt.get("execution_generation")
+                        if receipt_generation is not None:
+                            conn.generation = receipt_generation
+                            with self._lock:
+                                self._active_generation = receipt_generation
+                        submit_received = True
+                        for early_params in early:
+                            final = process_event(early_params)
+                            if final is not None:
+                                return final
+                        early.clear()
+                        continue
+                    if method and message.get("id") is not None:
+                        # A server-initiated request needs the desktop user's
+                        # approval or answer; never approve it here.
+                        if on_state is not None:
+                            on_state("waiting")
+                    continue
+                params = message.get("params")
+                if not isinstance(params, dict):
+                    continue
+                if params.get("session_id") != session_id:
+                    continue
+                if not submit_received:
+                    early.append(params)
+                    continue
+                final = process_event(params)
+                if final is not None:
+                    return final
+        except GatewayError:
+            self._drop_connection(conn)
+            raise
+
+    def _drop_connection(self, conn: _Connection) -> None:
+        with self._lock:
+            if self._conn is conn:
+                self._conn = None
+        conn.close()
+
+    # -- cancel ------------------------------------------------------------
+
+    def cancel(self) -> None:
+        """Non-blocking interrupt of our own active turn, if any.
+
+        Sends ``session.interrupt`` with ``hold_queue=true`` guarded by the
+        generation captured at resume, so a stale cancel can never touch a
+        different turn. Never approves anything.
+        """
+
+        with self._lock:
+            conn = self._conn
+            session_id = self._active_session
+            generation = self._active_generation
+            inflight = self._inflight
+        if conn is None or not inflight or session_id is None:
+            return
+        params: Dict[str, Any] = {"session_id": session_id, "hold_queue": True}
+        if generation is not None:
+            params["execution_generation"] = generation
+
+        def _send() -> None:
+            try:
+                conn.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": conn.next_id(),
+                        "method": "session.interrupt",
+                        "params": params,
+                    }
+                )
+            except Exception:
+                pass
+
+        threading.Thread(
+            target=_send, name="hermes-gateway-cancel", daemon=True
+        ).start()
