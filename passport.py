@@ -2487,6 +2487,17 @@ class AskPanelController:
                 and self._live.expecting
             )
             self.interrupt(stop_live=not keep_live)
+        if name == "stream":
+            payload = data if isinstance(data, dict) else {}
+            text = payload.get("text")
+            if isinstance(text, str):
+                epoch = self._epoch
+
+                def paint_stream() -> None:
+                    if self._epoch == epoch:
+                        self._apply(("stream", text))
+
+                self._schedule(paint_stream)
         def work() -> None:
             visuals = self._visuals if name == "level" else self._ensure_visuals()
             if visuals is None:
@@ -2651,7 +2662,9 @@ class AskPanelController:
 
     def on_ask_state(self, state: str, question: Optional[str] = None) -> None:
         if state in ("working", "waiting"):
-            state = "thinking"
+            # Status-only updates from the Hermes gateway. They must never
+            # call interrupt(): that would cancel the turn they describe.
+            return
         if state == "thinking":
             live = self._live
             keep_live = bool(
@@ -2845,7 +2858,17 @@ class AskPanelController:
             self.interrupt()
             self._schedule(lambda: self._apply(("failed", None), False))
             return
-        if self._hermes_active():
+        desktop_target = None
+        if self._desktop_enabled() and callable(
+            getattr(pipeline, "resolve_desktop_target", None)
+        ):
+            try:
+                conversation = getattr(pipeline, "conversation", None)
+                snapshot = getattr(conversation, "snapshot", None)
+                desktop_target = pipeline.resolve_desktop_target(snapshot)
+            except Exception:
+                desktop_target = None
+        if desktop_target is None and self._hermes_active():
             scope_id = self.active_scope()
             engine = self._hermes_engine
             persistent = self._scope_persistent(scope_id)
@@ -2863,7 +2886,12 @@ class AskPanelController:
                 except Exception:
                     pass
         try:
-            accepted = bool(pipeline.submit_typed(question))
+            if desktop_target is not None:
+                accepted = bool(
+                    pipeline.submit_typed(question, desktop_target=desktop_target)
+                )
+            else:
+                accepted = bool(pipeline.submit_typed(question))
         except Exception:
             accepted = False
         if not accepted:
@@ -2964,6 +2992,10 @@ class AskPanelController:
         except Exception:
             return ""
         if isinstance(target, str) and target.strip():
+            try:
+                self.desktop_gateway()
+            except Exception:
+                pass
             return target
         return ""
 
@@ -3507,6 +3539,13 @@ def run_tray(
                 )
         except Exception:
             pass
+    try:
+        if load_hermes_desktop():
+            from bridge.hermes_target import ensure_plugin_installed
+
+            ensure_plugin_installed()
+    except Exception:
+        pass
     set_speak_ask = getattr(ask_controller, "set_speak_ask", None)
     if callable(set_speak_ask):
         try:
@@ -3915,7 +3954,21 @@ def run_tray(
             print(f"config_error {type(exc).__name__}", flush=True)
             notify("Could not save the Hermes Desktop setting.")
             return
-        if not enabled:
+        if enabled:
+            try:
+                from bridge.hermes_target import ensure_plugin_installed
+
+                ensure_plugin_installed()
+            except Exception as exc:
+                print(f"config_error {type(exc).__name__}", flush=True)
+                try:
+                    save_hermes_desktop(False)
+                except Exception:
+                    pass
+                notify("Could not install Passport Voice in Hermes Desktop.")
+                return
+            notify("Passport Voice is ready. Turn it on in Hermes Desktop plugins.")
+        else:
             closer = getattr(ask_controller, "_close_desktop_gateway", None)
             if callable(closer):
                 try:

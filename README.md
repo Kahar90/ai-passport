@@ -251,6 +251,25 @@ do not enter Hermes memory.
 remembering. Turn it on to keep an Ask out of memory, and turn it off to go
 back to the shared memory.
 
+### Talk to Hermes Desktop
+
+Passport can hand spoken requests to the chat you have open in the installed
+Hermes Desktop app. This is opt-in: choose **Advanced → Talk to Hermes
+Desktop** in the tray. Passport copies its **Passport Voice** plugin into
+Hermes Desktop's plugins folder. In Hermes Desktop, turn **Passport Voice** on
+under **Capabilities → Plugins**, then open a chat and run **Passport: Link
+this chat** from the command palette (Ctrl+K).
+
+With **Talk to Hermes Desktop** on and personal scope, hold ▼ with nothing
+selected and say what you want. Passport sends the transcript to the linked
+chat through Hermes's local gateway and shows the answer as it streams.
+Follow-ups, whether spoken with ▼ or typed in the Ask panel, stay in that chat.
+When Hermes Desktop is in front, Passport uses the focused chat; the linked
+chat is used while Hermes is minimized or behind another window. ▲ dictation,
+selected-text edits, Excel cell questions, walkthroughs and off-the-record
+turns keep their existing routes. If Hermes Desktop is closed or no chat is
+linked, Passport tells you instead of falling back to another answer engine.
+
 ### Work in the Passport workspace
 
 Press Ctrl+Alt+W, or choose **Open workspace** from the tray menu, to open

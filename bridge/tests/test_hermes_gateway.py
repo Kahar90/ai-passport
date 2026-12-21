@@ -431,7 +431,16 @@ class DesktopGatewayTests(unittest.TestCase):
             _submit_ok(),
             _event("sess-1", "adm-1", "turn.cancelled", {}),
         ])
-        with self.assertRaises(hg.GatewayError):
+        with self.assertRaises(hg.GatewayCancelled):
+            self._run_ask(ws)
+
+    def test_message_complete_interrupted_is_cancelled(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"status": "interrupted"}),
+        ])
+        with self.assertRaises(hg.GatewayCancelled):
             self._run_ask(ws)
 
     def test_disconnect_raises(self):

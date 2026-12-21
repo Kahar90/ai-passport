@@ -2501,8 +2501,11 @@ class DirectPipeline:
         text: str,
         expected_conversation: Optional[AskConversation] = None,
         voice: bool = False,
+        desktop_target: Optional[str] = None,
     ) -> bool:
         if not isinstance(voice, bool):
+            return False
+        if desktop_target is not None and not isinstance(desktop_target, str):
             return False
         if expected_conversation is not None and not isinstance(
             expected_conversation, AskConversation
@@ -2557,6 +2560,7 @@ class DirectPipeline:
                         epoch,
                         expected_conversation=expected_conversation,
                         voice=voice,
+                        desktop_target=desktop_target,
                     )
                 except Exception:
                     self._busy = False
@@ -2792,15 +2796,16 @@ class DirectPipeline:
         announce: Callable[[str], None],
         deliver: Callable[..., bool],
         fail: Callable[[], None],
+        typed: bool = False,
     ) -> bool:
         try:
             from bridge.hermes_gateway import GatewayError
         except ImportError:
-            self._desktop_error(conversation, instruction, announce, deliver)
+            self._desktop_error(conversation, instruction, announce, deliver, typed=typed)
             return True
 
         if not isinstance(target, str) or not target.strip():
-            self._desktop_error(conversation, instruction, announce, deliver)
+            self._desktop_error(conversation, instruction, announce, deliver, typed=typed)
             return True
         if not valid() or not ask_live():
             emit("cancelled", 0)
@@ -2814,7 +2819,7 @@ class DirectPipeline:
             except Exception:
                 gateway = None
         if gateway is None:
-            self._desktop_error(conversation, instruction, None, deliver)
+            self._desktop_error(conversation, instruction, None, deliver, typed=typed)
             return True
         pieces = []
         next_frame = 0.0
@@ -2829,7 +2834,7 @@ class DirectPipeline:
                 return
             next_frame = now + 0.06
             preview = "".join(pieces)
-            self._companion_event("transcript", {"text": preview, "live": False})
+            self._companion_event("stream", {"text": preview})
 
         def on_state(state: str) -> None:
             if state in ("working", "waiting"):
@@ -2839,8 +2844,15 @@ class DirectPipeline:
             reply = gateway.ask(
                 target, instruction, on_chunk=on_chunk, on_state=on_state
             )
-        except GatewayError:
-            self._desktop_error(conversation, instruction, None, deliver)
+        except GatewayError as exc:
+            if (
+                getattr(exc, "cancelled", False) is True
+                or not valid()
+                or not ask_live()
+            ):
+                emit("cancelled", 0)
+                return True
+            self._desktop_error(conversation, instruction, None, deliver, typed=typed)
             return True
         except Exception:
             fail()
@@ -2850,7 +2862,7 @@ class DirectPipeline:
             return True
         text = reply if isinstance(reply, str) else ""
         if not text.strip() or len(text) > MAX_TEXT_CHARS or not _is_supported_text(text):
-            self._desktop_error(conversation, instruction, None, deliver)
+            self._desktop_error(conversation, instruction, None, deliver, typed=typed)
             return True
         result = AskResult("answer", text)
         deliver(
@@ -2859,7 +2871,7 @@ class DirectPipeline:
             result,
             answer_text=text,
             used_screen=False,
-            typed=False,
+            typed=typed,
         )
         return True
 
@@ -2869,6 +2881,8 @@ class DirectPipeline:
         instruction: str,
         announce: Optional[Callable[[str], None]],
         deliver: Callable[..., bool],
+        *,
+        typed: bool = False,
     ) -> None:
         if callable(announce):
             announce(instruction)
@@ -2880,7 +2894,7 @@ class DirectPipeline:
             result,
             answer_text=words,
             used_screen=False,
-            typed=False,
+            typed=typed,
         )
 
     def _run_edit_job(
@@ -3501,7 +3515,6 @@ class DirectPipeline:
                 selected = conversation.text
                 if (
                     not voice_job
-                    and typed_text is None
                     and desktop_target is not None
                     and not wants_guide
                     and not picked
@@ -3521,6 +3534,7 @@ class DirectPipeline:
                         announce=announce_instruction,
                         deliver=deliver_answer,
                         fail=fail,
+                        typed=typed_text is not None,
                     ):
                         return
                 if (
@@ -4661,13 +4675,21 @@ class DirectControl:
                 desktop_target = resolver(snapshot)
             except Exception:
                 desktop_target = None
-        self._sink.begin_edit(
-            self._epoch,
-            snapshot,
-            self.is_edit_valid,
-            window=window,
-            desktop_target=desktop_target,
-        )
+        if desktop_target is None:
+            self._sink.begin_edit(
+                self._epoch,
+                snapshot,
+                self.is_edit_valid,
+                window=window,
+            )
+        else:
+            self._sink.begin_edit(
+                self._epoch,
+                snapshot,
+                self.is_edit_valid,
+                window=window,
+                desktop_target=desktop_target,
+            )
         self.presses += 1
         return True
 

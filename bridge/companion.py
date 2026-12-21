@@ -254,6 +254,8 @@ class CompanionVisuals:
             self._on_press(data)
         elif name == "transcript":
             self._on_transcript(data)
+        elif name == "stream":
+            self._on_stream(data)
         elif name == "screen":
             self._on_screen(data)
         elif name == "answered":
@@ -297,6 +299,15 @@ class CompanionVisuals:
             self._update_orb(OrbView(state="listening", transcript=text, live=True))
         else:
             self._update_orb(OrbView(state="thinking", transcript=text, live=False))
+
+    def _on_stream(self, data: Dict[str, Any]) -> None:
+        if not self._shown:
+            return
+        text = data.get("text")
+        if not isinstance(text, str):
+            return
+        self._transcript = text
+        self._update_orb(OrbView(state="thinking", transcript=text, live=False))
 
     def _on_screen(self, data: Dict[str, Any]) -> None:
         if not self._shown:

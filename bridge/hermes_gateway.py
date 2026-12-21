@@ -46,6 +46,12 @@ class GatewayError(RuntimeError):
     """Opaque gateway failure. Never carries prompt text or secrets."""
 
 
+class GatewayCancelled(GatewayError):
+    """The active turn was cancelled or interrupted."""
+
+    cancelled = True
+
+
 def _sanitized_env(base: Dict[str, str]) -> Dict[str, str]:
     """Drop provider keys and PyInstaller bootstrap vars from the child env."""
 
@@ -564,7 +570,7 @@ class DesktopGateway:
                 if status in ("error", "failed") or outcome == "error":
                     raise GatewayError("gateway error")
                 if status in ("interrupted", "cancelled") or outcome == "cancelled":
-                    raise GatewayError("gateway cancelled")
+                    raise GatewayCancelled("gateway cancelled")
                 final = payload.get("text")
                 if not isinstance(final, str):
                     final = payload.get("content")
@@ -576,7 +582,7 @@ class DesktopGateway:
             if event_type in ("error", "turn.error", "message.error", "session.replay_gap"):
                 raise GatewayError("gateway error")
             if event_type in ("cancel", "turn.cancelled", "message.cancelled"):
-                raise GatewayError("gateway cancelled")
+                raise GatewayCancelled("gateway cancelled")
             return None
 
         def process_event(params: Dict[str, Any]) -> Optional[str]:
