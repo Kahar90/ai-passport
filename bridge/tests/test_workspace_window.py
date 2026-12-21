@@ -328,6 +328,24 @@ class NarrowTaskCardTests(_Base):
         for pill in (allow[0], stop[0]):
             self._assert_inside_band(win, pill)
 
+    def test_band_fits_whole_card_in_narrow_layout(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self._show_narrow(thread.id)
+        win.set_task(self._task(thread.id, "confirm", 4))
+        self._pump()
+        cards = [
+            child for child in win._conv_col.winfo_children()
+            if isinstance(child, tk.Frame)
+        ]
+        self.assertTrue(cards, "no card frame in the activity band")
+        card = cards[0]
+        top = win._conv_col.winfo_rooty()
+        bottom = top + win._conv_col.winfo_height()
+        ctop = card.winfo_rooty()
+        cbottom = ctop + card.winfo_height()
+        self.assertGreaterEqual(ctop, top, "card top above the band")
+        self.assertLessEqual(cbottom, bottom, "card bottom below the band")
+
     def test_working_stop_visible_in_narrow_layout(self):
         thread, artifact, version = self.make_thread_with_slides()
         win = self._show_narrow(thread.id)

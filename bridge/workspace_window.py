@@ -995,14 +995,7 @@ class WorkspaceWindow:
         if narrow != self._narrow:
             self._layout_body(narrow)
         if self._narrow:
-            # The stacked activity band takes at most a quarter of the body,
-            # so a short window still shows the slide and its thumbnails.
-            band = max(self.px(96), min(self.px(180), event.height // 4))
-            try:
-                if int(self._conv_col.cget("height")) != band:
-                    self._conv_col.configure(height=band)
-            except (tk.TclError, ValueError):
-                pass
+            self._fit_band(event.height)
         # Pictures are sized to the column: re-fit them once a resize settles.
         size = (event.width // self.px(24), event.height // self.px(24))
         if size == getattr(self, "_fitted_size", None):
@@ -1015,6 +1008,49 @@ class WorkspaceWindow:
             except tk.TclError:
                 pass
         self._refit_job = self.root.after(180, self._refit)
+
+    def _fit_band(self, body_height: Optional[int] = None) -> None:
+        """Size the narrow Activity band so a pinned task card is never clipped.
+
+        The normal band is a quarter of the body, bounded to px(96)..px(180).
+        When a task is pinned, the band grows to fit the head label plus the
+        card plus px(24), capped at 60% of the body height. Without a pinned
+        task the band returns to the normal height.
+        """
+        if not self._narrow:
+            return
+        try:
+            if body_height is None:
+                body_height = self._body.winfo_height()
+        except tk.TclError:
+            return
+        try:
+            normal = max(self.px(96), min(self.px(180), int(body_height) // 4))
+        except (tk.TclError, ValueError):
+            return
+        band = normal
+        task = self._active_task()
+        if task is not None and task.state in ("starting", "working", "waiting", "confirm"):
+            try:
+                self._conv_col.update_idletasks()
+                head_h = 0
+                card_h = 0
+                for child in self._conv_col.winfo_children():
+                    if isinstance(child, tk.Label):
+                        head_h = max(head_h, child.winfo_reqheight())
+                    elif isinstance(child, tk.Frame):
+                        # The first frame is the card body holding the pinned card.
+                        card_h = max(card_h, child.winfo_reqheight())
+                wanted = head_h + card_h + self.px(24)
+                cap = int(int(body_height) * 0.6)
+                band = max(normal, min(wanted, cap))
+            except tk.TclError:
+                band = normal
+        try:
+            if int(self._conv_col.cget("height")) != band:
+                self._conv_col.configure(height=band)
+        except (tk.TclError, ValueError):
+            pass
 
     def _refit(self) -> None:
         self._refit_job = None
@@ -1733,6 +1769,7 @@ class WorkspaceWindow:
             ).pack(fill="x", pady=self.px(4))
         self._render_result_files(body)
         self._bind_conv_wheel(body)
+        self._fit_band()
 
     def _conv_scroll_area(self, parent: tk.Frame) -> tk.Frame:
         """A vertically scrolling area that opens on its newest line."""
