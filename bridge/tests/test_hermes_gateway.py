@@ -1,0 +1,653 @@
+import json
+import os
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from bridge import hermes_gateway as hg
+
+
+def _profile():
+    local = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"))
+    return os.path.join(local, "hermes")
+
+
+def _ready_record(
+    port=5050,
+    profile=None,
+    protocols=None,
+    ticket="tkt",
+    code_sha="abc123",
+    client_sha="abc123",
+    state="ready",
+    runtime_protocol=1,
+    api_origin=None,
+    url=None,
+    protocol="hermes-gateway-v1",
+):
+    origin = api_origin if api_origin is not None else f"http://127.0.0.1:{port}"
+    return {
+        "state": state,
+        "endpoint": {
+            "profile_id": profile if profile is not None else _profile(),
+            "api_origin": origin,
+            "code_sha": code_sha,
+            "runtime_protocol": runtime_protocol,
+        },
+        "client_code_sha": client_sha,
+        "protocol": protocol,
+        "protocols": protocols
+        if protocols is not None
+        else ["hermes-gateway-v1", "hermes-gateway-ticket." + ticket],
+        "ticket": ticket,
+        "url": url if url is not None else f"ws://127.0.0.1:{port}/api/ws",
+    }
+
+
+class _Completed:
+    def __init__(self, stdout, returncode=0):
+        self.stdout = stdout
+        self.returncode = returncode
+
+
+class FakeWS:
+    """A scripted loopback WebSocket that records what the client sends."""
+
+    def __init__(self, script, subprotocol="hermes-gateway-v1"):
+        self.script = list(script)
+        self.subprotocol = subprotocol
+        self.state = "OPEN"
+        self.sent = []
+        self.closed = False
+        self._inbox = []
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+
+    def push(self, message):
+        with self._cond:
+            self._inbox.append(json.dumps(message))
+            self._cond.notify_all()
+
+    def send(self, data):
+        message = json.loads(data)
+        replies = []
+        with self._lock:
+            self.sent.append(message)
+            method = message.get("method")
+            req_id = message.get("id")
+            scripted = self.script.pop(0) if self.script else None
+            if method == "prompt.submit":
+                if isinstance(scripted, list):
+                    replies.extend(_reply_for(item, req_id) for item in scripted)
+                elif scripted is not None:
+                    replies.append(_reply_for(scripted, req_id))
+                    while (
+                        self.script
+                        and isinstance(self.script[0], dict)
+                        and self.script[0].get("method") == "event"
+                    ):
+                        replies.append(self.script.pop(0))
+            elif scripted is not None:
+                if isinstance(scripted, list):
+                    replies.extend(_reply_for(item, req_id) for item in scripted)
+                else:
+                    replies.append(_reply_for(scripted, req_id))
+        for item in replies:
+            self.push(item)
+
+    def recv(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cond:
+            while not self._inbox:
+                if self.closed:
+                    raise ConnectionError("closed")
+                wait = 5.0 if deadline is None else min(5.0, deadline - time.monotonic())
+                if wait <= 0:
+                    raise TimeoutError("timed out")
+                self._cond.wait(timeout=wait)
+                if not self._inbox and self.closed:
+                    raise ConnectionError("closed")
+                if not self._inbox and deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("timed out")
+            return self._inbox.pop(0)
+
+    def close(self):
+        with self._cond:
+            self.closed = True
+            self.state = "CLOSED"
+            self._cond.notify_all()
+
+
+def _reply_for(item, req_id):
+    if (
+        isinstance(item, dict)
+        and req_id is not None
+        and "id" in item
+        and ("result" in item or "error" in item)
+    ):
+        rewritten = dict(item)
+        rewritten["id"] = req_id
+        return rewritten
+    return item
+
+
+class FakeConnect:
+    def __init__(self, ws):
+        self.ws = ws
+        self.calls = []
+
+    def __call__(self, uri, **kwargs):
+        self.calls.append((uri, kwargs))
+        if isinstance(self.ws, Exception):
+            raise self.ws
+        return self.ws
+
+
+def _resume_ok(session_id, generation="gen-1"):
+    return {"jsonrpc": "2.0", "id": 1, "result": {"session_id": session_id, "execution_generation": generation}}
+
+
+def _submit_ok(admission="adm-1"):
+    return {"jsonrpc": "2.0", "id": 2, "result": {"admission_id": admission, "execution_generation": "gen-1"}}
+
+
+def _event(session_id, admission, etype, payload):
+    return {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+            "type": etype,
+            "session_id": session_id,
+            "admission_id": admission,
+            "payload": payload,
+        },
+    }
+
+
+class DesktopGatewayTests(unittest.TestCase):
+    def _patch_discovery(self, record=None, returncode=0, stdout=None):
+        if stdout is None:
+            stdout = json.dumps(record if record is not None else _ready_record())
+        return mock.patch.object(
+            hg.subprocess, "run", return_value=_Completed(stdout, returncode)
+        )
+
+    def _patch_connect(self, ws):
+        fake = FakeConnect(ws)
+        return mock.patch.object(
+            hg, "_open", wraps=None
+        ), fake
+
+    def _run_ask(self, ws, session_id="sess-1", text="hi", on_chunk=None, on_state=None):
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", fake
+        ):
+            client = hg.DesktopGateway()
+            try:
+                return client.ask(session_id, text, on_chunk=on_chunk, on_state=on_state)
+            finally:
+                client.close()
+
+    # -- input validation --------------------------------------------------
+
+    def test_invalid_input_raises_without_discovery(self):
+        with mock.patch.object(
+            hg.subprocess, "run", side_effect=AssertionError("no discovery")
+        ):
+            client = hg.DesktopGateway()
+            try:
+                for target, words in [("", "test"), ("kestrel-123", " "), ("   ", "x"), ("ok", "")]:
+                    with self.assertRaises(hg.GatewayError):
+                        client.ask(target, words)
+            finally:
+                client.close()
+
+    def test_non_string_input_rejected(self):
+        client = hg.DesktopGateway()
+        try:
+            with self.assertRaises(hg.GatewayError):
+                client.ask(None, "hi")
+            with self.assertRaises(hg.GatewayError):
+                client.ask("sess", None)
+        finally:
+            client.close()
+
+    # -- discovery / ready record -----------------------------------------
+
+    def test_discovery_command_swaps_acp_for_attach(self):
+        with mock.patch.object(
+            hg, "find_hermes_command", return_value=["hermes.exe", "acp"]
+        ):
+            command = hg._gateway_command()
+        self.assertEqual(command, ["hermes.exe", "gateway", "attach", "--json"])
+
+    def test_discovery_unavailable_raises(self):
+        with mock.patch.object(hg, "find_hermes_command", return_value=None):
+            client = hg.DesktopGateway()
+            try:
+                with self.assertRaises(hg.GatewayError):
+                    client.ask("sess-1", "hi")
+            finally:
+                client.close()
+
+    def test_discovery_nonzero_exit_raises(self):
+        with self._patch_discovery(returncode=2):
+            client = hg.DesktopGateway()
+            try:
+                with self.assertRaises(hg.GatewayError):
+                    client.ask("sess-1", "hi")
+            finally:
+                client.close()
+
+    def test_ready_record_rejects_bad_variants(self):
+        bad = [
+            _ready_record(state="starting"),
+            _ready_record(profile=os.path.join(_profile(), "other")),
+            _ready_record(profile="relative/hermes"),
+            _ready_record(protocols=["other-proto"]),
+            _ready_record(protocols=["hermes-gateway-v1"]),
+            _ready_record(protocol="other-proto"),
+            _ready_record(client_sha="different"),
+            _ready_record(runtime_protocol=2),
+            _ready_record(api_origin="http://0.0.0.0:5050"),
+            _ready_record(url="ws://127.0.0.1:5051/api/ws"),
+            _ready_record(ticket="different"),
+            _ready_record(port=0),
+            _ready_record(port=70000),
+        ]
+        for record in bad:
+            with self._patch_discovery(record=record):
+                client = hg.DesktopGateway()
+                try:
+                    with self.assertRaises(hg.GatewayError):
+                        client.ask("sess-1", "hi")
+                finally:
+                    client.close()
+
+    def test_ready_record_garbage_json_raises(self):
+        with self._patch_discovery(stdout="not json"):
+            client = hg.DesktopGateway()
+            try:
+                with self.assertRaises(hg.GatewayError):
+                    client.ask("sess-1", "hi")
+            finally:
+                client.close()
+
+    def test_connect_uses_required_options(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "done"}),
+        ])
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch("websockets.sync.client.connect", fake):
+            client = hg.DesktopGateway()
+            try:
+                self.assertEqual(client.ask("sess-1", "hi"), "done")
+            finally:
+                client.close()
+        uri, kwargs = fake.calls[0]
+        self.assertEqual(uri, "ws://127.0.0.1:5050/api/ws")
+        self.assertEqual(
+            kwargs["subprotocols"],
+            ["hermes-gateway-v1", "hermes-gateway-ticket.tkt"],
+        )
+        self.assertIsNone(kwargs["proxy"])
+        self.assertIsNone(kwargs["origin"])
+
+    def test_wrong_negotiated_protocol_raises(self):
+        ws = FakeWS([], subprotocol="something-else")
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", FakeConnect(ws)
+        ):
+            client = hg.DesktopGateway()
+            try:
+                with self.assertRaises(hg.GatewayError):
+                    client.ask("sess-1", "hi")
+            finally:
+                client.close()
+
+    # -- happy path --------------------------------------------------------
+
+    def test_ask_streams_deltas_and_returns_complete(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.delta", {"text": "hello "}),
+            _event("sess-1", "adm-1", "message.delta", {"text": "world"}),
+            _event("sess-1", "adm-1", "message.complete", {"text": "hello world"}),
+        ])
+        chunks = []
+        result = self._run_ask(ws, on_chunk=chunks.append)
+        self.assertEqual(result, "hello world")
+        self.assertEqual(chunks, ["hello ", "world"])
+
+    def test_ask_sends_resume_then_submit_with_uuid(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
+        ])
+        self._run_ask(ws, text="question")
+        methods = [m.get("method") for m in ws.sent]
+        self.assertEqual(methods[0], "session.resume")
+        self.assertEqual(methods[1], "prompt.submit")
+        self.assertEqual(ws.sent[0]["params"], {"session_id": "sess-1"})
+        submit = ws.sent[1]["params"]
+        self.assertEqual(submit["session_id"], "sess-1")
+        self.assertEqual(submit["text"], "question")
+        self.assertIsInstance(submit["submission_id"], str)
+        self.assertTrue(submit["submission_id"])
+
+    def test_state_callback_for_tool_and_approval(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "tool.call", {}),
+            _event("sess-1", "adm-1", "tool.needs_approval", {}),
+            _event("sess-1", "adm-1", "message.complete", {"text": "done"}),
+        ])
+        states = []
+        result = self._run_ask(ws, on_state=states.append)
+        self.assertEqual(result, "done")
+        self.assertEqual(states, ["working", "waiting"])
+
+    def test_ignores_events_for_other_sessions_and_admissions(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("other-sess", "adm-1", "message.delta", {"text": "leak"}),
+            _event("sess-1", "other-adm", "message.delta", {"text": "leak2"}),
+            _event("sess-1", "adm-1", "message.delta", {"text": "good"}),
+            _event("sess-1", "adm-1", "message.complete", {"text": "good"}),
+        ])
+        chunks = []
+        result = self._run_ask(ws, on_chunk=chunks.append)
+        self.assertEqual(result, "good")
+        self.assertEqual(chunks, ["good"])
+
+    def test_thinking_never_leaks(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.delta", {"thinking": "secret plan"}),
+            _event("sess-1", "adm-1", "message.delta", {"text": "answer"}),
+            _event("sess-1", "adm-1", "message.complete", {"text": "answer"}),
+        ])
+        chunks = []
+        result = self._run_ask(ws, on_chunk=chunks.append)
+        self.assertEqual(result, "answer")
+        self.assertEqual(chunks, ["answer"])
+
+    def test_early_events_before_submit_result_are_handled(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            [_event("sess-1", "adm-1", "message.delta", {"text": "early"}),
+             _submit_ok(),
+             _event("sess-1", "adm-1", "message.complete", {"text": "early"})],
+        ])
+        chunks = []
+        result = self._run_ask(ws, on_chunk=chunks.append)
+        self.assertEqual(result, "early")
+        self.assertEqual(chunks, ["early"])
+
+    # -- failures ----------------------------------------------------------
+
+    def test_resume_mismatch_raises(self):
+        ws = FakeWS([{"jsonrpc": "2.0", "id": 1, "result": {"session_id": "different"}}])
+        with self.assertRaises(hg.GatewayError):
+            self._run_ask(ws)
+
+    def test_resume_error_raises(self):
+        ws = FakeWS([{"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "no"}}])
+        with self.assertRaises(hg.GatewayError):
+            self._run_ask(ws)
+
+    def test_submit_error_raises(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            {"jsonrpc": "2.0", "id": 2, "error": {"code": -1, "message": "no"}},
+        ])
+        with self.assertRaises(hg.GatewayError):
+            self._run_ask(ws)
+
+    def test_turn_error_event_raises(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "error", {"message": "boom"}),
+        ])
+        with self.assertRaises(hg.GatewayError):
+            self._run_ask(ws)
+
+    def test_turn_cancel_event_raises(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "turn.cancelled", {}),
+        ])
+        with self.assertRaises(hg.GatewayError):
+            self._run_ask(ws)
+
+    def test_disconnect_raises(self):
+        ws = FakeWS([_resume_ok("sess-1"), _submit_ok()])
+        ws.closed = True
+        with self.assertRaises(hg.GatewayError):
+            self._run_ask(ws)
+
+    def test_timeout_raises(self):
+        ws = FakeWS([_resume_ok("sess-1"), _submit_ok()])
+        with mock.patch.object(hg, "TURN_TIMEOUT", 0.2):
+            with self.assertRaises(hg.GatewayError):
+                self._run_ask(ws)
+
+    # -- concurrency / no duplicates ---------------------------------------
+
+    def test_only_one_inflight_ask(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+        ])
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch("websockets.sync.client.connect", fake):
+            client = hg.DesktopGateway()
+            errors = []
+            done = {}
+
+            def first():
+                try:
+                    done["text"] = client.ask("sess-1", "one")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=first)
+            t1.start()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not any(
+                m.get("method") == "prompt.submit" for m in ws.sent
+            ):
+                time.sleep(0.01)
+            with self.assertRaises(hg.GatewayError):
+                client.ask("sess-1", "two")
+            ws.push(_event("sess-1", "adm-1", "message.complete", {"text": "ok"}))
+            t1.join(timeout=5.0)
+            client.close()
+        self.assertFalse(errors)
+        self.assertEqual(done.get("text"), "ok")
+
+    def test_no_duplicate_submit(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
+        ])
+        self._run_ask(ws)
+        submits = [m for m in ws.sent if m.get("method") == "prompt.submit"]
+        self.assertEqual(len(submits), 1)
+
+    def test_warm_reuses_connection(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "one"}),
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "two"}),
+        ])
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch("websockets.sync.client.connect", fake):
+            client = hg.DesktopGateway()
+            try:
+                client.warm()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and client._conn is None:
+                    time.sleep(0.01)
+                self.assertEqual(client.ask("sess-1", "a"), "one")
+                self.assertEqual(client.ask("sess-1", "b"), "two")
+            finally:
+                client.close()
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_warm_is_nonblocking_when_discovery_hangs(self):
+        release = threading.Event()
+
+        def slow_run(*args, **kwargs):
+            release.wait(timeout=5.0)
+            return _Completed(json.dumps(_ready_record()))
+
+        with mock.patch.object(
+            hg.subprocess, "run", side_effect=slow_run
+        ), mock.patch(
+            "websockets.sync.client.connect",
+            side_effect=AssertionError("should not connect"),
+        ):
+            client = hg.DesktopGateway()
+            begin = time.monotonic()
+            client.warm()
+            elapsed = time.monotonic() - begin
+            self.assertLess(elapsed, 1.0)
+            try:
+                client.close()
+            finally:
+                release.set()
+                if client._warm_thread is not None:
+                    client._warm_thread.join(timeout=2.0)
+
+    # -- cancel ------------------------------------------------------------
+
+    def test_cancel_sends_interrupt_with_generation_guard(self):
+        ws = FakeWS([
+            _resume_ok("sess-1", generation="gen-42"),
+            _submit_ok(),
+        ])
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch("websockets.sync.client.connect", fake):
+            client = hg.DesktopGateway()
+            result = {}
+
+            def run():
+                try:
+                    client.ask("sess-1", "block")
+                except hg.GatewayError:
+                    result["raised"] = True
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not any(
+                m.get("method") == "prompt.submit" for m in ws.sent
+            ):
+                time.sleep(0.01)
+            client.cancel()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not any(
+                m.get("method") == "session.interrupt" for m in ws.sent
+            ):
+                time.sleep(0.01)
+            interrupt = [m for m in ws.sent if m.get("method") == "session.interrupt"]
+            self.assertEqual(len(interrupt), 1)
+            self.assertEqual(interrupt[0]["params"]["session_id"], "sess-1")
+            self.assertTrue(interrupt[0]["params"]["hold_queue"])
+            self.assertEqual(interrupt[0]["params"]["execution_generation"], "gen-1")
+            ws.push(_event("sess-1", "adm-1", "turn.cancelled", {}))
+            thread.join(timeout=5.0)
+            client.close()
+        self.assertTrue(result.get("raised"))
+
+    def test_cancel_without_inflight_is_noop(self):
+        ws = FakeWS([])
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch("websockets.sync.client.connect", fake):
+            client = hg.DesktopGateway()
+            client.cancel()
+            client.close()
+        self.assertEqual(ws.sent, [])
+
+    def test_close_is_idempotent(self):
+        client = hg.DesktopGateway()
+        client.close()
+        client.close()
+        with self.assertRaises(hg.GatewayError):
+            client.ask("sess-1", "hi")
+
+    # -- privacy -----------------------------------------------------------
+
+    def test_errors_do_not_leak_prompt_text(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "error", {"message": "secret prompt material"}),
+        ])
+        try:
+            self._run_ask(ws, text="secret prompt material")
+        except hg.GatewayError as exc:
+            self.assertNotIn("secret prompt material", str(exc))
+        else:
+            self.fail("expected GatewayError")
+
+    def test_discovery_env_strips_providers_and_pyinstaller(self):
+        captured = {}
+
+        def capture(command, **kwargs):
+            captured.update(kwargs)
+            return _Completed(json.dumps(_ready_record()))
+
+        env = {
+            "OPENAI_API_KEY": "x",
+            "ANTHROPIC_API_KEY": "y",
+            "HERMES_SECRET": "z",
+            "DEEPSEEK_BASE": "w",
+            "DEEPSEEK_API_KEY": "keep",
+            "_PYI_APPLICATION_HOME_DIR": "/tmp/pyi",
+            "PATH": os.environ.get("PATH", ""),
+        }
+        with mock.patch.object(hg.subprocess, "run", side_effect=capture), mock.patch.dict(
+            os.environ, env, clear=True
+        ), mock.patch.object(
+            hg, "find_hermes_command", return_value=["hermes.exe", "acp"]
+        ):
+            client = hg.DesktopGateway()
+            try:
+                with mock.patch(
+                    "websockets.sync.client.connect", FakeConnect(FakeWS([]))
+                ):
+                    with self.assertRaises(hg.GatewayError):
+                        client.ask("sess-1", "hi")
+            finally:
+                client.close()
+        child_env = captured["env"]
+        self.assertNotIn("OPENAI_API_KEY", child_env)
+        self.assertNotIn("ANTHROPIC_API_KEY", child_env)
+        self.assertNotIn("HERMES_SECRET", child_env)
+        self.assertNotIn("DEEPSEEK_BASE", child_env)
+        self.assertNotIn("_PYI_APPLICATION_HOME_DIR", child_env)
+        self.assertEqual(child_env["DEEPSEEK_API_KEY"], "keep")
+
+
+if __name__ == "__main__":
+    unittest.main()
