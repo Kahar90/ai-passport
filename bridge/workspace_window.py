@@ -1776,28 +1776,19 @@ class WorkspaceWindow:
         card.pack(fill="x", pady=(0, self.px(8)))
         inner = tk.Frame(card, bg=CARD)
         inner.pack(fill="x", padx=self.px(14), pady=self.px(12))
-        tk.Label(
-            inner, text=task.title or task.goal, bg=CARD, fg=INK,
+        # The title and the action buttons share one row at the top, so the
+        # buttons can never be pushed below the band and clipped. The title
+        # takes the space left of the buttons and wraps inside it.
+        top = tk.Frame(inner, bg=CARD)
+        top.pack(fill="x")
+        btns = tk.Frame(top, bg=CARD)
+        btns.pack(side="right", anchor="n")
+        title = tk.Label(
+            top, text=task.title or task.goal, bg=CARD, fg=INK,
             font=self._font("tasktitle", 13, bold=True), anchor="w",
             wraplength=self.px(CONV_W - 60), justify="left",
-        ).pack(fill="x")
-        for step in task.steps:
-            row = tk.Frame(inner, bg=CARD)
-            row.pack(fill="x", pady=self.px(2))
-            mark = tk.Canvas(row, width=self.px(16), height=self.px(16), bg=CARD, highlightthickness=0, bd=0)
-            mark.pack(side="left")
-            if step.done:
-                mark.create_line(self.px(3), self.px(8), self.px(7), self.px(12), fill=ADDED_FG, width=max(1, self.px(1.6)))
-                mark.create_line(self.px(7), self.px(12), self.px(13), self.px(4), fill=ADDED_FG, width=max(1, self.px(1.6)))
-            else:
-                mark.create_oval(self.px(4), self.px(4), self.px(12), self.px(12), outline=MUTED_2)
-            tk.Label(
-                row, text=step.label, bg=CARD, fg=(MUTED if step.done else INK),
-                font=self._font("step", 12), anchor="w",
-            ).pack(side="left", padx=(self.px(6), 0))
-
-        btns = tk.Frame(inner, bg=CARD)
-        btns.pack(fill="x", pady=(self.px(10), 0))
+        )
+        title.pack(side="left", fill="x", expand=True)
         if task.state == "confirm":
             if self.actions.on_approve is not None:
                 allow = self._pill(btns, "Allow", primary=True, command=lambda: self._approve(task.thread_id, True))
@@ -1816,6 +1807,35 @@ class WorkspaceWindow:
             if self.actions.on_stop is not None:
                 stop = self._pill(btns, "Stop", primary=False, command=lambda: self._stop(task.thread_id))
                 stop.pack(side="left")
+        # Keep the title wrap inside the width left by the buttons, never
+        # narrower than px(160), so a long title wraps instead of shoving the
+        # buttons off the card.
+        def _fit_title(_e: Any = None) -> None:
+            try:
+                avail = top.winfo_width() - btns.winfo_reqwidth() - self.px(8)
+            except tk.TclError:
+                return
+            wrap = max(self.px(160), avail)
+            try:
+                if int(title.cget("wraplength")) != wrap:
+                    title.configure(wraplength=wrap)
+            except (tk.TclError, ValueError):
+                pass
+        top.bind("<Configure>", _fit_title)
+        for step in task.steps:
+            row = tk.Frame(inner, bg=CARD)
+            row.pack(fill="x", pady=self.px(2))
+            mark = tk.Canvas(row, width=self.px(16), height=self.px(16), bg=CARD, highlightthickness=0, bd=0)
+            mark.pack(side="left")
+            if step.done:
+                mark.create_line(self.px(3), self.px(8), self.px(7), self.px(12), fill=ADDED_FG, width=max(1, self.px(1.6)))
+                mark.create_line(self.px(7), self.px(12), self.px(13), self.px(4), fill=ADDED_FG, width=max(1, self.px(1.6)))
+            else:
+                mark.create_oval(self.px(4), self.px(4), self.px(12), self.px(12), outline=MUTED_2)
+            tk.Label(
+                row, text=step.label, bg=CARD, fg=(MUTED if step.done else INK),
+                font=self._font("step", 12), anchor="w",
+            ).pack(side="left", padx=(self.px(6), 0))
 
     def _render_result_files(self, parent: tk.Frame) -> None:
         if not self._artifacts:

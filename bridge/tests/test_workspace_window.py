@@ -274,6 +274,70 @@ class ActionTests(_Base):
         return out
 
 
+class NarrowTaskCardTests(_Base):
+    def _task(self, thread_id, state, steps):
+        return TaskRecord(
+            id="t1",
+            thread_id=thread_id,
+            goal="Do the thing",
+            state=state,
+            title="Do the thing",
+            started_at=time.time(),
+            steps=tuple(TaskStep("Step %d" % i, i == 0) for i in range(steps)),
+            needs_approval=(state == "confirm"),
+        )
+
+    def _show_narrow(self, thread_id):
+        win = self.show(thread_id)
+        try:
+            win._top.geometry("1000x700")
+        except tk.TclError:
+            pass
+        self._pump()
+        return win
+
+    def _pills(self, widget, text):
+        out = []
+        try:
+            if isinstance(widget, tk.Label) and widget.cget("text") == text:
+                out.append(widget)
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            out.extend(self._pills(child, text))
+        return out
+
+    def _assert_inside_band(self, win, pill):
+        self.assertTrue(pill.winfo_ismapped(), "pill is not mapped")
+        top = win._conv_col.winfo_rooty()
+        bottom = top + win._conv_col.winfo_height()
+        ptop = pill.winfo_rooty()
+        pbottom = ptop + pill.winfo_height()
+        self.assertGreaterEqual(ptop, top, "pill top above the band")
+        self.assertLessEqual(pbottom, bottom, "pill bottom below the band")
+
+    def test_confirm_buttons_visible_in_narrow_layout(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self._show_narrow(thread.id)
+        win.set_task(self._task(thread.id, "confirm", 6))
+        self._pump()
+        allow = self._pills(win._conv_col, "Allow")
+        stop = self._pills(win._conv_col, "Stop")
+        self.assertTrue(allow, "no Allow pill")
+        self.assertTrue(stop, "no Stop pill")
+        for pill in (allow[0], stop[0]):
+            self._assert_inside_band(win, pill)
+
+    def test_working_stop_visible_in_narrow_layout(self):
+        thread, artifact, version = self.make_thread_with_slides()
+        win = self._show_narrow(thread.id)
+        win.set_task(self._task(thread.id, "working", 6))
+        self._pump()
+        stop = self._pills(win._conv_col, "Stop")
+        self.assertTrue(stop, "no Stop pill")
+        self._assert_inside_band(win, stop[0])
+
+
 class DeleteRestoreTests(_Base):
     def test_delete_confirm_then_restore(self):
         thread = self.store.create_thread("To delete", "work")
