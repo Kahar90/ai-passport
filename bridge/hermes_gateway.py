@@ -517,20 +517,25 @@ class DesktopGateway:
         """
 
         with self._lock:
-            if self._closed or self._inflight:
+            if self._closed or self._inflight or self._conn is None:
                 return False
             conn = self._conn
-            if conn is None:
-                return False
-            try:
-                conn.request(
-                    "reload.mcp",
-                    {"session_id": session_id, "confirm": True},
-                    timeout=RESUME_TIMEOUT,
-                )
-            except Exception:
-                return False
-            return True
+            # Hold the inflight flag, not the lock, over the request: an ask
+            # sharing the socket would steal its reply, and holding the lock
+            # would stall cancel() and ready() for the whole timeout.
+            self._inflight = True
+        try:
+            conn.request(
+                "reload.mcp",
+                {"session_id": session_id, "confirm": True},
+                timeout=RESUME_TIMEOUT,
+            )
+        except Exception:
+            return False
+        finally:
+            with self._lock:
+                self._inflight = False
+        return True
 
     def _ask_passport(
         self,
