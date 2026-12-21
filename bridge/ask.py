@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple
@@ -16,15 +15,6 @@ MAX_TEXT_CHARS = 200000
 MAX_IMAGE_BYTES = 3 * 1024 * 1024
 MAX_ASK_SOURCES = 5
 IMAGE_MIMES = ("image/jpeg", "image/png")
-_LAYOUT_RULE = (
-    "If you answer instead of replacing my selection, use a Markdown table for a table or a "
-    "comparison by several properties, and put code, commands and formulas in ``` fences."
-)
-_LAYOUT_WORDS = re.compile(
-    r"\b(tables?|compar\w+|versus|vs|codes?|scripts?|terraform|yaml|json|sql|query|commands?|formulas?|"
-    r"tabel|bandingkan|perbandingan|kode|skrip|rumus|perintah)\b",
-    re.I,
-)
 _COUNT_WORDS = re.compile(
     r"\b(how (?:much|many)|total|sum|add up|average|costs?|price|percent|calculate|convert|"
     r"berapa|jumlah|hitung|rata-rata|biaya|harga|persen)\b|[%*/×÷+]",
@@ -187,64 +177,6 @@ class AskConversation:
             image=image,
             web=web,
         )
-
-    def request(
-        self,
-        instruction: str,
-        screen: Optional[AskImage] = None,
-        task: bool = False,
-        must_see: bool = False,
-        rules: bool = False,
-        known: str = "",
-        table: Any = sums._UNPARSED,
-    ) -> Dict[str, Any]:
-        """Build one ask. Minutes looks at ``screen`` only if the words seem to
-        need it, and always looks when ``must_see`` is set. ``rules`` adds how to
-        write tables, code and calculations, which ``settled`` then works out.
-        ``known`` has the results of a first try's calculations."""
-        if rules:
-            notes = [_LAYOUT_RULE] if _LAYOUT_WORDS.search(instruction) else []
-            counted = self.text or (instruction if _COUNT_WORDS.search(instruction) else "")
-            if self.image is not None or len(re.findall(r"\d", counted)) > 2:
-                notes.append(
-                    sums.hint(
-                        self.rows or self.text,
-                        not known and sums.compares(instruction),
-                        table=table,
-                    )
-                )
-            if known:
-                notes.append(known)
-            if notes:
-                instruction = f"{instruction}\n\n({' '.join(notes)})"
-        if len(self.turns) > MAX_ASK_HISTORY:
-            kept = (self.turns[0],) + self.turns[-(MAX_ASK_HISTORY - 1):]
-        else:
-            kept = self.turns
-        history: List[Dict[str, str]] = [
-            {"question": turn.question, "answer": turn.answer}
-            for turn in kept
-        ]
-        payload: Dict[str, Any] = {
-            "text": self.text,
-            "instruction": instruction,
-            "editable": self.editable,
-            "history": history,
-            "web": self.web,
-        }
-        if self.image is not None:
-            payload["image"] = {
-                "mime": self.image.mime,
-                "data": base64.b64encode(self.image.data).decode("ascii"),
-            }
-        elif self.is_companion and isinstance(screen, AskImage):
-            payload["image" if must_see else "screen"] = {
-                "mime": screen.mime,
-                "data": base64.b64encode(screen.data).decode("ascii"),
-            }
-        if task and self.is_companion:
-            payload["task"] = True
-        return payload
 
     def settled(self, result: AskResult, *, table: Any = sums._UNPARSED) -> AskResult:
         """The result with its calculations worked out. A replacement with one that

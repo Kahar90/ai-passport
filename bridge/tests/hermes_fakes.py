@@ -38,10 +38,12 @@ class SpyBrain:
 class FakeHermesAsker:
     """Stand-in for HermesAsker that records calls and replays a script."""
 
-    def __init__(self, result=None, error=None, walkthrough=None) -> None:
+    def __init__(self, result=None, error=None, walkthrough=None, results=None) -> None:
         self.result = result if result is not None else AskResult("answer", "ok")
         self.error = error
         self.walkthrough = walkthrough
+        # A scripted list of AskResults or exceptions, popped one per call.
+        self.results = list(results) if results is not None else None
         self.calls = []
         self.last_walkthrough = None
 
@@ -65,6 +67,14 @@ class FakeHermesAsker:
                 "new_chat": new_chat,
             }
         )
+        if self.results is not None:
+            if not self.results:
+                raise AssertionError("missing fake result")
+            item = self.results.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            self.last_walkthrough = self.walkthrough
+            return item
         if self.error is not None:
             raise self.error
         self.last_walkthrough = self.walkthrough

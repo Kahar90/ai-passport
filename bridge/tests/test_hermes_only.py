@@ -275,6 +275,76 @@ class HermesOnlyTests(unittest.TestCase):
         self.assertIn(("guide_started", 1), statuses)
         self.assertTrue(any(name == "guide_done" for name, _n in statuses))
 
+    def test_walkthrough_three_steps_logs_started_once_done_once(self):
+        asker = FakeHermesAsker(
+            result=AskResult("answer", GUIDE_REPLY, used_screen=True),
+            walkthrough="open the File menu",
+        )
+        controller = FakeController(asker=asker)
+        statuses = []
+        pipeline = self._walkthrough_pipeline(controller, statuses)
+        image = AskImage("image/png", b"\x89PNG")
+        try:
+            with mock.patch.object(
+                pipeline,
+                "_capture_guide_screen",
+                return_value=(image, (0, 0, 10, 10), 55),
+            ):
+                with mock.patch("bridge.direct.list_controls", return_value=()):
+                    with mock.patch("bridge.direct.window_title", return_value=""):
+                        self.assertTrue(
+                            pipeline.start_companion_conversation(window=55)
+                        )
+                        self.assertTrue(pipeline.submit_typed("show me how to open a file"))
+                        self.assertTrue(pipeline.wait_idle(5.0))
+                        self.assertTrue(pipeline.submit_typed("next"))
+                        self.assertTrue(pipeline.wait_idle(5.0))
+                        self.assertTrue(pipeline.submit_typed("next"))
+                        self.assertTrue(pipeline.wait_idle(5.0))
+                        self.assertTrue(pipeline.submit_typed("end"))
+                        self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        started = [n for name, n in statuses if name == "guide_started"]
+        done = [n for name, n in statuses if name == "guide_done"]
+        self.assertEqual(started, [1])
+        self.assertEqual(done, [3])
+
+    def test_walkthrough_voice_follow_up_reaches_hermes(self):
+        asker = FakeHermesAsker(
+            result=AskResult("answer", GUIDE_REPLY, used_screen=True),
+            walkthrough="open the File menu",
+        )
+        controller = FakeController(asker=asker)
+        statuses = []
+        pipeline = self._walkthrough_pipeline(controller, statuses)
+        pipeline._guide_foreground = lambda window: True
+        image = AskImage("image/png", b"\x89PNG")
+        try:
+            with mock.patch.object(
+                pipeline,
+                "_capture_guide_screen",
+                return_value=(image, (0, 0, 10, 10), 55),
+            ):
+                with mock.patch("bridge.direct.list_controls", return_value=()):
+                    with mock.patch("bridge.direct.window_title", return_value=""):
+                        self.assertTrue(
+                            pipeline.start_companion_conversation(window=55)
+                        )
+                        self.assertTrue(pipeline.submit_typed("show me how to open a file"))
+                        self.assertTrue(pipeline.wait_idle(5.0))
+                        self.assertEqual(len(asker.calls), 1)
+                        conversation = pipeline._conversation
+                        self.assertIsNotNone(conversation)
+                        self.assertTrue(
+                            pipeline.submit_guide_voice("next", conversation)
+                        )
+                        self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        self.assertEqual(len(asker.calls), 2)
+        self.assertFalse(any(name == "hermes_unavailable" for name, _n in statuses))
+
     def test_walkthrough_step_with_gateway_down_is_offline(self):
         asker = FakeHermesAsker(
             error=GatewayError("gateway unavailable"),

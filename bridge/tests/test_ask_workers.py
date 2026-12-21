@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import unittest
 from types import SimpleNamespace
 
-from bridge.ask import AskConversation, AskResult, MAX_ASK_HISTORY
+from bridge.ask import AskResult
 from bridge.direct import DirectPipeline
 
 
@@ -76,28 +76,6 @@ def _make_pipeline(asker, conversations, ask_states=None):
             else None
         ),
     )
-
-
-class AskHistoryTests(unittest.TestCase):
-    def test_request_preserves_opening_and_last_eleven_of_fifteen(self):
-        conversation = AskConversation.start(SimpleNamespace(text="hello"))
-        for index in range(15):
-            conversation = conversation.after(
-                f"q{index}", AskResult("answer", f"a{index}")
-            )
-        self.assertEqual(len(conversation.turns), 15)
-        payload = conversation.request("next")
-        history = payload["history"]
-        self.assertEqual(len(history), MAX_ASK_HISTORY)
-        self.assertEqual(history[0], {"question": "q0", "answer": "a0"})
-        self.assertEqual(history[-1], {"question": "q14", "answer": "a14"})
-        self.assertEqual(
-            history[1:],
-            [
-                {"question": f"q{index}", "answer": f"a{index}"}
-                for index in range(4, 15)
-            ],
-        )
 
 
 class StartCompanionTests(unittest.TestCase):

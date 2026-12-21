@@ -40,6 +40,7 @@ from bridge.protocol import (
     status_packet,
 )
 from bridge.status import status_from_direct_event, status_from_task_event
+from bridge.tests.hermes_fakes import FakeHermesAsker
 
 
 class FakeDecoder:
@@ -838,13 +839,27 @@ class _FakeAsker:
 
 
 class _RecordingConversation:
-    def __init__(self):
+    """A controller that records events and serves the Hermes asker."""
+
+    def __init__(self, asker=None, target="hermes-target"):
         self.companion_events = []
         self.ask_states = []
         self.pipeline = None
+        self._asker = asker
+        self._target = target
 
     def attach_pipeline(self, pipeline):
         self.pipeline = pipeline
+
+    def detach_pipeline(self, pipeline):
+        if self.pipeline is pipeline:
+            self.pipeline = None
+
+    def hermes_asker(self):
+        return self._asker
+
+    def resolve_desktop_target(self, snapshot=None):
+        return self._target
 
     def on_companion_event(self, name, data):
         self.companion_events.append((name, dict(data)))
@@ -853,6 +868,9 @@ class _RecordingConversation:
         self.ask_states.append((state, question))
 
     def web_enabled(self):
+        return False
+
+    def task_enabled(self):
         return False
 
     def names(self):
@@ -864,6 +882,8 @@ class CompanionPipelineTests(unittest.TestCase):
         self.transcriber = _FakeTranscriber()
         self.events = []
         self.statuses = []
+        controller = conversation if conversation is not None else _RecordingConversation()
+        controller._asker = asker
         return DirectPipeline(
             _FakeDecoder(),
             self.transcriber,
@@ -871,12 +891,10 @@ class CompanionPipelineTests(unittest.TestCase):
             _FakeFocus(),
             on_status=lambda name, number: self.events.append((name, number)),
             on_dictation_status=self.statuses.append,
-            editor=None,
-            asker=asker,
             selection=selection if selection is not None else _FakeSelection(),
             companion=companion,
             screen_enabled=screen_enabled,
-            on_conversation=conversation,
+            on_conversation=controller,
         )
 
     def run_edit(self, pipeline, snapshot, window=0):
@@ -886,7 +904,7 @@ class CompanionPipelineTests(unittest.TestCase):
         self.assertTrue(pipeline.wait_idle(5.0))
 
     def test_companion_starts_conversation_and_passes_screen(self):
-        asker = _FakeAsker([AskResult("answer", "ok", used_screen=True)])
+        asker = FakeHermesAsker(result=AskResult("answer", "ok", used_screen=True))
         pipeline = self.make(asker, companion=True)
         captured = AskImage("image/jpeg", b"\xff\xd8jpeg")
         try:
@@ -897,10 +915,9 @@ class CompanionPipelineTests(unittest.TestCase):
         finally:
             pipeline.close()
         grab.assert_called_once_with(1234)
-        self.assertEqual(len(asker.payloads), 1)
-        self.assertEqual(
-            asker.payloads[0]["screen"], {"mime": "image/jpeg", "data": "/9hqcGVn"}
-        )
+        self.assertEqual(len(asker.calls), 1)
+        self.assertEqual(len(asker.calls[0]["images"]), 1)
+        self.assertEqual(asker.calls[0]["images"][0].data, b"\xff\xd8jpeg")
         self.assertNotIn(("select_text", 0), self.events)
         self.assertTrue(any(name == "screen_ms" for name, _ in self.events))
         self.assertIn(("used_screen", 1), self.events)
@@ -908,7 +925,7 @@ class CompanionPipelineTests(unittest.TestCase):
         self.assertEqual(pipeline.conversation.window, 1234)
 
     def test_no_companion_still_emits_select_text(self):
-        asker = _FakeAsker([])
+        asker = FakeHermesAsker(results=[])
         pipeline = self.make(asker, companion=False)
         try:
             with mock.patch("bridge.direct.capture_window") as grab:
@@ -917,10 +934,10 @@ class CompanionPipelineTests(unittest.TestCase):
             pipeline.close()
         grab.assert_not_called()
         self.assertIn(("select_text", 0), self.events)
-        self.assertEqual(asker.payloads, [])
+        self.assertEqual(asker.calls, [])
 
     def test_companion_with_zero_window_answers_without_screen(self):
-        asker = _FakeAsker([AskResult("answer", "ok")])
+        asker = FakeHermesAsker(result=AskResult("answer", "ok"))
         pipeline = self.make(asker, companion=True)
         try:
             with mock.patch("bridge.direct.capture_window") as grab:
@@ -929,14 +946,14 @@ class CompanionPipelineTests(unittest.TestCase):
             pipeline.close()
         grab.assert_not_called()
         self.assertNotIn(("select_text", 0), self.events)
-        self.assertEqual(len(asker.payloads), 1)
-        self.assertNotIn("screen", asker.payloads[0])
+        self.assertEqual(len(asker.calls), 1)
+        self.assertEqual(asker.calls[0]["images"], ())
         self.assertIn(("used_screen", 0), self.events)
         self.assertTrue(pipeline.conversation.is_companion)
         self.assertEqual(pipeline.conversation.window, 0)
 
     def test_screen_disabled_sends_no_screen(self):
-        asker = _FakeAsker([AskResult("answer", "ok")])
+        asker = FakeHermesAsker(result=AskResult("answer", "ok"))
         pipeline = self.make(
             asker, companion=True, screen_enabled=lambda: False
         )
@@ -946,8 +963,8 @@ class CompanionPipelineTests(unittest.TestCase):
         finally:
             pipeline.close()
         grab.assert_not_called()
-        self.assertEqual(len(asker.payloads), 1)
-        self.assertNotIn("screen", asker.payloads[0])
+        self.assertEqual(len(asker.calls), 1)
+        self.assertEqual(asker.calls[0]["images"], ())
         self.assertNotIn(("screen_ms", 0), self.events)
         self.assertIn(("used_screen", 0), self.events)
 
@@ -955,7 +972,7 @@ class CompanionPipelineTests(unittest.TestCase):
         def boom():
             raise RuntimeError("no")
 
-        asker = _FakeAsker([AskResult("answer", "ok")])
+        asker = FakeHermesAsker(result=AskResult("answer", "ok"))
         pipeline = self.make(asker, companion=True, screen_enabled=boom)
         try:
             with mock.patch("bridge.direct.capture_window") as grab:
@@ -963,23 +980,25 @@ class CompanionPipelineTests(unittest.TestCase):
         finally:
             pipeline.close()
         grab.assert_not_called()
-        self.assertNotIn("screen", asker.payloads[0])
+        self.assertEqual(asker.calls[0]["images"], ())
 
     def test_capture_none_sends_no_screen_and_still_answers(self):
-        asker = _FakeAsker([AskResult("answer", "ok")])
+        asker = FakeHermesAsker(result=AskResult("answer", "ok"))
         pipeline = self.make(asker, companion=True)
         try:
             with mock.patch("bridge.direct.capture_window", return_value=None):
                 self.run_edit(pipeline, SimpleNamespace(text=""), window=55)
         finally:
             pipeline.close()
-        self.assertEqual(len(asker.payloads), 1)
-        self.assertNotIn("screen", asker.payloads[0])
+        self.assertEqual(len(asker.calls), 1)
+        self.assertEqual(asker.calls[0]["images"], ())
         self.assertIn(("answered", 2), self.events)
         self.assertTrue(any(name == "screen_ms" for name, _ in self.events))
 
     def test_typed_follow_up_in_companion_captures_again(self):
-        asker = _FakeAsker([AskResult("answer", "one"), AskResult("answer", "two")])
+        asker = FakeHermesAsker(
+            results=[AskResult("answer", "one"), AskResult("answer", "two")]
+        )
         pipeline = self.make(asker, companion=True)
         captured = AskImage("image/jpeg", b"\xff\xd8jpeg")
         try:
@@ -987,20 +1006,18 @@ class CompanionPipelineTests(unittest.TestCase):
                 "bridge.direct.capture_window", return_value=captured
             ) as grab:
                 self.run_edit(pipeline, SimpleNamespace(text=""), window=99)
-                self.assertTrue(pipeline.submit_typed("more"))
+                self.assertTrue(pipeline.submit_typed("what is on this screen"))
                 self.assertTrue(pipeline.wait_idle(5.0))
         finally:
             pipeline.close()
         self.assertEqual(grab.call_count, 2)
-        self.assertEqual(len(asker.payloads), 2)
-        self.assertEqual(
-            asker.payloads[1]["screen"], {"mime": "image/jpeg", "data": "/9hqcGVn"}
-        )
-        self.assertEqual(asker.payloads[1]["instruction"], "more")
+        self.assertEqual(len(asker.calls), 2)
+        self.assertEqual(asker.calls[1]["images"][0].data, b"\xff\xd8jpeg")
+        self.assertIn("what is on this screen", asker.calls[1]["prompt"])
 
     def test_selection_conversation_never_sends_screen(self):
         selection = _FakeSelection(text="hello", editable=True)
-        asker = _FakeAsker([AskResult("answer", "ok")])
+        asker = FakeHermesAsker(result=AskResult("answer", "ok"))
         pipeline = self.make(asker, companion=True, selection=selection)
         try:
             with mock.patch("bridge.direct.capture_window") as grab:
@@ -1008,11 +1025,11 @@ class CompanionPipelineTests(unittest.TestCase):
         finally:
             pipeline.close()
         grab.assert_not_called()
-        self.assertNotIn("screen", asker.payloads[0])
+        self.assertEqual(asker.calls[0]["images"], ())
         self.assertFalse(pipeline.conversation.is_companion)
 
     def test_image_conversation_never_sends_screen(self):
-        asker = _FakeAsker([AskResult("answer", "ok")])
+        asker = FakeHermesAsker(result=AskResult("answer", "ok"))
         pipeline = self.make(asker, companion=True)
         image = AskImage("image/jpeg", b"\xff\xd8\xff")
         sink = DirectSink(pipeline)
@@ -1026,25 +1043,25 @@ class CompanionPipelineTests(unittest.TestCase):
         finally:
             pipeline.close()
         grab.assert_not_called()
-        self.assertNotIn("screen", asker.payloads[0])
-        self.assertIn("image", asker.payloads[0])
+        self.assertEqual(len(asker.calls[0]["images"]), 1)
+        self.assertEqual(asker.calls[0]["images"][0].data, b"\xff\xd8\xff")
 
 
 class CompanionEventTests(unittest.TestCase):
     def make(self, asker, *, companion=True, selection=None, conversation=None):
         self.transcriber = _FakeTranscriber()
         self.events = []
+        controller = conversation if conversation is not None else _RecordingConversation()
+        controller._asker = asker
         return DirectPipeline(
             _FakeDecoder(),
             self.transcriber,
             _FakePaster(),
             _FakeFocus(),
             on_status=lambda name, number: self.events.append((name, number)),
-            editor=None,
-            asker=asker,
             selection=selection if selection is not None else _FakeSelection(),
             companion=companion,
-            on_conversation=conversation,
+            on_conversation=controller,
         )
 
     def run_via_sink(self, pipeline, snapshot, window=0):
@@ -1056,7 +1073,7 @@ class CompanionEventTests(unittest.TestCase):
 
     def test_companion_turn_with_screen_event_order(self):
         conversation = _RecordingConversation()
-        asker = _FakeAsker([AskResult("answer", "ok", used_screen=True)])
+        asker = FakeHermesAsker(result=AskResult("answer", "ok", used_screen=True))
         pipeline = self.make(asker, conversation=conversation)
         captured = AskImage("image/jpeg", b"\xff\xd8jpeg")
         try:
@@ -1081,7 +1098,7 @@ class CompanionEventTests(unittest.TestCase):
 
     def test_companion_turn_without_screen(self):
         conversation = _RecordingConversation()
-        asker = _FakeAsker([AskResult("answer", "ok")])
+        asker = FakeHermesAsker(result=AskResult("answer", "ok"))
         pipeline = self.make(asker, conversation=conversation)
         try:
             with mock.patch("bridge.direct.capture_window") as grab:
@@ -1095,7 +1112,7 @@ class CompanionEventTests(unittest.TestCase):
     def test_selection_edit_replace_event_order(self):
         conversation = _RecordingConversation()
         selection = _FakeSelection(text="hello", editable=True)
-        asker = _FakeAsker([AskResult("replace", "formal hello")])
+        asker = FakeHermesAsker(result=AskResult("replace", "formal hello"))
         pipeline = self.make(asker, selection=selection, conversation=conversation)
         try:
             self.run_via_sink(pipeline, selection.snapshot, window=0)
@@ -1110,7 +1127,7 @@ class CompanionEventTests(unittest.TestCase):
     def test_selection_answer(self):
         conversation = _RecordingConversation()
         selection = _FakeSelection(text="hello", editable=True)
-        asker = _FakeAsker([AskResult("answer", "it is a greeting")])
+        asker = FakeHermesAsker(result=AskResult("answer", "it is a greeting"))
         pipeline = self.make(asker, selection=selection, conversation=conversation)
         try:
             self.run_via_sink(pipeline, selection.snapshot, window=0)
@@ -1123,7 +1140,9 @@ class CompanionEventTests(unittest.TestCase):
 
     def test_follow_up_press_kind(self):
         conversation = _RecordingConversation()
-        asker = _FakeAsker([AskResult("answer", "one"), AskResult("answer", "two")])
+        asker = FakeHermesAsker(
+            results=[AskResult("answer", "one"), AskResult("answer", "two")]
+        )
         pipeline = self.make(asker, conversation=conversation)
         try:
             with mock.patch("bridge.direct.capture_window", return_value=None):
@@ -1137,7 +1156,7 @@ class CompanionEventTests(unittest.TestCase):
 
     def test_failure_emits_ended_failed(self):
         conversation = _RecordingConversation()
-        asker = _FakeAsker([RuntimeError("boom")])
+        asker = FakeHermesAsker(results=[RuntimeError("boom")])
         pipeline = self.make(asker, conversation=conversation)
         try:
             with mock.patch("bridge.direct.capture_window", return_value=None):
@@ -1153,7 +1172,7 @@ class CompanionEventTests(unittest.TestCase):
         release = threading.Event()
 
         class _BlockingAsker:
-            def ask(self, payload, on_progress=None):
+            def ask(self, target, prompt, **kwargs):
                 entered.set()
                 release.wait(5.0)
                 return AskResult("answer", "ok")
@@ -1179,7 +1198,7 @@ class CompanionEventTests(unittest.TestCase):
 
     def test_live_transcript_throttled(self):
         conversation = _RecordingConversation()
-        asker = _FakeAsker([AskResult("answer", "ok")])
+        asker = FakeHermesAsker(result=AskResult("answer", "ok"))
         pipeline = self.make(asker, conversation=conversation)
         try:
             pipeline._transcript_last = 0.0
