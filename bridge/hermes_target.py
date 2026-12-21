@@ -11,9 +11,9 @@ metadata files into the app's plugin data vault:
   own so pinning and focus never race.
 
 ``resolve_target`` reads that metadata and decides the safe target. It never
-reads chat content: only ids, the profile name and a timestamp. When a pin is
-missing or malformed it always returns ``None`` so a caller never sends a
-message to the wrong chat.
+reads chat content: only ids, the profile name and a timestamp. When no valid
+focus or pin is available it returns ``PASSPORT_CHAT`` so the caller creates or
+resumes Passport's own chat instead of sending a message to the wrong chat.
 """
 
 from __future__ import annotations
@@ -39,6 +39,10 @@ PLUGIN_FILENAME = "plugin.js"
 # Only the local default agent is a supported route. Remote profiles and any
 # other agent name are rejected so Passport never hands off across machines.
 EXPECTED_PROFILE = "default"
+
+# Sentinel returned when no focused chat or pin is available. The gateway turns
+# it into Passport's own chat, created once and then resumed by stored id.
+PASSPORT_CHAT = "passport-chat"
 
 # A focus record older than this is stale: the plugin may have crashed or the
 # window may have moved on without clearing it. Only used when Hermes Desktop is
@@ -235,34 +239,34 @@ def _detect_foreground() -> bool:
 def resolve_target(
     path: Optional[os.PathLike | str] = None,
     foreground: Optional[bool] = None,
-) -> Optional[str]:
-    """Return the stored session id Passport may hand off to, or ``None``.
+) -> str:
+    """Return the session id Passport may hand off to. Never ``None``.
 
     ``path`` points at ``target.json``; it defaults to the plugin data vault.
     ``foreground`` says whether a local Hermes Desktop window is in front. When
     ``None`` it is detected from the process image name.
 
-    Rules:
+    Rules, in order:
 
-    * No pin, or a pin with a bad schema / remote profile / invalid id -> None.
-    * Hermes Desktop is foreground -> require a fresh, eligible ``focus.json``
-      for the same local default profile; otherwise None (never guess a chat).
-    * Hermes Desktop is minimized or not in front -> return the pin.
+    * Hermes Desktop is foreground with a fresh, eligible ``focus.json`` for the
+      same local default profile -> return the focused chat id.
+    * Otherwise a valid pin from ``target.json`` -> return the pin.
+    * Otherwise -> return ``PASSPORT_CHAT`` so the caller uses Passport's own
+      chat. An invalid, stale or other-profile pin or focus record is ignored.
     """
 
     target_path = Path(path) if path is not None else default_path()
 
-    pinned = _read_pin(target_path)
-    if pinned is None:
-        return None
-
     if foreground is None:
         foreground = _detect_foreground()
-    if not foreground:
+    if foreground:
+        focus_path = _focus_path_for(target_path)
+        focused = _read_fresh_focus(focus_path, time.time())
+        if focused is not None:
+            return focused
+
+    pinned = _read_pin(target_path)
+    if pinned is not None:
         return pinned
 
-    focus_path = _focus_path_for(target_path)
-    focused = _read_fresh_focus(focus_path, time.time())
-    if focused is None:
-        return None
-    return focused
+    return PASSPORT_CHAT

@@ -16,13 +16,16 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlsplit
 
 from bridge.hermes_engine import find_hermes_command
+from bridge.hermes_target import PASSPORT_CHAT
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -50,6 +53,10 @@ class GatewayCancelled(GatewayError):
     """The active turn was cancelled or interrupted."""
 
     cancelled = True
+
+
+class GatewayRejected(GatewayError):
+    """The gateway answered a request with a JSON-RPC error."""
 
 
 def _sanitized_env(base: Dict[str, str]) -> Dict[str, str]:
@@ -277,7 +284,7 @@ class _Connection:
             if message.get("id") != req_id:
                 continue
             if "error" in message:
-                raise GatewayError("gateway error")
+                raise GatewayRejected("gateway error")
             result = message.get("result")
             return result if isinstance(result, dict) else {}
 
@@ -291,8 +298,13 @@ class _Connection:
 class DesktopGateway:
     """Synchronous, single-inflight client for the local Hermes gateway."""
 
-    def __init__(self, configured: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        configured: Optional[str] = None,
+        chat_path: Optional[os.PathLike | str] = None,
+    ) -> None:
         self._configured = configured
+        self._chat_path = os.fspath(chat_path) if chat_path is not None else None
         self._lock = threading.Lock()
         self._conn: Optional[_Connection] = None
         self._inflight = False
@@ -300,6 +312,18 @@ class DesktopGateway:
         self._active_session: Optional[str] = None
         self._active_generation: Optional[Any] = None
         self._warm_thread: Optional[threading.Thread] = None
+
+    def ready(self) -> bool:
+        """True only while an open connection is held. Never blocks or starts."""
+
+        with self._lock:
+            if self._closed:
+                return False
+            conn = self._conn
+        if conn is None:
+            return False
+        state = getattr(conn.ws, "state", None)
+        return state is None or getattr(state, "name", state) == "OPEN" or state == 1
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -467,12 +491,116 @@ class DesktopGateway:
             self._active_session = session_id
             self._active_generation = None
         try:
+            if session_id == PASSPORT_CHAT:
+                return self._ask_passport(text, on_chunk, on_state)
             return self._ask_locked(session_id, text, on_chunk, on_state)
         finally:
             with self._lock:
                 self._inflight = False
                 self._active_session = None
                 self._active_generation = None
+
+    def _ask_passport(
+        self,
+        text: str,
+        on_chunk: Optional[Callable[[str], None]],
+        on_state: Optional[Callable[[str], None]],
+    ) -> str:
+        """Ask Passport's own chat, creating it once and then resuming it.
+
+        A stored id is resumed and submitted exactly like any other session. If
+        the gateway rejects that resume (the chat was deleted), or there is no
+        stored id, the chat is created once and the first prompt is submitted
+        without a resume. A busy chat or a dropped connection raises instead, so
+        a hiccup never forks a second Passport chat. The stored id is written
+        only after a successful turn.
+        """
+
+        stored = self._read_chat_state().get("session")
+        if isinstance(stored, str) and stored and stored != PASSPORT_CHAT:
+            try:
+                return self._ask_locked(stored, text, on_chunk, on_state)
+            except GatewayRejected:
+                pass
+        return self._create_and_ask(text, on_chunk, on_state)
+
+    def _create_and_ask(
+        self,
+        text: str,
+        on_chunk: Optional[Callable[[str], None]],
+        on_state: Optional[Callable[[str], None]],
+    ) -> str:
+        state = self._read_chat_state()
+        pending = state.get("pending")
+        if not isinstance(pending, str) or not pending:
+            pending = uuid.uuid4().hex
+            self._write_chat_state({"version": 1, "pending": pending})
+
+        conn = self._ensure_connection()
+        try:
+            result = conn.request(
+                "session.create",
+                {"title": "Passport", "idempotency_key": pending},
+                timeout=RESUME_TIMEOUT,
+            )
+        except GatewayError:
+            self._drop_connection(conn)
+            raise
+        session_id = result.get("session_id")
+        stored_session_id = result.get("stored_session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise GatewayError("session create failed")
+        if not isinstance(stored_session_id, str) or not stored_session_id.strip():
+            raise GatewayError("session create failed")
+        conn.session_id = session_id
+        conn.generation = None
+        with self._lock:
+            self._active_session = session_id
+            self._active_generation = None
+
+        reply = self._submit_and_wait(conn, session_id, text, on_chunk, on_state)
+        self._write_chat_state({"version": 1, "session": stored_session_id})
+        return reply
+
+    def _chat_file(self) -> Path:
+        if self._chat_path is not None:
+            return Path(self._chat_path)
+        from bridge import config as _config
+
+        return _config.app_dir() / "hermes_chat.json"
+
+    def _read_chat_state(self) -> Dict[str, Any]:
+        try:
+            raw = self._chat_file().read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            return {}
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return {}
+        return data
+
+    def _write_chat_state(self, record: Dict[str, Any]) -> None:
+        path = self._chat_file()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp_name = tempfile.mkstemp(
+                prefix=".chat-", suffix=".tmp", dir=str(path.parent)
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(record, handle)
+                os.replace(temp_name, path)
+            except BaseException:
+                try:
+                    os.unlink(temp_name)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            pass
 
     def _ask_locked(
         self,
@@ -499,10 +627,21 @@ class DesktopGateway:
             raise GatewayError("session busy")
         generation = result.get("execution_generation")
         with self._lock:
+            self._active_session = session_id
             self._active_generation = generation
         conn.session_id = session_id
         conn.generation = generation
 
+        return self._submit_and_wait(conn, session_id, text, on_chunk, on_state)
+
+    def _submit_and_wait(
+        self,
+        conn: _Connection,
+        session_id: str,
+        text: str,
+        on_chunk: Optional[Callable[[str], None]],
+        on_state: Optional[Callable[[str], None]],
+    ) -> str:
         submission_id = uuid.uuid4().hex
         submit_id = conn.next_id()
         try:
