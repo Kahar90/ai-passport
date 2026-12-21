@@ -67,6 +67,7 @@ ICON_COLOURS = {
     "elsewhere": (24, 94, 168, 255),
     "pairing": (24, 94, 168, 255),
     "not_paired": (128, 128, 128, 255),
+    "bluetooth_off": (128, 128, 128, 255),
 }
 WAITING = "Waiting for Passport"
 DETAILS = {
@@ -79,6 +80,7 @@ DETAILS = {
     "elsewhere": "Press OK on the Passport and choose this computer in the list.",
     "pairing": "The Passport is waiting for a new computer. Press \u25bc on it to cancel.",
     "not_paired": "This Passport does not know this computer yet. Choose Set up Passport.",
+    "bluetooth_off": "Turn on Bluetooth in Windows to use the Passport. Ask works without it.",
     "stopped": "Choose Try again to reconnect.",
 }
 HOTKEY_MOD_ALT = 0x0001
@@ -337,6 +339,7 @@ EVENT_STATUS = {
     "elsewhere": ("In use on another computer", "elsewhere"),
     "pairing": ("Passport is pairing", "pairing"),
     "not_paired": ("Not set up with this computer", "not_paired"),
+    "bluetooth_off": ("Bluetooth is off", "bluetooth_off"),
 }
 
 
@@ -2284,6 +2287,11 @@ class AskPanelController:
             self._schedule(self._ensure_visuals)
             self._schedule(self.prepare_task)
 
+    def detach_pipeline(self, pipeline: Any) -> None:
+        with self._lock:
+            if self._pipeline is pipeline:
+                self._pipeline = None
+
     def prepare_task(self) -> None:
         try:
             controller = self._ensure_task_controller()
@@ -3552,10 +3560,17 @@ def run_tray(
         if sign_in.available() and not sign_in.enabled():
             _in_thread(lambda: (sign_in.set(True), refresh()), "signin")
 
+    first_setup = {"open": first_run}
+
     def on_setup_closed(paired: bool) -> None:
         setup_open.clear()
+        first, first_setup["open"] = first_setup["open"], False
         if not paired:
             _in_thread(lambda: launcher.start(current_args()), "restart")
+            # Everything but dictation works without the Passport, so a named
+            # first setup installs the app as pairing would.
+            if first and not needs_setup() and sign_in.available() and not sign_in.enabled():
+                _in_thread(lambda: (sign_in.set(True), refresh()), "signin")
         refresh()
 
     def open_setup() -> None:

@@ -132,7 +132,7 @@ class Ui:
     """Owns the hidden root window and runs work posted from other threads."""
 
     INACTIVE_PROGRESS_STATES = frozenset(
-        ("stopped", "disconnected", "elsewhere", "pairing", "not_paired")
+        ("stopped", "disconnected", "elsewhere", "pairing", "not_paired", "bluetooth_off")
     )
 
     def __init__(self, icon: Any = None) -> None:
@@ -744,6 +744,7 @@ def page_for(state: SetupState) -> Page:
         return Page(
             "Put the Passport in pairing mode",
             FIND_STEPS,
+            button="Use without a Passport",
             image="menu-pair",
             busy="Looking for your Passport\u2026",
         )
@@ -933,7 +934,7 @@ class SetupWindow:
                 self._controller.dispatch(CheckMinutesAgain())
         elif step is Step.CODE:
             self._controller.dispatch(SubmitCode(self.entry.get().replace(" ", "")))
-        elif step is Step.DONE:
+        elif step in (Step.FIND, Step.DONE):
             self.close()
         elif step is Step.FAILED:
             self._controller.dispatch(TryAgain())
