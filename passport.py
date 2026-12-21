@@ -3659,6 +3659,14 @@ def run_tray(
     icon_ref["icon"] = icon
     if instance is not None:
         instance.on_show_request(open_home)
+
+        if hasattr(instance, "on_quit_request"):
+
+            def quit_requested() -> None:
+                print("quit_request", flush=True)
+                ui.post(lambda: on_quit(None, None))
+
+            instance.on_quit_request(quit_requested)
     icon.run_detached()
     if pending_notice is not None:
         notify(pending_notice)
@@ -3700,6 +3708,16 @@ def run_tray(
 
 def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
+    if "--quit" in raw:
+        instance = single_instance.claim()
+        if instance is not None and not instance.first:
+            instance.ask_first_to_quit()
+            instance.close()
+            return 0
+        if instance is not None:
+            instance.close()
+        print("not_running", flush=True)
+        return 1
     tray, routed = route_args(raw)
     if not tray:
         return bridge_cli.main(routed)

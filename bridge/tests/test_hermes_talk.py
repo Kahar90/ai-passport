@@ -166,6 +166,8 @@ _FAKE_GATEWAY_MODULE = None
 def setUpModule():
     global _FAKE_GATEWAY_MODULE
     _FAKE_GATEWAY_MODULE = _install_fake_gateway_module()
+    unittest.enterModuleContext(mock.patch("bridge.guide_find.warm", lambda: None))
+    unittest.enterModuleContext(mock.patch("bridge.guide_find.cool", lambda: None))
 
 
 def tearDownModule():
