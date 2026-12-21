@@ -41,10 +41,8 @@ class _FakePipeline:
     def __init__(self):
         self.conversation = None
         self.typed = []
-        self.agent = []
         self.companion_calls = []
         self.start_typed_ok = True
-        self.agent_ok = True
 
     def start_companion_conversation(self, window=0, *, allow_without_asker=False):
         self.companion_calls.append((window, allow_without_asker))
@@ -54,14 +52,6 @@ class _FakePipeline:
     def submit_typed(self, text):
         self.typed.append(text)
         return self.start_typed_ok
-
-    def submit_agent_typed(self, text, runner, *, on_cancel=None):
-        self.agent.append((text, runner, on_cancel))
-        if not self.agent_ok:
-            return False
-        result = runner(self.conversation, text)
-        self.conversation = self.conversation.after(text, result, typed=True)
-        return True
 
     def end_conversation(self):
         self.conversation = None

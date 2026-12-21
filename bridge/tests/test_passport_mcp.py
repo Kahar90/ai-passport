@@ -244,6 +244,15 @@ class RegisterTest(unittest.TestCase):
         self.assertFalse(kwargs["shell"])
         self.assertTrue(self.marker.exists())
 
+    def test_is_registered_follows_the_marker(self):
+        self.assertFalse(pm.is_registered(47821, marker=self.marker))
+        with mock.patch.object(pm, "find_hermes_command", return_value=["/x/hermes", "acp"]):
+            pm.register_with_hermes(
+                47821, run=lambda argv, **kw: mock.Mock(returncode=0), marker=self.marker
+            )
+        self.assertTrue(pm.is_registered(47821, marker=self.marker))
+        self.assertFalse(pm.is_registered(47822, marker=self.marker))
+
     def test_marker_skip(self):
         self.marker.write_text(
             json.dumps({"version": 1, "url": "http://127.0.0.1:47821/mcp"}), encoding="utf-8"

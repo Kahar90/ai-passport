@@ -1682,7 +1682,6 @@ class AskPanelController:
         self._epoch = 0
         self._replacing = False
         self._scope_registry = scope_registry
-        self._voice_memory_cancel = None
         self._hermes_enabled = hermes_enabled
         self._local_pipeline_factory = local_pipeline_factory
         self._desktop_gateway: Any = None
@@ -3026,9 +3025,6 @@ class AskPanelController:
 
     def _close_conversation(self) -> None:
         self.interrupt()
-        cancel, self._voice_memory_cancel = self._voice_memory_cancel, None
-        if cancel is not None:
-            cancel()
         self._forget_muted()
         self._epoch += 1
         pipeline = self._current_pipeline()
@@ -3235,7 +3231,12 @@ def run_tray(
     mcp_server = None
     try:
         if hermes_desktop_installed():
-            from bridge.passport_mcp import Hands, PassportMcpServer, register_with_hermes
+            from bridge.passport_mcp import (
+                Hands,
+                PassportMcpServer,
+                is_registered,
+                register_with_hermes,
+            )
 
             hands = Hands()
             mcp_server = PassportMcpServer(hands)
@@ -3246,8 +3247,20 @@ def run_tray(
                 hands = None
                 mcp_server = None
             else:
+                def register_tools(port: int) -> None:
+                    fresh = not is_registered(port)
+                    if not register_with_hermes(port) or not fresh:
+                        return
+                    # A gateway that already runs learns of the new server
+                    # only when it reloads its tools.
+                    controller = ask_holder.get("controller")
+                    opener = getattr(controller, "desktop_gateway", None)
+                    gateway = opener() if callable(opener) else None
+                    if gateway is not None:
+                        gateway.reload_tools_on_next_turn()
+
                 threading.Thread(
-                    target=register_with_hermes,
+                    target=register_tools,
                     args=(mcp_server.port,),
                     name="passport-mcp-register",
                     daemon=True,

@@ -366,6 +366,14 @@ def _write_marker(marker: Path, url: str) -> None:
     os.replace(temp, marker)
 
 
+def is_registered(port: int, *, marker: Optional[os.PathLike | str] = None) -> bool:
+    """True when the marker says Hermes already points at this port."""
+
+    url = f"http://127.0.0.1:{port}/mcp"
+    marker_path = Path(marker) if marker is not None else app_dir() / "hermes_mcp.json"
+    return _marker_matches(marker_path, url)
+
+
 def register_with_hermes(port: int, *, run=subprocess.run, marker: Optional[os.PathLike | str] = None) -> bool:
     url = f"http://127.0.0.1:{port}/mcp"
     marker_path = Path(marker) if marker is not None else app_dir() / "hermes_mcp.json"

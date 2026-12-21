@@ -252,12 +252,12 @@ Keyboard questions about a selection or a screen snip (Ctrl+Alt+/) and
 off-the-record turns use the quick answer path instead.
 
 
-**Use Hermes memory** is on by default. It requires `hermes.exe` on PATH
-and a `DEEPSEEK_API_KEY` environment variable available to Passport.
-Hermes sends questions and relevant history to DeepSeek and keeps local
-data under `%LOCALAPPDATA%\Passport\hermes_homes`. Quick Ask handles
-questions while Hermes starts or when it is unavailable. Those turns
-do not enter Hermes memory.
+**Use Hermes memory** is on by default and needs Hermes Desktop installed.
+Hermes sends your requests and relevant history to the model you chose in
+Hermes and keeps its memory in Hermes Desktop. Quick Ask handles questions
+while the Hermes gateway starts or when it is unavailable. Those turns do not
+enter Hermes memory. Passport's workspace still keeps its own Hermes data
+under `%LOCALAPPDATA%\Passport\hermes_homes`.
 
 **Off the record (don't remember)** in **Advanced** stops Passport from
 remembering. Turn it on to keep an Ask out of memory, and turn it off to go
@@ -322,9 +322,9 @@ clear any text selection. Hold ▼ and say “Show me how to freeze the top
 row in Excel.” Release ▼ to see the first step. You can also ask in
 Indonesian.
 
-Spoken ▼ walkthrough requests go to Hermes Desktop. Hermes decides whether to
-show a walkthrough, and Passport starts it with its existing code. If Hermes
-Desktop is not running, Passport answers with its quick answer path instead.
+A request that starts with "show me how" goes straight to the walkthrough.
+Other spoken requests go to Hermes Desktop, and Hermes can start a
+walkthrough too when the request is about doing something on screen.
 
 Passport reads the names of the controls in the window from Windows
 accessibility information, and DeepSeek picks the one to click. For a control
