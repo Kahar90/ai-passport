@@ -13,6 +13,7 @@ block on the network.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -21,7 +22,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import urlsplit
 
 from bridge.hermes_engine import find_hermes_command
@@ -467,12 +468,14 @@ class DesktopGateway:
         text: str,
         on_chunk: Optional[Callable[[str], None]] = None,
         on_state: Optional[Callable[[str], None]] = None,
+        images: Sequence[Any] = (),
     ) -> str:
         """Resume a session, submit one prompt, and return the reply text.
 
-        Raises ``GatewayError`` for invalid input, a busy client, a failed
-        resume, a failed or cancelled turn, a disconnect or a timeout. Never
-        starts a new session and never resubmits.
+        ``images`` is a sequence of ``bridge.ask.AskImage``; each is attached
+        before the prompt is submitted. Raises ``GatewayError`` for invalid
+        input, a busy client, a failed resume, a failed or cancelled turn, a
+        disconnect or a timeout. Never starts a new session and never resubmits.
         """
 
         if not isinstance(session_id, str) or not session_id.strip():
@@ -481,6 +484,7 @@ class DesktopGateway:
             raise GatewayError("invalid prompt")
         if len(session_id) > 512:
             raise GatewayError("invalid session")
+        image_list = list(images or ())
 
         with self._lock:
             if self._closed:
@@ -492,19 +496,44 @@ class DesktopGateway:
             self._active_generation = None
         try:
             if session_id == PASSPORT_CHAT:
-                return self._ask_passport(text, on_chunk, on_state)
-            return self._ask_locked(session_id, text, on_chunk, on_state)
+                return self._ask_passport(text, on_chunk, on_state, image_list)
+            return self._ask_locked(session_id, text, on_chunk, on_state, image_list)
         finally:
             with self._lock:
                 self._inflight = False
                 self._active_session = None
                 self._active_generation = None
 
+    def reload_tools(self, session_id: str) -> bool:
+        """Best effort: ask the gateway to reload MCP tools for a session.
+
+        Returns True only after a successful ``reload.mcp``. Returns False on
+        any exception, when no connection is held, or when a turn is in flight.
+        Never raises and never starts a connection.
+        """
+
+        with self._lock:
+            if self._closed or self._inflight:
+                return False
+            conn = self._conn
+        if conn is None:
+            return False
+        try:
+            conn.request(
+                "reload.mcp",
+                {"session_id": session_id, "confirm": True},
+                timeout=RESUME_TIMEOUT,
+            )
+        except Exception:
+            return False
+        return True
+
     def _ask_passport(
         self,
         text: str,
         on_chunk: Optional[Callable[[str], None]],
         on_state: Optional[Callable[[str], None]],
+        images: List[Any],
     ) -> str:
         """Ask Passport's own chat, creating it once and then resuming it.
 
@@ -519,16 +548,17 @@ class DesktopGateway:
         stored = self._read_chat_state().get("session")
         if isinstance(stored, str) and stored and stored != PASSPORT_CHAT:
             try:
-                return self._ask_locked(stored, text, on_chunk, on_state)
+                return self._ask_locked(stored, text, on_chunk, on_state, images)
             except GatewayRejected:
                 pass
-        return self._create_and_ask(text, on_chunk, on_state)
+        return self._create_and_ask(text, on_chunk, on_state, images)
 
     def _create_and_ask(
         self,
         text: str,
         on_chunk: Optional[Callable[[str], None]],
         on_state: Optional[Callable[[str], None]],
+        images: List[Any],
     ) -> str:
         state = self._read_chat_state()
         pending = state.get("pending")
@@ -558,7 +588,7 @@ class DesktopGateway:
             self._active_session = session_id
             self._active_generation = None
 
-        reply = self._submit_and_wait(conn, session_id, text, on_chunk, on_state)
+        reply = self._submit_and_wait(conn, session_id, text, on_chunk, on_state, images)
         self._write_chat_state({"version": 1, "session": stored_session_id})
         return reply
 
@@ -608,6 +638,7 @@ class DesktopGateway:
         text: str,
         on_chunk: Optional[Callable[[str], None]],
         on_state: Optional[Callable[[str], None]],
+        images: List[Any],
     ) -> str:
         conn = self._ensure_connection()
 
@@ -632,7 +663,7 @@ class DesktopGateway:
         conn.session_id = session_id
         conn.generation = generation
 
-        return self._submit_and_wait(conn, session_id, text, on_chunk, on_state)
+        return self._submit_and_wait(conn, session_id, text, on_chunk, on_state, images)
 
     def _submit_and_wait(
         self,
@@ -641,9 +672,24 @@ class DesktopGateway:
         text: str,
         on_chunk: Optional[Callable[[str], None]],
         on_state: Optional[Callable[[str], None]],
+        images: List[Any],
     ) -> str:
         submission_id = uuid.uuid4().hex
         submit_id = conn.next_id()
+        try:
+            for image in images:
+                conn.request(
+                    "image.attach_bytes",
+                    {
+                        "session_id": session_id,
+                        "content_base64": base64.b64encode(image.data).decode("ascii"),
+                        "ext": "png" if image.mime == "image/png" else "jpg",
+                    },
+                    timeout=RESUME_TIMEOUT,
+                )
+        except GatewayError:
+            self._drop_connection(conn)
+            raise
         try:
             conn.send(
                 {

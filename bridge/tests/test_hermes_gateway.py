@@ -868,6 +868,107 @@ class DesktopGatewayTests(unittest.TestCase):
             finally:
                 client.close()
 
+    # -- images and tool reload --------------------------------------------
+
+    def _run_ask_images(self, ws, images, session_id="sess-1", text="hi"):
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", fake
+        ):
+            client = hg.DesktopGateway()
+            try:
+                return client.ask(session_id, text, images=images)
+            finally:
+                client.close()
+
+    def test_ask_with_png_image_attaches_before_submit(self):
+        from bridge.ask import AskImage
+
+        payload = b"\x89PNG\r\n\x1a\nDATA"
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}},
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
+        ])
+        result = self._run_ask_images(ws, [AskImage("image/png", payload)])
+        self.assertEqual(result, "ok")
+        methods = [m.get("method") for m in ws.sent]
+        self.assertEqual(methods.index("image.attach_bytes") + 1, methods.index("prompt.submit"))
+        attach = ws.sent[methods.index("image.attach_bytes")]["params"]
+        import base64 as _b64
+
+        self.assertEqual(attach["content_base64"], _b64.b64encode(payload).decode("ascii"))
+        self.assertEqual(attach["ext"], "png")
+        self.assertEqual(attach["session_id"], "sess-1")
+
+    def test_ask_with_jpeg_image_uses_jpg_ext(self):
+        from bridge.ask import AskImage
+
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}},
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
+        ])
+        self._run_ask_images(ws, [AskImage("image/jpeg", b"JPEGDATA")])
+        attach = [m for m in ws.sent if m.get("method") == "image.attach_bytes"][0]
+        self.assertEqual(attach["params"]["ext"], "jpg")
+
+    def test_ask_without_images_sends_no_attach(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
+        ])
+        self.assertEqual(self._run_ask_images(ws, []), "ok")
+        methods = [m.get("method") for m in ws.sent]
+        self.assertNotIn("image.attach_bytes", methods)
+
+    def test_ask_attach_error_raises_and_sends_no_submit(self):
+        from bridge.ask import AskImage
+
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "no"}},
+        ])
+        with self.assertRaises(hg.GatewayError):
+            self._run_ask_images(ws, [AskImage("image/png", b"DATA")])
+        methods = [m.get("method") for m in ws.sent]
+        self.assertNotIn("prompt.submit", methods)
+
+    def test_reload_tools_false_without_connection(self):
+        with mock.patch.object(
+            hg.subprocess, "run", side_effect=AssertionError("no discovery")
+        ):
+            client = hg.DesktopGateway()
+            try:
+                self.assertFalse(client.reload_tools("sess-1"))
+            finally:
+                client.close()
+
+    def test_reload_tools_sends_reload_when_connected(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
+            {"jsonrpc": "2.0", "id": 99, "result": {"ok": True}},
+        ])
+        fake = FakeConnect(ws)
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", fake
+        ):
+            client = hg.DesktopGateway()
+            try:
+                client.ask("sess-1", "hi")
+                self.assertTrue(client.reload_tools("sess-1"))
+            finally:
+                client.close()
+        methods = [m.get("method") for m in ws.sent]
+        self.assertIn("reload.mcp", methods)
+        reload_msg = [m for m in ws.sent if m.get("method") == "reload.mcp"][0]
+        self.assertEqual(reload_msg["params"], {"session_id": "sess-1", "confirm": True})
+
 
 if __name__ == "__main__":
     unittest.main()
