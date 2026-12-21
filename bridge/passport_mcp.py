@@ -1,0 +1,406 @@
+"""A small local MCP server that lets Hermes ask Passport to act on the PC.
+
+Hermes calls a tool while it writes its reply. Passport records the request
+here and carries it out after the reply ends. Standard library only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Iterable, Optional
+
+from . import __version__
+from .config import app_dir
+from .hermes_engine import find_hermes_command
+
+DEFAULT_PORT = 47821
+
+KINDS = ("replace", "task", "walkthrough")
+MAX_TEXT = 20000
+MAX_BODY = 65536
+MAX_DRAIN = 1024 * 1024
+PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL = "2025-06-18"
+RECORD_RESULT = "Passport will do this after your reply."
+
+
+class HandsError(RuntimeError):
+    """A tool call that cannot be recorded."""
+
+
+@dataclass(frozen=True)
+class Action:
+    kind: str
+    text: str
+    background: bool = False
+
+
+class Hands:
+    """Thread-safe holder of at most one open turn."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._token = 0
+        self._open = False
+        self._allowed: frozenset = frozenset()
+        self._action: Optional[Action] = None
+
+    def open_turn(self, allowed: Iterable[str]) -> int:
+        with self._lock:
+            self._token += 1
+            self._open = True
+            self._allowed = frozenset(allowed)
+            self._action = None
+            return self._token
+
+    def record(self, kind: str, text: str, background: bool = False) -> str:
+        if not isinstance(text, str):
+            raise HandsError("text must be a string")
+        stripped = text.strip()
+        if not stripped:
+            raise HandsError("text is empty")
+        if len(text) > MAX_TEXT:
+            raise HandsError("text is too long")
+        with self._lock:
+            if not self._open:
+                raise HandsError("no open turn")
+            if kind not in self._allowed:
+                raise HandsError("action not allowed in this turn")
+            self._action = Action(kind=kind, text=text, background=bool(background))
+            return RECORD_RESULT
+
+    def close_turn(self, token: int) -> Optional[Action]:
+        with self._lock:
+            if not self._open or token != self._token:
+                return None
+            self._open = False
+            action = self._action
+            self._action = None
+            self._allowed = frozenset()
+            return action
+
+
+def _tool_defs() -> list:
+    return [
+        {
+            "name": "replace_selection",
+            "description": (
+                "Replace the text the user had selected when they pressed the "
+                "Passport button. Use it when the user asks you to rewrite, fix, "
+                "shorten, translate or otherwise change the selected text. Give "
+                "only the new text. Passport replaces it after your reply."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+        },
+        {
+            "name": "do_on_computer",
+            "description": (
+                "Carry out a task on the user's Windows PC: open apps, click, "
+                "type, or change open Word, Excel or PowerPoint documents. Use it "
+                "when the user asks you to do something on their computer rather "
+                "than answer. Describe the whole goal in one instruction. "
+                "Passport starts the task after your reply and shows its progress."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string"},
+                    "background": {"type": "boolean"},
+                },
+                "required": ["goal"],
+            },
+        },
+        {
+            "name": "show_me_how",
+            "description": (
+                "Show the user, step by step on screen, how to do something in "
+                "the app they are looking at. Use it when the user asks how to do "
+                "something in an app and wants to be shown. Passport starts the "
+                "walkthrough after your reply."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"goal": {"type": "string"}},
+                "required": ["goal"],
+            },
+        },
+    ]
+
+
+class _BadRequest(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _rpc_error(msg_id, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
+def _rpc_result(msg_id, result) -> dict:
+    return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "PassportMcp/1"
+
+    def log_message(self, format, *args):  # noqa: A002 - silence default logging
+        return
+
+    def _send(self, status: int, body: bytes = b"", content_type: str = "application/json") -> None:
+        self.send_response(status)
+        if body:
+            self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _send_json(self, status: int, obj) -> None:
+        self._send(status, json.dumps(obj).encode("utf-8"))
+
+    def _check_origin_and_host(self) -> bool:
+        port = self.server.server_address[1]
+        allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if self.headers.get("Origin") is not None:
+            self._send(403)
+            return False
+        host = self.headers.get("Host")
+        if host not in allowed_hosts:
+            self._send(403)
+            return False
+        return True
+
+    def _drain(self, length: int) -> None:
+        remaining = min(length, MAX_DRAIN) if length > 0 else 0
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                return
+            remaining -= len(chunk)
+
+    def do_GET(self):
+        if self.path.split("?")[0] != "/mcp":
+            self._send(404)
+            return
+        if not self._check_origin_and_host():
+            return
+        self._send(405)
+
+    def do_POST(self):
+        # Read the body before any refusal: answering with unread bytes in the
+        # socket makes Windows reset the connection before the client sees it.
+        self.close_connection = True
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except (TypeError, ValueError):
+            length = -1
+        if length < 0 or length > MAX_BODY:
+            self._drain(length)
+            self._send(413)
+            return
+        raw = self.rfile.read(length) if length > 0 else b""
+        if self.path.split("?")[0] != "/mcp":
+            self._send(404)
+            return
+        if not self._check_origin_and_host():
+            return
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self._send_json(200, _rpc_error(None, -32700, "Parse error"))
+            return
+        self._dispatch(body)
+
+    def _dispatch(self, body) -> None:
+        if not isinstance(body, dict) or body.get("jsonrpc") != "2.0":
+            self._send_json(200, _rpc_error(None, -32600, "Invalid Request"))
+            return
+        method = body.get("method")
+        has_id = "id" in body
+        msg_id = body.get("id")
+        if not has_id:
+            self._send(202)
+            return
+        if method == "initialize":
+            self._send_json(200, _rpc_result(msg_id, self._initialize(body)))
+        elif method == "ping":
+            self._send_json(200, _rpc_result(msg_id, {}))
+        elif method == "tools/list":
+            self._send_json(200, _rpc_result(msg_id, {"tools": _tool_defs()}))
+        elif method == "tools/call":
+            self._send_json(200, self._tools_call(msg_id, body))
+        else:
+            self._send_json(200, _rpc_error(msg_id, -32601, "Method not found"))
+
+    def _initialize(self, body) -> dict:
+        params = body.get("params") or {}
+        requested = params.get("protocolVersion") if isinstance(params, dict) else None
+        version = requested if requested in PROTOCOL_VERSIONS else DEFAULT_PROTOCOL
+        return {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "passport", "version": __version__ or "0"},
+        }
+
+    def _tools_call(self, msg_id, body) -> dict:
+        params = body.get("params")
+        if not isinstance(params, dict):
+            return _rpc_error(msg_id, -32602, "Invalid params")
+        name = params.get("name")
+        args = params.get("arguments")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return _rpc_error(msg_id, -32602, "Invalid params")
+        hands: Hands = self.server.hands
+        try:
+            if name == "replace_selection":
+                text = args.get("text")
+                if not isinstance(text, str):
+                    return _rpc_error(msg_id, -32602, "Invalid params")
+                result = hands.record("replace", text)
+            elif name == "do_on_computer":
+                goal = args.get("goal")
+                if not isinstance(goal, str):
+                    return _rpc_error(msg_id, -32602, "Invalid params")
+                background = args.get("background", False)
+                if not isinstance(background, bool):
+                    return _rpc_error(msg_id, -32602, "Invalid params")
+                result = hands.record("task", goal, background)
+            elif name == "show_me_how":
+                goal = args.get("goal")
+                if not isinstance(goal, str):
+                    return _rpc_error(msg_id, -32602, "Invalid params")
+                result = hands.record("walkthrough", goal)
+            else:
+                return _rpc_error(msg_id, -32602, "Unknown tool")
+        except HandsError as exc:
+            return _rpc_result(
+                msg_id,
+                {
+                    "content": [{"type": "text", "text": str(exc)}],
+                    "isError": True,
+                },
+            )
+        return _rpc_result(
+            msg_id,
+            {
+                "content": [{"type": "text", "text": result}],
+                "isError": False,
+            },
+        )
+
+
+class _Server(ThreadingHTTPServer):
+    # Stock HTTPServer sets SO_REUSEADDR, which on Windows lets a second
+    # Passport bind the same port instead of failing.
+    allow_reuse_address = False
+    daemon_threads = True
+
+
+class PassportMcpServer:
+    def __init__(self, hands: Hands, port: int = DEFAULT_PORT, host: str = "127.0.0.1") -> None:
+        self._hands = hands
+        self._host = host
+        self._requested_port = port
+        self._httpd: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        httpd = _Server((self._host, self._requested_port), _Handler)
+        httpd.daemon_threads = True
+        httpd.hands = self._hands
+        self._httpd = httpd
+        self._thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        httpd = self._httpd
+        if httpd is None:
+            return
+        self._httpd = None
+        try:
+            httpd.shutdown()
+        except Exception:
+            pass
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
+        thread = self._thread
+        self._thread = None
+        if thread is not None:
+            thread.join(timeout=5)
+
+    @property
+    def port(self) -> int:
+        if self._httpd is None:
+            return self._requested_port
+        return self._httpd.server_address[1]
+
+
+def _marker_matches(marker: Path, url: str) -> bool:
+    try:
+        raw = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(raw, dict) and raw.get("version") == 1 and raw.get("url") == url
+
+
+def _write_marker(marker: Path, url: str) -> None:
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    temp = marker.with_suffix(marker.suffix + ".tmp")
+    temp.write_text(json.dumps({"version": 1, "url": url}), encoding="utf-8")
+    os.replace(temp, marker)
+
+
+def register_with_hermes(port: int, *, run=subprocess.run, marker: Optional[os.PathLike | str] = None) -> bool:
+    url = f"http://127.0.0.1:{port}/mcp"
+    marker_path = Path(marker) if marker is not None else app_dir() / "hermes_mcp.json"
+    if _marker_matches(marker_path, url):
+        return True
+    try:
+        command = find_hermes_command()
+    except Exception:
+        return False
+    if command is None:
+        return False
+    argv = list(command)
+    if not argv:
+        return False
+    argv[-1] = "config"
+    argv.extend(["set", "mcp_servers.passport.url", url])
+    kwargs = {
+        "timeout": 60,
+        "shell": False,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        # Register with Hermes Desktop's own home, never a Passport scope home.
+        "env": {k: v for k, v in os.environ.items() if k.upper() != "HERMES_HOME"},
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        completed = run(argv, **kwargs)
+    except Exception:
+        return False
+    if getattr(completed, "returncode", 1) != 0:
+        return False
+    try:
+        _write_marker(marker_path, url)
+    except OSError:
+        return False
+    return True
