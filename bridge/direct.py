@@ -2026,6 +2026,7 @@ class DirectPipeline:
         window: int = 0,
         task_note: bool = False,
         typed_text: Optional[str] = None,
+        desktop_target: Optional[str] = None,
     ) -> bool:
         """Submit an edit instruction with the selection captured at EDIT_START.
 
@@ -2067,6 +2068,7 @@ class DirectPipeline:
                     window=window,
                     task_note=task_note,
                     typed_text=typed_text,
+                    desktop_target=desktop_target,
                 )
             except Exception:
                 self._active_fast_session = None
@@ -2754,6 +2756,133 @@ class DirectPipeline:
             },
         )
 
+    def _desktop_eligible(self, conversation: Optional[AskConversation]) -> bool:
+        if not isinstance(conversation, AskConversation):
+            return False
+        if not conversation.is_companion:
+            return False
+        if conversation.text or conversation.rows:
+            return False
+        if conversation.image is not None:
+            return False
+        return not any(turn.used_screen for turn in conversation.turns)
+
+    def resolve_desktop_target(self, snapshot: Any) -> Optional[str]:
+        resolver = getattr(self._on_conversation, "resolve_desktop_target", None)
+        if not callable(resolver):
+            return None
+        try:
+            target = resolver(snapshot)
+        except Exception:
+            return None
+        if isinstance(target, str):
+            return target
+        return None
+
+    def _submit_desktop(
+        self,
+        conversation: AskConversation,
+        instruction: str,
+        target: str,
+        *,
+        emit: Callable[[str, int], None],
+        valid: Callable[[], bool],
+        ask_live: Callable[[], bool],
+        guide_live: Callable[[], bool],
+        announce: Callable[[str], None],
+        deliver: Callable[..., bool],
+        fail: Callable[[], None],
+    ) -> bool:
+        try:
+            from bridge.hermes_gateway import GatewayError
+        except ImportError:
+            self._desktop_error(conversation, instruction, announce, deliver)
+            return True
+
+        if not isinstance(target, str) or not target.strip():
+            self._desktop_error(conversation, instruction, announce, deliver)
+            return True
+        if not valid() or not ask_live():
+            emit("cancelled", 0)
+            return True
+        announce(instruction)
+        gateway = None
+        opener = getattr(self._on_conversation, "desktop_gateway", None)
+        if callable(opener):
+            try:
+                gateway = opener()
+            except Exception:
+                gateway = None
+        if gateway is None:
+            self._desktop_error(conversation, instruction, None, deliver)
+            return True
+        pieces = []
+        next_frame = 0.0
+
+        def on_chunk(delta: str) -> None:
+            nonlocal next_frame
+            if not isinstance(delta, str) or not delta:
+                return
+            pieces.append(delta)
+            now = time.monotonic()
+            if now < next_frame:
+                return
+            next_frame = now + 0.06
+            preview = "".join(pieces)
+            self._companion_event("transcript", {"text": preview, "live": False})
+
+        def on_state(state: str) -> None:
+            if state in ("working", "waiting"):
+                self._ask_state(state, instruction)
+
+        try:
+            reply = gateway.ask(
+                target, instruction, on_chunk=on_chunk, on_state=on_state
+            )
+        except GatewayError:
+            self._desktop_error(conversation, instruction, None, deliver)
+            return True
+        except Exception:
+            fail()
+            return True
+        if not valid() or not ask_live():
+            emit("cancelled", 0)
+            return True
+        text = reply if isinstance(reply, str) else ""
+        if not text.strip() or len(text) > MAX_TEXT_CHARS or not _is_supported_text(text):
+            self._desktop_error(conversation, instruction, None, deliver)
+            return True
+        result = AskResult("answer", text)
+        deliver(
+            conversation,
+            instruction,
+            result,
+            answer_text=text,
+            used_screen=False,
+            typed=False,
+        )
+        return True
+
+    def _desktop_error(
+        self,
+        conversation: AskConversation,
+        instruction: str,
+        announce: Optional[Callable[[str], None]],
+        deliver: Callable[..., bool],
+    ) -> None:
+        if callable(announce):
+            announce(instruction)
+        words = "I couldn't reach Hermes Desktop. Open the app and try again."
+        result = AskResult("answer", words)
+        deliver(
+            conversation,
+            instruction,
+            result,
+            answer_text=words,
+            used_screen=False,
+            typed=False,
+        )
+
     def _run_edit_job(
         self,
         frames: tuple,
@@ -2767,6 +2896,7 @@ class DirectPipeline:
         task_note: bool = False,
         expected_conversation: Optional[AskConversation] = None,
         voice: bool = False,
+        desktop_target: Optional[str] = None,
     ) -> None:
         temp_path: Optional[str] = None
         progress_job = self._progress_begin(edit=True)
@@ -3369,6 +3499,30 @@ class DirectPipeline:
                     conversation, instruction, snapshot, picked, window, self._task_mode_enabled()
                 )
                 selected = conversation.text
+                if (
+                    not voice_job
+                    and typed_text is None
+                    and desktop_target is not None
+                    and not wants_guide
+                    and not picked
+                    and not selected
+                    and not conversation.rows
+                    and conversation.image is None
+                    and self._desktop_eligible(conversation)
+                ):
+                    if self._submit_desktop(
+                        conversation,
+                        instruction,
+                        desktop_target,
+                        emit=emit,
+                        valid=valid,
+                        ask_live=ask_live,
+                        guide_live=guide_live,
+                        announce=announce_instruction,
+                        deliver=deliver_answer,
+                        fail=fail,
+                    ):
+                        return
                 if (
                     selected
                     and not wants_guide
@@ -4032,6 +4186,7 @@ class DirectSink:
         self._snapshot: Any = None
         self._session: Any = None
         self._window = 0
+        self._desktop_target: Optional[str] = None
         self._recording_active = False
         self._recording_job: Optional[int] = None
         self._meter: Optional[VoiceMeter] = None
@@ -4232,6 +4387,7 @@ class DirectSink:
         snapshot: Any,
         validator: Optional[Callable[[int], bool]] = None,
         window: int = 0,
+        desktop_target: Optional[str] = None,
     ) -> None:
         stale = self._session
         # While a task runs, ▼ talks to it. A finished card takes a follow-up, unless
@@ -4252,6 +4408,11 @@ class DirectSink:
         self._kind = "note" if note else "edit"
         self._snapshot = snapshot
         self._session = None
+        self._desktop_target = (
+            desktop_target
+            if (not note and isinstance(desktop_target, str) and desktop_target.strip())
+            else None
+        )
         self._cancel_session(stale)
         pipeline = self._pipeline
         has_asker = getattr(pipeline, "_asker", None) is not None
@@ -4318,6 +4479,7 @@ class DirectSink:
         snapshot = self._snapshot
         session = self._session
         window = self._window
+        desktop_target = self._desktop_target
         self._capturing = False
         self._frames = []
         self._bytes = 0
@@ -4329,6 +4491,7 @@ class DirectSink:
         self._kind = "dictation"
         self._snapshot = None
         self._session = None
+        self._desktop_target = None
         if overflow or not frames:
             self._cancel_session(session)
             self._stop_recording()
@@ -4350,6 +4513,8 @@ class DirectSink:
                 extra["session"] = session
             if kind == "note":
                 extra["task_note"] = True
+            elif desktop_target:
+                extra["desktop_target"] = desktop_target
             try:
                 if submit_edit is not None:
                     accepted = submit_edit(frames, token, snapshot, validator, **extra)
@@ -4489,8 +4654,19 @@ class DirectControl:
             window = 0
         if not isinstance(window, int) or isinstance(window, bool):
             window = 0
+        desktop_target = None
+        resolver = getattr(self._pipeline, "resolve_desktop_target", None)
+        if callable(resolver):
+            try:
+                desktop_target = resolver(snapshot)
+            except Exception:
+                desktop_target = None
         self._sink.begin_edit(
-            self._epoch, snapshot, self.is_edit_valid, window=window
+            self._epoch,
+            snapshot,
+            self.is_edit_valid,
+            window=window,
+            desktop_target=desktop_target,
         )
         self.presses += 1
         return True

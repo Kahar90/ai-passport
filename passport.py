@@ -1197,6 +1197,20 @@ def save_hermes_enabled(enabled: bool) -> None:
     _save_ask_flag("hermes_enabled", bool(enabled))
 
 
+def load_hermes_desktop() -> bool:
+    try:
+        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    return data.get("hermes_desktop") is True
+
+
+def save_hermes_desktop(enabled: bool) -> None:
+    _save_ask_flag("hermes_desktop", bool(enabled))
+
+
 def load_active_scope() -> str:
     try:
         data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
@@ -1674,6 +1688,7 @@ class AskPanelController:
         self._hermes_engine = hermes_engine
         self._hermes_enabled = hermes_enabled
         self._local_pipeline_factory = local_pipeline_factory
+        self._desktop_gateway: Any = None
         self._task_router: Any = None
         self._workspace: Any = None
 
@@ -1749,6 +1764,14 @@ class AskPanelController:
         if callable(cancel):
             try:
                 cancel()
+            except Exception:
+                pass
+        gateway = self._desktop_gateway
+        if gateway is not None:
+            try:
+                gateway_cancel = getattr(gateway, "cancel", None)
+                if callable(gateway_cancel):
+                    gateway_cancel()
             except Exception:
                 pass
 
@@ -2146,6 +2169,7 @@ class AskPanelController:
                 pass
         if previous != scope_id:
             self._schedule(self._close_conversation)
+            self._close_desktop_gateway()
         self._apply_scope_label()
         if previous == "temporary" and scope_id != "temporary":
             engine = self._hermes_engine
@@ -2626,6 +2650,8 @@ class AskPanelController:
         self.on_conversation(conversation, result)
 
     def on_ask_state(self, state: str, question: Optional[str] = None) -> None:
+        if state in ("working", "waiting"):
+            state = "thinking"
         if state == "thinking":
             live = self._live
             keep_live = bool(
@@ -2913,6 +2939,76 @@ class AskPanelController:
             if self._voice_memory_cancel is cancel:
                 self._voice_memory_cancel = None
 
+    def _desktop_enabled(self) -> bool:
+        try:
+            return bool(load_hermes_desktop())
+        except Exception:
+            return False
+
+    def resolve_desktop_target(self, snapshot: Any) -> Optional[str]:
+        if not self._desktop_enabled():
+            return None
+        try:
+            if self.active_scope() != "personal":
+                return None
+        except Exception:
+            return None
+        if snapshot is not None:
+            text = getattr(snapshot, "text", None)
+            if isinstance(text, str) and text.strip():
+                return None
+        try:
+            from bridge.hermes_target import resolve_target
+
+            target = resolve_target()
+        except Exception:
+            return ""
+        if isinstance(target, str) and target.strip():
+            return target
+        return ""
+
+    def desktop_gateway(self) -> Any:
+        if not self._desktop_enabled():
+            return None
+        try:
+            if self.active_scope() != "personal":
+                return None
+        except Exception:
+            return None
+        gateway = self._desktop_gateway
+        if gateway is None:
+            try:
+                from bridge.hermes_gateway import DesktopGateway
+
+                gateway = DesktopGateway()
+            except Exception:
+                return None
+            try:
+                warm = getattr(gateway, "warm", None)
+                if callable(warm):
+                    warm()
+            except Exception:
+                pass
+            self._desktop_gateway = gateway
+        return gateway
+
+    def _close_desktop_gateway(self) -> None:
+        gateway, self._desktop_gateway = self._desktop_gateway, None
+        if gateway is None:
+            return
+        try:
+            cancel = getattr(gateway, "cancel", None)
+            if callable(cancel):
+                cancel()
+        except Exception:
+            pass
+        try:
+            close = getattr(gateway, "close", None)
+            if callable(close):
+                close()
+        except Exception:
+            pass
+
     def _hermes_answer(self, engine, scope_id, persistent, prompt, current):
         from bridge.ask import AskResult
 
@@ -3112,6 +3208,7 @@ class AskPanelController:
     def close(self) -> None:
         self.stop_task()
         self._catch_escape(False)
+        self._close_desktop_gateway()
         router = self._task_router
         self._task_router = None
         if router is not None:
@@ -3806,6 +3903,26 @@ def run_tray(
             except Exception:
                 pass
 
+    def toggle_hermes_desktop() -> None:
+        try:
+            current = bool(load_hermes_desktop())
+        except Exception:
+            current = False
+        enabled = not current
+        try:
+            save_hermes_desktop(enabled)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            notify("Could not save the Hermes Desktop setting.")
+            return
+        if not enabled:
+            closer = getattr(ask_controller, "_close_desktop_gateway", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+
     def set_scope(scope_id: str) -> None:
         setter = getattr(ask_controller, "set_scope", None)
         if callable(setter):
@@ -4014,6 +4131,9 @@ def run_tray(
                     item("Use Hermes memory",
                          lambda *_: toggle_hermes(),
                          checked=lambda _: bool(load_hermes_enabled())),
+                    item("Talk to Hermes Desktop",
+                         lambda *_: toggle_hermes_desktop(),
+                         checked=lambda _: bool(load_hermes_desktop())),
                     item("Off the record (don't remember)",
                          lambda *_: toggle_off_record(),
                          checked=lambda _: _active_scope_id() == "temporary"),
