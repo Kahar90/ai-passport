@@ -6,10 +6,12 @@ here and carries it out after the reply ends. Standard library only.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,6 +22,9 @@ from .config import app_dir
 from .hermes_command import find_hermes_command
 
 DEFAULT_PORT = 47821
+BIND_RETRY_INTERVAL = 0.25
+BIND_RETRY_SECONDS = 10.0
+_WINDOWS_ADDR_IN_USE = 10048
 
 KINDS = ("replace", "task", "walkthrough")
 MAX_TEXT = 20000
@@ -310,6 +315,14 @@ class _Server(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def _is_address_in_use(exc: OSError) -> bool:
+    """True when a bind failed only because another process holds the port."""
+
+    if getattr(exc, "winerror", None) == _WINDOWS_ADDR_IN_USE:
+        return True
+    return exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", -1))
+
+
 class PassportMcpServer:
     def __init__(self, hands: Hands, port: int = DEFAULT_PORT, host: str = "127.0.0.1") -> None:
         self._hands = hands
@@ -318,8 +331,29 @@ class PassportMcpServer:
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
-    def start(self) -> None:
-        httpd = _Server((self._host, self._requested_port), _Handler)
+    def start(
+        self,
+        *,
+        retry_interval: float = BIND_RETRY_INTERVAL,
+        retry_seconds: float = BIND_RETRY_SECONDS,
+    ) -> None:
+        """Bind the tools port, retrying while a just-exited copy still holds it.
+
+        Without SO_REUSEADDR the bind fails with address in use until the old
+        process releases the port. Retry every ``retry_interval`` for up to
+        ``retry_seconds`` so a quick restart keeps Hermes's tools, then raise
+        the last error so the caller logs one ``mcp_error port``.
+        """
+
+        deadline = time.monotonic() + retry_seconds
+        while True:
+            try:
+                httpd = _Server((self._host, self._requested_port), _Handler)
+                break
+            except OSError as exc:
+                if not _is_address_in_use(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(retry_interval)
         httpd.daemon_threads = True
         httpd.hands = self._hands
         self._httpd = httpd

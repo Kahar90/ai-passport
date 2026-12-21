@@ -214,8 +214,60 @@ class ServerTest(unittest.TestCase):
     def test_second_server_on_same_port_fails(self):
         other = pm.PassportMcpServer(pm.Hands(), port=self.port)
         with self.assertRaises(OSError):
-            other.start()
+            other.start(retry_seconds=0.1, retry_interval=0.02)
         other.close()
+
+class BindRetryTest(unittest.TestCase):
+    def _hold_port(self):
+        import socket
+
+        held = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        held.bind(("127.0.0.1", 0))
+        held.listen(1)
+        return held, held.getsockname()[1]
+
+    def test_binds_once_the_previous_copy_releases_the_port(self):
+        import threading
+
+        held, port = self._hold_port()
+        self.addCleanup(held.close)
+
+        def release_later():
+            import time
+
+            time.sleep(0.5)
+            try:
+                held.close()
+            except OSError:
+                pass
+
+        releaser = threading.Thread(target=release_later, daemon=True)
+        releaser.start()
+
+        server = pm.PassportMcpServer(pm.Hands(), port=port)
+        self.addCleanup(server.close)
+        server.start(retry_interval=0.05, retry_seconds=5.0)
+        self.assertEqual(server.port, port)
+        releaser.join(timeout=2.0)
+
+    def test_a_port_held_for_the_whole_window_fails_after_the_deadline(self):
+        held, port = self._hold_port()
+        self.addCleanup(held.close)
+
+        server = pm.PassportMcpServer(pm.Hands(), port=port)
+        with self.assertRaises(OSError):
+            server.start(retry_interval=0.02, retry_seconds=0.2)
+        server.close()
+
+    def test_address_in_use_detection(self):
+        import errno as _errno
+
+        self.assertTrue(pm._is_address_in_use(OSError(_errno.EADDRINUSE, "in use")))
+        win = OSError(_errno.EADDRINUSE, "in use")
+        win.winerror = 10048
+        self.assertTrue(pm._is_address_in_use(win))
+        self.assertFalse(pm._is_address_in_use(OSError(_errno.EACCES, "denied")))
+
 
 class RegisterTest(unittest.TestCase):
     def setUp(self):

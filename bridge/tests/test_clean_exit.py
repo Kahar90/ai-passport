@@ -21,6 +21,17 @@ import passport
 from bridge import cli, lifecycle
 
 
+def setUpModule():
+    # Keep run_tray off this machine's Hermes and tools port: with Hermes seen
+    # as absent it never starts the MCP server, so no real socket is opened.
+    app_data = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    unittest.addModuleCleanup(app_data.cleanup)
+    unittest.enterModuleContext(patch.dict(os.environ, {"LOCALAPPDATA": app_data.name}))
+    unittest.enterModuleContext(
+        patch.object(passport, "hermes_desktop_installed", return_value=False)
+    )
+
+
 class _Forever:
     """A close step that blocks until the test releases it."""
 
