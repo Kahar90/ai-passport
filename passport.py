@@ -2463,7 +2463,7 @@ class AskPanelController:
         elif state == "thinking":
             event = ("thinking", question)
         elif state == "failed":
-            event = ("failed", None)
+            event = ("failed", question)
         else:
             return
         epoch = self._epoch

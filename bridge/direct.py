@@ -2450,6 +2450,8 @@ class DirectPipeline:
                 return False
             return self._guide_voice_live(voice_target, job_epoch)
 
+        hermes_offline = {"active": False, "code": 0}
+
         def fail() -> None:
             try:
                 cancelled = not valid()
@@ -2459,10 +2461,8 @@ class DirectPipeline:
                 emit("cancelled", 0)
                 return
             emit("edit_failed", 0)
-            if ask_job and ask_live():
+            if ask_job and ask_live() and not hermes_offline["active"]:
                 self._ask_state("failed", None)
-
-        hermes_offline = {"active": False, "code": 0}
 
         def hermes_unavailable(exc: Optional[BaseException] = None, code: int = 0) -> None:
             """Report Hermes as offline, then end the job like a failure."""
@@ -2697,6 +2697,7 @@ class DirectPipeline:
                 if isinstance(exc, GatewayError):
                     hermes_unavailable(exc)
                     return True
+                fail()
                 return False
             if not valid() or not guide_live():
                 emit("cancelled", 0)
