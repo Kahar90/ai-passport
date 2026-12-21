@@ -5,6 +5,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -105,6 +106,68 @@ class FakeProcessFactory:
         return process
 
 
+class _HangingStdout:
+    """A stdout whose ``readline`` blocks until released, then returns ""."""
+
+    def __init__(self):
+        import threading
+
+        self._release = threading.Event()
+
+    def readline(self):
+        self._release.wait()
+        return ""
+
+    def release(self):
+        self._release.set()
+
+
+class _HangingStdin:
+    def write(self, data):
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class HangingProcess:
+    """A fake process that never answers until released."""
+
+    def __init__(self):
+        self.stdout = _HangingStdout()
+        self.stdin = _HangingStdin()
+        self.pid = 0
+        self.terminated = False
+        self._returncode = None
+
+    def poll(self):
+        return self._returncode
+
+    def terminate(self):
+        self.terminated = True
+        self._returncode = -15
+        self.stdout.release()
+
+    def kill(self):
+        self.terminate()
+
+    def wait(self, timeout=None):
+        return self._returncode
+
+
+class HangingFactory:
+    def __init__(self):
+        self.spawned = []
+
+    def __call__(self, cmd, **kwargs):
+        process = HangingProcess()
+        self.spawned.append(process)
+        return process
+
+
 class HermesEngineTests(unittest.TestCase):
     def test_missing_provider_key_keeps_quick_ask_available(self):
         engine = he.HermesEngine(
@@ -160,6 +223,31 @@ class HermesEngineTests(unittest.TestCase):
         self.assertEqual(saved, reply.session_id)
         engine.close()
 
+    def test_timeout_raises_and_discards_process(self):
+        import time
+
+        factory = HangingFactory()
+        config = he.HermesConfig(
+            enabled=True,
+            profiles_root=self.profiles,
+            timeout=0.3,
+            request_timeout=0.3,
+        )
+        engine = he.HermesEngine(config, process_factory=factory)
+        begin = time.monotonic()
+        with self.assertRaises(he.HermesError) as ctx:
+            engine.ask("customer-a", "hi")
+        elapsed = time.monotonic() - begin
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(len(factory.spawned), 1)
+        self.assertTrue(factory.spawned[0].terminated)
+        session = engine._sessions.get("customer-a")
+        self.assertIsNotNone(session)
+        self.assertIsNone(session._process)
+        self.assertIsNone(session.session_id)
+        engine.close()
+
     def test_resume_uses_saved_session(self):
         engine = self._engine()
         first = engine.ask("customer-a", "hi")
@@ -199,7 +287,7 @@ class HermesEngineTests(unittest.TestCase):
         session = he.HermesSession(
             engine.config,
             "temp-scope",
-            executable=sys.executable,
+            command=[sys.executable, "acp"],
             persistent=False,
             process_factory=self.factory,
         )
@@ -383,7 +471,7 @@ class HermesEngineTests(unittest.TestCase):
         session = he.HermesSession(
             config,
             "customer-a",
-            executable=sys.executable,
+            command=[sys.executable, "acp"],
             persistent=True,
             env_provider=env_provider,
             process_factory=self.factory,
@@ -400,6 +488,71 @@ class HermesEngineTests(unittest.TestCase):
         self.assertEqual(env["HERMES_DISABLE_TELEMETRY"], "1")
         self.assertEqual(env["HERMES_HOME"], str(session.home))
         self.assertIn("HERMES_GATEWAY_LOCK_DIR", env)
+
+
+class FindHermesCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hermes-cmd-"))
+        self.addCleanup(self._cleanup)
+        self.root = self.tmp / "hermes"
+        (self.root / "bin").mkdir(parents=True)
+        self.launcher = self.root / "bin" / "hermes.exe"
+        self.launcher.write_text("", encoding="utf-8")
+
+    def _cleanup(self):
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_venv(self, install, env, mtime):
+        env_dir = self.root / "installs" / install / "environments" / env
+        python = env_dir / "venv" / "Scripts" / "python.exe"
+        python.parent.mkdir(parents=True)
+        python.write_text("", encoding="utf-8")
+        marker = env_dir / "workspace" / "hermes_cli" / "__init__.py"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("", encoding="utf-8")
+        os.utime(python, (mtime, mtime))
+        return python
+
+    def test_venv_found_returns_module_command(self):
+        python = self._make_venv("i1", "e1", 1000.0)
+        with mock.patch.object(he.shutil, "which", return_value=str(self.launcher)), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}):
+            command = he.find_hermes_command()
+        self.assertEqual(command, [str(python), "-m", "hermes_cli.main", "acp"])
+
+    def test_two_venvs_pick_newest(self):
+        self._make_venv("i1", "e1", 1000.0)
+        newest = self._make_venv("i2", "e2", 2000.0)
+        with mock.patch.object(he.shutil, "which", return_value=str(self.launcher)), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}):
+            command = he.find_hermes_command()
+        self.assertEqual(command, [str(newest), "-m", "hermes_cli.main", "acp"])
+
+    def test_no_venv_falls_back_to_launcher(self):
+        with mock.patch.object(he.shutil, "which", return_value=str(self.launcher)), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}):
+            command = he.find_hermes_command()
+        self.assertEqual(command, [str(self.launcher), "acp"])
+
+    def test_no_launcher_returns_none(self):
+        with mock.patch.object(he.shutil, "which", return_value=None), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.tmp / "empty")}):
+            command = he.find_hermes_command()
+        self.assertIsNone(command)
+
+    def test_localappdata_launcher_used(self):
+        with mock.patch.object(he.shutil, "which", return_value=None), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.tmp)}):
+            command = he.find_hermes_command()
+        self.assertEqual(command, [str(self.launcher), "acp"])
+
+    def test_configured_path_returns_path_command(self):
+        configured = self.tmp / "custom-hermes.exe"
+        configured.write_text("", encoding="utf-8")
+        command = he.find_hermes_command(str(configured))
+        self.assertEqual(command, [str(configured), "acp"])
 
 
 if __name__ == "__main__":
