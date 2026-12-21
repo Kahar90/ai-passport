@@ -937,6 +937,42 @@ class DesktopGatewayTests(unittest.TestCase):
         methods = [m.get("method") for m in ws.sent]
         self.assertNotIn("prompt.submit", methods)
 
+    def test_passport_chat_attach_rejected_raises_without_creating(self):
+        import tempfile
+        from pathlib import Path
+
+        from bridge.ask import AskImage
+
+        with tempfile.TemporaryDirectory() as root:
+            chat_path = Path(root) / "hermes_chat.json"
+            chat_path.write_text(
+                json.dumps({"version": 1, "session": "stored-1"}), encoding="utf-8"
+            )
+            ws = FakeWS([
+                _resume_ok("stored-1"),
+                {"jsonrpc": "2.0", "id": 2, "error": {"code": -32601, "message": "no"}},
+            ])
+            fake = FakeConnect(ws)
+            with self._patch_discovery(), mock.patch(
+                "websockets.sync.client.connect", fake
+            ):
+                client = hg.DesktopGateway(chat_path=chat_path)
+                try:
+                    with self.assertRaises(hg.GatewayError):
+                        client.ask(
+                            hg.PASSPORT_CHAT,
+                            "hi",
+                            images=[AskImage("image/png", b"DATA")],
+                        )
+                finally:
+                    client.close()
+            methods = [m.get("method") for m in ws.sent]
+            self.assertIn("image.attach_bytes", methods)
+            self.assertNotIn("session.create", methods)
+            self.assertNotIn("prompt.submit", methods)
+            saved = json.loads(chat_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved, {"version": 1, "session": "stored-1"})
+
     def test_reload_tools_false_without_connection(self):
         with mock.patch.object(
             hg.subprocess, "run", side_effect=AssertionError("no discovery")

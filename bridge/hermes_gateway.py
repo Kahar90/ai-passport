@@ -60,6 +60,10 @@ class GatewayRejected(GatewayError):
     """The gateway answered a request with a JSON-RPC error."""
 
 
+class _ResumeRejected(GatewayRejected):
+    """The gateway rejected a ``session.resume`` (the session is gone)."""
+
+
 def _sanitized_env(base: Dict[str, str]) -> Dict[str, str]:
     """Drop provider keys and PyInstaller bootstrap vars from the child env."""
 
@@ -516,17 +520,17 @@ class DesktopGateway:
             if self._closed or self._inflight:
                 return False
             conn = self._conn
-        if conn is None:
-            return False
-        try:
-            conn.request(
-                "reload.mcp",
-                {"session_id": session_id, "confirm": True},
-                timeout=RESUME_TIMEOUT,
-            )
-        except Exception:
-            return False
-        return True
+            if conn is None:
+                return False
+            try:
+                conn.request(
+                    "reload.mcp",
+                    {"session_id": session_id, "confirm": True},
+                    timeout=RESUME_TIMEOUT,
+                )
+            except Exception:
+                return False
+            return True
 
     def _ask_passport(
         self,
@@ -549,7 +553,7 @@ class DesktopGateway:
         if isinstance(stored, str) and stored and stored != PASSPORT_CHAT:
             try:
                 return self._ask_locked(stored, text, on_chunk, on_state, images)
-            except GatewayRejected:
+            except _ResumeRejected:
                 pass
         return self._create_and_ask(text, on_chunk, on_state, images)
 
@@ -647,6 +651,9 @@ class DesktopGateway:
             result = conn.request(
                 "session.resume", {"session_id": session_id}, timeout=RESUME_TIMEOUT
             )
+        except GatewayRejected:
+            self._drop_connection(conn)
+            raise _ResumeRejected("session resume rejected")
         except GatewayError:
             self._drop_connection(conn)
             raise
