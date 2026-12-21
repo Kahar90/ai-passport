@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import shutil
 import stat
@@ -229,6 +230,7 @@ class HermesSession:
         self._temp_dir: Optional[Path] = None
         self._home = self._resolve_home()
         self._closed = False
+        self._reader_queue: Optional["queue.Queue[Any]"] = None
 
     def _resolve_home(self) -> Path:
         if self.persistent:
@@ -349,8 +351,36 @@ class HermesSession:
         self._start_reader()
         return self._process
 
+    _READER_SENTINEL = object()
+
     def _start_reader(self) -> None:
-        pass
+        process = self._process
+        if process is None:
+            return
+        reader_queue: "queue.Queue[Any]" = queue.Queue()
+        self._reader_queue = reader_queue
+        stdout = getattr(process, "stdout", None)
+        if stdout is None:
+            reader_queue.put(self._READER_SENTINEL)
+            return
+
+        def _run() -> None:
+            try:
+                while True:
+                    line = stdout.readline()
+                    if not line:
+                        break
+                    reader_queue.put(line)
+            except Exception:
+                pass
+            finally:
+                reader_queue.put(self._READER_SENTINEL)
+
+        threading.Thread(
+            target=_run,
+            name=f"hermes-reader-{self.scope_id}",
+            daemon=True,
+        ).start()
 
     def _discard_process(self) -> None:
         process = self._process
@@ -408,18 +438,23 @@ class HermesSession:
                 raise HermesError(f"Hermes write failed: {exc}") from exc
 
     def _read_message(self, deadline: float) -> Dict[str, Any]:
-        process = self._process
-        if process is None:
+        if self._process is None:
+            raise HermesError("Hermes process is not running")
+        reader_queue = self._reader_queue
+        if reader_queue is None:
             raise HermesError("Hermes process is not running")
         while True:
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise HermesError("Hermes request timed out")
             try:
-                line = process.stdout.readline()
-            except (OSError, ValueError) as exc:
-                raise HermesError(f"Hermes read failed: {exc}") from exc
-            if not line:
+                line = reader_queue.get(timeout=remaining)
+            except queue.Empty:
+                raise HermesError("Hermes request timed out")
+            if line is self._READER_SENTINEL:
                 raise HermesError("Hermes process closed its output")
+            if not isinstance(line, str):
+                continue
             line = line.strip()
             if not line:
                 continue
@@ -430,13 +465,28 @@ class HermesSession:
             if isinstance(message, dict):
                 return message
 
+    def _reset_after_timeout(self) -> None:
+        """Discard a hung process and forget the in-memory session id.
+
+        The persisted session id is kept so the next prompt can resume. A fresh
+        process gets a fresh reader queue, so the next prompt starts cleanly.
+        """
+
+        self._session_id = None
+        self._discard_process()
+
     def _request(self, method: str, params: Dict[str, Any], *, timeout: Optional[float] = None) -> Dict[str, Any]:
         self._next_id += 1
         req_id = self._next_id
         self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
         deadline = time.monotonic() + (timeout if timeout is not None else self.config.request_timeout)
         while True:
-            message = self._read_message(deadline)
+            try:
+                message = self._read_message(deadline)
+            except HermesError as exc:
+                if str(exc) == "Hermes request timed out":
+                    self._reset_after_timeout()
+                raise
             if message.get("id") != req_id:
                 continue
             if "error" in message:
@@ -527,7 +577,12 @@ class HermesSession:
             chunks = []
             stop_reason = "end_turn"
             while True:
-                message = self._read_message(deadline)
+                try:
+                    message = self._read_message(deadline)
+                except HermesError as exc:
+                    if str(exc) == "Hermes request timed out":
+                        self._reset_after_timeout()
+                    raise
                 method = message.get("method")
                 if method == "session/update":
                     params = message.get("params") or {}

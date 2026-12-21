@@ -106,6 +106,68 @@ class FakeProcessFactory:
         return process
 
 
+class _HangingStdout:
+    """A stdout whose ``readline`` blocks until released, then returns ""."""
+
+    def __init__(self):
+        import threading
+
+        self._release = threading.Event()
+
+    def readline(self):
+        self._release.wait()
+        return ""
+
+    def release(self):
+        self._release.set()
+
+
+class _HangingStdin:
+    def write(self, data):
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class HangingProcess:
+    """A fake process that never answers until released."""
+
+    def __init__(self):
+        self.stdout = _HangingStdout()
+        self.stdin = _HangingStdin()
+        self.pid = 0
+        self.terminated = False
+        self._returncode = None
+
+    def poll(self):
+        return self._returncode
+
+    def terminate(self):
+        self.terminated = True
+        self._returncode = -15
+        self.stdout.release()
+
+    def kill(self):
+        self.terminate()
+
+    def wait(self, timeout=None):
+        return self._returncode
+
+
+class HangingFactory:
+    def __init__(self):
+        self.spawned = []
+
+    def __call__(self, cmd, **kwargs):
+        process = HangingProcess()
+        self.spawned.append(process)
+        return process
+
+
 class HermesEngineTests(unittest.TestCase):
     def test_missing_provider_key_keeps_quick_ask_available(self):
         engine = he.HermesEngine(
@@ -159,6 +221,31 @@ class HermesEngineTests(unittest.TestCase):
         self.assertTrue(reply.session_id)
         saved = (self.profiles / "customer-a" / he.SESSION_ID_FILE).read_text(encoding="utf-8")
         self.assertEqual(saved, reply.session_id)
+        engine.close()
+
+    def test_timeout_raises_and_discards_process(self):
+        import time
+
+        factory = HangingFactory()
+        config = he.HermesConfig(
+            enabled=True,
+            profiles_root=self.profiles,
+            timeout=0.3,
+            request_timeout=0.3,
+        )
+        engine = he.HermesEngine(config, process_factory=factory)
+        begin = time.monotonic()
+        with self.assertRaises(he.HermesError) as ctx:
+            engine.ask("customer-a", "hi")
+        elapsed = time.monotonic() - begin
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(len(factory.spawned), 1)
+        self.assertTrue(factory.spawned[0].terminated)
+        session = engine._sessions.get("customer-a")
+        self.assertIsNotNone(session)
+        self.assertIsNone(session._process)
+        self.assertIsNone(session.session_id)
         engine.close()
 
     def test_resume_uses_saved_session(self):
