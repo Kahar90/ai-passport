@@ -383,7 +383,82 @@ class SeparateDecoderTests(unittest.TestCase):
             self.assertEqual(editor.calls, [("hello", "hello")])
 
 
+class EditDecoderFallbackTests(unittest.TestCase):
+    def test_unusable_fresh_decoder_falls_back_to_usable_factory(self):
+        from bridge import direct as direct_module
+
+        class FactorylessDecoder:
+            def __init__(self, backend_factory=None):
+                self.backend_factory = backend_factory
+                self.chunk = struct.pack("<h", 1000)
+
+            @property
+            def available(self):
+                return self.backend_factory is not None
+
+            def reset(self):
+                pass
+
+            def decode(self, payload):
+                if self.backend_factory is None:
+                    raise RuntimeError("no decoder backend configured")
+                return self.chunk
+
+        production = FactorylessDecoder(backend_factory=lambda: object())
+        original = direct_module.create_opus_decoder
+        direct_module.create_opus_decoder = lambda: FactorylessDecoder(
+            backend_factory=lambda: object()
+        )
+        try:
+            edit_decoder = DirectPipeline._build_edit_decoder(production, None)
+        finally:
+            direct_module.create_opus_decoder = original
+        self.assertIsNot(edit_decoder, production)
+        self.assertTrue(edit_decoder.available)
+        self.assertEqual(edit_decoder.decode(b"\x01"), struct.pack("<h", 1000))
+
+    def test_usable_fresh_decoder_is_used(self):
+        class SimpleDecoder:
+            def __init__(self):
+                self.chunk = struct.pack("<h", 1000)
+
+            def reset(self):
+                pass
+
+            def decode(self, payload):
+                return self.chunk
+
+        original = SimpleDecoder()
+        edit_decoder = DirectPipeline._build_edit_decoder(original, None)
+        self.assertIsNot(edit_decoder, original)
+        self.assertEqual(edit_decoder.decode(b"\x01"), struct.pack("<h", 1000))
+
+
 class TimingTests(unittest.TestCase):
+    def test_polish_skip_reports_zero_polish_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp) / "tmp"
+            temp_dir.mkdir(exist_ok=True)
+            statuses = []
+            pipeline = DirectPipeline(
+                FakeDecoder(),
+                FakeTranscriber(text="hello"),
+                FakePaster(),
+                FakeFocus(),
+                on_status=lambda name, number: statuses.append((name, number)),
+                temp_dir=str(temp_dir),
+            )
+            self.addCleanup(pipeline.close)
+            pipeline._should_polish = lambda: True
+            pipeline._polish_text = lambda text, skip_event, progress: (
+                text,
+                "skipped",
+            )
+            self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: True))
+            self.assertTrue(pipeline.wait_idle(5.0))
+            values = {name: number for name, number in statuses if name == "ms_polish"}
+            self.assertEqual(values["ms_polish"], 0)
+
     def test_dictation_emits_four_timing_events_in_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             temp_dir = Path(tmp) / "tmp"
