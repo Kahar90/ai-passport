@@ -1948,6 +1948,44 @@ class DirectPipeline:
         except Exception:
             pass
 
+    def _keep_failed_frames(self, frames: tuple) -> None:
+        """Save one WAV built from the received frames when no temp WAV exists."""
+
+        if self._failed_dir is None or not frames:
+            return
+        path: Optional[str] = None
+        fd: Optional[int] = None
+        try:
+            pcm = bytearray()
+            self._decoder.reset()
+            for frame in frames:
+                chunk = self._decoder.decode(frame)
+                if len(pcm) + len(chunk) > MAX_PCM_BYTES:
+                    return
+                pcm.extend(chunk)
+            if not pcm:
+                return
+            fd, path = tempfile.mkstemp(
+                prefix="passport_", suffix=".wav", dir=self._temp_dir
+            )
+            os.close(fd)
+            fd = None
+            write_wav(path, bytes(pcm))
+            self._keep_failed_wav(path)
+        except Exception:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if path is not None:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
     @staticmethod
     def _cancel_session(session: Any) -> None:
         if session is None:
@@ -3730,6 +3768,17 @@ class DirectPipeline:
             return False
 
         last_event: Optional[str] = None
+        saved_failed = False
+
+        def save_failed_audio() -> None:
+            nonlocal saved_failed
+            if saved_failed or self._failed_dir is None:
+                return
+            saved_failed = True
+            if temp_path is not None:
+                self._keep_failed_wav(temp_path)
+                return
+            self._keep_failed_frames(frames)
 
         def emit(event: str, number: int = 0) -> None:
             nonlocal last_event
@@ -3738,12 +3787,8 @@ class DirectPipeline:
                 mapped = status_from_direct_event(event, number)
             except Exception:
                 mapped = None
-            if (
-                mapped is not None
-                and mapped.code == STATUS_FAILED
-                and temp_path is not None
-            ):
-                self._keep_failed_wav(temp_path)
+            if mapped is not None and mapped.code == STATUS_FAILED:
+                save_failed_audio()
             self._status(event, number)
 
         def create_temp_wav(data: bytes) -> bool:
@@ -4565,8 +4610,10 @@ class DirectControl:
         self._epoch += 1
         with self._session_lock:
             self._session = None
+        # Abort only the recording still held by the sink. A dictation already
+        # handed to the pipeline (submit accepted it) must finish and paste or
+        # fail on its own, so a Bluetooth drop after release never cancels it.
         self._sink.abort()
-        self._cancel_fast()
 
     def force_release(self) -> None:
         self.link_lost()
@@ -4574,6 +4621,7 @@ class DirectControl:
     def shutdown(self) -> None:
         self._closed = True
         self.link_lost()
+        self._cancel_fast()
 
     def send(self, packet: Any) -> None:
         if getattr(packet, "type", None) == TYPE_DONE:
