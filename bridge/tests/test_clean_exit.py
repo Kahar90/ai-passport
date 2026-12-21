@@ -164,6 +164,78 @@ class RunTrayShutdownTests(unittest.TestCase):
         self.assertTrue(blocker.entered.is_set())
 
 
+class RunTrayQuitRequestTests(unittest.TestCase):
+    def test_quit_request_goes_through_ui_post_and_shuts_down(self):
+        import checks.test_launcher as launcher_tests
+
+        class RecordingUi(launcher_tests.FakeUi):
+            def __init__(self, play):
+                super().__init__(play)
+                self.posted = []
+                self.quit_threads = []
+
+            def post(self, work):
+                self.posted.append(work)
+
+            def quit(self):
+                self.quit_threads.append(threading.get_ident())
+                super().quit()
+
+        class FakeInstance:
+            def __init__(self):
+                self.quit_callback = None
+
+            def on_show_request(self, callback):
+                self.show_callback = callback
+
+            def on_quit_request(self, callback):
+                self.quit_callback = callback
+
+        instance = FakeInstance()
+        fake = launcher_tests.FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+
+        observed = {}
+
+        def play(icon, ui):
+            observed["ui"] = ui
+            self.assertIsNotNone(instance.quit_callback)
+            fired = threading.Event()
+
+            def fire():
+                instance.quit_callback()
+                fired.set()
+
+            worker = threading.Thread(target=fire)
+            worker.start()
+            self.assertTrue(fired.wait(timeout=2.0))
+            worker.join(timeout=2.0)
+            observed["fire_thread"] = worker.ident
+            self.assertTrue(ui.posted)
+            # Drain the posted work here, on the Tk/main side, not the firing thread.
+            for work in list(ui.posted):
+                work()
+
+        original = launcher_tests.FakeUi
+        launcher_tests.FakeUi = RecordingUi
+        try:
+            code, _pystray, ui = launcher_tests.run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                instance=instance,
+            )
+        finally:
+            launcher_tests.FakeUi = original
+
+        self.assertEqual(code, 0)
+        self.assertTrue(ui.posted)
+        self.assertEqual(ui.quit_count, 1)
+        self.assertNotIn(observed["fire_thread"], ui.quit_threads)
+
+
 class SessionEndTests(unittest.TestCase):
     def setUp(self):
         passport._session_end_done = False
