@@ -68,7 +68,7 @@ PHASES = frozenset(
 OUTCOMES = frozenset(
     (
         "empty", "polished", "skipped", "timeout", "fallback", "off",
-        "updated", "answered", "copied", "select_text", "error",
+        "updated", "answered", "copied", "select_text", "error", "hermes_offline",
     )
 )
 
@@ -102,6 +102,13 @@ EDIT_RESULTS = {
         True,
         "Nothing was changed. Press \u25bc to try again.",
         "Failed",
+    ),
+    "hermes_offline": (
+        "Hermes is offline",
+        "Start Hermes Desktop, then try again",
+        True,
+        "Hermes is offline. Start Hermes Desktop, then try again.",
+        "Hermes offline",
     ),
 }
 

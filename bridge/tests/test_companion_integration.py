@@ -87,52 +87,6 @@ class TriggerCompanionTests(unittest.TestCase):
             controller.close()
 
 
-class HermesDefaultAndFallbackTests(unittest.TestCase):
-    def test_load_hermes_enabled_defaults_true(self):
-        with _ConfigSandbox():
-            self.assertTrue(passport.load_hermes_enabled())
-            self.assertEqual(passport.load_active_scope(), "personal")
-
-    def test_load_hermes_enabled_malformed_defaults_true(self):
-        with _ConfigSandbox() as sandbox:
-            sandbox.path.write_text("{not json", encoding="utf-8")
-            self.assertTrue(passport.load_hermes_enabled())
-            self.assertEqual(passport.load_active_scope(), "personal")
-
-    def test_load_hermes_enabled_explicit_false(self):
-        with _ConfigSandbox() as sandbox:
-            sandbox.path.write_text('{"hermes_enabled": false}', encoding="utf-8")
-            self.assertFalse(passport.load_hermes_enabled())
-
-
-class HermesToggleTests(unittest.TestCase):
-    def _toggle(self, installed):
-        state = {"enabled": False}
-
-        def play(icon, ui):
-            item = icon.menu.find("Advanced").action.find("Use Hermes memory")
-            item.action(icon, item)
-
-        from bridge import hermes_gateway
-
-        with patch.object(passport, "hermes_desktop_installed", return_value=installed), \
-                patch.object(hermes_gateway.DesktopGateway, "warm", lambda self: None):
-            code, _pystray, _ui = run_fake_tray(
-                passport.parse_tray_args(passport.cli, []),
-                play,
-                load_hermes_enabled=lambda: state["enabled"],
-                save_hermes_enabled=lambda value: state.__setitem__("enabled", bool(value)),
-            )
-        self.assertEqual(code, 0)
-        return state["enabled"]
-
-    def test_toggle_on_with_hermes_desktop_installed(self):
-        self.assertTrue(self._toggle(installed=True))
-
-    def test_toggle_on_without_hermes_desktop_stays_off(self):
-        self.assertFalse(self._toggle(installed=False))
-
-
 class _FakeTaskController:
     def __init__(self, scope_id):
         self.scope_id = scope_id
@@ -237,71 +191,6 @@ class ScopedRoutingTests(unittest.TestCase):
                 controller.set_scope("temporary")
                 controller._ensure_task_controller()
                 self.assertEqual(built, [1])
-            finally:
-                controller.close()
-
-
-class SaveConfigKeepAskTests(unittest.TestCase):
-    def test_preserves_hermes_enabled_and_active_scope(self):
-        from bridge import ui as ui_module
-
-        with _ConfigSandbox() as sandbox:
-            sandbox.write(
-                {
-                    "name": "PC",
-                    "mode": "direct",
-                    "hermes_enabled": True,
-                    "active_scope": "acme",
-                }
-            )
-            cfg = config.Config(name="PC2", mode="cable")
-            ui_module.save_config_keep_ask(cfg)
-            data = sandbox.read()
-            self.assertEqual(data["hermes_enabled"], True)
-            self.assertEqual(data["active_scope"], "acme")
-
-
-def _off_record_item(icon):
-    return icon.menu.find("Advanced").action.find("Off the record (don't remember)")
-
-
-class TrayOffTheRecordTests(unittest.TestCase):
-    def test_toggle_off_record_on_and_off(self):
-        with _ConfigSandbox() as sandbox:
-            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
-            observed = {}
-
-            def play(icon, ui):
-                off_item = _off_record_item(icon)
-                self.assertFalse(off_item.checked())
-                off_item.action(icon, off_item)
-                self.assertTrue(wait_until(lambda: registry.active().id == "temporary"))
-                observed["on"] = sandbox.read()["active_scope"]
-                off_item = _off_record_item(icon)
-                self.assertTrue(off_item.checked())
-                off_item.action(icon, off_item)
-                self.assertTrue(wait_until(lambda: registry.active().id == "personal"))
-                observed["off"] = sandbox.read()["active_scope"]
-
-            code, _pystray, _ui = run_fake_tray(
-                passport.parse_tray_args(passport.cli, []),
-                play,
-                scope_registry=registry,
-            )
-            self.assertEqual(code, 0)
-            self.assertEqual(observed["on"], "temporary")
-            self.assertEqual(observed["off"], "personal")
-
-    def test_active_scope_label_only_when_off_record(self):
-        with _ConfigSandbox() as sandbox:
-            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
-            controller = _controller(scope_registry=registry)
-            try:
-                self.assertEqual(controller.active_scope_label(), "")
-                controller.set_scope("temporary")
-                self.assertEqual(controller.active_scope_label(), "Off the record")
-                controller.set_scope("personal")
-                self.assertEqual(controller.active_scope_label(), "")
             finally:
                 controller.close()
 

@@ -133,55 +133,21 @@ def _accepts_kwarg(func: Any, name: str) -> bool:
     )
 
 
-def _config_defaults() -> Tuple[Optional[str], Optional[str], bool, bool]:
+def _config_defaults() -> Tuple[Optional[str], Optional[str], bool]:
     try:
         loaded = config.load()
     except Exception:
-        return None, None, False, False
+        return None, None, False
     if loaded is None:
-        return None, None, False, False
+        return None, None, False
     mode = loaded.mode if loaded.mode in ("direct", "cable") else None
     name = loaded.name if isinstance(loaded.name, str) and loaded.name else None
     polish = getattr(loaded, "polish", False) is True
-    edit = getattr(loaded, "edit", False) is True
-    return mode, name, polish, edit
-
-
-def _edit_support_error(args: Any) -> Optional[str]:
-    """Return a user-facing reason voice edit cannot be enabled, or None."""
-
-    try:
-        selection = cli._load_selection_adapter()
-    except Exception:
-        selection = None
-    if selection is None:
-        return (
-            "Voice edit needs Windows text selection support, which is unavailable "
-            "on this computer. Voice edit stays off."
-        )
-    try:
-        from bridge import direct
-
-        exe = direct.find_minutes_exe(getattr(args, "minutes_exe", None))
-    except Exception:
-        return (
-            "Voice edit could not find Minutes and stays off. "
-            "Make sure Minutes is installed or check --minutes-exe, then try again."
-        )
-    try:
-        supported = bool(direct.minutes_supports(exe, "--edit-selection"))
-    except Exception:
-        supported = False
-    if not supported:
-        return (
-            "Voice edit is not supported by this Minutes version and stays off. "
-            "Update Minutes to a version with --edit-selection support, then try again."
-        )
-    return None
+    return mode, name, polish
 
 
 def with_tray_defaults(argv: List[str]) -> List[str]:
-    mode, name, polish, edit = _config_defaults()
+    mode, name, polish = _config_defaults()
     defaults = [
         "--fast-ac",
         "--mode",
@@ -191,8 +157,6 @@ def with_tray_defaults(argv: List[str]) -> List[str]:
     ]
     if polish:
         defaults = ["--polish"] + defaults
-    if edit:
-        defaults = ["--edit"] + defaults
     if name is not None:
         defaults = ["--name", name] + defaults
     return defaults + list(argv)
@@ -364,7 +328,6 @@ class TrayLauncher:
         self._retry_runner = retry_runner
         self._ask_controller = ask_controller
         self._ask = True
-        self._ask_web = True
         self._clipboard_factory = clipboard_factory
         self._progress_factory = progress_factory
         self._op_lock = threading.RLock()
@@ -439,16 +402,6 @@ class TrayLauncher:
     def ask(self) -> bool:
         with self._state_lock:
             return bool(self._ask)
-
-    @property
-    def ask_web(self) -> bool:
-        with self._state_lock:
-            return bool(self._ask_web)
-
-    @property
-    def edit(self) -> bool:
-        args = self._args
-        return bool(getattr(args, "edit", False)) if args is not None else False
 
     @property
     def can_copy_last_edit(self) -> bool:
@@ -983,25 +936,11 @@ class TrayLauncher:
             self._args.polish = bool(enabled)
             return True
 
-    def set_edit(self, enabled: bool) -> bool:
-        """Update the live edit setting; it applies without reconnecting Bluetooth."""
-
-        with self._op_lock:
-            if self._args is None:
-                return False
-            self._args.edit = bool(enabled)
-            return True
-
     def set_ask(self, enabled: bool) -> bool:
         with self._state_lock:
             self._ask = bool(enabled)
         if not self._ask:
             self._interrupt_ask_voice()
-        return True
-
-    def set_ask_web(self, enabled: bool) -> bool:
-        with self._state_lock:
-            self._ask_web = bool(enabled)
         return True
 
     def set_ask_controller(self, controller: Any) -> None:
@@ -1066,13 +1005,10 @@ def needs_setup() -> bool:
 
 ASK_CONFIG_KEYS = (
     "ask",
-    "ask_web",
     "ask_speak",
     "computer_use",
     "task_access",
     "default_skills",
-    "hermes_enabled",
-    "active_scope",
 )
 
 
@@ -1116,10 +1052,6 @@ def _load_ask_flag(key: str) -> bool:
 
 def load_ask() -> bool:
     return _load_ask_flag("ask")
-
-
-def load_ask_web() -> bool:
-    return _load_ask_flag("ask_web")
 
 
 def load_ask_speak() -> bool:
@@ -1174,28 +1106,8 @@ def save_ask(enabled: bool) -> None:
     _save_ask_flag("ask", enabled)
 
 
-def save_ask_web(enabled: bool) -> None:
-    _save_ask_flag("ask_web", enabled)
-
-
 def save_ask_speak(enabled: bool) -> None:
     _save_ask_flag("ask_speak", bool(enabled))
-
-
-def load_hermes_enabled() -> bool:
-    try:
-        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
-    except Exception:
-        return True
-    if not isinstance(data, dict):
-        return True
-    if "hermes_enabled" not in data:
-        return True
-    return data.get("hermes_enabled") is not False
-
-
-def save_hermes_enabled(enabled: bool) -> None:
-    _save_ask_flag("hermes_enabled", bool(enabled))
 
 
 def hermes_desktop_installed() -> bool:
@@ -1205,25 +1117,6 @@ def hermes_desktop_installed() -> bool:
         return find_hermes_command() is not None
     except Exception:
         return False
-
-
-def load_active_scope() -> str:
-    try:
-        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
-    except Exception:
-        return "personal"
-    if not isinstance(data, dict):
-        return "personal"
-    value = data.get("active_scope")
-    if value == "temporary":
-        return "temporary"
-    return "personal"
-
-
-def save_active_scope(scope_id: str) -> None:
-    if not isinstance(scope_id, str) or not scope_id.strip():
-        return
-    _save_config_key("active_scope", scope_id)
 
 
 def save_computer_use(enabled: bool) -> None:
@@ -1404,26 +1297,6 @@ def save_polish(enabled: bool) -> None:
             name=config.default_name(),
             mode=DEFAULT_MODE,
             polish=bool(enabled),
-        )
-    )
-    _restore_ask_keys(ask_keys)
-
-
-def save_edit(enabled: bool) -> None:
-    ask_keys = _saved_ask_keys()
-    try:
-        saved = config.load()
-    except Exception:
-        saved = None
-    if saved is not None:
-        config.save(replace(saved, edit=bool(enabled)))
-        _restore_ask_keys(ask_keys)
-        return
-    config.save(
-        config.Config(
-            name=config.default_name(),
-            mode=DEFAULT_MODE,
-            edit=bool(enabled),
         )
     )
     _restore_ask_keys(ask_keys)
@@ -1643,7 +1516,6 @@ class AskPanelController:
         ] = None,
         hands_free_clock: Optional[Callable[[], float]] = None,
         scope_registry: Any = None,
-        hermes_enabled: Optional[Callable[[], bool]] = None,
         local_pipeline_factory: Optional[Callable[[], Any]] = None,
         hands: Any = None,
     ) -> None:
@@ -1680,7 +1552,6 @@ class AskPanelController:
         self._epoch = 0
         self._replacing = False
         self._scope_registry = scope_registry
-        self._hermes_enabled = hermes_enabled
         self._local_pipeline_factory = local_pipeline_factory
         self._desktop_gateway: Any = None
         self._task_router: Any = None
@@ -1697,6 +1568,12 @@ class AskPanelController:
             return HermesAsker(gateway, hands)
         except Exception:
             return None
+
+    def hermes_installed(self) -> bool:
+        try:
+            return bool(hermes_desktop_installed())
+        except Exception:
+            return False
 
     def web_enabled(self) -> bool:
         callback = self._web_enabled
@@ -2099,43 +1976,6 @@ class AskPanelController:
         except Exception:
             return "personal"
 
-    def active_scope_label(self) -> str:
-        registry = self._scope_registry
-        if registry is None:
-            try:
-                from bridge.scope import ScopeRegistry
-
-                registry = ScopeRegistry()
-                self._scope_registry = registry
-            except Exception:
-                return ""
-        try:
-            scope = registry.active()
-        except Exception:
-            return ""
-        if getattr(scope, "kind", None) == "temporary":
-            return "Off the record"
-        return ""
-
-    def _apply_scope_label(self) -> None:
-        label = self.active_scope_label()
-
-        def work() -> None:
-            try:
-                self._apply(("scope", label), False)
-            except Exception:
-                pass
-
-        self._schedule(work)
-
-    def _seed_scope_label(self) -> None:
-        from bridge.ask_panel import reduce
-
-        try:
-            self._view = reduce(self._view_state(), ("scope", self.active_scope_label()))
-        except Exception:
-            pass
-
     def set_scope(self, scope_id: str) -> None:
         previous = None
         try:
@@ -2164,7 +2004,6 @@ class AskPanelController:
         if previous != scope_id:
             self._schedule(self._close_conversation)
             self._close_desktop_gateway()
-        self._apply_scope_label()
 
     def task_enabled(self) -> bool:
         controller = self._ensure_task_controller()
@@ -2624,7 +2463,7 @@ class AskPanelController:
         elif state == "thinking":
             event = ("thinking", question)
         elif state == "failed":
-            event = ("failed", None)
+            event = ("failed", question)
         else:
             return
         epoch = self._epoch
@@ -2682,7 +2521,6 @@ class AskPanelController:
         if conversation is None:
             return
         self._epoch += 1
-        self._seed_scope_label()
         self._apply(("open", conversation), True)
 
     def _ensure_local_pipeline(self) -> Any:
@@ -2702,25 +2540,12 @@ class AskPanelController:
             from bridge import direct
         except Exception:
             return None
-        asker = None
-        try:
-            exe = direct.find_minutes_exe(None)
-        except Exception:
-            exe = None
-        if exe:
-            try:
-                asker = direct.MinutesAsker(exe)
-            except Exception:
-                asker = None
-        if asker is None and not self._desktop_enabled():
-            return None
         try:
             pipeline = direct.DirectPipeline(
                 _NullDecoder(),
                 _NullTranscriber(),
                 _NullPaster(),
                 _NullFocus(),
-                asker=asker,
                 on_conversation=self,
                 companion=True,
             )
@@ -2772,7 +2597,6 @@ class AskPanelController:
         if conversation is None:
             return
         self._epoch += 1
-        self._seed_scope_label()
         self._apply(("open", conversation), True)
 
     def _open_snapshot(self, snapshot: Any) -> None:
@@ -2791,7 +2615,6 @@ class AskPanelController:
         if conversation is None:
             return
         self._epoch += 1
-        self._seed_scope_label()
         self._apply(("open", conversation), True)
 
     def _submit(self, question: str) -> None:
@@ -2837,32 +2660,19 @@ class AskPanelController:
 
     def _desktop_enabled(self) -> bool:
         try:
-            if not hermes_desktop_installed():
-                return False
-        except Exception:
-            return False
-        callback = self._hermes_enabled
-        if callback is None:
-            return True
-        try:
-            return bool(callback())
+            return bool(hermes_desktop_installed())
         except Exception:
             return False
 
     def resolve_desktop_target(self, snapshot: Any) -> Optional[str]:
         if not self._desktop_enabled():
             return None
-        try:
-            if self.active_scope() != "personal":
-                return None
-        except Exception:
-            return None
         gateway = self.desktop_gateway()
         if gateway is None:
             return None
         # Hermes wins even before the connection is up: it reconnects, and if
-        # needed starts its gateway, while the user is still speaking. Only a
-        # failed Hermes turn falls back to Quick Ask.
+        # needed starts its gateway, while the user is still speaking. Passport
+        # shows "Hermes is offline" when Hermes cannot answer.
         warm = getattr(gateway, "warm", None)
         if callable(warm):
             try:
@@ -2878,11 +2688,6 @@ class AskPanelController:
 
     def desktop_gateway(self) -> Any:
         if not self._desktop_enabled():
-            return None
-        try:
-            if self.active_scope() != "personal":
-                return None
-        except Exception:
             return None
         gateway = self._desktop_gateway
         if gateway is None:
@@ -3205,11 +3010,8 @@ def run_tray(
     first_run: bool = False,
     save_mode: Callable[[str], None] = save_mode,
     save_polish: Callable[[bool], None] = save_polish,
-    save_edit: Callable[[bool], None] = save_edit,
     save_ask: Callable[[bool], None] = save_ask,
     load_ask: Callable[[], bool] = load_ask,
-    save_ask_web: Callable[[bool], None] = save_ask_web,
-    load_ask_web: Callable[[], bool] = load_ask_web,
     save_ask_speak: Callable[[bool], None] = save_ask_speak,
     load_ask_speak: Callable[[], bool] = load_ask_speak,
     save_computer_use: Callable[[bool], None] = save_computer_use,
@@ -3226,8 +3028,6 @@ def run_tray(
     last_window: Any = None,
     companion_hotkey: Any = None,
     scope_registry: Any = None,
-    save_hermes_enabled: Callable[[bool], None] = save_hermes_enabled,
-    load_hermes_enabled: Callable[[], bool] = load_hermes_enabled,
     on_session_end: Optional[Callable[[], None]] = None,
 ) -> int:
     """Tk owns the main thread; the tray icon runs on its own thread."""
@@ -3352,14 +3152,13 @@ def run_tray(
             load_selection=load_selection,
             clipboard_factory=clipboard_factory,
             post=getattr(ui, "post", None),
-            web_enabled=lambda: bool(getattr(launcher, "ask_web", True)),
+            web_enabled=lambda: True,
             voice_enabled=lambda: bool(speak_state["value"]),
             task_controller_factory=build_task_controller,
             escape_factory=lambda trigger: AskHotkey(
                 trigger, ESCAPE_HOTKEY_ID, HOTKEY_MOD_NOREPEAT, ESCAPE_VK
             ),
             scope_registry=scope_registry,
-            hermes_enabled=load_hermes_enabled,
             hands=hands,
         )
     ask_holder["controller"] = ask_controller
@@ -3392,12 +3191,6 @@ def run_tray(
     except Exception:
         ask_enabled = True
     launcher.set_ask(ask_enabled)
-    ask_web_enabled = True
-    try:
-        ask_web_enabled = bool(load_ask_web())
-    except Exception:
-        ask_web_enabled = True
-    launcher.set_ask_web(ask_web_enabled)
     if hotkey is None and ui_root is not None:
         hotkey = AskHotkey(ask_controller.trigger)
     if hotkey is not None and ask_enabled:
@@ -3430,29 +3223,8 @@ def run_tray(
     setup_open = threading.Event()
     pending_notice: Optional[str] = None
 
-    if getattr(args, "edit", False):
-        problem = _edit_support_error(args)
-        if problem is not None:
-            args.edit = False
-            pending_notice = problem
-            try:
-                saved = config.load()
-            except Exception:
-                saved = None
-            if saved is not None and bool(getattr(saved, "edit", False)):
-                try:
-                    save_edit(False)
-                except Exception as exc:
-                    print(f"config_error {type(exc).__name__}", flush=True)
-
     def current_args() -> Any:
-        current = reload_args() if reload_args is not None else args
-        if getattr(current, "edit", False):
-            problem = _edit_support_error(current)
-            if problem is not None:
-                current.edit = False
-                notify(problem)
-        return current
+        return reload_args() if reload_args is not None else args
 
     def home_view() -> HomeView:
         progress = progress_source()
@@ -3562,34 +3334,6 @@ def run_tray(
         if enabled:
             notify("Minutes sends dictation text and saved Custom Words to your AI provider.")
 
-    def toggle_edit() -> None:
-        enabled = not launcher.edit
-        if enabled:
-            target = getattr(launcher, "_args", None)
-            if target is None:
-                target = current_args()
-            problem = _edit_support_error(target)
-            if problem is not None:
-                launcher.set_edit(False)
-                notify(problem)
-                return
-        try:
-            save_edit(enabled)
-        except Exception as exc:
-            print(f"config_error {type(exc).__name__}", flush=True)
-            if enabled:
-                notify("Could not save the voice edit setting. Voice edit stays off.")
-                return
-            launcher.set_edit(False)
-            notify("Voice edit is off for this session. Restart restores the saved setting.")
-            return
-        launcher.set_edit(enabled)
-        if enabled:
-            notify(
-                "Minutes sends selected text, your spoken instruction and saved "
-                "Custom Words to DeepSeek for voice edits."
-            )
-
     def hotkey_failed() -> bool:
         return bool(hotkey is not None and getattr(hotkey, "failed", False))
 
@@ -3629,24 +3373,6 @@ def run_tray(
                 hotkey.stop()
             except Exception:
                 pass
-
-    def toggle_ask_web() -> None:
-        enabled = not launcher.ask_web
-        try:
-            save_ask_web(enabled)
-        except Exception as exc:
-            print(f"config_error {type(exc).__name__}", flush=True)
-            if enabled:
-                notify(
-                    "Could not save the web search setting. Web search stays off."
-                )
-                return
-            launcher.set_ask_web(False)
-            notify(
-                "Web search is off for this session. Restart restores the saved setting."
-            )
-            return
-        launcher.set_ask_web(enabled)
 
     def toggle_ask_speak() -> None:
         enabled = not bool(speak_state["value"])
@@ -3719,51 +3445,6 @@ def run_tray(
             )
             return
         consent["value"] = enabled
-
-    def toggle_hermes() -> None:
-        try:
-            current = bool(load_hermes_enabled())
-        except Exception:
-            current = False
-        enabled = not current
-        if enabled and not hermes_desktop_installed():
-            notify("Install Hermes Desktop to use Hermes memory.")
-            return
-        try:
-            save_hermes_enabled(enabled)
-        except Exception as exc:
-            print(f"config_error {type(exc).__name__}", flush=True)
-            notify("Could not save the Hermes setting.")
-
-    def set_scope(scope_id: str) -> None:
-        setter = getattr(ask_controller, "set_scope", None)
-        if callable(setter):
-            try:
-                setter(scope_id)
-            except Exception:
-                pass
-        try:
-            save_active_scope(scope_id)
-        except Exception as exc:
-            print(f"config_error {type(exc).__name__}", flush=True)
-
-    def _active_scope_id() -> str:
-        getter = getattr(ask_controller, "active_scope", None)
-        if callable(getter):
-            try:
-                value = getter()
-                if isinstance(value, str) and value:
-                    return value
-            except Exception:
-                pass
-        return "personal"
-
-    def toggle_off_record() -> None:
-        if _active_scope_id() == "temporary":
-            set_scope("personal")
-        else:
-            set_scope("temporary")
-        rebuild_menu()
 
     def forget_allowed_apps() -> None:
         from bridge.dsh_profile import forget_permissions
@@ -3899,9 +3580,6 @@ def run_tray(
             item("Polish dictation with AI", lambda *_: toggle_polish(),
                  checked=lambda _: launcher.polish,
                  visible=lambda _: launcher.mode == "direct"),
-            item("Edit selected text by voice", lambda *_: toggle_edit(),
-                 checked=lambda _: launcher.edit,
-                 visible=lambda _: launcher.mode == "direct"),
             item("Remember spelling",
                  lambda *_: _in_thread(remember_spelling, "remember")),
             item("Recover last dictation", lambda *_: launcher.retry_last_dictation(),
@@ -3927,9 +3605,6 @@ def run_tray(
                          checked=lambda _: launcher.ask,
                          enabled=lambda _: not hotkey_failed(),
                          visible=lambda _: launcher.mode == "direct"),
-                    item("Ask can search the web", lambda *_: toggle_ask_web(),
-                         checked=lambda _: launcher.ask_web,
-                         visible=lambda _: launcher.mode == "direct"),
                     item("Speak Ask answers", lambda *_: toggle_ask_speak(),
                          checked=lambda _: bool(speak_state["value"])),
                     item("Let Passport use my computer", lambda *_: toggle_computer_use(),
@@ -3939,12 +3614,6 @@ def run_tray(
                          visible=lambda _: launcher.mode == "direct" and _task_runtime() is None),
                     item("Forget allowed apps", lambda *_: forget_allowed_apps(),
                          visible=lambda _: launcher.mode == "direct" and _task_runtime() is not None),
-                    item("Use Hermes memory",
-                         lambda *_: toggle_hermes(),
-                         checked=lambda _: bool(load_hermes_enabled())),
-                    item("Off the record (don't remember)",
-                         lambda *_: toggle_off_record(),
-                         checked=lambda _: _active_scope_id() == "temporary"),
                 ),
             ),
             item("Quit", on_quit),

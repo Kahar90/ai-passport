@@ -18,6 +18,7 @@ from bridge.direct import DirectPipeline
 from bridge.selection import SelectionSnapshot
 from bridge.task_controller import TaskController
 from bridge.task_session import TaskOutput, TaskUpdate
+from bridge.tests.hermes_fakes import FakeHermesAsker
 
 
 class _FakeClipboard:
@@ -52,17 +53,6 @@ class _FakePaster:
 class _FakeFocus:
     def current(self):
         return 1
-
-
-class _FakeAsker:
-    def __init__(self, replies):
-        self._replies = list(replies)
-        self.requests = []
-
-    def ask(self, payload, on_progress=None):
-        self.requests.append(payload)
-        reply = self._replies.pop(0)
-        return reply(payload) if callable(reply) else reply
 
 
 class _FakePanel:
@@ -183,13 +173,18 @@ class RoutingContinuityAndCopyRegressionTests(unittest.TestCase):
             def on_companion_event(self, _name, _data=None):
                 pass
 
+            def hermes_asker(self):
+                return asker
+
+            def resolve_desktop_target(self, _snapshot=None):
+                return "hermes-target"
+
         pipeline = DirectPipeline(
             _FakeDecoder(),
             _FakeTranscriber([]),
             _FakePaster(),
             _FakeFocus(),
             on_status=lambda name, num: events.append((name, num)),
-            asker=asker,
             on_conversation=_ConvoHook(),
             task_enabled=lambda: True,
             companion=True,
@@ -200,8 +195,8 @@ class RoutingContinuityAndCopyRegressionTests(unittest.TestCase):
 
     def test_c1_c2_c3_direct_copy_and_translation_preserve_conversation_without_task(self):
         clipboard = _FakeClipboard()
-        asker = _FakeAsker(
-            [
+        asker = FakeHermesAsker(
+            results=[
                 AskResult("answer", "120,000. Fifteen percent of 800,000 is 0.15 × 800,000 = 120,000."),
                 AskResult("answer", "seratus dua puluh ribu"),
             ]
@@ -249,16 +244,14 @@ class RoutingContinuityAndCopyRegressionTests(unittest.TestCase):
             self.assertTrue(pipeline.wait_idle(5.0))
             self.assertEqual(tasks, [])
             self.assertEqual(clipboard.values[-1], "seratus dua puluh ribu")
-            # Asker must have received C1 in history.
-            self.assertTrue(
-                any("120,000" in turn["answer"] for turn in asker.requests[-1]["history"])
-            )
+            # C3 continues the Hermes chat that holds C1.
+            self.assertFalse(asker.calls[-1]["new_chat"])
         finally:
             pipeline.close()
 
     def test_copy_it_to_clipboard_copies_latest_answer_without_task(self):
         clipboard = _FakeClipboard()
-        asker = _FakeAsker([AskResult("answer", "Fifteen percent of 800,000 is 120,000.")])
+        asker = FakeHermesAsker(results=[AskResult("answer", "Fifteen percent of 800,000 is 120,000.")])
         pipeline, _events, tasks = self._make_pipeline(asker, clipboard)
         try:
             empty = SelectionSnapshot(text="", editable=False)
@@ -281,8 +274,8 @@ class RoutingContinuityAndCopyRegressionTests(unittest.TestCase):
 
     def test_ask_to_task_handoff_carries_previous_ask_answer_context(self):
         clipboard = _FakeClipboard()
-        asker = _FakeAsker(
-            [
+        asker = FakeHermesAsker(
+            results=[
                 AskResult("answer", "420,000 rupees ÷ 3 = **140,000 rupees each**."),
                 AskResult("task", "Put that breakdown in a new Notepad tab.", background=False),
             ]

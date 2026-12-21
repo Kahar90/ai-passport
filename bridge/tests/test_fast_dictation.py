@@ -783,66 +783,6 @@ class PipelineFastIntegrationTests(unittest.TestCase):
         self.assertIn(("pasted", len("s1 s2")), statuses)
         self.assertEqual(os.listdir(tmp.name), [])
 
-    def make_edit_pipeline(self, engine, transcriber, editor, selection, tmp):
-        statuses = []
-        pipeline = DirectPipeline(
-            FakeDecoder(),
-            transcriber,
-            FakePaster(),
-            FakeFocus(),
-            on_status=lambda name, number: statuses.append((name, number)),
-            temp_dir=tmp,
-            editor=editor,
-            selection=selection,
-        )
-        self.addCleanup(pipeline.close)
-        return pipeline, DirectSink(pipeline, fast=engine), statuses
-
-    def test_edit_instruction_comes_from_warm_worker(self):
-        from bridge.tests.test_edit import FakeEditor, FakeSelection
-
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        engine = FastDictationTests.build_engine(self)
-        transcriber = FakeTranscriber("cold")
-        editor = FakeEditor(result="Hi.")
-        selection = FakeSelection("hello")
-        pipeline, sink, statuses = self.make_edit_pipeline(
-            engine, transcriber, editor, selection, tmp.name
-        )
-        sink.begin_edit(1, selection.snapshot, lambda token: token == 1)
-        for frame in speech(2):
-            sink.write(frame)
-        sink.flush()
-        self.assertTrue(pipeline.wait_idle(5.0))
-        self.assertEqual(editor.calls, [("hello", "s1")])
-        self.assertEqual(transcriber.paths, [])
-        self.assertIn(("fast_segments", 1), statuses)
-        self.assertIn(("updated", len("Hi.")), statuses)
-        self.assertEqual(os.listdir(tmp.name), [])
-
-    def test_edit_falls_back_to_full_file_when_fast_fails(self):
-        from bridge.tests.test_edit import FakeEditor, FakeSelection
-
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        engine = FastDictationTests.build_engine(self, power_check=lambda: False)
-        transcriber = FakeTranscriber("cold")
-        editor = FakeEditor(result="Hi.")
-        selection = FakeSelection("hello")
-        pipeline, sink, statuses = self.make_edit_pipeline(
-            engine, transcriber, editor, selection, tmp.name
-        )
-        sink.begin_edit(1, selection.snapshot, lambda token: token == 1)
-        for frame in speech(2):
-            sink.write(frame)
-        sink.flush()
-        self.assertTrue(pipeline.wait_idle(5.0))
-        self.assertEqual(editor.calls, [("hello", "cold")])
-        self.assertEqual(transcriber.existed, [True])
-        self.assertIn(("fast_fallback", FAIL_POWER), statuses)
-        self.assertEqual(os.listdir(tmp.name), [])
-
     def test_polish_runs_on_fast_result(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -9,6 +9,7 @@ import threading
 import unittest
 from types import SimpleNamespace
 
+from bridge.ask import AskResult
 from bridge.direct import (
     DirectControl,
     DirectPipeline,
@@ -67,7 +68,9 @@ class FakeTranscriber:
         return self.text
 
 
-class FakeEditor:
+class FakeEditAsker:
+    """A Hermes-style asker that blocks, fails or answers a replace turn."""
+
     def __init__(self, result="Hello.", fail_first=False, block_first=None):
         self.result = result
         self.fail_first = fail_first
@@ -75,9 +78,11 @@ class FakeEditor:
         self.started = threading.Event()
         self.release = threading.Event()
         self.calls = []
+        self.last_walkthrough = None
 
-    def edit(self, selected, instruction):
-        self.calls.append((selected, instruction))
+    def ask(self, target, prompt, *, images=(), allowed=(), on_chunk=None,
+            on_state=None, new_chat=False):
+        self.calls.append((target, prompt))
         if len(self.calls) == 1:
             if self.block_first is not None:
                 self.block_first.set()
@@ -85,7 +90,39 @@ class FakeEditor:
                     raise RuntimeError("edit was not released")
             if self.fail_first:
                 raise EditError("Minutes edit failed")
-        return self.result
+        return AskResult("replace", self.result)
+
+    def cancel(self):
+        pass
+
+
+class EditController:
+    """The on_conversation object that serves the fake Hermes asker."""
+
+    def __init__(self, asker=None, target="hermes-target"):
+        self._asker = asker
+        self._target = target
+
+    def hermes_asker(self):
+        return self._asker
+
+    def resolve_desktop_target(self, snapshot=None):
+        return self._target
+
+    def web_enabled(self):
+        return False
+
+    def task_enabled(self):
+        return False
+
+    def on_ask_state(self, state, question=None):
+        pass
+
+    def on_companion_event(self, name, data=None):
+        pass
+
+    def __call__(self, conversation, result=None):
+        pass
 
 
 class FakePaster:
@@ -170,7 +207,7 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
         self.selection = FakeSelection()
         self.paster = FakePaster()
         self.transcriber = transcriber or FakeTranscriber()
-        self.editor = editor or FakeEditor()
+        self.editor = editor or FakeEditAsker()
         holder = {}
 
         def record_status(status):
@@ -186,8 +223,8 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
             FakeFocus(),
             on_status=lambda name, number: self.events.append((name, number)),
             on_dictation_status=record_status,
-            editor=self.editor,
             selection=self.selection,
+            on_conversation=EditController(self.editor),
         )
         self.sink = DirectSink(self.pipeline)
         self.transport = FakeTransport()
@@ -228,7 +265,7 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
         self.pipeline.close()
 
     async def test_overlap_during_failed_edit_keeps_active_edit_and_retry_works(self):
-        editor = FakeEditor(fail_first=True)
+        editor = FakeEditAsker(fail_first=True)
         editor.block_first = editor.started
         runner = self.build(editor=editor)
         await self.start_runner(runner)
@@ -301,7 +338,7 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
             await self.finish_runner()
 
     async def test_overlap_during_successful_edit_keeps_result_and_status(self):
-        editor = FakeEditor(result="Edited.")
+        editor = FakeEditAsker(result="Edited.")
         editor.block_first = editor.started
         runner = self.build(editor=editor)
         await self.start_runner(runner)
@@ -530,8 +567,8 @@ class CancellationStatusTests(unittest.TestCase):
             FakeFocus(),
             on_status=lambda name, number: self.events.append((name, number)),
             on_dictation_status=self.statuses.append,
-            editor=editor or FakeEditor(),
             selection=self.selection,
+            on_conversation=EditController(editor or FakeEditAsker()),
         )
         return pipeline
 
@@ -583,12 +620,15 @@ class CancellationStatusTests(unittest.TestCase):
     def test_cancelled_failing_edit_emits_no_edit_failed_status(self):
         valid = [True]
 
-        class CancellingEditor:
-            def edit(self, selected, instruction):
+        class CancellingAsker:
+            def ask(self, target, prompt, **kwargs):
                 valid[0] = False
                 raise EditError("Minutes edit failed")
 
-        pipeline = self.make(editor=CancellingEditor())
+            def cancel(self):
+                pass
+
+        pipeline = self.make(editor=CancellingAsker())
         try:
             self.assertTrue(
                 pipeline.submit_edit(

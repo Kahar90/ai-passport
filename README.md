@@ -161,16 +161,15 @@ response, Passport uses the original transcript. Older Minutes builds also
 give you the original. Changing windows still prevents a paste into the
 wrong app.
 
-### Edit selected text by voice
+### Edit selected text with ▼
 
 Use the matching Passport firmware and Windows app, and Minutes from the
-[latest release](https://github.com/Kahar90/ai-passport/releases/latest). In
-Minutes, set **Post Processing** to the **Custom** provider with the base URL
-`https://api.deepseek.com`, a DeepSeek model, and your API key. Editing works
-only with the official DeepSeek endpoint.
+[latest release](https://github.com/Kahar90/ai-passport/releases/latest). This
+needs Hermes Desktop installed, running, with a model set up (see
+[Set up Hermes](#set-up-hermes)). Without Hermes, Passport shows **Hermes is
+offline** and leaves your text unchanged. ▲ dictation works without Hermes.
 
-1. In the tray menu, choose **Advanced** and **Type directly**. Enable
-   **Edit selected text by voice**. Voice editing is separate from polishing.
+1. In the tray menu, choose **Advanced** and **Type directly**.
 2. Highlight text in an editable Windows control. Hold ▼ and say what to
    change, for example "Make this shorter and keep the deadline."
 3. Release ▼ to apply the edit. Keep the selection and focus in place.
@@ -180,11 +179,12 @@ only with the official DeepSeek endpoint.
 Spoken ▼ edits go to Hermes Desktop, which decides whether to replace the
 selected text or do something else with it. Passport carries out the
 replacement with its existing code. If Hermes Desktop is not running, Passport
-answers with its quick answer path instead.
+shows **Hermes is offline**.
 
-Minutes transcribes the instruction locally. It sends the selected text and
-the instruction along with saved Custom Words to DeepSeek. Avoid selecting sensitive material. Passport
-never presses Enter. The replacement is plain text and can lose formatting.
+Minutes transcribes the instruction locally. Passport sends the selected text
+and the instruction to Hermes Desktop. Avoid selecting sensitive material.
+Passport never presses Enter. The replacement is plain text and can lose
+formatting.
 
 Passport reads the selection through Windows UI Automation when the app
 supports it. Other apps, such as Word, classic Outlook, and some Electron
@@ -204,13 +204,13 @@ keeps only the latest edit pair in memory. Closing the app clears it.
 
 ### Ask Passport
 
-With Minutes set up for editing by voice (the Custom provider at
-`https://api.deepseek.com`), Passport can answer questions about your
-screen. Ask works only with **Type directly**.
+Ask needs Hermes Desktop installed, running, with a model set up (see
+[Set up Hermes](#set-up-hermes)). Without Hermes, Passport shows **Hermes is
+offline**. Ask works only with **Type directly**. ▲ dictation works without
+Hermes.
 
 Spoken ▼ requests go to Hermes Desktop, which decides whether to answer,
-replace your selection, run a task or show a walkthrough. The quick answer
-path below handles keyboard questions about a selection or a screen snip.
+replace your selection, run a task or show a walkthrough.
 
 Press Ctrl+Alt+/ to open the Ask panel for the selection. Type a question in
 the panel or hold ▼ and say it. The panel shows the answer. Follow-ups,
@@ -223,15 +223,10 @@ Ctrl+Alt+/. Drag a rectangle over the part of the screen you want to ask
 about; press Esc or right-click to cancel. Type a question in the panel or
 hold ▼ and say it.
 
-Ask can search the web. It starts on, and you can turn **Ask can search the
-web** off or on in the tray under **Advanced**; Passport remembers the
-choice. When an answer uses the web, up to three source sites appear under
-the answer. Click a site to open it in your browser. The Ctrl+Alt+/ shortcut
-can also be turned off under **Advanced**.
-
 Ask sends the selected text, or the captured screen area as an image, to
-DeepSeek. With **Ask can search the web** on, DeepSeek may search the web or
-open links for the question. Audio never leaves the computer.
+Hermes Desktop. When an answer uses the web, up to three source sites appear
+under the answer. Click a site to open it in your browser. Audio never leaves
+the computer.
 
 Press Ctrl+Alt+Space for the hardware-free companion. It opens the Ask panel
 without a Bluetooth Passport and without a text selection, so you can ask a
@@ -248,24 +243,15 @@ Hermes decides whether to answer, replace your selection, run a task or show a
 walkthrough. Passport uses the words in a voice question to decide whether it
 needs screen context.
 
-Keyboard questions about a selection or a screen snip (Ctrl+Alt+/) and
-off-the-record turns use the quick answer path instead.
-
-
-**Use Hermes memory** is on by default and needs Hermes Desktop installed.
 Hermes sends your requests and relevant history to the model you chose in
-Hermes and keeps its memory in Hermes Desktop. Quick Ask handles questions
-while the Hermes gateway starts or when it is unavailable. Those turns do not
-enter Hermes memory.
+Hermes and keeps its memory in Hermes Desktop. If Hermes is not running,
+Passport shows **Hermes is offline**.
 
-**Off the record (don't remember)** in **Advanced** stops Passport from
-remembering. Turn it on to keep an Ask out of memory, and turn it off to go
-back to the shared memory.
 
 ### Talk to Hermes Desktop
 
-Every spoken ▼ request in the personal scope goes to the installed Hermes
-Desktop app when it is running. There is no setting to turn on. Passport
+Every spoken ▼ request goes to the installed Hermes Desktop app when it is
+running. There is no setting to turn on. Passport
 copies its **Passport Voice** plugin into Hermes Desktop's plugins folder and
 sends the transcript through Hermes's local gateway, showing the answer as it
 streams. When Hermes Desktop is in front, Passport uses the focused chat.
@@ -282,20 +268,19 @@ the request needs the screen, Passport sends a picture of the window. A plain
 question never sends a picture. Passport carries out whatever Hermes asks for
 with its existing code.
 
-Keyboard questions about a selection or a screen snip (Ctrl+Alt+/) and
-off-the-record turns use the quick answer path instead. If Hermes Desktop is
-not running yet or the gateway fails, Passport answers with its quick answer
-path instead of showing an error.
+If Hermes Desktop is not running yet or the gateway fails, Passport shows
+**Hermes is offline** instead of answering.
 
-▲ dictation keeps its existing route.
+▲ dictation keeps its existing route and works without Hermes.
 
 
 ### Walk through a task with Passport
 
-In a build from this branch, select **Type directly** and **Edit selected
-text by voice** under **Advanced**. Open the app you want help with and
-clear any text selection. Hold ▼ and say “Show me how to freeze the top
-row in Excel.” Release ▼ to see the first step. You can also ask in
+This needs Hermes Desktop installed, running, with a model set up (see
+[Set up Hermes](#set-up-hermes)). Without Hermes, Passport shows **Hermes is
+offline**. Select **Type directly** under **Advanced**. Open the app you want
+help with and clear any text selection. Hold ▼ and say “Show me how to freeze
+the top row in Excel.” Release ▼ to see the first step. You can also ask in
 Indonesian.
 
 A request that starts with "show me how" goes straight to the walkthrough.
@@ -349,8 +334,7 @@ working while Passport carries on.
 
 Spoken ▼ task requests go to Hermes Desktop. Hermes decides whether to run a
 task on your computer, and Passport carries it out with its existing code. If
-Hermes Desktop is not running, Passport answers with its quick answer path
-instead.
+Hermes Desktop is not running, Passport shows **Hermes is offline**.
 
 When you ask for a comparison, a review or a report, the result appears on
 the task card. Click **Copy** to keep it. To get it in a document, name the

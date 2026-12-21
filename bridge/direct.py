@@ -1059,16 +1059,6 @@ def minutes_supports(
     return flag in output
 
 
-class _EditOperation:
-    """Cancellation state for one in-flight MinutesEditor subprocess."""
-
-    __slots__ = ("cancelled", "process")
-
-    def __init__(self) -> None:
-        self.cancelled = False
-        self.process: Any = None
-
-
 def _parse_progress_line(line: str) -> Optional[str]:
     """Return ``"screen"`` or ``"no_screen"`` for a progress line, else None."""
 
@@ -1082,444 +1072,6 @@ def _parse_progress_line(line: str) -> Optional[str]:
     if word in ("screen", "no_screen"):
         return word
     return None
-
-
-class _MinutesJsonProcess:
-    """Shared bounded subprocess runner for Minutes JSON modes."""
-    def __init__(
-        self,
-        exe: str,
-        *,
-        popen: Optional[Callable[..., Any]] = None,
-    ) -> None:
-        if not isinstance(exe, str) or not exe.strip():
-            raise MinutesNotFoundError("Minutes executable not configured")
-        self._exe = exe
-        self._popen = popen if popen is not None else subprocess.Popen
-        self._lock = threading.Lock()
-        self._cancelled = False
-        self._active: set[_EditOperation] = set()
-
-    def cancel(self) -> None:
-        """Terminate in-flight subprocesses and refuse later calls."""
-
-        with self._lock:
-            self._cancelled = True
-            processes: List[Any] = []
-            for operation in self._active:
-                operation.cancelled = True
-                if operation.process is not None:
-                    processes.append(operation.process)
-            for process in processes:
-                _terminate_process(process)
-
-    def _operation_cancelled(self, operation: _EditOperation) -> bool:
-        with self._lock:
-            return self._cancelled or operation.cancelled
-
-    @staticmethod
-    def _timeout_for_chars(chars: int) -> float:
-        budget = EDIT_MIN_TIMEOUT + chars / EDIT_CHARS_PER_SECOND
-        return max(EDIT_MIN_TIMEOUT, min(EDIT_MAX_TIMEOUT, budget))
-
-    def _run_json(
-        self,
-        args: List[str],
-        payload: bytes,
-        timeout: float,
-        label: str,
-        on_progress: Optional[Callable[[str], None]] = None,
-    ) -> str:
-        argv = [self._exe, *args]
-        kwargs: Dict[str, Any] = {
-            "stdin": subprocess.PIPE,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.DEVNULL,
-            "shell": False,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = CREATE_NO_WINDOW
-        operation = _EditOperation()
-        with self._lock:
-            if self._cancelled:
-                raise EditError(f"Minutes {label} cancelled")
-            self._active.add(operation)
-        try:
-            try:
-                process = self._popen(argv, **kwargs)
-            except Exception as exc:
-                raise EditError(f"Minutes {label} launch failed") from exc
-            with self._lock:
-                if self._cancelled or operation.cancelled:
-                    cancelled = True
-                    operation.process = None
-                else:
-                    cancelled = False
-                    operation.process = process
-            if cancelled:
-                self._cleanup(process, [])
-                raise EditError(f"Minutes {label} cancelled")
-            if self._operation_cancelled(operation):
-                self._cleanup(process, [])
-                raise EditError(f"Minutes {label} cancelled")
-            stdin = getattr(process, "stdin", None)
-            stdout = getattr(process, "stdout", None)
-            if stdin is None or stdout is None:
-                self._cleanup(process, [])
-                raise EditError(f"Minutes {label} streams unavailable")
-            stdout_buffer = bytearray()
-            overflow = [False]
-            if on_progress is not None:
-                reader = threading.Thread(
-                    target=_read_bounded_lines,
-                    args=(
-                        stdout,
-                        MAX_EDIT_STDOUT_BYTES,
-                        stdout_buffer,
-                        overflow,
-                        0,
-                        on_progress,
-                    ),
-                    daemon=True,
-                    name=f"bridge-{label}-stdout",
-                )
-            else:
-                reader = threading.Thread(
-                    target=_read_bounded,
-                    args=(stdout, MAX_EDIT_STDOUT_BYTES, stdout_buffer, overflow, 0),
-                    daemon=True,
-                name=f"bridge-{label}-stdout",
-            )
-            try:
-                reader.start()
-            except Exception as exc:
-                self._cleanup(process, [])
-                raise EditError(f"Minutes {label} reader failed") from exc
-            write_failed = [False]
-
-            def write_stdin() -> None:
-                try:
-                    stdin.write(payload)
-                    stdin.close()
-                except Exception:
-                    write_failed[0] = True
-
-            writer = threading.Thread(
-                target=write_stdin, daemon=True, name=f"bridge-{label}-stdin"
-            )
-            try:
-                writer.start()
-            except Exception as exc:
-                self._cleanup(process, [reader])
-                raise EditError(f"Minutes {label} writer failed") from exc
-            if self._operation_cancelled(operation):
-                self._cleanup(process, [reader, writer])
-                raise EditError(f"Minutes {label} cancelled")
-            timed_out = False
-            returncode: Any = None
-            try:
-                returncode = process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-            except Exception:
-                timed_out = True
-            if self._operation_cancelled(operation):
-                if returncode is None:
-                    self._cleanup(process, [reader, writer])
-                else:
-                    reader.join(IO_JOIN_SECONDS)
-                    writer.join(IO_JOIN_SECONDS)
-                raise EditError(f"Minutes {label} cancelled")
-            if timed_out:
-                self._cleanup(process, [reader, writer])
-                raise EditError(f"Minutes {label} timed out")
-            reader.join(IO_JOIN_SECONDS)
-            writer.join(IO_JOIN_SECONDS)
-            if self._operation_cancelled(operation):
-                raise EditError(f"Minutes {label} cancelled")
-            if write_failed[0] or overflow[0]:
-                raise EditError(f"Minutes {label} I/O failed")
-            if returncode != 0:
-                raise EditError(f"Minutes {label} failed")
-            try:
-                raw = bytes(stdout_buffer).decode("utf-8", errors="strict")
-            except UnicodeDecodeError as exc:
-                raise EditError(f"Minutes {label} output was not UTF-8") from exc
-            if not raw:
-                raise EditError(f"Minutes {label} produced no JSON output")
-            final = raw
-            if on_progress is not None:
-                lines = [line for line in raw.splitlines() if line.strip()]
-                if not lines:
-                    raise EditError(f"Minutes {label} produced no JSON output")
-                final = lines[-1]
-            return final
-        finally:
-            with self._lock:
-                self._active.discard(operation)
-                operation.process = None
-
-    @staticmethod
-    def _cleanup(process: Any, threads: List[threading.Thread]) -> None:
-        try:
-            _terminate_process(process)
-        except Exception:
-            pass
-        try:
-            process.wait(timeout=1.0)
-        except Exception:
-            pass
-        try:
-            _join_readers(threads)
-        except Exception:
-            pass
-
-
-class MinutesEditor(_MinutesJsonProcess):
-    """Run ``Minutes.exe --edit-selection --json`` with raw UTF-8 JSON stdin.
-
-    Every failure is fail-closed: it raises :class:`EditError` and the selected
-    text is never replaced.
-    """
-
-    @staticmethod
-    def _timeout_for(selected: str, instruction: str) -> float:
-        return _MinutesJsonProcess._timeout_for_chars(
-            len(selected) + len(instruction)
-        )
-
-    def edit(self, selected: str, instruction: str) -> str:
-        if (
-            not isinstance(selected, str)
-            or not selected
-            or not isinstance(instruction, str)
-            or not instruction
-            or len(selected) > MAX_TEXT_CHARS
-            or len(instruction) > MAX_TEXT_CHARS
-            or not _is_supported_text(selected)
-            or not _is_supported_text(instruction)
-        ):
-            raise EditError("invalid edit input")
-        try:
-            payload = json.dumps(
-                {"text": selected, "instruction": instruction},
-                ensure_ascii=False,
-            ).encode("utf-8", errors="strict")
-        except (TypeError, ValueError, UnicodeEncodeError) as exc:
-            raise EditError("invalid edit input") from exc
-        raw = self._run_json(
-            ["--edit-selection", "--json"],
-            payload,
-            self._timeout_for(selected, instruction),
-            "edit",
-        )
-        try:
-            payload_obj = json.loads(raw)
-        except (ValueError, TypeError) as exc:
-            raise EditError("Minutes edit produced invalid JSON") from exc
-        if not isinstance(payload_obj, dict) or "text" not in payload_obj:
-            raise EditError("Minutes edit JSON missing text field")
-        result = payload_obj["text"]
-        if not isinstance(result, str):
-            raise EditError("Minutes edit text is not a string")
-        if not result.strip():
-            raise EditError("Minutes edit returned empty text")
-        if len(result) > MAX_TEXT_CHARS or not _is_supported_text(result):
-            raise EditError("Minutes edit text is not supported")
-        return result
-
-    def edit_selection(self, selected: str, instruction: str) -> str:
-        return self.edit(selected, instruction)
-
-
-class MinutesAsker(_MinutesJsonProcess):
-    """Run ``Minutes.exe --ask-selection --json`` with raw UTF-8 JSON stdin.
-
-    Every failure is fail-closed: it raises :class:`EditError` and the
-    selection stays unchanged.
-    """
-
-    def __init__(
-        self,
-        exe: str,
-        *,
-        progress: bool = False,
-        popen: Optional[Callable[..., Any]] = None,
-    ) -> None:
-        super().__init__(exe, popen=popen)
-        self._progress = bool(progress)
-
-    @staticmethod
-    def _parse_image(raw: Any) -> Dict[str, str]:
-        if not isinstance(raw, dict):
-            raise EditError("invalid ask image")
-        mime = raw.get("mime")
-        data = raw.get("data")
-        if mime not in IMAGE_MIMES or not isinstance(data, str) or not data:
-            raise EditError("invalid ask image")
-        max_chars = 4 * ((MAX_IMAGE_BYTES + 2) // 3) + 4
-        if len(data) > max_chars:
-            raise EditError("invalid ask image")
-        try:
-            decoded = base64.b64decode(data, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise EditError("invalid ask image") from exc
-        if not decoded or len(decoded) > MAX_IMAGE_BYTES:
-            raise EditError("invalid ask image")
-        return {
-            "mime": mime,
-            "data": base64.b64encode(decoded).decode("ascii"),
-        }
-
-    @staticmethod
-    def _parse_sources(raw: Any) -> tuple[AskSource, ...]:
-        if not isinstance(raw, list):
-            return ()
-        parsed: List[AskSource] = []
-        seen: set[str] = set()
-        for entry in raw:
-            if len(parsed) >= MAX_ASK_SOURCES:
-                break
-            if not isinstance(entry, dict):
-                continue
-            title = entry.get("title")
-            url = entry.get("url")
-            try:
-                source = AskSource(title, url)
-            except (TypeError, ValueError):
-                continue
-            if source.url in seen:
-                continue
-            seen.add(source.url)
-            parsed.append(source)
-        return tuple(parsed)
-
-    def ask(
-        self,
-        payload: Any,
-        on_progress: Optional[Callable[[str], None]] = None,
-    ) -> AskResult:
-        if not isinstance(payload, dict):
-            raise EditError("invalid ask input")
-        text = payload.get("text")
-        instruction = payload.get("instruction")
-        editable = payload.get("editable")
-        history = payload.get("history", [])
-        web = payload.get("web", True)
-        task = payload.get("task", False)
-        if (
-            not isinstance(text, str)
-            or not isinstance(instruction, str)
-            or not instruction
-            or not isinstance(editable, bool)
-            or not isinstance(web, bool)
-            or not isinstance(task, bool)
-            or len(text) > MAX_TEXT_CHARS
-            or len(instruction) > MAX_TEXT_CHARS
-            or not _is_supported_text(text)
-            or not _is_supported_text(instruction)
-        ):
-            raise EditError("invalid ask input")
-        image = None
-        if payload.get("image") is not None:
-            image = self._parse_image(payload.get("image"))
-            if editable:
-                raise EditError("ask image must be read-only")
-        screen = None
-        if payload.get("screen") is not None:
-            screen = self._parse_image(payload.get("screen"))
-            if image is not None or text.strip() or editable:
-                raise EditError("invalid ask screen")
-        if task and (text.strip() or editable or image is not None):
-            raise EditError("invalid ask task input")
-        if not isinstance(history, list) or len(history) > 12:
-            raise EditError("invalid ask history")
-        normalized_history: List[Dict[str, str]] = []
-        extra_chars = 0
-        for turn in history:
-            if not isinstance(turn, dict):
-                raise EditError("invalid ask history")
-            question = turn.get("question")
-            answer = turn.get("answer")
-            if (
-                not isinstance(question, str)
-                or not isinstance(answer, str)
-                or len(question) > MAX_TEXT_CHARS
-                or len(answer) > MAX_TEXT_CHARS
-                or not _is_supported_text(question)
-                or not _is_supported_text(answer)
-            ):
-                raise EditError("invalid ask history")
-            normalized_history.append({"question": question, "answer": answer})
-            extra_chars += len(question) + len(answer)
-        body_obj: Dict[str, Any] = {
-            "text": text,
-            "instruction": instruction,
-            "editable": editable,
-            "history": normalized_history,
-            "web": web,
-        }
-        if image is not None:
-            body_obj["image"] = image
-        if screen is not None:
-            body_obj["screen"] = screen
-        if task:
-            body_obj["task"] = True
-        progress = bool(self._progress) and screen is not None
-        if progress:
-            body_obj["progress"] = True
-        try:
-            body = json.dumps(body_obj, ensure_ascii=False).encode(
-                "utf-8", errors="strict"
-            )
-        except (TypeError, ValueError, UnicodeEncodeError) as exc:
-            raise EditError("invalid ask input") from exc
-        timeout = self._timeout_for_chars(len(text) + len(instruction) + extra_chars)
-        if web or image is not None or screen is not None:
-            timeout = max(timeout, ASK_ONLINE_TIMEOUT)
-        raw = self._run_json(
-            ["--ask-selection", "--json"],
-            body,
-            timeout,
-            "ask",
-            on_progress=on_progress if progress else None,
-        )
-        try:
-            payload_obj = json.loads(raw)
-        except (ValueError, TypeError) as exc:
-            raise EditError("Minutes ask produced invalid JSON") from exc
-        if not isinstance(payload_obj, dict):
-            raise EditError("Minutes ask JSON is not an object")
-        mode = payload_obj.get("mode")
-        if mode not in ("replace", "answer") and not (mode == "task" and task):
-            raise EditError("Minutes ask returned an invalid mode")
-        result = payload_obj.get("text")
-        if not isinstance(result, str):
-            raise EditError("Minutes ask text is not a string")
-        if not result.strip():
-            raise EditError("Minutes ask returned empty text")
-        if len(result) > MAX_TEXT_CHARS or not _is_supported_text(result):
-            raise EditError("Minutes ask text is not supported")
-        if mode == "replace" and not editable:
-            raise EditError("Minutes ask returned a replacement for read-only text")
-        if mode == "replace" and image is not None:
-            raise EditError("Minutes ask returned a replacement for an image")
-        if mode == "replace" and screen is not None:
-            raise EditError("Minutes ask returned a replacement for a screen")
-        used_screen = payload_obj.get("used_screen") is True
-        if mode == "task":
-            background = payload_obj.get("background", False)
-            if not isinstance(background, bool):
-                raise EditError("Minutes ask background is not a bool")
-            if payload_obj.get("sources"):
-                raise EditError("Minutes task result cannot include sources")
-            return AskResult(mode, result, (), used_screen, background)
-        sources = (
-            self._parse_sources(payload_obj.get("sources"))
-            if mode == "answer"
-            else ()
-        )
-        return AskResult(mode, result, sources, used_screen)
 
 
 _COPY_TRANSFORM_WORDS = (
@@ -1624,6 +1176,8 @@ class DirectPipeline:
         max_frames: int = MAX_OPUS_FRAMES,
         polisher: Optional[Any] = None,
         polish_enabled: Optional[Callable[[], bool]] = None,
+        # editor and asker are ignored: Hermes is the only brain. They stay so
+        # older callers and tests keep constructing the pipeline.
         editor: Optional[Any] = None,
         selection: Optional[Any] = None,
         on_edit_recovery: Optional[Callable[[str, Optional[str]], None]] = None,
@@ -1654,8 +1208,6 @@ class DirectPipeline:
         self._paster = paster
         self._polisher = polisher
         self._polish_enabled = polish_enabled
-        self._editor = editor
-        self._asker = asker
         self._web_enabled = web_enabled
         self._task_enabled = task_enabled
         self._companion = bool(companion)
@@ -1719,6 +1271,9 @@ class DirectPipeline:
         self._guide_seen_in: Optional[tuple[int, int, int, int]] = None
         # Presses in a row that changed nothing, with the same control pointed at again.
         self._guide_idle = 0
+        # Walkthrough log state, tied to the conversation window so it survives
+        # across the separate jobs that make up one walkthrough.
+        self._guide_log: dict[str, Any] = {"window": None, "number": 0, "started": False}
         self._ask_epoch = 0
         self._active_fast_session: Any = None
         self._active_dictation_session: Any = None
@@ -2200,6 +1755,11 @@ class DirectPipeline:
 
     def end_conversation(self) -> None:
         with self._lock:
+            log = self._guide_log
+            if log["started"]:
+                log["started"] = False
+                log["window"] = None
+                self._status("guide_done", log["number"])
             self._conversation = None
             self._guide_picture = self._guide_seen_in = None
             self._guide_idle = 0
@@ -2345,7 +1905,7 @@ class DirectPipeline:
     def _guide_voice_ready(self, conversation: Any) -> bool:
         if (
             not isinstance(conversation, AskConversation)
-            or self._asker is None
+            or not self._has_brain()
             or not conversation.is_companion
             or not self._guide_window(conversation.window)
             or guide_state(conversation.turns) is None
@@ -2366,8 +1926,31 @@ class DirectPipeline:
                 return False
         return self._guide_voice_ready(conversation)
 
+    def _has_brain(self) -> bool:
+        """True when the pipeline can start an Ask conversation.
+
+        The entry gates must not depend on Hermes being reachable: the offline
+        decision happens only inside ``_run_edit_job``. A companion or
+        edit-capable pipeline always accepts a conversation; whether a turn can
+        be answered is decided when the turn runs.
+        """
+
+        return True
+
+    def _hermes_offline_code(self) -> int:
+        """Code 1 when Hermes Desktop is not installed, else 2 (not reachable)."""
+
+        check = getattr(self._on_conversation, "hermes_installed", None)
+        if callable(check):
+            try:
+                if check() is False:
+                    return 1
+            except Exception:
+                return 2
+        return 2
+
     def start_conversation(self, snapshot: Any) -> bool:
-        if self._asker is None:
+        if not self._has_brain():
             return False
         selected = getattr(snapshot, "text", None)
         if (
@@ -2391,7 +1974,7 @@ class DirectPipeline:
         return True
 
     def start_image_conversation(self, image: AskImage) -> bool:
-        if self._asker is None or not isinstance(image, AskImage):
+        if not self._has_brain() or not isinstance(image, AskImage):
             return False
         try:
             conversation = AskConversation.from_image(
@@ -2409,7 +1992,7 @@ class DirectPipeline:
     def start_companion_conversation(
         self, window: int = 0, *, allow_without_asker: bool = False
     ) -> bool:
-        if self._asker is None and not allow_without_asker:
+        if not self._has_brain() and not allow_without_asker:
             return False
         try:
             conversation = AskConversation.companion(
@@ -2531,7 +2114,7 @@ class DirectPipeline:
             expected_conversation, AskConversation
         ):
             return False
-        if self._asker is None:
+        if not self._has_brain():
             return False
         if (
             not isinstance(text, str)
@@ -2746,7 +2329,7 @@ class DirectPipeline:
         self._companion_event("transcript", {"text": text, "live": True})
 
     def _emit_press(self, snapshot: Any, window: int) -> None:
-        if self._asker is None:
+        if not self._has_brain():
             return
         selected = getattr(snapshot, "text", None)
         has_text = isinstance(selected, str) and bool(selected)
@@ -2869,6 +2452,8 @@ class DirectPipeline:
                 return False
             return self._guide_voice_live(voice_target, job_epoch)
 
+        hermes_offline = {"active": False, "code": 0}
+
         def fail() -> None:
             try:
                 cancelled = not valid()
@@ -2878,8 +2463,45 @@ class DirectPipeline:
                 emit("cancelled", 0)
                 return
             emit("edit_failed", 0)
-            if ask_job and ask_live():
+            if ask_job and ask_live() and not hermes_offline["active"]:
                 self._ask_state("failed", None)
+
+        def hermes_unavailable(exc: Optional[BaseException] = None, code: int = 0) -> None:
+            """Report Hermes as offline, then end the job like a failure."""
+
+            if code == 0:
+                try:
+                    from bridge.hermes_asker import reason_code
+
+                    code = reason_code(exc) if exc is not None else 4
+                except Exception:
+                    code = 4
+            hermes_offline["active"] = True
+            hermes_offline["code"] = code
+            emit("hermes_unavailable", code)
+            log = self._guide_log
+            if log["started"]:
+                log["started"] = False
+                log["window"] = None
+                emit("guide_done", log["number"])
+            if code == 3:
+                message = "Hermes couldn't answer. Check its model setup in Hermes Desktop."
+            elif code == 1:
+                message = "Hermes is offline. Install Hermes Desktop, then try again."
+            else:
+                message = "Hermes is offline. Start Hermes Desktop, then try again."
+            if ask_job and ask_live():
+                self._ask_state("failed", message)
+            fail()
+
+        def guide_done(window: Any) -> None:
+            """Log the end of a walkthrough with the last step number shown."""
+
+            log = self._guide_log
+            if log["started"] and log["window"] == window:
+                log["started"] = False
+                log["window"] = None
+                emit("guide_done", log["number"])
 
         def announce_instruction(instruction_text: str) -> None:
             self._companion_event(
@@ -3033,17 +2655,23 @@ class DirectPipeline:
                 window=window_title(captured_hwnd),
             )
             must_see = active is not None or asks_to_show(instruction_text)
-            guide_payload = replace(conversation_obj, web=False).request(
-                augmented, captured_screen, must_see=must_see
-            )
             if must_see:
                 self._companion_event("screen", {"used": True})
+
             def ask_step() -> Any:
-                return self._asker.ask(
-                    guide_payload,
-                    on_progress=lambda word: self._companion_event(
-                        "screen", {"used": word == "screen"}
-                    ),
+                from bridge.hermes_gateway import GatewayError
+
+                if asker is None or not isinstance(target, str) or not target.strip():
+                    raise GatewayError("no target")
+                on_chunk, on_state = self._desktop_streamers(instruction_text)
+                return asker.ask(
+                    target,
+                    augmented,
+                    images=(captured_screen,),
+                    allowed=(),
+                    on_chunk=on_chunk,
+                    on_state=on_state,
+                    new_chat=False,
                 )
 
             try:
@@ -3062,9 +2690,17 @@ class DirectPipeline:
                         result = ask_step()
                     except Exception:
                         pass
-            except Exception:
-                # Only some models take pictures. The first question still gets
-                # an answer in words.
+            except Exception as exc:
+                from bridge.hermes_gateway import GatewayCancelled, GatewayError
+
+                if isinstance(exc, GatewayCancelled):
+                    emit("cancelled", 0)
+                    return True
+                if isinstance(exc, GatewayError):
+                    hermes_unavailable(exc)
+                    return True
+                # A first step falls back to a normal answer; a running
+                # walkthrough has no fallback, so its step fails.
                 if active is None:
                     return False
                 fail()
@@ -3132,6 +2768,7 @@ class DirectPipeline:
             if self._guide_idle >= GUIDE_IDLE_PRESSES:
                 plain = f"{no_effect_text(language)} {plain}"
                 self._guide_idle = 0
+            walkthrough_finished = False
             if (
                 kind == "finish"
                 and captured_hwnd == conversation_obj.window
@@ -3140,6 +2777,7 @@ class DirectPipeline:
                 plain = finished_text(language)
                 step = GuideStep("", step.style, False, step.number, goal=goal)
                 pointing = False
+                walkthrough_finished = True
             guide_frame = None
             if pointing:
                 if self._guide_screen_current(captured_hwnd, captured_bounds):
@@ -3173,6 +2811,16 @@ class DirectPipeline:
                 used_screen=used_screen,
                 typed=typed,
             )
+            # A new walkthrough's first step, then each step number shown.
+            log = self._guide_log
+            window = conversation_obj.window
+            if not log["started"] or log["window"] != window:
+                log["started"] = True
+                log["window"] = window
+                emit("guide_started", 1)
+            log["number"] = step.number
+            if walkthrough_finished:
+                guide_done(window)
             ready_controls(guide_live())
             return True
 
@@ -3180,7 +2828,7 @@ class DirectPipeline:
             if not valid():
                 emit("cancelled", 0)
                 return
-            use_asker = self._asker is not None and not task_note
+            use_asker = not task_note
             ask_job = use_asker
             active_guide: Optional[tuple[str, GuideStep]] = None
             if use_asker:
@@ -3217,7 +2865,7 @@ class DirectPipeline:
                     else:
                         selected = getattr(snapshot, "text", None)
                         if not isinstance(selected, str) or not selected:
-                            if self._companion and self._asker is not None:
+                            if self._companion and self._has_brain():
                                 try:
                                     conversation = replace(
                                         AskConversation.companion(window),
@@ -3348,6 +2996,25 @@ class DirectPipeline:
                 return
             if use_asker:
                 turn_typed = typed_text is not None and not voice_job
+                # Resolve the Hermes brain once, before any guide or ask call,
+                # so walkthrough steps and follow-ups share it.
+                asker = None
+                getter = getattr(self._on_conversation, "hermes_asker", None)
+                if callable(getter):
+                    try:
+                        asker = getter()
+                    except Exception:
+                        asker = None
+                target = desktop_target
+                if (not isinstance(target, str) or not target.strip()) and callable(
+                    getattr(self._on_conversation, "resolve_desktop_target", None)
+                ):
+                    try:
+                        target = self._on_conversation.resolve_desktop_target(
+                            getattr(conversation, "snapshot", None)
+                        )
+                    except Exception:
+                        target = None
                 if (
                     active_guide is not None
                     and not voice_job
@@ -3381,10 +3048,61 @@ class DirectPipeline:
                             )
                             return
                         goal = handoff_goal(active_guide[0], conversation.turns)
-                        self.end_conversation()
-                        finish_task(goal, False)
+                        guide_done(conversation.window)
+                        # Hermes decides and calls do_on_computer for the handoff.
+                        from bridge.hermes_gateway import GatewayCancelled, GatewayError
+
+                        if asker is None or not isinstance(target, str) or not target.strip():
+                            self.end_conversation()
+                            hermes_unavailable(None, self._hermes_offline_code())
+                            return
+                        on_chunk, on_state = self._desktop_streamers(instruction)
+                        try:
+                            handoff_result = asker.ask(
+                                target,
+                                goal,
+                                allowed={"task"},
+                                on_chunk=on_chunk,
+                                on_state=on_state,
+                                new_chat=False,
+                            )
+                        except GatewayCancelled:
+                            self.end_conversation()
+                            emit("cancelled", 0)
+                            return
+                        except GatewayError as exc:
+                            self.end_conversation()
+                            hermes_unavailable(exc)
+                            return
+                        except Exception:
+                            self.end_conversation()
+                            fail()
+                            return
+                        if getattr(handoff_result, "mode", None) == "task":
+                            task_goal = getattr(handoff_result, "text", "") or goal
+                            finish_task(
+                                task_goal, bool(getattr(handoff_result, "background", False))
+                            )
+                            self.end_conversation()
+                        else:
+                            # Hermes answered in words instead of taking the computer.
+                            # Show that answer in the panel like a normal answer.
+                            words = getattr(handoff_result, "text", None)
+                            if not isinstance(words, str) or not words.strip():
+                                words = fallback_text(detect_language(goal))
+                            announce_instruction(instruction)
+                            deliver_answer(
+                                conversation,
+                                instruction,
+                                AskResult("answer", words),
+                                answer_text=words,
+                                used_screen=False,
+                                typed=turn_typed,
+                            )
+                            self.end_conversation()
                         return
                     if follow == "end":
+                        guide_done(conversation.window)
                         self.end_conversation()
                         self._companion_event("ended", {"reason": "done"})
                         self._ask_state("guide_end", None)
@@ -3442,12 +3160,55 @@ class DirectPipeline:
                     and self._task_mode_enabled()
                     and makes_file(instruction)
                 ):
+                    # "Make a file from this" is a computer task. Hermes decides
+                    # and calls do_on_computer; a words answer is shown normally.
                     material = conversation.rows or selected
                     goal = self._task_goal_with_context(instruction, conversation)
-                    self.end_conversation()
-                    finish_task(
-                        f"{goal}\n\n{material_note('The text I have selected', material)}", True
+                    material_goal = (
+                        f"{goal}\n\n{material_note('The text I have selected', material)}"
                     )
+                    from bridge.hermes_gateway import GatewayCancelled, GatewayError
+
+                    if asker is None or not isinstance(target, str) or not target.strip():
+                        hermes_unavailable(None, self._hermes_offline_code())
+                        return
+                    on_chunk, on_state = self._desktop_streamers(instruction)
+                    try:
+                        file_result = asker.ask(
+                            target,
+                            material_goal,
+                            allowed={"task"},
+                            on_chunk=on_chunk,
+                            on_state=on_state,
+                            new_chat=not conversation.turns,
+                        )
+                    except GatewayCancelled:
+                        emit("cancelled", 0)
+                        return
+                    except GatewayError as exc:
+                        hermes_unavailable(exc)
+                        return
+                    except Exception:
+                        fail()
+                        return
+                    if getattr(file_result, "mode", None) == "task":
+                        task_goal = getattr(file_result, "text", "") or material_goal
+                        finish_task(
+                            task_goal, bool(getattr(file_result, "background", False))
+                        )
+                    else:
+                        words = getattr(file_result, "text", None)
+                        if not isinstance(words, str) or not words.strip():
+                            words = fallback_text(detect_language(instruction))
+                        announce_instruction(instruction)
+                        deliver_answer(
+                            conversation,
+                            instruction,
+                            AskResult("answer", words),
+                            answer_text=words,
+                            used_screen=False,
+                            typed=turn_typed,
+                        )
                     return
                 copy_value = resolve_direct_copy(instruction, conversation)
                 if copy_value:
@@ -3505,43 +3266,26 @@ class DirectPipeline:
                         progress_job, "_enter_thinking"
                     )
                 result = None
-                asker = None
-                # A conversation's first question starts its own Hermes chat;
-                # follow-ups, and a second ask in this job, continue it.
+                # Every brain call goes to Hermes. A conversation's first
+                # question starts its own chat; follow-ups continue it.
                 hermes_route = {"active": False, "new_chat": not conversation.turns}
                 if (
-                    isinstance(desktop_target, str)
-                    and desktop_target.strip()
+                    asker is not None
+                    and isinstance(target, str)
+                    and target.strip()
                     and not voice_job
-                    and (conversation.is_companion or bool(conversation.text))
                 ):
-                    spoken = typed_text is None
-                    typed_plain = (
-                        typed_text is not None
-                        and not conversation.text
-                        and not conversation.rows
-                        and conversation.image is None
-                    )
-                    if spoken or typed_plain:
-                        getter = getattr(self._on_conversation, "hermes_asker", None)
-                        if callable(getter):
-                            try:
-                                asker = getter()
-                            except Exception:
-                                asker = None
-                            if asker is not None:
-                                hermes_route["active"] = True
+                    hermes_route["active"] = True
+                if not hermes_route["active"]:
+                    hermes_unavailable(None, self._hermes_offline_code())
+                    return
                 screen: Optional[AskImage] = None
-                if hermes_route["active"]:
-                    capture_needed = (
-                        not plain_voice_question(instruction)
-                        and conversation.is_companion
-                        and self._screen_capture_enabled()
-                    )
-                else:
-                    capture_needed = (
-                        result is None and guide_ready and conversation.is_companion
-                    )
+                capture_needed = (
+                    not plain_voice_question(instruction)
+                    and conversation.is_companion
+                    and self._guide_window(conversation.window)
+                    and self._screen_capture_enabled()
+                )
                 if capture_needed:
                     started = time.monotonic()
                     try:
@@ -3564,53 +3308,42 @@ class DirectPipeline:
                     allowed.append("task")
                 if guide_ready:
                     allowed.append("walkthrough")
+                # A snip image conversation sends the picture to Hermes.
+                if conversation.image is not None and screen is None:
+                    screen = conversation.image
 
                 def ask(words: str, known: str = "") -> Any:
-                    if hermes_route["active"] and asker is not None:
-                        from bridge.hermes_asker import compose_prompt
-                        from bridge.hermes_gateway import (
-                            GatewayCancelled,
-                            GatewayError,
-                        )
-
-                        on_chunk, on_state = self._desktop_streamers(instruction)
-                        try:
-                            return asker.ask(
-                                desktop_target,
-                                compose_prompt(
-                                    words,
-                                    selected=conversation.text or "",
-                                    rows=conversation.rows or "",
-                                    where=picked.where if picked else "",
-                                    known=known,
-                                    editable=conversation.editable,
-                                    screen=screen is not None,
-                                ),
-                                images=(screen,) if screen else (),
-                                allowed=allowed,
-                                on_chunk=on_chunk,
-                                on_state=on_state,
-                                new_chat=hermes_route.pop("new_chat", False),
-                            )
-                        except GatewayCancelled:
-                            emit("cancelled", 0)
-                            raise _DesktopCancelled()
-                        except GatewayError:
-                            self._status("hermes_fallback", 0)
-                            hermes_route["active"] = False
-                    return self._asker.ask(
-                        conversation.request(
-                            words,
-                            screen,
-                            task=task_requested,
-                            rules=True,
-                            known=known,
-                            table=parsed_table,
-                        ),
-                        on_progress=lambda word: self._companion_event(
-                            "screen", {"used": word == "screen"}
-                        ),
+                    from bridge.hermes_asker import compose_prompt
+                    from bridge.hermes_gateway import (
+                        GatewayCancelled,
+                        GatewayError,
                     )
+
+                    on_chunk, on_state = self._desktop_streamers(instruction)
+                    try:
+                        return asker.ask(
+                            target,
+                            compose_prompt(
+                                words,
+                                selected=conversation.text or "",
+                                rows=conversation.rows or "",
+                                where=picked.where if picked else "",
+                                known=known,
+                                editable=conversation.editable,
+                                screen=screen is not None,
+                            ),
+                            images=(screen,) if screen else (),
+                            allowed=allowed,
+                            on_chunk=on_chunk,
+                            on_state=on_state,
+                            new_chat=hermes_route.pop("new_chat", False),
+                        )
+                    except GatewayCancelled:
+                        emit("cancelled", 0)
+                        raise _DesktopCancelled()
+                    except GatewayError as exc:
+                        hermes_unavailable(exc)
+                        raise _DesktopCancelled()
 
                 try:
                     if result is None:
@@ -3744,41 +3477,6 @@ class DirectPipeline:
                     emit("ready_to_copy", 0)
                 self._ask_state("done", None)
                 return
-            if self._editor is None:
-                fail()
-                return
-            self._progress_enter_polishing(progress_job, "_enter_applying")
-            try:
-                edit = getattr(self._editor, "edit", None)
-                if edit is None:
-                    edit = self._editor.edit_selection
-                result = edit(selected, instruction)
-            except Exception:
-                fail()
-                return
-            if not valid():
-                emit("cancelled", 0)
-                return
-            if (
-                not isinstance(result, str)
-                or not result.strip()
-                or len(result) > MAX_TEXT_CHARS
-                or not _is_supported_text(result)
-            ):
-                fail()
-                return
-            self._notify_edit_recovery(selected, result)
-            applied = False
-            if self._selection is not None:
-                try:
-                    with self._keystroke_lock:
-                        applied = bool(self._selection.replace(snapshot, result))
-                except Exception:
-                    applied = False
-            if applied:
-                emit("updated", len(result))
-            else:
-                emit("ready_to_copy", 0)
         except Exception:
             fail()
         finally:
@@ -3796,11 +3494,14 @@ class DirectPipeline:
                     # The conversation is still open, so its panel must stop waiting.
                     self._ask_state("failed", None)
             if progress_job is not None:
-                terminal = _EDIT_PROGRESS_OUTCOMES.get(last_event)
-                if terminal is None:
-                    self._progress_cancel(progress_job)
+                if hermes_offline["active"] and last_event == "edit_failed":
+                    self._progress_finish(progress_job, "edit_failed", "hermes_offline")
                 else:
-                    self._progress_finish(progress_job, *terminal)
+                    terminal = _EDIT_PROGRESS_OUTCOMES.get(last_event)
+                    if terminal is None:
+                        self._progress_cancel(progress_job)
+                    else:
+                        self._progress_finish(progress_job, *terminal)
             if temp_path is not None:
                 try:
                     os.unlink(temp_path)
@@ -4132,8 +3833,6 @@ class DirectPipeline:
             self._closed = True
             executor = self._executor
             dictation_executor = self._dictation_executor
-            editor = self._editor
-            asker = self._asker
             edit_active = self._edit_active
         detach = getattr(self._on_conversation, "detach_pipeline", None)
         if callable(detach):
@@ -4141,16 +3840,6 @@ class DirectPipeline:
                 detach(self)
             except Exception:
                 pass
-        if edit_active:
-            for tool in (editor, asker):
-                if tool is None:
-                    continue
-                cancel = getattr(tool, "cancel", None)
-                if callable(cancel):
-                    try:
-                        cancel()
-                    except Exception:
-                        pass
         if executor is not None:
             executor.shutdown(wait=wait)
         if dictation_executor is not None:
@@ -4442,7 +4131,10 @@ class DirectSink:
         )
         self._cancel_session(stale)
         pipeline = self._pipeline
-        has_asker = getattr(pipeline, "_asker", None) is not None
+        getter = getattr(getattr(pipeline, "_on_conversation", None), "hermes_asker", None)
+        has_asker = callable(getter) and getter() is not None
+        if not has_asker:
+            has_asker = getattr(pipeline, "_asker", None) is not None
         if has_asker:
             if self._meter is None:
                 self._meter = VoiceMeter(self._emit_level)
@@ -4792,8 +4484,6 @@ __all__ = [
     "MAX_OPUS_BYTES",
     "MAX_OPUS_FRAMES",
     "MAX_TEXT_CHARS",
-    "MinutesAsker",
-    "MinutesEditor",
     "MinutesNotFoundError",
     "MinutesPolisher",
     "MinutesTranscriber",
