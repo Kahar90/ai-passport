@@ -449,11 +449,31 @@ class DesktopGatewayTests(unittest.TestCase):
         with self.assertRaises(hg.GatewayError):
             self._run_ask(ws)
 
-    def test_timeout_raises(self):
+    def test_timeout_raises_and_interrupts_the_turn(self):
         ws = FakeWS([_resume_ok("sess-1"), _submit_ok()])
-        with mock.patch.object(hg, "TURN_TIMEOUT", 0.2):
+        with mock.patch.object(hg, "TURN_IDLE_TIMEOUT", 0.2):
             with self.assertRaises(hg.GatewayError):
                 self._run_ask(ws)
+        interrupt = [m for m in ws.sent if m.get("method") == "session.interrupt"]
+        self.assertEqual(len(interrupt), 1)
+        self.assertEqual(interrupt[0]["params"]["session_id"], "sess-1")
+
+    def test_events_keep_a_long_turn_alive(self):
+        ws = FakeWS([_resume_ok("sess-1"), _submit_ok()])
+
+        def feed():
+            for _ in range(8):
+                time.sleep(0.1)
+                ws.push(_event("sess-1", "adm-1", "tool.progress", {}))
+            ws.push(_event("sess-1", "adm-1", "message.complete", {"text": "done"}))
+
+        feeder = threading.Thread(target=feed)
+        with mock.patch.object(hg, "TURN_IDLE_TIMEOUT", 0.3):
+            feeder.start()
+            try:
+                self.assertEqual(self._run_ask(ws), "done")
+            finally:
+                feeder.join(timeout=5.0)
 
     # -- concurrency / no duplicates ---------------------------------------
 
@@ -695,8 +715,8 @@ class DesktopGatewayTests(unittest.TestCase):
             self.assertNotIn("session.resume", methods)
             create = ws.sent[0]["params"]
             self.assertEqual(create["title"], "Passport")
-            self.assertIsInstance(create["idempotency_key"], str)
-            self.assertTrue(create["idempotency_key"])
+            self.assertIsInstance(create["request_id"], str)
+            self.assertTrue(create["request_id"])
             self.assertEqual(ws.sent[1]["params"]["session_id"], "new-sess")
             saved = json.loads(chat_path.read_text(encoding="utf-8"))
             self.assertEqual(saved, {"version": 1, "session": "stored-1"})
@@ -746,8 +766,8 @@ class DesktopGatewayTests(unittest.TestCase):
                 thread.join(timeout=5.0)
                 client.close()
             self.assertTrue(result.get("raised"))
-            self.assertFalse(chat_path.exists() and "session" in json.loads(
-                chat_path.read_text(encoding="utf-8")))
+            saved = json.loads(chat_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved, {"version": 1, "session": "stored-1"})
 
     def test_passport_chat_second_ask_resumes_saved_id(self):
         import tempfile

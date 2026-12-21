@@ -44,6 +44,24 @@ def compose_prompt(
     return body + "\n\n" + "\n".join(blocks)
 
 
+# Hermes has its own terminal and computer tools, but their approval prompts
+# never reach the user from a ▼ request. These lines send that work to
+# Passport, which shows its own consent and progress.
+_ACTION_HINTS = (
+    ("task", "To do something on this computer, call Passport's do_on_computer tool "
+             "instead of using your own terminal or computer tools."),
+    ("walkthrough", "To show the user how to do something on their screen, call "
+                    "Passport's show_me_how tool."),
+)
+
+
+def _with_hints(prompt: str, allowed: frozenset) -> str:
+    hints = [text for kind, text in _ACTION_HINTS if kind in allowed]
+    if not hints:
+        return prompt
+    return prompt + "\n\n" + "\n".join(hints)
+
+
 class HermesAsker:
     """Send one request to Hermes and map its tool call to an AskResult."""
 
@@ -63,11 +81,12 @@ class HermesAsker:
         on_state=None,
     ) -> AskResult:
         self.last_walkthrough = None
+        allowed = frozenset(allowed)
         token = self._hands.open_turn(allowed)
         try:
             reply = self._gateway.ask(
                 target,
-                prompt,
+                _with_hints(prompt, allowed),
                 on_chunk=on_chunk,
                 on_state=on_state,
                 images=images,

@@ -141,6 +141,17 @@ class HermesAskerTests(unittest.TestCase):
         self.assertEqual(gateway.calls[0]["images"], [image])
         self.assertTrue(result.used_screen)
 
+    def test_prompt_names_passport_tools_only_for_allowed_actions(self):
+        gateway = _FakeGateway(reply="ok")
+        asker, _ = self._asker(gateway)
+        asker.ask("sess", "hi", allowed=("replace",))
+        self.assertEqual(gateway.calls[0]["prompt"], "hi")
+        asker.ask("sess", "hi", allowed=("task", "walkthrough"))
+        prompt = gateway.calls[1]["prompt"]
+        self.assertTrue(prompt.startswith("hi\n\n"))
+        self.assertIn("do_on_computer", prompt)
+        self.assertIn("show_me_how", prompt)
+
     def test_gateway_error_closes_turn_and_propagates(self):
         from bridge.hermes_gateway import GatewayError
 

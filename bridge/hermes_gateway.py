@@ -39,7 +39,10 @@ DISCOVERY_TIMEOUT = 30.0
 CONNECT_TIMEOUT = 15.0
 RESUME_TIMEOUT = 20.0
 SUBMIT_TIMEOUT = 20.0
-TURN_TIMEOUT = 120.0
+# A turn may run for minutes while Hermes works, so the wait ends only when
+# Hermes goes quiet for TURN_IDLE_TIMEOUT, or after TURN_MAX_TIMEOUT in all.
+TURN_IDLE_TIMEOUT = 120.0
+TURN_MAX_TIMEOUT = 1200.0
 
 # Provider env vars that must not leak into the discovery subprocess.
 _STRIP_PREFIXES = ("HERMES_", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_")
@@ -579,7 +582,7 @@ class DesktopGateway:
         try:
             result = conn.request(
                 "session.create",
-                {"title": "Passport", "idempotency_key": pending},
+                {"title": "Passport", "request_id": pending},
                 timeout=RESUME_TIMEOUT,
             )
         except GatewayError:
@@ -597,9 +600,10 @@ class DesktopGateway:
             self._active_session = session_id
             self._active_generation = None
 
-        reply = self._submit_and_wait(conn, session_id, text, on_chunk, on_state, images)
+        # Keep the chat from now on, even if this first turn fails: the next
+        # ask resumes it instead of creating another one.
         self._write_chat_state({"version": 1, "session": stored_session_id})
-        return reply
+        return self._submit_and_wait(conn, session_id, text, on_chunk, on_state, images)
 
     def _chat_file(self) -> Path:
         if self._chat_path is not None:
@@ -719,7 +723,8 @@ class DesktopGateway:
             self._drop_connection(conn)
             raise
 
-        deadline = time.monotonic() + TURN_TIMEOUT
+        started = time.monotonic()
+        deadline = started + TURN_IDLE_TIMEOUT
         admission_id: Optional[str] = None
         submit_received = False
         chunks: List[str] = []
@@ -802,6 +807,9 @@ class DesktopGateway:
         try:
             while True:
                 message = conn.recv(deadline)
+                deadline = min(
+                    time.monotonic() + TURN_IDLE_TIMEOUT, started + TURN_MAX_TIMEOUT
+                )
                 method = message.get("method")
                 if method != "event":
                     if message.get("id") == submit_id and (
@@ -850,7 +858,21 @@ class DesktopGateway:
                 final = process_event(params)
                 if final is not None:
                     return final
-        except GatewayError:
+        except GatewayError as exc:
+            if submit_received and not isinstance(exc, GatewayCancelled):
+                # Stop the turn we gave up on, so the chat is not left busy
+                # (for example waiting on an approval nobody can see).
+                try:
+                    conn.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": conn.next_id(),
+                            "method": "session.interrupt",
+                            "params": {"session_id": session_id, "hold_queue": True},
+                        }
+                    )
+                except Exception:
+                    pass
             self._drop_connection(conn)
             raise
 
