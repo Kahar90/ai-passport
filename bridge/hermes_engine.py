@@ -87,6 +87,96 @@ def find_hermes_executable(configured: Optional[str] = None) -> Optional[str]:
     return shutil.which("hermes.exe") or shutil.which("hermes")
 
 
+def _find_launcher() -> Optional[str]:
+    """Locate the official ``hermes`` launcher, on PATH or in LOCALAPPDATA."""
+
+    found = shutil.which("hermes.exe") or shutil.which("hermes")
+    if found:
+        return found
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        candidate = Path(local_appdata) / "hermes" / "bin" / "hermes.exe"
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            return None
+    return None
+
+
+def _find_package_venv(launcher: str) -> Optional[str]:
+    """Find the newest package venv python beside a launcher's ``bin`` folder.
+
+    The official launcher re-bootstraps a dependency runtime inside every
+    non-default ``HERMES_HOME`` and its worker crashes, so launching the
+    installed package's own venv directly is the reliable path. The venv lives
+    at ``<root>\\installs\\*\\environments\\*\\venv`` and the sibling
+    ``workspace\\hermes_cli\\__init__.py`` marks a usable install.
+    """
+
+    try:
+        root = Path(launcher).parent.parent
+    except (OSError, ValueError):
+        return None
+    installs = root / "installs"
+    try:
+        if not installs.is_dir():
+            return None
+    except OSError:
+        return None
+    best: Optional[Path] = None
+    best_mtime = -1.0
+    try:
+        install_dirs = list(installs.glob("*"))
+    except OSError:
+        return None
+    for install in install_dirs:
+        try:
+            environments = list(install.glob("environments"))
+        except OSError:
+            continue
+        for env_root in environments:
+            try:
+                env_dirs = list(env_root.glob("*"))
+            except OSError:
+                continue
+            for env in env_dirs:
+                python = env / "venv" / "Scripts" / "python.exe"
+                marker = env / "workspace" / "hermes_cli" / "__init__.py"
+                try:
+                    if not python.is_file() or not marker.is_file():
+                        continue
+                    mtime = python.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime > best_mtime:
+                    best_mtime = mtime
+                    best = python
+    return str(best) if best is not None else None
+
+
+def find_hermes_command(configured: Optional[str] = None) -> Optional[List[str]]:
+    """Return the argv to launch Hermes ACP, or None when none is found.
+
+    With ``configured`` set, keep the explicit-path behaviour. Otherwise find
+    the official launcher and, when it has a usable package venv, run that
+    venv's python directly (the launcher re-bootstraps and hangs per scope).
+    """
+
+    if configured:
+        executable = find_hermes_executable(configured)
+        if executable is None:
+            return None
+        return [executable, "acp"]
+    launcher = _find_launcher()
+    if launcher is None:
+        return None
+    python = _find_package_venv(launcher)
+    if python is not None:
+        return [python, "-m", "hermes_cli.main", "acp"]
+    return [launcher, "acp"]
+
+
 def redact_secrets(text: str) -> str:
     """Strip ``sk-...`` tokens and ``api_key: ...`` style values from text."""
 
@@ -119,14 +209,15 @@ class HermesSession:
         config: HermesConfig,
         scope_id: str,
         *,
-        executable: str,
+        command: List[str],
         persistent: bool = True,
         env_provider: Optional[Callable[[], Dict[str, str]]] = None,
         process_factory: Any = None,
     ) -> None:
         self.config = config
         self.scope_id = scope_id
-        self.executable = executable
+        self.command = list(command)
+        self.executable = self.command[0]
         self.persistent = persistent
         self._env_provider = env_provider
         self._process_factory = process_factory
@@ -244,7 +335,7 @@ class HermesSession:
         if os.name == "nt":
             kwargs["creationflags"] = CREATE_NO_WINDOW
         factory = self._process_factory if callable(self._process_factory) else subprocess.Popen
-        return factory([self.executable, "acp"], **kwargs)
+        return factory(list(self.command), **kwargs)
 
     def _ensure_process(self) -> Any:
         if self._process is not None:
@@ -571,7 +662,7 @@ class HermesEngine:
         env = self._env_provider() if self._env_provider else os.environ
         if not env.get("DEEPSEEK_API_KEY", "").strip():
             return False
-        return find_hermes_executable(self.config.executable) is not None
+        return find_hermes_command(self.config.executable) is not None
 
     def warm(self, scope_id: str, persistent: bool = True) -> None:
         """Start a scope's session on a daemon thread so the next ask is warm."""
@@ -608,10 +699,12 @@ class HermesEngine:
             return False
         return session.ready()
 
-    def _executable(self) -> str:
-        executable = find_hermes_executable(self.config.executable)
-        if executable:
-            return executable
+    def _command(self) -> List[str]:
+        if callable(self._process_factory):
+            return ["hermes", "acp"]
+        command = find_hermes_command(self.config.executable)
+        if command:
+            return command
         raise HermesUnavailableError("Hermes executable not found")
 
     def _session_for(self, scope_id: str, persistent: bool) -> HermesSession:
@@ -624,7 +717,7 @@ class HermesEngine:
         session = HermesSession(
             self.config,
             scope_id,
-            executable=self._executable(),
+            command=self._command(),
             persistent=persistent,
             env_provider=self._env_provider,
             process_factory=self._process_factory,
