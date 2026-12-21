@@ -245,6 +245,8 @@ class ConnectEventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_connect_reason_code(asyncio.TimeoutError()), 1)
         self.assertEqual(_connect_reason_code(TimeoutError()), 1)
         self.assertEqual(_connect_reason_code(ble.BleDeviceNotFound("x")), 2)
+        BleakDeviceNotFoundError = type("BleakDeviceNotFoundError", (Exception,), {})
+        self.assertEqual(_connect_reason_code(BleakDeviceNotFoundError("x")), 2)
         self.assertEqual(_connect_reason_code(OSError(5, "io")), 3)
         self.assertEqual(_connect_reason_code(ValueError("x")), 9)
 

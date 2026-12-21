@@ -59,7 +59,12 @@ def _connect_reason_code(exc: BaseException) -> int:
     message = str(exc).casefold()
     if "timeout" in message or "timed out" in message:
         return 1
-    if type(exc).__name__ in ("BleDeviceNotFound", "BleDeviceError"):
+    # Bleak re-raises its own BleakDeviceNotFoundError through BleakTransport.
+    if type(exc).__name__ in (
+        "BleDeviceNotFound",
+        "BleDeviceError",
+        "BleakDeviceNotFoundError",
+    ):
         return 2
     if type(exc).__name__ in ("BleGattError", "BleProtocolError", "BlePairingError"):
         return 3
