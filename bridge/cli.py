@@ -25,6 +25,9 @@ DEFAULT_LIMIT = 0.95
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_RECONNECT_DELAY = 0.5
 DEFAULT_SCAN_TIMEOUT = 5.0
+SEARCH_LOG_EVERY = 60
+SEARCH_BACKOFF_START = 0.5
+SEARCH_BACKOFF_MAX = 4.0
 SELF_TEST_FRAME = b"\xf8\xff\xfe"
 SELF_TEST_FRAMES = 3
 _ADDRESS_RE = re.compile(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
@@ -459,6 +462,7 @@ async def _search_for_address(
     resolver = discover or scan_until_seen
     selector = select or ble.select_device
     attempt = 0
+    backoff = SEARCH_BACKOFF_START
     local_loaded = False
     local_value: Optional[str] = None
     while not stop.is_set():
@@ -467,10 +471,12 @@ async def _search_for_address(
             device = selector(devices, raw)
         except ble.BleDeviceNotFound:
             attempt += 1
-            emit("searching", attempt)
             if known_address is not None:
                 return known_address
-            await _wait_or_stop(stop, args.reconnect_delay)
+            if attempt == 1 or attempt % SEARCH_LOG_EVERY == 1:
+                emit("searching", attempt)
+            await _wait_or_stop(stop, backoff)
+            backoff = min(backoff * 2.0, SEARCH_BACKOFF_MAX)
             continue
         except ble.BleUnavailable:
             # Bluetooth is off or missing. Keep the session, and with it Ask.
@@ -478,6 +484,7 @@ async def _search_for_address(
             emit("bluetooth_off", attempt)
             await _wait_or_stop(stop, args.reconnect_delay)
             continue
+        backoff = SEARCH_BACKOFF_START
         advertisement = getattr(device, "passport_advertisement", None)
         if advertisement is not None and advertisement.pairing_window_open:
             # The window is open for a new computer. Connecting now would take its place.
@@ -847,6 +854,19 @@ async def _run_bridge(
     except (ValueError, OSError):
         handler_installed = False
     exit_code = 0
+    timeout_logged = [False]
+
+    def runner_emit(name: str, number: int) -> None:
+        # A sleeping Passport makes a known-address connect time out every cycle.
+        # Log that timeout once per search streak, until a real connection resets it.
+        if name == "connected":
+            timeout_logged[0] = False
+        elif name == "connect_error" and number == 1:
+            if timeout_logged[0]:
+                return
+            timeout_logged[0] = True
+        emit(name, number)
+
     try:
         while True:
             runner = BridgeRunner(
@@ -856,7 +876,7 @@ async def _run_bridge(
                 control,
                 sender,
                 name=name,
-                on_event=emit,
+                on_event=runner_emit,
                 edit_enabled=edit_enabled,
             )
             try:

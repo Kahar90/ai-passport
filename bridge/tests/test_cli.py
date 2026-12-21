@@ -865,7 +865,7 @@ class RuntimeTests(unittest.TestCase):
         )
         self.assertEqual(code, 0, out)
         self.assertEqual(len(scans), 3)
-        self.assertEqual(events[:2], [("searching", 1), ("searching", 2)])
+        self.assertEqual([e for e in events if e[0] == "searching"], [("searching", 1)])
         self.assertEqual(transport.connects, 1)
 
     def test_run_bridge_ambiguous_name_still_fails(self):
