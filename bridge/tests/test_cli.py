@@ -362,6 +362,83 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("releases 0", out)
         self.assertIn("aborts 0", out)
 
+    def test_run_bridge_builds_runtime_before_the_passport_is_found(self):
+        # Ask runs on the computer, so it works while the Passport is out of range.
+        built = []
+        closed = []
+        seen_while_searching = []
+
+        def factory(args, outbound):
+            built.append(True)
+            return FakeSink(), FakeControl(), lambda: closed.append(True)
+
+        async def discover(timeout):
+            raise ble.BleDeviceNotFound("no Passport")
+
+        args = cli.build_parser().parse_args(
+            ["--device", "Passport", "--reconnect-delay", "0"]
+        )
+        stop = asyncio.Event()
+
+        def on_event(name, number):
+            if name == "searching":
+                seen_while_searching.append(bool(built))
+                stop.set()
+
+        code, out = run_captured(
+            lambda: asyncio.run(
+                cli._run_bridge(
+                    args,
+                    transport=FakeTransport(),
+                    sender=FakeSender(),
+                    on_event=on_event,
+                    discover=discover,
+                    runtime_factory=factory,
+                    stop_event=stop,
+                )
+            )
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(seen_while_searching, [True])
+        self.assertEqual(closed, [True])
+
+    def test_run_bridge_keeps_searching_while_bluetooth_is_off(self):
+        # Bluetooth off must not end the session, or Ask goes down with it.
+        events = []
+        closed = []
+
+        async def discover(timeout):
+            raise ble.BleUnavailable("BLE scan failed")
+
+        args = cli.build_parser().parse_args(
+            ["--device", "Passport", "--reconnect-delay", "0"]
+        )
+        stop = asyncio.Event()
+
+        def on_event(name, number):
+            events.append((name, number))
+            if len(events) == 2:
+                stop.set()
+
+        code, out = run_captured(
+            lambda: asyncio.run(
+                cli._run_bridge(
+                    args,
+                    transport=FakeTransport(),
+                    sender=FakeSender(),
+                    on_event=on_event,
+                    discover=discover,
+                    runtime_factory=lambda a, o: (
+                        FakeSink(), FakeControl(), lambda: closed.append(True)
+                    ),
+                    stop_event=stop,
+                )
+            )
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(events, [("bluetooth_off", 1), ("bluetooth_off", 2)])
+        self.assertEqual(closed, [True])
+
     def test_run_bridge_cleans_custom_name_for_hello(self):
         transport = FakeTransport()
         sender = FakeSender()
@@ -790,35 +867,6 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(len(scans), 3)
         self.assertEqual(events[:2], [("searching", 1), ("searching", 2)])
         self.assertEqual(transport.connects, 1)
-
-    def test_run_bridge_stop_ends_search_without_runtime(self):
-        built = []
-        stop = asyncio.Event()
-
-        async def discover(timeout):
-            stop.set()
-            return []
-
-        def factory(args, outbound):
-            built.append(True)
-            return FakeSink(), FakeControl(), lambda: None
-
-        args = cli.build_parser().parse_args(["--device", "Passport Minutes"])
-        code, out = run_captured(
-            lambda: asyncio.run(
-                cli._run_bridge(
-                    args,
-                    transport=FakeTransport(),
-                    sender=FakeSender(),
-                    on_event=lambda name, number: None,
-                    discover=discover,
-                    runtime_factory=factory,
-                    stop_event=stop,
-                )
-            )
-        )
-        self.assertEqual(code, 0, out)
-        self.assertEqual(built, [])
 
     def test_run_bridge_ambiguous_name_still_fails(self):
         async def discover(timeout):

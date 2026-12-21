@@ -1758,6 +1758,36 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(passport.main([], bridge_cli=cli), 0)
         self.assertEqual(taken.asked, 1)
 
+    def test_first_setup_closed_without_a_passport_installs_once_named(self):
+        # The companion works without the hardware, so it installs like a paired app.
+        for named in (True, False):
+            with self.subTest(named=named):
+                fake = FakeBridge()
+                launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+                self.addCleanup(launcher.stop)
+                sign_in = FakeSignIn(available=True)
+                original = passport.needs_setup
+                passport.needs_setup = lambda: not named
+                self.addCleanup(setattr, passport, "needs_setup", original)
+                observed = {}
+
+                def play(icon, ui):
+                    on_paired, on_closed = ui.setups[-1]
+                    on_closed(False)
+                    observed["started"] = wait_until(lambda: fake.active == 1)
+                    observed["installed"] = wait_until(lambda: sign_in.on, timeout=1.0)
+
+                run_fake_tray(
+                    passport.parse_tray_args(cli, []),
+                    play,
+                    bridge_cli=fake,
+                    launcher=launcher,
+                    first_run=True,
+                    sign_in=sign_in,
+                )
+                self.assertTrue(observed["started"])
+                self.assertEqual(observed["installed"], named)
+
     def test_set_up_stops_bridge_then_reconnects_with_the_new_name(self):
         fake = FakeBridge()
         launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
@@ -2757,6 +2787,35 @@ class AskTrayTests(unittest.TestCase):
         snips[0].finish(image)
         panel = state["panels"][0]
         view, activate = panel.shows[-1]
+        self.assertEqual(view.notice, STARTING_TEXT)
+        self.assertFalse(activate)
+
+    def test_snip_after_the_session_closed_shows_starting_notice(self):
+        # A closed session must not leave Ask silently dead.
+        from bridge.ask import AskImage
+        from bridge.ask_panel import STARTING_TEXT
+        from bridge.direct import DirectPipeline
+
+        snips = []
+        controller, state = ask_controller(
+            FakeSelectionSource(None),
+            snip_factory=lambda root, scale: snips.append(FakeSnip(root, scale))
+            or snips[-1],
+        )
+        old = DirectPipeline(
+            object(), object(), object(), object(),
+            asker=object(), on_conversation=controller,
+        )
+        current = DirectPipeline(
+            object(), object(), object(), object(),
+            asker=object(), on_conversation=controller,
+        )
+        old.close()
+        self.assertIs(controller._current_pipeline(), current)
+        current.close()
+        controller.trigger()
+        snips[0].finish(AskImage("image/png", b"\x89PNG\r\n\x1a\n" + b"0" * 8))
+        view, activate = state["panels"][0].shows[-1]
         self.assertEqual(view.notice, STARTING_TEXT)
         self.assertFalse(activate)
 

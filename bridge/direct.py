@@ -4123,6 +4123,12 @@ class DirectPipeline:
             agent_executor = self._agent_executor
             agent_cancel = self._agent_cancel
             self._agent_cancel = None
+        detach = getattr(self._on_conversation, "detach_pipeline", None)
+        if callable(detach):
+            try:
+                detach(self)
+            except Exception:
+                pass
         if agent_cancel is not None:
             try:
                 agent_cancel()

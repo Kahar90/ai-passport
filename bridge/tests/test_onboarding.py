@@ -110,6 +110,8 @@ class PagesTests(unittest.TestCase):
         page = page_for(SetupState(step=Step.FIND))
         self.assertEqual(page.image, "menu-pair")
         self.assertIn("Pair a computer", page.body)
+        # The companion works without the hardware, so setup never traps the user here.
+        self.assertEqual(page.button, "Use without a Passport")
 
     def test_failed_step_shows_the_reason(self):
         failed = SetupState(step=Step.FAILED, error=FAILURES[PairOutcome.REJECTED])

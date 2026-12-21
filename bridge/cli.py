@@ -472,6 +472,12 @@ async def _search_for_address(
                 return known_address
             await _wait_or_stop(stop, args.reconnect_delay)
             continue
+        except ble.BleUnavailable:
+            # Bluetooth is off or missing. Keep the session, and with it Ask.
+            attempt += 1
+            emit("bluetooth_off", attempt)
+            await _wait_or_stop(stop, args.reconnect_delay)
+            continue
         advertisement = getattr(device, "passport_advertisement", None)
         if advertisement is not None and advertisement.pairing_window_open:
             # The window is open for a new computer. Connecting now would take its place.
@@ -756,16 +762,6 @@ async def _run_bridge(
         name = clean_name(raw_name)
         if not name:
             raise ValueError("name must not be empty")
-    address = await _search_for_address(
-        args,
-        stop,
-        emit,
-        discover=discover,
-        select=select,
-        local_address=local_address,
-    )
-    if address is None:
-        return 0
     if runtime_factory is None:
         builder = (
             _build_cable_runtime if args.mode == "cable" else _build_direct_runtime
@@ -801,8 +797,28 @@ async def _run_bridge(
     factory_kwargs: dict = {}
     if _accepts_param(runtime_factory, "progress"):
         factory_kwargs["progress"] = progress
+    # Built before the search: Ask runs on the computer and must work while the
+    # Passport is still out of range.
     sink, control, close = runtime_factory(args, sender, **factory_kwargs)
     receiver = Receiver(sink, control)
+    address = None
+    try:
+        address = await _search_for_address(
+            args,
+            stop,
+            emit,
+            discover=discover,
+            select=select,
+            local_address=local_address,
+        )
+    finally:
+        if address is None:
+            try:
+                close()
+            except Exception:
+                pass
+    if address is None:
+        return 0
 
     def edit_enabled() -> bool:
         if getattr(args, "mode", "direct") != "direct":
