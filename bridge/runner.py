@@ -49,6 +49,30 @@ def _error_type_code(exc: BaseException) -> int:
     return 1
 
 
+def _connect_reason_code(exc: BaseException) -> int:
+    """Reason code for a failed connect: 1 timeout, 2 not found, 3 GATT/protocol, 9 other."""
+
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return 1
+    # Bleak often wraps a sleeping-device timeout in a BleakError or OSError
+    # whose message says "timeout"/"timed out" rather than raising TimeoutError.
+    message = str(exc).casefold()
+    if "timeout" in message or "timed out" in message:
+        return 1
+    # Bleak re-raises its own BleakDeviceNotFoundError through BleakTransport.
+    if type(exc).__name__ in (
+        "BleDeviceNotFound",
+        "BleDeviceError",
+        "BleakDeviceNotFoundError",
+    ):
+        return 2
+    if type(exc).__name__ in ("BleGattError", "BleProtocolError", "BlePairingError"):
+        return 3
+    if isinstance(exc, OSError):
+        return 3
+    return 9
+
+
 class BridgeRunner:
     """Connect, drain notifications and tick timers until the link ends."""
 
@@ -197,8 +221,10 @@ class BridgeRunner:
 
         self._sender.bind(loop, self._transport)
         writer_task: Optional[asyncio.Task] = None
+        connected = False
         try:
             mtu = await self._connect(on_packet, on_disconnect)
+            connected = True
             self._emit("connected", mtu)
             self._sender.send(self._hello)
             edit_sent = False
@@ -265,7 +291,7 @@ class BridgeRunner:
             if is_auth_error(exc):
                 auth_error = True
             else:
-                self._emit("connect_error", _numeric_error(exc))
+                self._emit("connect_error", _connect_reason_code(exc))
         finally:
             now = self._clock()
             try:
@@ -284,7 +310,8 @@ class BridgeRunner:
                 await self._transport.disconnect()
             except Exception:
                 pass
-            self._emit("disconnected", 0)
+            if connected:
+                self._emit("disconnected", 0)
             if auth_error:
                 self._emit("not_paired", 1)
 

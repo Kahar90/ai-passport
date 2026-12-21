@@ -140,6 +140,12 @@ class SpotlightStateTests(unittest.TestCase):
         self.spotlight_mod = spotlight_mod
         self._orig_window = spotlight_mod._SpotWindow
         spotlight_mod._SpotWindow = _StubWindow
+        self._orig_monotonic = spotlight_mod.time.monotonic
+        self.addCleanup(
+            setattr, spotlight_mod.time, "monotonic", self._orig_monotonic
+        )
+        self._now = 100.0
+        spotlight_mod.time.monotonic = lambda: self._now
         self.root = tk.Tk()
         self.root.withdraw()
         self.monitors = [LEFT, PRIMARY]

@@ -25,6 +25,9 @@ DEFAULT_LIMIT = 0.95
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_RECONNECT_DELAY = 0.5
 DEFAULT_SCAN_TIMEOUT = 5.0
+SEARCH_LOG_EVERY = 60
+SEARCH_BACKOFF_START = 0.5
+SEARCH_BACKOFF_MAX = 4.0
 SELF_TEST_FRAME = b"\xf8\xff\xfe"
 SELF_TEST_FRAMES = 3
 _ADDRESS_RE = re.compile(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
@@ -459,6 +462,7 @@ async def _search_for_address(
     resolver = discover or scan_until_seen
     selector = select or ble.select_device
     attempt = 0
+    backoff = SEARCH_BACKOFF_START
     local_loaded = False
     local_value: Optional[str] = None
     while not stop.is_set():
@@ -467,10 +471,12 @@ async def _search_for_address(
             device = selector(devices, raw)
         except ble.BleDeviceNotFound:
             attempt += 1
-            emit("searching", attempt)
             if known_address is not None:
                 return known_address
-            await _wait_or_stop(stop, args.reconnect_delay)
+            if attempt == 1 or attempt % SEARCH_LOG_EVERY == 1:
+                emit("searching", attempt)
+            await _wait_or_stop(stop, backoff)
+            backoff = min(backoff * 2.0, SEARCH_BACKOFF_MAX)
             continue
         except ble.BleUnavailable:
             # Bluetooth is off or missing. Keep the session, and with it Ask.
@@ -478,6 +484,7 @@ async def _search_for_address(
             emit("bluetooth_off", attempt)
             await _wait_or_stop(stop, args.reconnect_delay)
             continue
+        backoff = SEARCH_BACKOFF_START
         advertisement = getattr(device, "passport_advertisement", None)
         if advertisement is not None and advertisement.pairing_window_open:
             # The window is open for a new computer. Connecting now would take its place.
@@ -847,6 +854,24 @@ async def _run_bridge(
     except (ValueError, OSError):
         handler_installed = False
     exit_code = 0
+    # Reason codes already logged in this search streak, before any connection.
+    # A sleeping Passport fails the same way every cycle, so log each distinct
+    # reason once until a real connection resets the streak.
+    logged_codes: set = set()
+
+    reset_events = ("connected", "bluetooth_off", "elsewhere", "pairing", "not_paired")
+
+    def runner_emit(name: str, number: int) -> None:
+        # A state change (connected, Bluetooth back on, Passport left another
+        # computer) starts a fresh streak, so the next failure is logged again.
+        if name in reset_events:
+            logged_codes.clear()
+        elif name == "connect_error":
+            if number in logged_codes:
+                return
+            logged_codes.add(number)
+        emit(name, number)
+
     try:
         while True:
             runner = BridgeRunner(
@@ -856,7 +881,7 @@ async def _run_bridge(
                 control,
                 sender,
                 name=name,
-                on_event=emit,
+                on_event=runner_emit,
                 edit_enabled=edit_enabled,
             )
             try:
@@ -874,7 +899,7 @@ async def _run_bridge(
                 next_address = await _search_for_address(
                     args,
                     stop,
-                    emit,
+                    runner_emit,
                     discover=discover,
                     select=select,
                     local_address=local_address,
