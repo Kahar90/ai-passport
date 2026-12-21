@@ -514,7 +514,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(transport.connects, 2)
         self.assertEqual(
-            events[:3], [("disconnected", 0), ("not_paired", 1), ("connected", 131)]
+            events[:2], [("not_paired", 1), ("connected", 131)]
         )
         self.assertEqual(sender.packets, [hello_packet(default_name())])
 

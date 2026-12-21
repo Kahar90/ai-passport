@@ -576,7 +576,8 @@ class DesktopGatewayTests(unittest.TestCase):
             finally:
                 client.close()
         kwargs = fake.calls[0][1]
-        self.assertGreaterEqual(kwargs["ping_timeout"], 45)
+        self.assertIsNone(kwargs["ping_interval"])
+        self.assertIsNone(kwargs["ping_timeout"])
 
     def test_warm_replaces_a_dropped_connection(self):
         first, second = FakeWS([]), FakeWS([])
