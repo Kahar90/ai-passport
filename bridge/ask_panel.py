@@ -1240,6 +1240,10 @@ class _PanelGuard:
 class AskPanel:
     """Tk panel driven only by PanelView; actions leave through on_action."""
 
+    _anim_id: Optional[str] = None
+    _fade_id: Optional[str] = None
+    _wave_id: Optional[str] = None
+    _fine = False  # the 1 ms timer of Windows
     _glyphs: Dict[str, str] = SYMBOL_GLYPHS
 
     def __init__(
@@ -1259,9 +1263,7 @@ class AskPanel:
         self._content: Optional[tk.Frame] = None
         self._guard = _PanelGuard()
         self._animations = _animations_enabled()
-        self._anim_id: Optional[str] = None
         self._anim: Optional[Dict[str, Any]] = None
-        self._wave_id: Optional[str] = None
         self._wave_canvas: Optional[tk.Canvas] = None
         self._wave_bars: List[Tuple[int, float]] = []
         self._wave_bar_width = 3.0
@@ -1275,7 +1277,6 @@ class AskPanel:
         self._click_id: Optional[str] = None
         self._buttons_down = False
         self._notice_id: Optional[str] = None
-        self._fade_id: Optional[str] = None
         self._fade_start: Optional[float] = None
         self._veil: Optional[Veil] = None
         self._visible = False
@@ -1585,7 +1586,6 @@ class AskPanel:
             self._rect = start_rect
             self._apply_rect(start_rect)
             self._visible = True
-            _fine_timer(True)
             self._start_click_watch()
             if activate:
                 self.activate()
@@ -1626,8 +1626,7 @@ class AskPanel:
         self._stop_wave()
         self._wave_canvas = None
         self._wave_bars = []
-        if self._visible:
-            _fine_timer(False)
+        self._set_fine(False)
         self._stop_click_watch()
         self._visible = False
         self._anchor = None
@@ -1874,6 +1873,16 @@ class AskPanel:
         self._apply_rect(new_rect)
         self._set_alpha(1.0)
 
+    def _set_fine(self, on: bool) -> None:
+        if on != self._fine:
+            self._fine = on
+            _fine_timer(on)
+
+    def _next_frame(self, delay: int, work: Callable[[], None]) -> str:
+        """The fine timer costs battery. The click watch turns it off when nothing moves."""
+        self._set_fine(True)
+        return self._root.after(delay, work)
+
     def _cancel_anim(self) -> None:
         if self._anim_id is not None:
             try:
@@ -1941,7 +1950,7 @@ class AskPanel:
                     self._set_alpha(1.0)
                 return
         delay = next_frame_delay_ms(anim["start"], time.monotonic(), duration, ANIM_FPS)
-        self._anim_id = self._root.after(delay, self._tick_anim)
+        self._anim_id = self._next_frame(delay, self._tick_anim)
 
     def _hide_animated(self) -> None:
         self._stop_wave()
@@ -1963,8 +1972,7 @@ class AskPanel:
     def _finish_hide(self) -> None:
         self._cancel_anim()
         self._stop_wave()
-        if self._visible:
-            _fine_timer(False)
+        self._set_fine(False)
         self._stop_click_watch()
         self._visible = False
         self._entry_conversation = None  # a draft doesn't outlive the panel
@@ -2019,6 +2027,8 @@ class AskPanel:
         rect = self.bounds()
         if rect is None:
             return
+        if self._anim_id is None and self._fade_id is None and self._wave_id is None:
+            self._set_fine(False)
         down = _mouse_buttons_down()
         pressed = down and not self._buttons_down
         self._buttons_down = down
@@ -2107,7 +2117,7 @@ class AskPanel:
         except tk.TclError:
             self._fade_start = None
             return
-        self._fade_id = self._root.after(next_frame_delay_ms(start, time.monotonic(), ANSWER_FADE_MS), self._tick_fade)
+        self._fade_id = self._next_frame(next_frame_delay_ms(start, time.monotonic(), ANSWER_FADE_MS), self._tick_fade)
 
     def _copy_expired(self) -> None:
         self._copy_id = None
@@ -2141,7 +2151,7 @@ class AskPanel:
         self._wave_start = time.monotonic()
         self._update_wave()
         delay = wave_delay_ms(self._wave_start, time.monotonic(), WAVE_FPS)
-        self._wave_id = self._root.after(delay, self._tick_wave)
+        self._wave_id = self._next_frame(delay, self._tick_wave)
 
     def _tick_wave(self) -> None:
         self._wave_id = None
@@ -2149,7 +2159,7 @@ class AskPanel:
             return
         self._update_wave()
         delay = wave_delay_ms(self._wave_start, time.monotonic(), WAVE_FPS)
-        self._wave_id = self._root.after(delay, self._tick_wave)
+        self._wave_id = self._next_frame(delay, self._tick_wave)
 
     def _update_wave(self) -> None:
         canvas = self._wave_canvas

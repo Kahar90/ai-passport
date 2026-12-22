@@ -7,6 +7,7 @@ import time
 import unittest
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
+from unittest import mock
 
 from bridge.ask import AskConversation, AskImage, AskResult, AskSource, AskTurn
 from bridge.ask_panel import (
@@ -796,6 +797,34 @@ class PrepareTests(unittest.TestCase):
         root.update()
         self.assertIs(panel._top, top)
         self.assertTrue(top.winfo_viewable())
+
+
+class FineTimerTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_it_runs_only_while_something_moves(self):
+        try:
+            import tkinter as tk
+
+            root = tk.Tk()
+        except Exception:
+            self.skipTest("no display for tkinter")
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        calls = []
+        with mock.patch("bridge.ask_panel._fine_timer", calls.append), \
+                mock.patch("bridge.ask_panel._mouse_buttons_down", return_value=False):
+            panel = AskPanel(root, lambda *_: None)
+            self.addCleanup(panel.close)
+            panel.show(reduce(PanelView(), ("open", AskConversation.companion(0, web=False))))
+            self.assertEqual(calls, [True])
+            end = time.monotonic() + 3
+            while len(calls) < 2 and time.monotonic() < end:
+                root.update()
+                time.sleep(0.005)
+            self.assertEqual(calls, [True, False])
+            self.assertTrue(panel._visible)
+            panel.close()
+            self.assertEqual(calls, [True, False])
 
 
 class NextQuestionTests(unittest.TestCase):
