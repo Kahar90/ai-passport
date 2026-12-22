@@ -179,6 +179,13 @@ test('bars that fill in beat by beat stay one bar per column', () => {
   assert.equal(marksOf(CHART, "g.bars([12, 0, 0], {label: 'a'})", "g.bars([0, 15, 0], {label: 'b'})").filter(m => m.moves).length, 1);
 });
 
+test('two named series have one colour each, that of their name', () => {
+  const marks = marksOf(CHART, "g.bars([30, 15, 36], {colors: ['blue', 'green', 'orange'], label: 'price', values: true})", "g.bars([3, 4, 5], {colors: ['purple', 'red', 'teal'], label: 'hours'})");
+  const now = new Map(barsOf(marks).map(m => [m.n, m.color]));
+  for (const m of marks.filter(m => m.do === 'change2d' && m.color)) for (const n of m.targets) if (now.has(n)) now.set(n, m.color);
+  assert.deepEqual([...now.values()], ['blue', 'blue', 'blue', 'purple', 'purple', 'purple']);
+});
+
 test('a chart label stays by the chart', () => {
   // Written by Hermes: canvas places instead of values, and the words ran off the card.
   for (const line of ["g.label(140, 150, 'sum so far: RM 1,200 + RM 1,500 = RM 2,700', {align: 'start', size: 20})", "g.label(2, 20, 'words that are much too long for this place in the chart')"]) {

@@ -390,9 +390,11 @@ function chart(x, y, w, h, o) {
     bars: (data, o2) => {
       const o3 = options(o2), colors = Array.isArray(o3.colors) ? o3.colors : null;
       const unit = sx.names ? 1 : xTicks.length > 1 ? xTicks[1] - xTicks[0] : (sx.to - sx.from) / 5;
-      const colorOf = i => (colors && colors[i % colors.length]) || o3.color || 'blue';
-      const list = values(data).filter(d => d && finite(d[1]) && d[0] >= sx.from && d[0] <= sx.to);
       const name = typeof o3.label === 'string' ? o3.label : '';
+      // Passport: named series next to each other have one colour each, that of the name.
+      const others = name ? barSeries.filter(s => s.name && s.name !== name) : [];
+      const colorOf = i => (colors && colors[others.length ? 0 : i % colors.length]) || o3.color || 'blue';
+      const list = values(data).filter(d => d && finite(d[1]) && d[0] >= sx.from && d[0] <= sx.to);
       const again = list.length && barSeries.find(s => list.every(d => s.some(b => sameColumn(b.at, d[0]) && b.value === d[1])));
       if (again) {
         recolour(again, list, colorOf);
@@ -428,10 +430,12 @@ function chart(x, y, w, h, o) {
           if (b.tag) moves.push({ target: b.tag.id, dx });
         }));
         push({ do: 'change2d', moves });
+        others.forEach(s => recolour(s, s.map(b => [b.at]), () => s.color));
         aside = room / 2 - across / 2;
       }
       const series = list.map((d, i) => drawBar(d, across, aside, colorOf(i), o3)), first = series.length ? series[0].mark : null;
       series.name = name;
+      series.color = colorOf(0);
       if (first) barSeries.push(series);
       if (first && typeof o3.label === 'string' && o3.label) named(o3.label, colorOf(0));
       if (!first) warn('chart bars() had no values inside its axes; skipped');

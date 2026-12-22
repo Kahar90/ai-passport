@@ -149,6 +149,8 @@ class WantsDrawingTests(unittest.TestCase):
         for text in (
             "Zoom in on the escapement and show me, step by step, why it ticks.",
             "Now make the piston red",
+            "Now sort them from cheapest to most expensive",
+            "Double the orders. What changes?",
             "ok, hide the casing",
             "Can you label the parts?",
             "What happens in there? Take a closer look",
