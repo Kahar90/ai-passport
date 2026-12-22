@@ -294,6 +294,7 @@ class Receiver:
         if self.state is not State.ACTIVE:
             return
         if now - self._last_progress > self._stall_timeout:
+            self._salvage()
             self._abort(now, send_cancel=True)
             return
         if (
@@ -301,6 +302,7 @@ class Receiver:
             and self._end_deadline is not None
             and now >= self._end_deadline
         ):
+            self._salvage()
             self._abort(now, send_cancel=True)
             return
         self._request_gaps(now)
@@ -314,6 +316,7 @@ class Receiver:
         """
 
         if self.state is State.ACTIVE:
+            self._salvage()
             self._abort(now, send_cancel=False)
         self._last_session = None
         self._last_completed = None
@@ -389,6 +392,15 @@ class Receiver:
                 self._last_completed = self._session
                 self._last_completed_total = total
             self._go_idle()
+
+    def _salvage(self) -> None:
+        """The link failed, not the user: let the sink keep what it heard."""
+        salvage = getattr(self._audio, "salvage", None)
+        if callable(salvage):
+            try:
+                salvage()
+            except Exception:
+                pass
 
     def _abort_audio_safely(self) -> None:
         abort_audio = getattr(self._audio, "abort", None)

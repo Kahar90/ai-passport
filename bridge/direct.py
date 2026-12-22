@@ -74,12 +74,15 @@ from .guide import (
     too_long_text,
     wrong_controls,
 )
+from .hermes_asker import failure_text, is_offline
 from .protocol import STATUS_FAILED, TYPE_DONE, DictationStatus, status_packet
 from .status import status_from_direct_event
 from .voice_level import VoiceMeter
 
 MAX_OPUS_FRAMES = 6000
 MAX_OPUS_BYTES = 720000
+# Under half a second (60 ms a frame) there is nothing worth keeping.
+MIN_KEPT_FRAMES = 8
 MAX_TRANSCRIBE_TIMEOUT = 300.0
 MAX_WORKER_STDOUT_BYTES = 1_000_000
 MAX_WORKER_STDERR_BYTES = 65_536
@@ -1574,11 +1577,36 @@ class DirectPipeline:
         except Exception:
             pass
 
-    def _keep_failed_frames(self, frames: tuple) -> None:
+    def keep_interrupted(self, frames: tuple, edit: bool) -> None:
+        """The link failed while the user was talking: keep a dictation, and say so.
+
+        Reports ``recording_lost`` with 1 when the words can be recovered.
+        """
+        if len(frames) < MIN_KEPT_FRAMES:
+            return
+
+        def keep() -> None:
+            kept = False if edit else self._keep_failed_frames(frames)
+            self._status("recording_lost", 1 if kept else 0)
+
+        with self._lock:
+            if self._closed:
+                return
+            if self._dictation_executor is None:
+                self._dictation_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="bridge-dictation"
+                )
+            executor = self._dictation_executor
+        try:
+            executor.submit(keep)
+        except RuntimeError:
+            pass
+
+    def _keep_failed_frames(self, frames: tuple) -> bool:
         """Save one WAV built from the received frames when no temp WAV exists."""
 
         if self._failed_dir is None or not frames:
-            return
+            return False
         path: Optional[str] = None
         fd: Optional[int] = None
         try:
@@ -1587,10 +1615,10 @@ class DirectPipeline:
             for frame in frames:
                 chunk = self._decoder.decode(frame)
                 if len(pcm) + len(chunk) > MAX_PCM_BYTES:
-                    return
+                    return False
                 pcm.extend(chunk)
             if not pcm:
-                return
+                return False
             fd, path = tempfile.mkstemp(
                 prefix="passport_", suffix=".wav", dir=self._temp_dir
             )
@@ -1598,8 +1626,9 @@ class DirectPipeline:
             fd = None
             write_wav(path, bytes(pcm))
             self._keep_failed_wav(path)
+            return True
         except Exception:
-            pass
+            return False
         finally:
             if fd is not None:
                 try:
@@ -2484,14 +2513,8 @@ class DirectPipeline:
                 log["started"] = False
                 log["window"] = None
                 emit("guide_done", log["number"])
-            if code == 3:
-                message = "Hermes couldn't answer. Check its model setup in Hermes Desktop."
-            elif code == 1:
-                message = "Hermes is offline. Install Hermes Desktop, then try again."
-            else:
-                message = "Hermes is offline. Start Hermes Desktop, then try again."
             if ask_job and ask_live():
-                self._ask_state("failed", message)
+                self._ask_state("failed", failure_text(code))
             fail()
 
         def guide_done(window: Any) -> None:
@@ -3495,7 +3518,13 @@ class DirectPipeline:
                     self._ask_state("failed", None)
             if progress_job is not None:
                 if hermes_offline["active"] and last_event == "edit_failed":
-                    self._progress_finish(progress_job, "edit_failed", "hermes_offline")
+                    self._progress_finish(
+                        progress_job,
+                        "edit_failed",
+                        "hermes_offline"
+                        if is_offline(hermes_offline["code"])
+                        else "hermes_failed",
+                    )
                 else:
                     terminal = _EDIT_PROGRESS_OUTCOMES.get(last_event)
                     if terminal is None:
@@ -4264,6 +4293,12 @@ class DirectSink:
                 self._cancel_session(session)
             self._cancel_progress(handoff_job)
 
+    def salvage(self) -> None:
+        """The link failed mid-recording: hand over what was heard before abort()."""
+        keep = getattr(self._pipeline, "keep_interrupted", None)
+        if self._capturing and self._frames and callable(keep):
+            keep(tuple(self._frames), self._kind != "dictation")
+
     def abort(self) -> None:
         session = self._session
         self._session = None
@@ -4302,7 +4337,11 @@ class DirectControl:
         self._pipeline = pipeline
         self._selection = selection
         self._edit_enabled = edit_enabled
+        # Dictation and requests run side by side, so a new press of one must
+        # not cancel a job of the other.
         self._epoch = 0
+        self._edit_epoch = 0
+        self._recording_edit = False
         self._closed = False
         self._session_lock = threading.Lock()
         self._session: Optional[int] = None
@@ -4314,7 +4353,9 @@ class DirectControl:
         return not self._closed and token == self._epoch
 
     def is_edit_valid(self, token: int) -> bool:
-        return self.is_valid(token) and self.edit_available()
+        return (
+            not self._closed and token == self._edit_epoch and self.edit_available()
+        )
 
     @property
     def dictation_busy(self) -> bool:
@@ -4349,6 +4390,7 @@ class DirectControl:
         if self._pipeline is not None and self._pipeline.busy:
             raise OverlapError("previous dictation is still processing")
         self._epoch += 1
+        self._recording_edit = False
         hwnd = self._focus.current()
         if not isinstance(hwnd, int):
             hwnd = 0
@@ -4362,7 +4404,8 @@ class DirectControl:
             return False
         if self._pipeline is not None and self._pipeline_any_busy():
             raise OverlapError("previous dictation is still processing")
-        self._epoch += 1
+        self._edit_epoch += 1
+        self._recording_edit = True
         try:
             snapshot = self._selection.capture()
         except Exception:
@@ -4382,14 +4425,14 @@ class DirectControl:
                 desktop_target = None
         if desktop_target is None:
             self._sink.begin_edit(
-                self._epoch,
+                self._edit_epoch,
                 snapshot,
                 self.is_edit_valid,
                 window=window,
             )
         else:
             self._sink.begin_edit(
-                self._epoch,
+                self._edit_epoch,
                 snapshot,
                 self.is_edit_valid,
                 window=window,
@@ -4402,11 +4445,17 @@ class DirectControl:
         self.releases += 1
 
     def abort(self) -> None:
-        self._epoch += 1
+        """Cancel the current dictation or request, never the other kind's job."""
+        if self._recording_edit:
+            self._edit_epoch += 1
+        else:
+            self._epoch += 1
         with self._session_lock:
             self._session = None
         self._sink.abort()
-        self._cancel_fast()
+        other = "dictation_busy" if self._recording_edit else "ask_busy"
+        if getattr(self._pipeline, other, False) is not True:
+            self._cancel_fast()
         self.aborts += 1
 
     def _cancel_fast(self) -> None:

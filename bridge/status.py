@@ -45,6 +45,7 @@ def status_from_direct_event(event: str, number: int = 0) -> Optional[DictationS
         "ms_total",
         "ms_answer",
         "hermes_unavailable",
+        "recording_lost",
         "guide_started",
         "guide_done",
     ):

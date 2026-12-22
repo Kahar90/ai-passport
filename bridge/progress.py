@@ -19,16 +19,17 @@ SKIP_AFTER_SECONDS = 5.0
 
 _RECORDING_PHASES = ("recording", "recording_edit")
 # A voice edit runs the same two timed stages as dictation: the spoken command
-# is transcribed locally, then DeepSeek applies it to the selection.
+# is transcribed locally, then Hermes applies it to the selection.
 _FIRST_STAGES = ("transcribing", "edit_transcribing")
-# A ▼ request goes to DeepSeek, which decides whether it edits, answers or starts a task.
+# A ▼ request goes to Hermes, which decides whether it edits, answers or starts a task.
 _SECOND_STAGES = ("polishing", "applying", "thinking")
 _ACTIVE_PHASES = _RECORDING_PHASES + _FIRST_STAGES + _SECOND_STAGES
 _TERMINAL_PHASES = ("typed", "failed", "edited", "edit_failed")
-_OUTCOMES = (
+OUTCOMES = frozenset((
     "empty", "polished", "skipped", "timeout", "fallback", "off",
     "updated", "answered", "copied", "select_text", "error",
-)
+    "hermes_offline", "hermes_failed",
+))
 
 
 class ProgressSnapshot(NamedTuple):
@@ -295,7 +296,7 @@ class DictationProgress:
     def _finish(self, job_id: int, phase: str, outcome: str) -> None:
         if phase not in _TERMINAL_PHASES:
             raise ValueError("phase must be a terminal phase")
-        if outcome not in _OUTCOMES and outcome != "":
+        if outcome not in OUTCOMES and outcome != "":
             raise ValueError("unsupported outcome")
         with self._lock:
             if self._job_id != job_id:
@@ -369,6 +370,7 @@ class DictationProgress:
 __all__ = [
     "DictationProgress",
     "DictationProgressSnapshot",
+    "OUTCOMES",
     "ProgressSnapshot",
     "SKIP_AFTER_SECONDS",
 ]

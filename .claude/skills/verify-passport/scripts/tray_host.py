@@ -210,15 +210,27 @@ class StandInPassport:
         link.on_packet(protocol.encode_packet(
             protocol.Packet(kind, self.session, sequence, payload)))
 
-    def talk(self, wav: str, button: str, cancel: bool) -> int:
-        """Hold ▲ or ▼, speak the WAV in real time, then let go or cancel."""
+    def talk(self, wav: str, button: str, cancel: bool, lose: int = 0, cut: int = 0,
+             fast: bool = False) -> int:
+        """Hold ▲ or ▼, speak the WAV in real time, then let go or cancel.
+
+        lose: every Nth audio packet is lost in the air the first time.
+        cut: the link drops after this many packets. fast: don't wait in real time.
+        """
         self.frames = opus_frames(wav)
         self.session = self.session % 65535 + 1
         self.send(protocol.TYPE_START if button == "up" else protocol.TYPE_EDIT_START, 0)
         begin = time.monotonic()
         for number, frame in enumerate(self.frames):
-            time.sleep(max(0.0, begin + number * 0.06 - time.monotonic()))
-            self.send(protocol.TYPE_AUDIO, number, frame)
+            if fast:
+                time.sleep(0.001)
+            else:
+                time.sleep(max(0.0, begin + number * 0.06 - time.monotonic()))
+            if cut and number == cut:
+                self.set_mode("off")
+                return number
+            if not lose or number % lose != lose - 1:
+                self.send(protocol.TYPE_AUDIO, number, frame)
         if cancel:
             self.send(protocol.TYPE_CANCEL, 0)
         else:
@@ -306,6 +318,7 @@ class StandInHermes:
         self.reply = None
         self.tool = None
         self.delay = 0.05
+        self.fail = None  # (how, after this many words), for the next answer only
         self.sockets: set = set()
 
     def start(self) -> None:
@@ -351,11 +364,29 @@ class StandInHermes:
             return answer.read().decode()
 
     def handle(self, socket) -> None:
-        self.sockets.add(socket)
-        images = 0
+        """Read on this thread and answer on another, so a stop can interrupt an answer."""
+        inbox: queue.Queue = queue.Queue()
+        stop = threading.Event()
+        threading.Thread(target=self.serve_turns, args=(socket, inbox, stop), daemon=True).start()
         try:
             for raw in socket:
                 message = json.loads(raw)
+                if message.get("method") == "session.interrupt":
+                    record("hermes", method="session.interrupt")
+                    stop.set()
+                    continue
+                inbox.put(message)
+        except Exception as exc:
+            print(f"hermes stub: {type(exc).__name__}: {exc}", flush=True)
+        finally:
+            stop.set()
+            inbox.put(None)
+
+    def serve_turns(self, socket, inbox, stop) -> None:
+        self.sockets.add(socket)
+        images = 0
+        try:
+            for message in iter(inbox.get, None):
                 method, params = message.get("method"), message.get("params") or {}
                 session = params.get("session_id")
 
@@ -373,7 +404,10 @@ class StandInHermes:
                     answer({"session_id": chat, "stored_session_id": chat})
                 elif method == "session.resume":
                     record("hermes", method=method, chat=session)
-                    answer({"session_id": session, "running": False})
+                    busy = self.fail is not None and self.fail[0] == "busy"
+                    if busy:
+                        self.fail = None
+                    answer({"session_id": session, "running": busy})
                 elif method == "image.attach_bytes":
                     images += 1
                     answer({})
@@ -381,6 +415,7 @@ class StandInHermes:
                     text = params.get("text", "")
                     record("hermes", method=method, chat=session, images=images, text=text)
                     images = 0
+                    stop.clear()
                     answer({"admission_id": uuid.uuid4().hex, "status": "accepted"})
                     tool, self.tool = self.tool, None
                     if tool:
@@ -390,9 +425,25 @@ class StandInHermes:
                     reply, self.reply = self.reply, None
                     if reply is None:
                         reply = "Stand-in Hermes got: " + text.splitlines()[0]
-                    for word in re.findall(r"\S+\s*", reply):
+                    fail, self.fail = self.fail, None
+                    words = re.findall(r"\S+\s*", reply)
+                    for word in words[:fail[1]] if fail else words:
                         event("message.delta", text=word)
-                        time.sleep(self.delay)
+                        if stop.wait(self.delay):
+                            break
+                    if fail and fail[0] == "hang":  # deaf never ends, not even when stopped
+                        stop.wait()
+                    if stop.is_set() and not (fail and fail[0] == "deaf"):
+                        event("message.complete", text="", status="interrupted")
+                        continue
+                    if fail and fail[0] == "error":
+                        event("error", message="stand-in failure")
+                        continue
+                    if fail and fail[0] == "drop":
+                        socket.close()
+                        return
+                    if fail and fail[0] == "deaf":
+                        continue
                     event("message.complete", text=reply, status="completed")
                 else:
                     record("hermes", method=method)
@@ -499,7 +550,9 @@ def describe(widget):
         text = next((c.cget("text") for c in widget.winfo_children() if isinstance(c, tk.Label)), "")
         return "switch", text, "on" if on is not None and on.get() else "off"
     if isinstance(widget, tk.Entry):
-        return "textbox", widget.get(), "focused" if widget.focus_get() is widget else ""
+        note = "disabled" if str(widget.cget("state")) != "normal" else (
+            "focused" if widget.focus_get() is widget else "")
+        return "textbox", widget.get(), note
     if isinstance(widget, tk.Text):
         kind = "textbox" if widget.cget("state") == "normal" else "text"
         return kind, widget.get("1.0", "end-1c"), ""
@@ -576,10 +629,15 @@ def text_target(window: str):
 
 def type_text(text: str, window: str, clear: bool) -> str:
     box = text_target(window)
+    if str(box.cget("state")) != "normal":
+        raise RuntimeError("the text box is disabled right now, so a user could not type")
     box.focus_force()
     if clear:
         box.delete(0 if isinstance(box, tk.Entry) else "1.0", "end")
     for char in text:
+        if ord(char) > 0xFF:  # no key on this keyboard; insert it as an input method does
+            box.insert("insert", char)
+            continue
         name = KEYSYMS.get(char) or ASCII_NAMES.get(char)
         if name is None:
             name = char if ord(char) < 128 else f"U{ord(char):04X}"
@@ -720,7 +778,10 @@ def command(request: dict):
         saved = passport.config.load()
         if saved is not None and saved.polish:
             raise RuntimeError("polish is on: it would send the text to the user's real AI provider")
-        return f"sent {PASSPORT.talk(request['wav'], request['button'], request['cancel'])} audio frames"
+        frames = PASSPORT.talk(request["wav"], request["button"], request["cancel"],
+                               request.get("lose") or 0, request.get("cut") or 0,
+                               request.get("fast", False))
+        return f"sent {frames} audio frames"
     if name == "passport":
         PASSPORT.set_mode(request["mode"])
         return "the stand-in Passport is " + request["mode"]
@@ -731,6 +792,8 @@ def command(request: dict):
             HERMES.reply = request["reply"]
         if request.get("tool"):
             HERMES.tool = tuple(request["tool"])
+        if request.get("fail"):
+            HERMES.fail = (request["fail"], int(request.get("after") or 0))
         if request.get("delay") is not None:
             HERMES.delay = float(request["delay"])
         return "ok"

@@ -292,7 +292,8 @@ def cmd_speak(run: Run, args) -> str:
                   "$s.SetOutputToWaveFile($env:VERIFY_WAV,$f);$s.Speak($env:VERIFY_TEXT);$s.Dispose()")
         subprocess.run(["powershell", "-NoProfile", "-Command", script], check=True, timeout=60,
                        env={**os.environ, "VERIFY_WAV": str(wav), "VERIFY_TEXT": args.text})
-    return run.ask("speak", wav=str(wav), button=args.button, cancel=args.cancel)
+    return run.ask("speak", wav=str(wav), button=args.button, cancel=args.cancel,
+                   lose=args.lose, cut=args.cut, fast=args.fast)
 
 
 def cmd_shot(run: Run, args) -> str:
@@ -355,6 +356,10 @@ def cmd_document(run: Run, args) -> str:
 def cmd_hermes(run: Run, args) -> str:
     if args.set in ("offline", "online"):
         return run.ask("hermes", offline=args.set == "offline")
+    if args.set == "fail":
+        return run.ask("hermes", fail=args.text, after=args.after)
+    if args.set == "delay":
+        return run.ask("hermes", delay=args.text)
     if not args.text:
         raise Problem("this needs text")
     if args.set == "reply":
@@ -403,11 +408,16 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--wav", help="a recording to use instead of the Windows voice")
     one.add_argument("--silence", action="store_true", help="two seconds of nothing")
     one.add_argument("--cancel", action="store_true", help="cancel on the Passport instead of letting go")
+    one.add_argument("--lose", type=int, default=0, metavar="N", help="lose every Nth audio packet once")
+    one.add_argument("--cut", type=int, default=0, metavar="N", help="drop the Bluetooth link after N packets")
+    one.add_argument("--fast", action="store_true", help="send a long recording faster than real time")
     one = add("passport", simple("passport", "mode"), "switch the stand-in Passport")
     one.add_argument("mode", choices=("on", "off", "pairing"))
     one = add("hermes", cmd_hermes, "script the stand-in Hermes")
-    one.add_argument("set", choices=("offline", "online", "reply", "replace_selection", "do_on_computer", "show_me_how"))
-    one.add_argument("text", nargs="?")
+    one.add_argument("set", choices=("offline", "online", "reply", "replace_selection", "do_on_computer", "show_me_how",
+                                    "fail", "delay"))
+    one.add_argument("text", nargs="?", help="fail: error, drop, hang, deaf or busy; delay: seconds per word")
+    one.add_argument("--after", type=int, default=0, help="fail after this many words")
     one = add("sent", cmd_sent, "what left the app: passport, hermes, paste, replace, clipboard, opened, notifications")
     one.add_argument("what", choices=("passport", "hermes", "paste", "replace", "clipboard", "opened", "notifications"))
     one = add("wait", cmd_wait, "wait for a text on screen or a log line")

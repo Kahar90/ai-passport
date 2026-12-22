@@ -171,6 +171,8 @@ class PanelView:
                 and getattr(self.conversation, "image", None) is not None
             ):
                 return "Ask about this area\u2026"
+            if self.conversation is not None and not self.conversation.text:
+                return "Ask anything\u2026"
             return "Ask about the selection\u2026"
         return "Ask a follow-up\u2026"
 
@@ -281,6 +283,7 @@ def reduce(view: PanelView, event: Any) -> PanelView:
         return replace(
             view,
             pending=question,
+            partial="",
             busy=True,
             replacing=False,
             listening=False,
@@ -371,7 +374,6 @@ def reduce(view: PanelView, event: Any) -> PanelView:
             replacing=False,
             listening=False,
             error=message or ERROR_TEXT,
-            partial="",
             copied=False,
             hands_free=None,
             hands_free_hint=None,
@@ -1538,6 +1540,7 @@ class AskPanel:
             _fine_timer(False)
         self._stop_click_watch()
         self._visible = False
+        self._entry_conversation = None  # a draft doesn't outlive the panel
         self._alpha = 0.0
         self._anchor = None
         self._avoid_target = None
@@ -2390,6 +2393,8 @@ class AskPanel:
                 bd=0,
             )
             question.pack(fill="x")
+        if not view.busy:
+            return
         status = tk.Frame(frame, bg=CARD_BG)
         status.pack(fill="x", pady=(self.px(6), 0))
         wave = self._make_wave(status, 1.6)
@@ -2576,6 +2581,8 @@ class AskPanel:
         conversation = view.conversation
         turns = conversation.turns if conversation is not None else ()
         thinking = view.busy and not view.listening and not view.replacing
+        # A failed question stays on screen, with the part of the answer that came.
+        thinking = thinking or bool(view.error and view.pending)
         if view.mode == "expanded" and conversation is not None:
             wrap = tk.Frame(host, bg=CARD_BG)
             wrap.pack(fill="both", expand=True)
@@ -3028,6 +3035,7 @@ class AskPanel:
             view.listening,
             view.pending,
             view.partial,
+            bool(view.error),
             inner_w,
         )
         expanded = view.mode == "expanded" and conversation is not None
@@ -3052,12 +3060,17 @@ class AskPanel:
                 if not managed and self._footer is not None:
                     frame.pack(fill="x", pady=(gap, 0), before=self._footer)
             if self._entry is not None and conversation is not self._entry_conversation:
-                self._entry_conversation = conversation
-                try:
-                    self._entry.configure(state="normal")
-                    self._entry.delete(0, "end")
-                except tk.TclError:
-                    pass
+                last, self._entry_conversation = self._entry_conversation, conversation
+                # The next turn of the same talk keeps what the user is typing.
+                same_talk = last is not None and bool(conversation.turns) and (
+                    not last.turns or last.turns[-1] in conversation.turns
+                )
+                if not same_talk:
+                    try:
+                        self._entry.configure(state="normal")
+                        self._entry.delete(0, "end")
+                    except tk.TclError:
+                        pass
             self._apply_entry_state()
         elif self._input_frame is not None:
             self._input_frame.pack_forget()
@@ -3151,7 +3164,8 @@ class AskPanel:
         if entry is None:
             return
         try:
-            entry.configure(state="disabled" if self._view.busy else "normal")
+            waiting = self._view.listening or self._view.replacing
+            entry.configure(state="disabled" if waiting else "normal")
         except tk.TclError:
             pass
         self._sync_hint()
@@ -3191,7 +3205,7 @@ class AskPanel:
     def _on_entry_click(self, _event: Any = None) -> None:
         self.activate()
         entry = self._entry
-        if entry is not None and not self._view.busy:
+        if entry is not None:
             try:
                 entry.focus_set()
             except tk.TclError:

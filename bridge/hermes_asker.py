@@ -18,6 +18,25 @@ REASON_NOT_INSTALLED = 1
 REASON_NOT_REACHABLE = 2
 REASON_REJECTED = 3
 REASON_OTHER = 4
+REASON_BUSY = 5
+
+_FAILURE_TEXT = {
+    REASON_NOT_INSTALLED: "Hermes is offline. Install Hermes Desktop, then try again.",
+    REASON_NOT_REACHABLE: "Hermes is offline. Start Hermes Desktop, then try again.",
+    REASON_REJECTED: "Hermes couldn't answer. Check its model setup in Hermes Desktop.",
+    REASON_BUSY: "Hermes is still busy in this chat. Try again in a moment.",
+}
+
+
+def failure_text(code: int) -> str:
+    """What to tell the user about one ``hermes_unavailable`` reason code."""
+
+    return _FAILURE_TEXT.get(code, "Hermes couldn't finish the answer. Try again.")
+
+
+def is_offline(code: int) -> bool:
+    return code in (REASON_NOT_INSTALLED, REASON_NOT_REACHABLE)
+
 
 _NOT_REACHABLE_WORDS = (
     "no target",
@@ -43,6 +62,8 @@ def reason_code(exc: BaseException) -> int:
         except TypeError:
             pass
     message = str(exc).strip().lower()
+    if message in ("session busy", "gateway busy"):
+        return REASON_BUSY
     if any(word in message for word in _NOT_REACHABLE_WORDS):
         return REASON_NOT_REACHABLE
     return REASON_OTHER
@@ -145,4 +166,10 @@ class HermesAsker:
         return AskResult("answer", reply, used_screen=used_screen)
 
 
-__all__ = ["HermesAsker", "compose_prompt", "reason_code"]
+__all__ = [
+    "HermesAsker",
+    "compose_prompt",
+    "failure_text",
+    "is_offline",
+    "reason_code",
+]

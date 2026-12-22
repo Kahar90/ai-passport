@@ -545,7 +545,7 @@ class HandsFreeControllerTests(unittest.TestCase):
         self.assertIn("microphone", message)
         self.assertIn("between answers", message)
         self.assertIn("stays on this computer", message)
-        self.assertIn("deepseek", message)
+        self.assertIn("hermes", message)
         self.assertIn("screenshots", message)
         self.assertIn("takes no computer actions", message)
         self.assertIn("esc", message)

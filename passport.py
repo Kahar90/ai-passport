@@ -76,7 +76,7 @@ DETAILS = {
     "ready": "Hold \u25b2 on the Passport and talk. Your words are typed where the cursor is.",
     "transcribing": "Turning your speech into text\u2026",
     "failed": "Your recording was kept. Choose Recover last dictation to try it again.",
-    "edit_failed": "Nothing was changed. Choose Copy original or Copy last edit in the tray if available.",
+    "edit_failed": "Nothing was changed. If Passport made an edit, you can copy it from the tray menu.",
     "select_text": "Select the text you want to edit before speaking your instruction.",
     "elsewhere": "Press OK on the Passport and choose this computer in the list.",
     "pairing": "The Passport is waiting for a new computer. Press \u25bc on it to cancel.",
@@ -97,6 +97,10 @@ COMPANION_HOTKEY_ID = 3
 COMPANION_HOTKEY_VK = 0x20
 COMPANION_HOTKEY_LABEL = "Ctrl+Alt+Space"
 STARTING_TEXT = "Passport is still starting."
+BUSY_TEXT = "Passport is still working on your last request. Try again in a moment."
+# A cancelled answer ends within hermes_gateway.CANCEL_GRACE; keep trying a bit longer.
+OPEN_RETRY_MS = 100
+OPEN_TRIES = 40
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
 DEFAULT_ICON_COLOUR = (24, 94, 168, 255)
@@ -335,6 +339,8 @@ class TrayLauncher:
         self._edit_lock = threading.Lock()
         self._last_edit_original: Optional[str] = None
         self._last_edit_result: Optional[str] = None
+        self._edit_ready = False  # this request produced an edit the user can copy
+        self._hermes_code = 0  # why Hermes couldn't answer this request, or 0
         self._session: Optional[_ActiveSession] = None
         self._generation = 0
         self._args: Any = None
@@ -538,6 +544,12 @@ class TrayLauncher:
             if (event == "recording" or event == "recording_edit"
                     or event == "task_stop_press"):
                 self._interrupt_ask_voice()
+            if event == "recording_lost":
+                self._recording_lost(bool(number), generation)
+            if event == "hermes_unavailable":
+                with self._state_lock:
+                    if generation == self._generation:
+                        self._hermes_code = int(number)
             if event == "cancelled":
                 # A cancelled job sends the device no status, so nothing else ends it here.
                 self._finish_request("Ready", generation)
@@ -587,6 +599,7 @@ class TrayLauncher:
                 if result is None:
                     self._last_edit_result = None
             if isinstance(result, str) and result:
+                self._edit_ready = True
                 if self._last_edit_result != result:
                     changed = True
                 self._last_edit_result = result
@@ -619,6 +632,38 @@ class TrayLauncher:
         with self._edit_lock:
             text = self._last_edit_original
         return self._copy_edit_text(text, "Original text copied, paste with Ctrl+V")
+
+    def _recording_lost(self, kept: bool, generation: int) -> None:
+        """Tell the user that the link dropped while they were talking."""
+        with self._state_lock:
+            if generation != self._generation:
+                return
+        self._notify_change()
+        self._notify(
+            "Passport lost the connection while you were talking. "
+            + (
+                "Your words up to then were kept. Choose Recover last dictation."
+                if kept
+                else "Nothing was sent. Say it again."
+            )
+        )
+
+    def _edit_failure(self) -> Tuple[str, str]:
+        """The status and the notice for a request that failed."""
+        from bridge.hermes_asker import failure_text, is_offline
+
+        code = self._hermes_code
+        if code:
+            status = "Hermes is offline" if is_offline(code) else "No answer"
+            return status, failure_text(code)
+        with self._edit_lock:
+            edited = self._edit_ready
+        if edited:
+            return (
+                "Edit failed",
+                "Edit failed. Choose Copy last edit or Copy original in the tray.",
+            )
+        return "No answer", "Passport couldn't finish that. Nothing was changed. Try again."
 
     def _finish_request(self, text: str, generation: Optional[int]) -> None:
         """Leave "Editing\u2026" or "Transcribing\u2026" when a job ends with nothing typed.
@@ -663,6 +708,9 @@ class TrayLauncher:
                 self._failure_reason = None
                 self._state = "transcribing"
                 self._status = "Editing\u2026"
+                self._hermes_code = 0
+            with self._edit_lock:
+                self._edit_ready = False
             self._notify_change()
         elif code == protocol.STATUS_UPDATED:
             with self._state_lock:
@@ -691,17 +739,16 @@ class TrayLauncher:
                 "Select the text to edit before speaking your instruction."
             )
         elif code == protocol.STATUS_EDIT_FAILED:
+            text, notice = self._edit_failure()
             with self._state_lock:
                 if generation is not None and generation != self._generation:
                     return
                 self._polishing = False
                 self._failure_reason = None
                 self._state = "edit_failed"
-                self._status = "Edit failed"
+                self._status = text
             self._notify_change()
-            self._notify(
-                "Edit failed. Choose Copy last edit or Copy original in the tray."
-            )
+            self._notify(notice)
         elif code == protocol.STATUS_READY_TO_COPY:
             with self._state_lock:
                 if generation is not None and generation != self._generation:
@@ -1573,6 +1620,7 @@ class AskPanelController:
         self._pipeline: Any = None
         self._last_question: Optional[str] = None
         self._epoch = 0
+        self._opening = 0
         self._replacing = False
         self._scope_registry = scope_registry
         self._local_pipeline_factory = local_pipeline_factory
@@ -1849,7 +1897,7 @@ class AskPanelController:
                     "Hands-free guide",
                     "Hands-free listens to this computer's microphone between answers.\n\n"
                     "Audio stays on this computer. Questions and app screenshots may go "
-                    "to DeepSeek. Passport takes no computer actions.\n\n"
+                    "to Hermes. Passport takes no computer actions.\n\n"
                     "Press Esc or Stop to end Hands-free.",
                     parent=parent,
                     default=messagebox.CANCEL,
@@ -2500,7 +2548,30 @@ class AskPanelController:
 
         self._schedule(work)
 
+    def _open_later(self, again: Callable[[int], None], tries: int) -> None:
+        """The last request is still ending: open as soon as it has.
+
+        Runs on the Tk thread. A newer press or a closed panel takes over.
+        """
+        pipeline = self._current_pipeline()
+        if not getattr(pipeline, "ask_busy", False):
+            return
+        after = getattr(self._root, "after", None)
+        if tries <= 0 or not callable(after):
+            self._apply(("notice", BUSY_TEXT), False)
+            return
+        self._opening += 1
+        token = self._opening
+        epoch = self._epoch
+
+        def work() -> None:
+            if self._opening == token and self._epoch == epoch:
+                again(tries - 1)
+
+        after(OPEN_RETRY_MS, work)
+
     def trigger(self) -> None:
+        self._opening += 1
         self.interrupt()
         snapshot = None
         try:
@@ -2519,9 +2590,10 @@ class AskPanelController:
         self._schedule(lambda: self._open_snapshot(snapshot))
 
     def trigger_companion(self) -> None:
+        self._opening += 1
         self._schedule(self._open_companion)
 
-    def _open_companion(self) -> None:
+    def _open_companion(self, tries: int = OPEN_TRIES) -> None:
         self.interrupt()
         pipeline = self._current_pipeline()
         if pipeline is None:
@@ -2539,6 +2611,7 @@ class AskPanelController:
         except Exception:
             started = False
         if not started:
+            self._open_later(self._open_companion, tries)
             return
         conversation = getattr(pipeline, "conversation", None)
         if conversation is None:
@@ -2601,7 +2674,7 @@ class AskPanelController:
             return
         self._schedule(lambda: self._open_image(image))
 
-    def _open_image(self, image: Any) -> None:
+    def _open_image(self, image: Any, tries: int = OPEN_TRIES) -> None:
         self.interrupt()
         pipeline = self._current_pipeline()
         if pipeline is None:
@@ -2615,6 +2688,7 @@ class AskPanelController:
         except Exception:
             started = False
         if not started:
+            self._open_later(lambda left: self._open_image(image, left), tries)
             return
         conversation = getattr(pipeline, "conversation", None)
         if conversation is None:
@@ -2622,7 +2696,7 @@ class AskPanelController:
         self._epoch += 1
         self._apply(("open", conversation), True)
 
-    def _open_snapshot(self, snapshot: Any) -> None:
+    def _open_snapshot(self, snapshot: Any, tries: int = OPEN_TRIES) -> None:
         self.interrupt()
         pipeline = self._current_pipeline()
         if pipeline is None:
@@ -2633,6 +2707,7 @@ class AskPanelController:
         except Exception:
             started = False
         if not started:
+            self._open_later(lambda left: self._open_snapshot(snapshot, left), tries)
             return
         conversation = getattr(pipeline, "conversation", None)
         if conversation is None:

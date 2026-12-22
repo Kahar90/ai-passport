@@ -635,6 +635,46 @@ class DesktopGatewayTests(unittest.TestCase):
 
     # -- cancel ------------------------------------------------------------
 
+    def test_a_cancelled_turn_that_never_ends_is_dropped(self):
+        ws = FakeWS([_resume_ok("sess-1"), _submit_ok()])
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", FakeConnect(ws)
+        ), mock.patch.object(hg, "CANCEL_GRACE", 0.2):
+            client = hg.DesktopGateway()
+            raised = []
+
+            def run():
+                try:
+                    client.ask("sess-1", "block")
+                except hg.GatewayError as exc:
+                    raised.append(type(exc))
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not any(
+                m.get("method") == "prompt.submit" for m in ws.sent
+            ):
+                time.sleep(0.01)
+            client.cancel()
+            client.cancel()  # a second press sends nothing more
+            thread.join(timeout=3.0)
+            self.assertFalse(thread.is_alive())
+            client.close()
+        self.assertEqual(raised, [hg.GatewayCancelled])
+        self.assertTrue(ws.closed)
+
+    def test_a_quiet_turn_is_not_reported_as_offline(self):
+        from bridge.hermes_asker import is_offline, reason_code
+
+        ws = FakeWS([_resume_ok("sess-1"), _submit_ok()])
+        with mock.patch.object(hg, "TURN_IDLE_TIMEOUT", 0.2):
+            with self.assertRaises(hg.GatewayError) as caught:
+                self._run_ask(ws)
+        self.assertFalse(is_offline(reason_code(caught.exception)))
+        self.assertEqual(reason_code(hg.GatewayError("session busy")), 5)
+        self.assertTrue(is_offline(reason_code(hg.GatewayError("gateway unavailable"))))
+
     def test_cancel_sends_interrupt_with_generation_guard(self):
         ws = FakeWS([
             _resume_ok("sess-1", generation="gen-42"),

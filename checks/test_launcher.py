@@ -2065,6 +2065,32 @@ class RequestEndsTests(unittest.TestCase):
         self.event("cancelled", 0)
         self.assertEqual(launcher.status, "Typed 12 characters")
 
+    def test_a_failed_request_says_what_failed(self):
+        notes = []
+        self.launcher.set_on_notify(lambda message, title: notes.append(message))
+        failed = protocol.DictationStatus.EDIT_FAILED(0)
+        for code, words, notice in (
+            (2, "Hermes is offline", "Start Hermes Desktop"),
+            (4, "No answer", "couldn't finish"),
+            (5, "No answer", "still busy"),
+            (0, "No answer", "Nothing was changed"),
+        ):
+            self.launcher.handle_dictation_status(protocol.DictationStatus.EDITING)
+            if code:
+                self.event("hermes_unavailable", code)
+            self.launcher.handle_dictation_status(failed)
+            self.assertEqual(self.launcher.status, words)
+            self.assertIn(notice, notes[-1])
+            self.assertNotIn("Copy last edit", notes[-1])
+
+    def test_a_lost_recording_is_reported(self):
+        notes = []
+        self.launcher.set_on_notify(lambda message, title: notes.append(message))
+        self.event("recording_lost", 1)
+        self.event("recording_lost", 0)
+        self.assertIn("Choose Recover last dictation", notes[0])
+        self.assertIn("Say it again", notes[1])
+
     def test_an_ending_from_an_older_session_is_ignored(self):
         launcher = self.launcher
         launcher.handle_dictation_status(protocol.DictationStatus.EDITING)
@@ -2105,8 +2131,10 @@ class VoiceEditTrayTests(unittest.TestCase):
         self.assertEqual(launcher.status, "Select text first")
         self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["edit_failed"])
         self.assertNotIn("audio was kept", notifications[-1][0])
+        launcher.handle_edit_recovery("helo", "hello")
         status_cb(protocol.DictationStatus.EDIT_FAILED(0))
         self.assertEqual(launcher.status, "Edit failed")
+        self.assertIn("Copy last edit", notifications[-1][0])
         self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["edit_failed"])
         self.assertNotIn("audio was kept", notifications[-1][0])
         status_cb(protocol.DictationStatus.READY_TO_COPY)
@@ -3321,6 +3349,34 @@ class ComputerUseControllerTests(unittest.TestCase):
         self.assertEqual(
             sent, [DictationStatus.TASK_WAITING, DictationStatus.TASK_ENDED(TASK_DONE)]
         )
+
+    def test_the_shortcut_opens_once_a_cancelled_answer_has_ended(self):
+        root = FakeRoot()
+        selection = SimpleNamespace(capture=lambda: SimpleNamespace(text="hello"))
+        controller, state = ask_controller(selection=selection, root=root)
+        pipeline = FakeAskPipeline()
+        controller.attach_pipeline(pipeline)
+        pipeline.accept, pipeline.ask_busy = False, True
+        controller.trigger()
+        self.assertEqual(state["panels"], [])
+        root.jobs.pop(0)[1]()  # still busy
+        pipeline.accept, pipeline.ask_busy = True, False
+        root.drain()
+        self.assertEqual(state["panels"][-1].view.mode, "compact")
+        self.assertIsNotNone(state["panels"][-1].view.conversation)
+
+    def test_the_shortcut_never_fails_silently(self):
+        root = FakeRoot()
+        selection = SimpleNamespace(capture=lambda: SimpleNamespace(text="hello"))
+        controller, state = ask_controller(selection=selection, root=root)
+        pipeline = FakeAskPipeline()
+        controller.attach_pipeline(pipeline)
+        pipeline.accept, pipeline.ask_busy = False, True
+        controller.trigger()
+        controller.trigger()  # only the newest press keeps trying
+        root.drain()
+        self.assertEqual(state["panels"][-1].view.notice, passport.BUSY_TEXT)
+        self.assertEqual(len(state["panels"][-1].shows), 1)
 
     def test_task_controller_built_lazily_once_and_stopped_on_close(self):
         built = []

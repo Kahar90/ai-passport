@@ -54,6 +54,8 @@ SUBMIT_TIMEOUT = 20.0
 # Hermes goes quiet for TURN_IDLE_TIMEOUT, or after TURN_MAX_TIMEOUT in all.
 TURN_IDLE_TIMEOUT = 120.0
 TURN_MAX_TIMEOUT = 1200.0
+# How long a cancelled turn may take to end by itself before its socket is dropped.
+CANCEL_GRACE = 2.0
 
 # Provider env vars that must not leak into the discovery subprocess.
 _STRIP_PREFIXES = ("HERMES_", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_")
@@ -338,6 +340,8 @@ class DesktopGateway:
         self._lock = threading.Lock()
         self._conn: Optional[_Connection] = None
         self._inflight = False
+        self._turn = 0
+        self._cancelled_turn = 0
         self._closed = False
         self._active_session: Optional[str] = None
         self._active_generation: Optional[Any] = None
@@ -531,6 +535,8 @@ class DesktopGateway:
             if self._inflight:
                 raise GatewayError("gateway busy")
             self._inflight = True
+            self._turn += 1
+            turn = self._turn
             self._active_session = session_id
             self._active_generation = None
         try:
@@ -539,6 +545,10 @@ class DesktopGateway:
                     text, on_chunk, on_state, image_list, new_chat=new_chat
                 )
             return self._ask_locked(session_id, text, on_chunk, on_state, image_list)
+        except GatewayError as exc:
+            if self._cancelled_turn == turn and not isinstance(exc, GatewayCancelled):
+                raise GatewayCancelled("gateway cancelled") from exc
+            raise
         finally:
             with self._lock:
                 self._inflight = False
@@ -759,6 +769,9 @@ class DesktopGateway:
         on_state: Optional[Callable[[str], None]],
         images: List[Any],
     ) -> str:
+        if self._cancelled_turn == self._turn:
+            # Cancelled while the connection was still coming up.
+            raise GatewayCancelled("gateway cancelled")
         submission_id = uuid.uuid4().hex
         submit_id = conn.next_id()
         try:
@@ -955,6 +968,9 @@ class DesktopGateway:
                 except Exception:
                     pass
             self._drop_connection(conn)
+            if submit_received and str(exc) == "gateway timeout":
+                # Hermes took the question and went quiet; it is not offline.
+                raise GatewayError("turn went quiet") from exc
             raise
 
     def _drop_connection(self, conn: _Connection) -> None:
@@ -970,15 +986,19 @@ class DesktopGateway:
 
         Sends ``session.interrupt`` with ``hold_queue=true`` guarded by the
         generation captured at resume, so a stale cancel can never touch a
-        different turn. Never approves anything.
+        different turn. Never approves anything. If Hermes doesn't end the turn
+        within ``CANCEL_GRACE``, the socket is dropped so the caller is free again.
         """
 
         with self._lock:
             conn = self._conn
             session_id = self._active_session
             generation = self._active_generation
-            inflight = self._inflight
-        if conn is None or not inflight or session_id is None:
+            turn = self._turn
+            if not self._inflight or self._cancelled_turn == turn:
+                return
+            self._cancelled_turn = turn
+        if conn is None or session_id is None:
             return
         params: Dict[str, Any] = {"session_id": session_id, "hold_queue": True}
         if generation is not None:
@@ -996,6 +1016,16 @@ class DesktopGateway:
                 )
             except Exception:
                 pass
+            end = time.monotonic() + CANCEL_GRACE
+            while time.monotonic() < end:
+                with self._lock:
+                    if not self._inflight or self._turn != turn:
+                        return
+                time.sleep(0.05)
+            with self._lock:
+                stuck = self._inflight and self._turn == turn
+            if stuck:
+                self._drop_connection(conn)
 
         threading.Thread(
             target=_send, name="hermes-gateway-cancel", daemon=True

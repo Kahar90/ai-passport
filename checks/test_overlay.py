@@ -180,7 +180,7 @@ class PresenterTests(unittest.TestCase):
                     self.assertEqual(home.polishing_icon, "off")
                 else:
                     self.assertEqual(home.polishing, "Pending")
-                    self.assertEqual(home.polishing_label, "Edit \u00b7 DeepSeek")
+                    self.assertEqual(home.polishing_label, "Request \u00b7 Hermes")
                 self.assertTrue(home.live)
                 self.assertFalse(hasattr(home, "text"))
 
@@ -247,7 +247,7 @@ class PresenterTests(unittest.TestCase):
                 home = overlay.breakdown_view(
                     snap(phase=phase, job_id=9, total_s=3.0, outcome=outcome)
                 )
-                self.assertEqual(home.heading, "Last edit")
+                self.assertEqual(home.heading, "Last request")
                 self.assertFalse(home.live)
                 self.assertEqual(home.transcription_label, "Command \u00b7 Local")
         no_selection = overlay.breakdown_view(

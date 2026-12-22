@@ -16,6 +16,8 @@ import tkinter.font as tkfont
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
+from .progress import OUTCOMES
+
 if TYPE_CHECKING:
     from .progress import DictationProgress
 
@@ -65,12 +67,6 @@ EDIT_DONE_PHASES = frozenset(("edited", "edit_failed"))
 PHASES = frozenset(
     ("idle", "recording", "recording_edit", "transcribing", "polishing", "typed", "failed")
 ) | EDIT_ACTIVE_PHASES | EDIT_DONE_PHASES
-OUTCOMES = frozenset(
-    (
-        "empty", "polished", "skipped", "timeout", "fallback", "off",
-        "updated", "answered", "copied", "select_text", "error", "hermes_offline",
-    )
-)
 
 # Finished voice edits: (pill label, pill hint, warning, home detail, outcome).
 EDIT_RESULTS = {
@@ -109,6 +105,13 @@ EDIT_RESULTS = {
         True,
         "Hermes is offline. Start Hermes Desktop, then try again.",
         "Hermes offline",
+    ),
+    "hermes_failed": (
+        "No answer",
+        "Hermes couldn't finish. Try again",
+        True,
+        "Hermes couldn't finish this one. Try again.",
+        "No answer",
     ),
 }
 
@@ -545,7 +548,7 @@ def _edit_breakdown(phase: str, outcome: str, snapshot: Any) -> BreakdownView:
     total = f"{_seconds(_field(snapshot, 'total_s', 0.0))} total"
     labels = {
         "transcription_label": "Command \u00b7 Local",
-        "polishing_label": "Edit \u00b7 DeepSeek",
+        "polishing_label": "Request \u00b7 Hermes",
     }
     if phase == "recording_edit":
         elapsed = _seconds(_field(snapshot, "total_s", 0.0))
@@ -585,9 +588,9 @@ def _edit_breakdown(phase: str, outcome: str, snapshot: Any) -> BreakdownView:
             heading="Applying edit" if phase == "applying" else "Thinking",
             total=total,
             detail=(
-                "Waiting for DeepSeek to edit the selection."
+                "Waiting for Hermes to edit the selection."
                 if phase == "applying"
-                else "DeepSeek is working out whether to edit, answer or start a task."
+                else "Hermes is working out whether to edit, answer or start a task."
             ),
             outcome_label="In progress",
             transcription=command,
@@ -613,7 +616,7 @@ def _edit_breakdown(phase: str, outcome: str, snapshot: Any) -> BreakdownView:
     return BreakdownView(
         phase=phase,
         outcome=outcome,
-        heading="Last edit",
+        heading="Last request",
         total=total,
         detail=detail,
         outcome_label=name,

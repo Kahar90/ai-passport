@@ -119,6 +119,22 @@ class PanelViewTests(unittest.TestCase):
         self.assertEqual(reduce(answered, "replace_started"), answered)
 
 
+class FailedQuestionTests(unittest.TestCase):
+    def test_a_failed_question_keeps_its_words_and_partial_answer(self):
+        view = PanelView(mode="compact", conversation=make_conversation())
+        view = reduce(view, ("typed_submit", "Why?"))
+        view = reduce(view, ("stream", "Because"))
+        view = reduce(view, ("failed", "Hermes couldn't finish."))
+        self.assertEqual((view.pending, view.partial, view.busy), ("Why?", "Because", False))
+        self.assertEqual(reduce(view, ("typed_submit", "Why?")).partial, "")
+
+    def test_the_placeholder_only_mentions_a_selection_that_exists(self):
+        with_text = PanelView(mode="compact", conversation=make_conversation("hello"))
+        without = PanelView(mode="compact", conversation=AskConversation.companion(0))
+        self.assertIn("selection", with_text.placeholder)
+        self.assertNotIn("selection", without.placeholder)
+
+
 class SourceSitesTests(unittest.TestCase):
     def test_source_sites_hosts_order_and_limit(self):
         sources = (

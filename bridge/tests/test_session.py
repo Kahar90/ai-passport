@@ -201,6 +201,27 @@ class TimeoutAndAbortTests(unittest.TestCase):
         rx.disconnect(T0 + 0.03)
         self.assertEqual(control.releases, 1)
 
+    def test_a_failed_link_salvages_the_recording_but_a_cancel_does_not(self):
+        def lost(rx):
+            rx.disconnect(T0 + 0.02)
+
+        def stalled(rx):
+            rx.tick(T0 + 60)
+
+        def cancelled(rx):
+            rx.receive(Packet(TYPE_CANCEL, SESSION, 0), T0 + 0.02)
+
+        for end_it, kept in ((lost, 1), (stalled, 1), (cancelled, 0)):
+            with self.subTest(end_it=end_it.__name__):
+                rx, sink, _control = make_receiver()
+                saves = []
+                sink.salvage = lambda: saves.append(len(sink.frames))
+                start(rx)
+                rx.receive(audio(0), T0 + 0.01)
+                end_it(rx)
+                self.assertEqual(len(saves), kept)
+                self.assertFalse(rx.is_active)
+
     def test_device_cancel_releases_without_cancel_echo(self):
         rx, audio_sink, control = make_receiver()
         start(rx)
