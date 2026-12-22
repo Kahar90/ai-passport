@@ -12,7 +12,9 @@ import time
 import unittest
 
 from bridge.direct import (
+    DirectControl,
     DirectPipeline,
+    DirectSink,
     MAX_POLISH_STDOUT_BYTES,
     MAX_TEXT_CHARS,
     MinutesNotFoundError,
@@ -417,6 +419,75 @@ class PipelinePolishTests(unittest.TestCase):
         self.assertEqual(polisher.inputs, [])
         self.assertEqual(paster.texts, ["raw text"])
         self.assertNotIn(("polishing", 0), events)
+
+    def test_a_program_started_ahead_is_let_go_however_the_recording_ends(self):
+        def talk(sink, control):
+            control.press()
+            for _ in range(8):
+                sink.write(b"\x01")
+
+        def turned_off(sink, control, state):
+            state["on"] = False
+            sink.flush()
+
+        def cancelled(sink, control, state):
+            control.abort()
+
+        def link_lost(sink, control, state):
+            control.link_lost()
+
+        def too_long(sink, control, state):
+            sink._max_frames = 8
+            sink.write(b"\x01")
+
+        def another_window(sink, control, state):
+            state["focus"].hwnd = 9
+            sink.flush()
+
+        def no_words(sink, control, state):
+            state["transcriber"].text = ""
+            sink.flush()
+
+        for end in (turned_off, cancelled, link_lost, too_long, another_window, no_words):
+            with self.subTest(end=end.__name__):
+                waiting = RunningProcess(b"")
+                polisher = MinutesPolisher("C:/Apps/Minutes.exe", popen=FakePopen(waiting))
+                state = {"on": True, "focus": FakeFocus(7), "transcriber": FakeTranscriber("raw")}
+                paster = FakePaster()
+                pipeline = DirectPipeline(
+                    FakeDecoder(), state["transcriber"], paster, state["focus"],
+                    polisher=polisher, polish_enabled=lambda: state["on"])
+                sink = DirectSink(pipeline)
+                control = DirectControl(sink, state["focus"], None, pipeline=pipeline)
+                try:
+                    talk(sink, control)
+                    self.assertTrue(wait_until(lambda: polisher._waiting is waiting))
+                    end(sink, control, state)
+                    self.assertTrue(pipeline.wait_idle(5))
+                    self.assertTrue(wait_until(lambda: waiting.killed))
+                    self.assertEqual(paster.texts, ["raw"] if end is turned_off else [])
+                finally:
+                    pipeline.close()
+
+    def test_a_program_that_the_next_dictation_waits_for_stays(self):
+        waiting = RunningProcess(b"")
+        polisher = MinutesPolisher("C:/Apps/Minutes.exe", popen=FakePopen(waiting))
+        on = [False]
+        pipeline = DirectPipeline(
+            FakeDecoder(), FakeTranscriber("raw"), FakePaster(), FakeFocus(7),
+            polisher=polisher, polish_enabled=lambda: on[0])
+        self.addCleanup(pipeline.close)
+
+        def next_one_begins(_text):
+            on[0] = True
+            pipeline.expect_dictation()
+            self.assertTrue(wait_until(lambda: polisher._waiting is waiting))
+            on[0] = False
+
+        pipeline._paster.paste = next_one_begins
+        self.run_job(pipeline)
+        time.sleep(0.05)
+        self.assertFalse(waiting.killed)
 
     def test_polish_error_or_invalid_result_falls_back_to_exact_original(self):
         for polisher in (

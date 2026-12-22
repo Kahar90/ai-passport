@@ -23,8 +23,9 @@ from .pc_mic import SILENT_PEAK, MicError, OpusFrames, PcMic
 KEEP_BEFORE_MS = 400
 # People let go of the key while the last word is still ringing.
 TAIL_SECONDS = 0.10
-# After this many quiet blocks of 20 ms no word rings on, so only the sound that Windows
-# still holds has to come in.
+# After this many blocks of 20 ms with nothing but the quiet room, no word rings on, so only
+# the sound that Windows still holds has to come in. Any sound in it brings back the full wait.
+# What the shorter wait leaves out is at most 40 ms behind 220 ms of quiet: no word fits there.
 QUIET_BLOCKS = 8
 # A silent press this short was a shortcut that never came, so it ends quietly.
 SHORT_SECONDS = 1.2
@@ -289,6 +290,9 @@ class PcVoice:
         if mic is None or not (self._recording or self._held is not None):
             self._close_mic()
             return
+        ending = getattr(self._sink, "ending", None)
+        if callable(ending):
+            ending()
         released = self._clock()
         if mic.quiet_blocks >= QUIET_BLOCKS:
             self._listen_on(min(mic.delay, TAIL_SECONDS))
@@ -314,6 +318,9 @@ class PcVoice:
 
     def _hand_over(self, mic: Any) -> None:
         """The recording is complete: let the pipeline turn it into text."""
+        sound_ends = getattr(self._sink, "sound_ends", None)
+        if callable(sound_ends) and hasattr(self._encoder, "samples"):
+            sound_ends(self._encoder.samples)
         self._send(self._encoder.finish())
         self._recording = False
         self._close_mic()

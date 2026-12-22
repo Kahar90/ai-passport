@@ -409,9 +409,14 @@ numbers, never the user's words. It's safe to read and quote.
   `event_generate` from the posting thread: it waits until Tk has time.
 - A character that the font doesn't have makes Windows search all fonts, 0.3 seconds the first
   time. A hidden ✓ behind a picture cost the main window that.
-- Measure dictation with voices that end in 0, 150 and 300 ms of quiet. `EARLY_PAUSE_SECONDS`
-  transcribes in a pause, so a recording with a long quiet end looks 30 times faster, and one
-  that ends on the last word gains nothing.
+- Measure dictation with voices that end in 0, 150 and 300 ms of quiet, and keep the room's hiss
+  steady: the verify-passport microphone gets louder when its clip ends. `bridge/fast.py`
+  transcribes in a pause and during long speech, so each ending gives another number.
+- Sound after an early transcription may be left out only when it is surely the empty room.
+  `bridge/room.py` decides that. Compare a pause with the quietest moments of the recording, never
+  with the loudest, and test with a voice that fades, followed by a softer word.
+- Silence that fills the last Opus packet is not the room (`sound_ends`).
+- After key up, start no run of the speech model except the last one (`ending`).
 - The microphone takes about 120 ms to open, in every Windows sound system. Don't keep it open to
   save that: Windows then shows it in use, and Bluetooth headphones drop to call quality.
 - The graphics card slows its clock after a second without work, and speech then takes twice as

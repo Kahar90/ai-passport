@@ -11,9 +11,11 @@ from typing import Any, Callable, List, Optional
 
 from .arrays import np
 from .audio import FRAME_BYTES, FRAME_MS, SAMPLE_RATE
+from .room import Room
 
 BIT_RATE = 16000  # 120 bytes in 60 ms, the most that a packet may hold
 BLOCK_MS = 20
+DELAY_SAMPLES = 104  # what comes out of Opus is 6.5 ms late
 # Speech is louder than this, and much louder than the quietest moment so far.
 SPEECH_RMS = 120.0
 SPEECH_OVER_ROOM = 3.0
@@ -67,7 +69,9 @@ def open_stream(callback: Callable[..., None]) -> Any:
     try:
         return attempt()
     except Exception:
-        # The list of devices can be from before a headset came or went.
+        # The list of devices can be from before a headset came or went. A new one takes 0.2 s,
+        # so the log says why this opening was slow.
+        print("event mic_devices_again 1", flush=True)
         sd._terminate()
         sd._initialize()
         return attempt()
@@ -85,7 +89,7 @@ class PcMic:
         self._running = True
         self._loud = 0
         self._room = 0.0
-        self.quiet_blocks = 0  # since the last loud one
+        self._quiet = Room()
         self.delay = 0.06  # how old sound can be when it arrives
         self.speech = False
         self.peak = 0
@@ -96,6 +100,11 @@ class PcMic:
             self.delay = float(getattr(self._stream, "latency", 0.04)) + BLOCK_MS / 1000
         except Exception as exc:
             raise MicError(type(exc).__name__) from exc
+
+    @property
+    def quiet_blocks(self) -> int:
+        """Blocks in a row, up to now, with nothing but the quiet room in them."""
+        return self._quiet.still
 
     def _block(self, data: Any, _frames: int, _time: Any, _status: Any) -> None:
         if not self._running:
@@ -109,7 +118,7 @@ class PcMic:
                 self._room = min(self._room or level, level)
             loud = level >= max(SPEECH_RMS, self._room * SPEECH_OVER_ROOM)
             self._loud = self._loud + 1 if loud else 0
-            self.quiet_blocks = 0 if loud else self.quiet_blocks + 1
+            self._quiet.hear(sound)
             if self._loud >= SPEECH_BLOCKS:
                 self.speech = True
         self._on_sound(sound)
@@ -156,6 +165,11 @@ class OpusFrames:
             packets += self._encode(bytes(self._rest[:FRAME_BYTES]))
             del self._rest[:FRAME_BYTES]
         return packets
+
+    @property
+    def samples(self) -> int:
+        """How much sound came in, and with it the moment by which the receiver is late."""
+        return self._at + len(self._rest) // 2 + DELAY_SAMPLES
 
     def finish(self) -> List[bytes]:
         """The last packets, with silence behind a frame that isn't full."""

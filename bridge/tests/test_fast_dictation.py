@@ -5,12 +5,17 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from bridge.arrays import np
 from bridge.audio import AudioError
 from bridge.direct import DirectControl, DirectPipeline, DirectSink
-from bridge.fast import FAIL_EMPTY_RESULT, FAIL_POWER, FAIL_WORKER_LOAD, FastDictation
+from bridge.room import Room
+from bridge.fast import (
+    FAIL_EMPTY_RESULT, FAIL_POWER, FAIL_WORKER_LOAD, FastDictation, _join_tail,
+)
 from bridge.status import status_from_direct_event
 from bridge.worker import WorkerCancelled, WorkerError, WorkerSettings
 
@@ -241,6 +246,7 @@ class FastDictationTests(unittest.TestCase):
         session.finalize()
         return session, session.wait_result(timeout)
 
+    @mock.patch("bridge.fast.AHEAD_FROM_SECONDS", 1e9)  # only the cuts matter here
     def test_lazy_load_early_run_before_release_and_final_tail(self):
         engine = self.build_engine()
         self.assertEqual(self.factory.instances, [])
@@ -417,6 +423,7 @@ class FastDictationTests(unittest.TestCase):
         self.assertTrue(worker.closed_event.wait(2.0))
         self.assertFalse(engine.warm)
 
+    @mock.patch("bridge.fast.AHEAD_FROM_SECONDS", 1e9)
     def test_continuous_speech_runs_early_keeps_every_sample_and_reuses_worker(self):
         engine = self.build_engine()
         session = engine.begin_session()
@@ -471,6 +478,139 @@ class FastDictationTests(unittest.TestCase):
         session.finalize()
         session.wait_result(5)
         self.assertAlmostEqual(self.factory.instances[0].runs[-1]["audio_seconds"], 27 * 0.06, delta=0.03)
+
+    def heard(self, *parts):
+        """The seconds of sound that the last run got, for (level, blocks of 60 ms) parts."""
+        session = self.build_engine().begin_session()
+        self.decoders[-1].decode = lambda payload: struct.pack("<h", payload[0] * 10) * SAMPLE_FRAMES
+        for level, blocks in parts:
+            for _ in range(blocks):
+                session.append(bytes([level // 10]))
+        session.finalize()
+        session.wait_result(5)
+        return self.factory.instances[-1].runs[-1]["audio_seconds"]
+
+    def test_a_quieter_word_after_a_fading_one_is_not_lost(self):
+        # The fade would once have raised the limit so far that the second word was "quiet".
+        fade = ((2000, 10), (300, 1), (50, 1), (30, 1))
+        for pause, word in ((20, 50), (10, 60), (20, 40), (10, 30)):
+            with self.subTest(pause=pause, word=word):
+                parts = fade + ((pause, 4), (word, 6))
+                whole = sum(blocks for _level, blocks in parts) * 0.06
+                heard = self.heard(*parts)
+                self.assertAlmostEqual(heard, whole, delta=0.03)
+
+    def test_the_soft_end_of_a_word_is_not_taken_for_the_room(self):
+        # It is level for 180 ms, and only then the real room shows.
+        parts = ((2000, 10), (50, 3), (30, 1), (10, 1))
+        self.assertGreaterEqual(self.heard(*parts), 14 * 0.06)
+
+    def talk_on(self, *texts):
+        """Speech without a pause, released after an ahead run. Returns the runs and the text."""
+        engine = self.build_engine(factory=WorkerFactory(responses=list(texts)))
+        session = engine.begin_session()
+        for frame in speech(50):
+            session.append(frame)
+        self.assertTrue(wait_until(lambda: self.factory.instances and self.factory.instances[0].runs))
+        for frame in speech(12):
+            session.append(frame)
+        session.finalize()
+        text = session.wait_result(5)
+        return [run["audio_seconds"] for run in self.factory.instances[0].runs], text
+
+    def test_only_the_end_is_left_when_the_user_talks_on(self):
+        runs, text = self.talk_on(
+            "Please ask the team to send their no", "the team to send their notes today.")
+        self.assertEqual(text, "Please ask the team to send their notes today.")
+        self.assertEqual(len(runs), 2)
+        self.assertAlmostEqual(runs[1], 62 * 0.06 - (runs[0] - 1.6), delta=0.03)
+
+    def test_silence_that_fills_the_last_packet_is_not_the_room(self):
+        # A room with some hiss; the zeros behind it would look like a much quieter room.
+        rng = np.random.default_rng(1)
+        room = lambda level: (rng.normal(size=960) * level).astype("<i2").tobytes()
+        session = self.build_engine().begin_session()
+        self.decoders[-1].decode = lambda payload: bytes(payload)
+        for level in [2000] * 20 + [20] * 4:
+            session.append(room(level))
+        session.recorded = 24 * 960 + 320
+        session.append(room(20)[:640] + bytes(1280))
+        session.append(bytes(1920))
+        session.finalize()
+        self.assertEqual(session.wait_result(5), "s1")
+        self.assertEqual(len(self.factory.instances[0].runs), 1)
+
+    def test_a_word_hardly_louder_than_the_hiss_is_not_the_room(self):
+        rng = np.random.default_rng(1)
+        room = Room()
+        hear = lambda level: room.hear((rng.normal(size=320) * level).astype("<i2").tobytes())
+        for level in [2000] * 20 + [9] * 12:
+            hear(level)
+        self.assertGreaterEqual(room.still, 6)
+        for level in [13] * 5:
+            hear(level)
+        self.assertLess(room.still, 6)
+
+    def test_a_quiet_room_behind_the_last_cut_is_not_heard(self):
+        session, text = self.run_session(self.build_engine(), speech(48) + quiet(8))
+        self.assertEqual(text, "s1")
+        self.assertEqual(len(self.factory.instances[0].runs), 1)
+
+    def test_nothing_new_is_heard_ahead_once_the_key_is_up(self):
+        session = self.build_engine().begin_session()
+        session.ending = True
+        for frame in speech(60):
+            session.append(frame)
+        session.finalize()
+        self.assertEqual(session.wait_result(5), "s1")
+        self.assertEqual(len(self.factory.instances[0].runs), 1)
+
+    def test_the_graphics_card_gets_no_silence_once_the_key_is_up(self):
+        session = self.build_engine(keep_awake_seconds=0.05).begin_session()
+        self.assertTrue(wait_until(lambda: self.factory.instances and self.factory.instances[0].runs))
+        session.ending = True
+        time.sleep(0.05)
+        runs = len(self.factory.instances[0].runs)
+        time.sleep(0.2)
+        self.assertEqual(len(self.factory.instances[0].runs), runs)
+        session.cancel()
+
+    def test_a_pause_after_a_long_sentence_hears_only_its_end(self):
+        engine = self.build_engine(factory=WorkerFactory(responses=[
+            "Please ask the team to send their no", "the team to send their notes today."]))
+        session = engine.begin_session()
+        for frame in speech(50):
+            session.append(frame)
+        self.assertTrue(wait_until(lambda: self.factory.instances and self.factory.instances[0].runs))
+        worker = self.factory.instances[0]
+        for frame in speech(12) + quiet(3):
+            session.append(frame)
+        self.assertTrue(wait_until(lambda: len(worker.runs) == 2))
+        session.finalize()
+        self.assertEqual(session.wait_result(5), "Please ask the team to send their notes today.")
+        self.assertEqual(len(worker.runs), 2)
+        self.assertLess(worker.runs[1]["audio_seconds"], worker.runs[0]["audio_seconds"])
+
+    def test_texts_that_do_not_fit_are_heard_as_a_whole(self):
+        for tail in ("something else was said here", "", "the team the team to send"):
+            with self.subTest(tail=tail):
+                runs, text = self.talk_on(
+                    "Please ask the team to send their no", tail, "The whole text.")
+                self.assertEqual(text, "The whole text.")
+                self.assertAlmostEqual(runs[-1], 62 * 0.06, delta=0.03)
+
+    def test_joining_never_guesses(self):
+        for ahead, tail, joined in (
+            ("I think we should go ho", "I think we should go home now.", "I think we should go home now."),
+            ("one two three four fi", "Two, three four five.", None),  # two shared words only
+            ("say no no no no no", "no no no no thanks", None),  # which "no" is which?
+            ("we met Anna and then Bob and Carl left ea", "Anna and then Rob and Karl left early", None),
+            ("It is fine but the end is lo", "the end is long.", None),
+            ("Please ask the team to send their no", "the team to send", None),  # a word is missing
+            ("It is fine, but the end is lo", "but the end is long. Bye.", "It is fine, but the end is long. Bye."),
+        ):
+            with self.subTest(ahead=ahead):
+                self.assertEqual(_join_tail(ahead, tail), joined)
 
     def test_no_model_is_loaded_after_the_end(self):
         asked, go = threading.Event(), threading.Event()

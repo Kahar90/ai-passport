@@ -17,11 +17,12 @@ import re
 import sys
 import threading
 import time
-from array import array
 from typing import Any, Callable, List, Optional, Set, Tuple
 
 from .audio import MAX_PCM_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, create_opus_decoder
 from .direct import MAX_TEXT_CHARS, _is_supported_text
+from .room import BLOCKS as EARLY_BLOCKS
+from .room import Room
 from .worker import (
     TranscriptWorker,
     WorkerSettings,
@@ -38,21 +39,20 @@ KEEP_AWAKE_SECONDS = 0.8
 SILENCE = bytes(4 * SAMPLE_RATE * 3 // 10)
 MIN_SEGMENT_SECONDS = 4.0
 PAUSE_SECONDS = 0.24
-# After this much quiet the words so far are transcribed ahead of time. People stop talking
-# before they let go of the key, so the text is often there when they do.
-EARLY_PAUSE_SECONDS = 0.12
-# In that pause, anything this much louder than the quiet itself may be a soft word, so the
-# text from ahead of time no longer counts. Below MIN_SOUND_RMS nothing can be a word.
-SOUND_OVER_QUIET = 1.25
-MIN_SOUND_RMS = 15.0
-# A pause louder than an ordinary room may be a whisper, so nothing is done ahead of time in it.
-ROOM_RMS = 60.0
 MAX_SEGMENT_SECONDS = 8.0
+# Somebody who talks on without a pause gets a text ahead of time too, once this much is open
+# and then after each further part. At release only the end is left to hear, together with this
+# much of what came before it, so that both texts can be joined at words that they share.
+AHEAD_FROM_SECONDS = 3.0
+AHEAD_EVERY_SECONDS = 1.5
+OVERLAP_SECONDS = 1.6
+JOIN_WORDS = 3
 ENERGY_BLOCK_MS = 20
 ENERGY_BLOCK_SAMPLES = SAMPLE_RATE * ENERGY_BLOCK_MS // 1000
 ENERGY_BLOCK_BYTES = ENERGY_BLOCK_SAMPLES * SAMPLE_WIDTH
 QUIET_RMS_THRESHOLD = 100.0
 CLOSE_JOIN_SECONDS = 5.0
+WORD = r"[\w'\u2019]+"
 MAX_FAST_RESULT_CHARS = MAX_TEXT_CHARS
 
 # Why a session fell back to the full-file pass; logged as `fast_fallback <code>`.
@@ -110,14 +110,6 @@ def read_ac_power() -> Optional[bool]:
         return None
 
 
-def _rms(pcm: bytes) -> float:
-    samples = array("h")
-    samples.frombytes(pcm)
-    if sys.byteorder != "little":
-        samples.byteswap()
-    return math.sqrt(sum(x * x for x in samples) / len(samples))
-
-
 def _quietest_boundary(levels: List[float], minimum: int) -> int:
     """Prefer a low-energy 120 ms gap over a single dip inside a syllable."""
     # Leave up to 800 ms for the next phrase, including a possible final word.
@@ -158,6 +150,34 @@ def _resolve_boundary(left: str, right: str, probe: str) -> Optional[str]:
     return left[:end] + right[after[0].end():]
 
 
+def _join_tail(ahead: str, tail: str) -> Optional[str]:
+    """``ahead`` up to the last words that both texts share, then the rest of ``tail``.
+
+    The last word of the one and the first word of the other may be cut in half, so they
+    don't count. None when the texts differ near the seam or the place isn't certain.
+    """
+
+    before = list(re.finditer(WORD, ahead))[:-1]
+    after = list(re.finditer(WORD, tail))[1:]
+    left = [m.group().casefold() for m in before]
+    right = [m.group().casefold() for m in after]
+    hits = [
+        (i, j)
+        for i in range(len(left) - JOIN_WORDS + 1)
+        for j in range(len(right) - JOIN_WORDS + 1)
+        if left[i : i + JOIN_WORDS] == right[j : j + JOIN_WORDS]
+    ]
+    if not hits:
+        return None
+    i, j = hits[-1]
+    left_out = len(before) + 1 - (i + JOIN_WORDS)
+    if left_out > 2 or len(after) - (j + JOIN_WORDS) < left_out:
+        return None  # the tail must have something for every word that it replaces
+    if sum(hit[0] == i or hit[1] == j for hit in hits) > 1:
+        return None  # said more than once
+    return ahead[: before[i + JOIN_WORDS - 1].end()] + tail[after[j + JOIN_WORDS - 1].end() :]
+
+
 class FastSession:
     """Decoder, buffers and segment transcripts for one press."""
 
@@ -191,10 +211,18 @@ class FastSession:
         self._levels: List[float] = []
         self._boundary: Optional[Tuple[str, bytes]] = None
         self._quiet_samples = 0
-        # (blocks, text) of the open segment, transcribed in a pause. Good until more is said.
+        # (blocks, text) of the open segment, transcribed as soon as the user pauses: they stop
+        # talking before they let go of the key, so the text is often there when they do.
+        # It counts only while everything after it is surely the quiet room.
         self._early: Optional[Tuple[int, str]] = None
-        self._still_samples = 0  # since the last sound, soft words included
-        self._stillness = 0.0  # the loudest block since then
+        self._room = Room()
+        # The newest text of the open segment that was heard as a whole, whatever was said
+        # after it. Later texts are joined to it and never to each other.
+        self._ahead: Optional[Tuple[int, str]] = None
+        # How many samples were recorded, when silence was put behind them to fill a packet.
+        # That silence is not the room, so it says nothing about the pause before it.
+        self.recorded: Optional[int] = None
+        self.ending = False  # the key is up and only the last sound is still on its way
         self._decoded_bytes = 0
         self._carry = b""
         self._last_audio = b""
@@ -247,7 +275,7 @@ class FastSession:
         with self._lock:
             if self._finalized:
                 return
-            self._finalized = True
+            self._finalized = self.ending = True
         self._engine._enqueue(("finalize", self))
 
     def take_pending(self) -> List[bytes]:
@@ -285,6 +313,7 @@ class FastSession:
             self._boundary = None
             self._quiet_samples = 0
             self._early = None
+            self._ahead = None
             self._carry = b""
             self._last_audio = b""
             self._decoder = None
@@ -443,7 +472,6 @@ class FastDictation:
         self._quiet_rms = float(quiet_rms)
         self._min_samples = max(1, int(round(self._min_segment_seconds * SAMPLE_RATE)))
         self._pause_samples = max(1, int(round(self._pause_seconds * SAMPLE_RATE)))
-        self._early_samples = int(EARLY_PAUSE_SECONDS * SAMPLE_RATE)
         self._max_samples = max(1, int(round(self._max_segment_seconds * SAMPLE_RATE)))
         self._lock = threading.Lock()
         self._queue: queue.Queue = queue.Queue()
@@ -538,7 +566,7 @@ class FastDictation:
         if not warm:
             return None
         deadlines = [self._next_power_check - now]
-        if active and self._worker_loaded:
+        if active and self._worker_loaded and not self._ending():
             deadlines.append(self._last_run + self._keep_awake_seconds - now)
         if not active:
             deadlines.append(last_used + self._idle_seconds - now)
@@ -591,10 +619,16 @@ class FastDictation:
             if self._power_status() is not True:
                 self._lose_power()
                 return
-        if active and now - self._last_run >= self._keep_awake_seconds:
+        if active and now - self._last_run >= self._keep_awake_seconds and not self._ending():
             self._keep_awake()
         if not active and now - last_used >= self._idle_seconds:
             self._close_worker()
+
+    def _ending(self) -> bool:
+        """The last run comes any moment, so nothing else may be in its way."""
+
+        with self._lock:
+            return any(session.ending for session in self._active_sessions)
 
     def _keep_awake(self) -> None:
         with self._lock:
@@ -774,6 +808,8 @@ class FastDictation:
             if session._decoded_bytes + len(data) > MAX_PCM_BYTES:
                 self._fail_session(session, FAIL_TOO_LONG)
                 return False
+            if session.recorded is not None:
+                data = data[: max(0, session.recorded * SAMPLE_WIDTH - session._decoded_bytes)]
             session._decoded_bytes += len(data)
             if session.is_terminal():
                 return False
@@ -804,25 +840,17 @@ class FastDictation:
             del buffer[:offset]
         return True
 
-    def _note_level(self, session: FastSession, level: float) -> None:
+    def _note_level(self, session: FastSession, block: bytes) -> float:
+        level = session._room.hear(block)
         session._levels.append(level)
         session.loudest = max(session.loudest, level)
-        limit = self._quiet_rms
-        if session._early is not None:
-            limit = min(limit, max(MIN_SOUND_RMS, session._stillness * SOUND_OVER_QUIET))
-        if level > limit:
+        if not session._room.still:
             session._early = None
-            session._still_samples = 0
-            session._stillness = 0.0
-        else:
-            session._still_samples += ENERGY_BLOCK_SAMPLES
-            if session._early is None:
-                session._stillness = max(session._stillness, level)
+        return level
 
     def _consume_block(self, session: FastSession, block: bytes) -> bool:
-        level = _rms(block)
         session._segment_pcm.extend(block)
-        self._note_level(session, level)
+        level = self._note_level(session, block)
         session._quiet_samples = (
             session._quiet_samples + ENERGY_BLOCK_SAMPLES if level <= self._quiet_rms else 0
         )
@@ -833,20 +861,53 @@ class FastDictation:
             minimum = math.ceil(self._min_samples / ENERGY_BLOCK_SAMPLES)
             split = _quietest_boundary(session._levels, minimum)
             return self._send_prefix(session, split)
-        if (
-            session._still_samples == self._early_samples
-            and session._stillness <= ROOM_RMS
-            and max(session._levels) > self._quiet_rms
-        ):
-            text = self._recognize(session, session._carry + bytes(session._segment_pcm))
+        if session._room.still == EARLY_BLOCKS and max(session._levels) > self._quiet_rms:
+            pcm = session._carry + bytes(session._segment_pcm)
+            ahead = None if session._carry else session._ahead
+            text = self._hear_tail(session, ahead, pcm)
             if text is None:
-                return False
+                if not self._hear_ahead(session):
+                    return False
+                text = session._ahead[1]
             session._early = (len(session._levels), text)
+        elif self._talks_on(session):
+            return self._hear_ahead(session)
         return True
 
-    def _send_prefix(self, session: FastSession, blocks: int) -> bool:
+    def _hear_ahead(self, session: FastSession) -> bool:
+        text = self._recognize(session, session._carry + bytes(session._segment_pcm))
+        if text is None:
+            return False
+        session._ahead = (len(session._levels), text)
+        return True
+
+    @staticmethod
+    def _talks_on(session: FastSession) -> bool:
+        blocks = len(session._levels)
+        known = session._ahead[0] if session._ahead else 0
+        return (
+            blocks * ENERGY_BLOCK_SAMPLES >= AHEAD_FROM_SECONDS * SAMPLE_RATE
+            and (blocks - known) * ENERGY_BLOCK_SAMPLES >= AHEAD_EVERY_SECONDS * SAMPLE_RATE
+            and not session._room.still
+            and not session.ending
+            and not session._pending
+        )
+
+    def _hear_tail(self, session: FastSession, ahead: Any, pcm: bytes) -> Optional[str]:
+        """The text of ``pcm`` from hearing only its end, or None to hear all of it."""
+
+        if ahead is None or len(re.findall(WORD, ahead[1])) < 2 * JOIN_WORDS:
+            return None
+        start = ahead[0] * ENERGY_BLOCK_BYTES - int(OVERLAP_SECONDS * SAMPLE_RATE) * SAMPLE_WIDTH
+        if start < SAMPLE_RATE * SAMPLE_WIDTH:  # under a second to save
+            return None
+        tail = self._recognize(session, pcm[start:])
+        return _join_tail(ahead[1], tail) if tail else None
+
+    def _send_prefix(self, session: FastSession, blocks: int, last: bool = False) -> bool:
         # Only the prefix leaves the queue. The next run starts at the exact
         # sample after the split, even if release arrives during inference.
+        only_room = last and session._texts and session._room.still >= blocks
         size = blocks * ENERGY_BLOCK_BYTES
         pcm = bytes(session._segment_pcm[:size])
         peak = max(session._levels[:blocks])
@@ -858,16 +919,22 @@ class FastDictation:
         previous = session._boundary
         session._boundary = None
         early, session._early = session._early, None
+        ahead, session._ahead = session._ahead, None
         if session._carry:
+            ahead = None
             pcm = session._carry + pcm
             session._carry = b""
             peak = max(peak, self._quiet_rms + 1.0)
+        elif only_room:
+            return True  # the pause behind the last cut
         if peak == 0:
             return True
         if early is not None and early[0] <= blocks:
             text = early[1]  # only quiet came after it
         else:
-            text = self._recognize(session, pcm)
+            text = self._hear_tail(session, ahead, pcm) if last else None
+            if text is None:
+                text = self._recognize(session, pcm)
         if text is None:
             return False
         if not text.strip():
@@ -989,8 +1056,10 @@ class FastDictation:
                 session.discard_audio()
                 return
             session._segment_pcm.extend(leftover)
-            self._note_level(session, _rms(leftover))
-        if session._levels and not self._send_prefix(session, len(session._levels)):
+            self._note_level(session, leftover)
+        if session._levels and not self._send_prefix(
+            session, len(session._levels), last=True
+        ):
             session.discard_audio()
             return
         if session._carry and not self._resolve_tail(session):

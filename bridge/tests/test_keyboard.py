@@ -405,6 +405,9 @@ class FakeSink:
     def write(self, packet):
         self.packets.append(packet)
 
+    def ending(self):
+        self.ended_after = len(self.packets)
+
     def flush(self):
         self.flushed += 1
 
@@ -495,6 +498,7 @@ class PcVoiceTests(unittest.TestCase):
         FakeMic.made[-1].say(b"tail")
         self.settle()
         self.assertIn(b"tail", self.sink.packets)
+        self.assertEqual(self.sink.ended_after, 2)  # said as soon as the key was up
 
     def test_nobody_waits_for_a_last_word_after_a_pause(self):
         self.record(self.voice.dictate, b"one", b"two")
@@ -516,6 +520,31 @@ class PcVoiceTests(unittest.TestCase):
         FakeMic.made[-1].say(b"word")
         self.settle()
         self.assertEqual(self.sink.packets[-3:], [b"late", b"word", b"end"])
+
+    def test_a_soft_last_syllable_after_a_pause_is_kept(self):
+        # Two soft blocks and then louder ones, all below or near the limit for speech.
+        def block(level):
+            return (np.random.default_rng(1).normal(size=320) * level).astype("<i2").tobytes()
+
+        class Mic(pc_mic.PcMic):
+            def __init__(self, on_sound):
+                super().__init__(on_sound, open_stream=lambda callback: None)
+                FakeMic.made.append(self)
+                self.say = lambda sound: self._block(sound, 320, None, None)
+
+        self.voice._new_mic = Mic
+        self.record(self.voice.dictate, *([block(2000)] * 20 + [block(8)] * 8))
+        self.settle()
+        mic = FakeMic.made[-1]
+        self.assertGreaterEqual(mic.quiet_blocks, 8)
+        mic.delay = 0.04
+        self.voice.finish()
+        late = [block(level) for level in (90, 90, 230, 230, 230)]
+        for sound in late:
+            time.sleep(0.015)
+            mic.say(sound)
+        self.settle()
+        self.assertEqual(self.sink.packets[-6:-1], late)
 
     def test_a_press_that_comes_while_the_last_one_ends_is_not_lost(self):
         self.record(self.voice.dictate, b"one", b"two")
@@ -677,6 +706,18 @@ class Microphone(unittest.TestCase):
         decoder = create_opus_decoder()
         heard = np.frombuffer(b"".join(decoder.decode(packet) for packet in packets), dtype="<i2")
         self.assertGreater(int(np.abs(heard[4000:12000]).max()), 5000)
+
+    def test_it_says_where_the_sound_ends(self):
+        from bridge.audio import create_opus_decoder
+
+        frames, decoder = pc_mic.OpusFrames(), create_opus_decoder()
+        rng = np.random.default_rng(1)
+        packets = frames.feed((rng.normal(size=20000) * 3000).astype("<i2").tobytes())
+        ends = frames.samples
+        packets += frames.finish()
+        heard = np.frombuffer(b"".join(map(decoder.decode, packets)), "<i2").astype("f4")
+        self.assertGreater(np.abs(heard[ends - 320 : ends]).mean(), 500)
+        self.assertLess(np.abs(heard[ends + 80 :]).mean(), 100)
 
     def test_a_silent_room_is_no_speech_and_a_voice_is(self):
         mic = pc_mic.PcMic(lambda sound: None, open_stream=lambda callback: None)
