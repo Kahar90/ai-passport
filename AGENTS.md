@@ -383,9 +383,17 @@ numbers, never the user's words. It's safe to read and quote.
   a Windows Security prompt, can be in front. Use the `verify-passport` skill, which works on
   a hidden desktop. Its `--hermes real` option also reaches the user's own Hermes.
 - The download is one file and unpacks 180 MB at every start (2 seconds, or many more after a
-  restart of the PC). So the installed copy is unpacked once, by `copy_app` in `bridge/install.py`:
-  a small `Passport.exe` with an `app-<version>-<build>` folder next to it. Update it by starting
-  the new download, not by replacing the exe.
+  restart of the PC). So the installed copy is unpacked once, by `bridge/download.py` and
+  `put_in_place` in `bridge/install.py`: a small `Passport.exe` with an `app-<version>-<build>`
+  folder next to it. Update it by starting the new download, not by replacing the exe.
+- `passport.files` in that folder lists our files. Updates and uninstall remove only those.
+- `bridge/early.py` runs first and makes the keys listen 57 ms after the start. Keep it,
+  `bridge/__init__.py` and `bridge/raw_config.py` free of `typing`, `pathlib` and `dataclasses`.
+  Load only whole third-party packages on side threads: two threads that enter modules which
+  import each other can see a half loaded one.
+- Set sharp text (DPI) before the first window. The keyboard's hidden window counts.
+- The spec leaves out three PyInstaller start hooks that cost 50 ms. Put them back before you
+  use `multiprocessing` or `pkgutil`.
 - Nothing may stand between a key press and the recording pill. In `refresh()` in `passport.py`
   the window comes first. The tray icon has its own thread, because each change writes an icon
   file and waits for Explorer. The stand-ins of verify-passport have no Explorer, so they don't
