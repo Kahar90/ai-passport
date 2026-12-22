@@ -134,7 +134,7 @@ test('other values over the same columns stand beside the first', () => {
   for (let i = 1; i < spans.length; i++) assert.ok(spans[i].x >= spans[i - 1].x + spans[i - 1].w - 0.01, JSON.stringify(spans));
   const names = marks.filter(m => m.text === 'sales' || m.text === 'costs');
   assert.deepEqual(names.map(m => m.color), ['blue', 'red']);
-  assert.ok(names[1].at[0] < names[0].at[0] - 40);
+  assert.ok(names[1].at[0] > names[0].at[0] + 40);
 });
 
 test('moved and recoloured bars play on the page', () => {

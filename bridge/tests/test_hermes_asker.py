@@ -1,6 +1,8 @@
 import os
 import sys
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -130,6 +132,26 @@ class HermesAskerTests(unittest.TestCase):
             self.assertEqual(call["prompt"], "What is a tide?")
             self.assertEqual(call["note"], WAITING_NOTE + ("\n\n" + FOLLOW_HINT if up else ""))
             self.assertEqual(call["hidden"], "")
+
+    def test_a_new_chat_knows_the_request_just_before(self):
+        gateway = _FakeGateway(reply="ignored", record=("replace", "Sales were 412", False))
+        asker, _ = self._asker(gateway)
+        asker.ask("sess", "Fix this\n\nSales was 412", allowed=("replace",), new_chat=True)
+        self.assertEqual(gateway.calls[0]["note"], WAITING_NOTE)
+        gateway.record, gateway.reply = None, "Here.\n```js\nstep(1); say(\"Up.\")\n```"
+        asker.ask("sess", "Draw a chart of the sales", new_chat=True)
+        note = gateway.calls[1]["note"]
+        self.assertIn("Sales was 412", note)
+        self.assertIn("<earlier_answer>\nSales were 412\n", note)
+        asker.ask("sess", "And now?")  # the chat itself knows what was said in it
+        self.assertEqual(gateway.calls[2]["note"], WAITING_NOTE)
+        gateway.reply = "x" * 9000
+        asker.ask("sess", "Long")
+        asker.ask("sess", "Next", new_chat=True)
+        self.assertLess(len(gateway.calls[4]["note"]), 4000)
+        with mock.patch("bridge.hermes_asker.time.monotonic", return_value=time.monotonic() + 601):
+            asker.ask("sess", "Later", new_chat=True)
+        self.assertEqual(gateway.calls[5]["note"], WAITING_NOTE)
 
     def test_a_request_for_a_drawing_takes_the_rules_along(self):
         gateway = _FakeGateway(reply="```js\nstep(1)\n```")

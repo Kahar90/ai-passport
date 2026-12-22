@@ -330,10 +330,10 @@ function chart(x, y, w, h, o) {
   // the same columns are a second series: the bars that are up move over and get narrower, and the new ones stand beside
   // them.
   const barSeries = [];
-  let legendAt = right;
+  let legendAt = Math.max(left + 20, baseX - 10 + (sy.label ? textWidth(sy.label, 22) + 40 : 0));
   const named = (words, color) => {
-    write([legendAt, top - 28], words, { size: 22, color, bold: true }, 'end');
-    legendAt -= textWidth(words, 22) + 26;
+    write([legendAt, top - 28], words, { size: 22, color, bold: true }, 'start');
+    legendAt += textWidth(words, 22) + 26;
   };
   const sameColumn = (a, b) => Math.abs(a - b) < 1e-9;
   const recolour = (series, list, colorOf) => {

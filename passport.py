@@ -1604,6 +1604,7 @@ class AskPanelController:
         self._desktop_gateway: Any = None
         self._task_router: Any = None
         self._hands = hands
+        self._asker: Any = None
 
     def hermes_asker(self) -> Any:
         gateway = self.desktop_gateway()
@@ -1613,7 +1614,10 @@ class AskPanelController:
         try:
             from bridge.hermes_asker import HermesAsker
 
-            return HermesAsker(gateway, hands)
+            # One for as long as the gateway lasts: it knows the question before.
+            if self._asker is None or not self._asker.uses(gateway, hands):
+                self._asker = HermesAsker(gateway, hands)
+            return self._asker
         except Exception:
             return None
 

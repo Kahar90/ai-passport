@@ -8,10 +8,11 @@ plus ``bridge.ask`` and ``bridge.passport_mcp`` only.
 
 from __future__ import annotations
 
-from typing import Callable, Iterable, Optional, Sequence
+import time
+from typing import Callable, Iterable, Optional, Sequence, Tuple
 
 from .ask import AskImage, AskResult
-from .explain import DRAW_NOW, DRAW_TEXT, FOLLOW_HINT
+from .explain import DRAW_NOW, DRAW_TEXT, FOLLOW_HINT, read_reply, spoken_lines
 from .passport_mcp import Hands
 
 # Numeric reason codes for the ``hermes_unavailable`` status event.
@@ -129,6 +130,26 @@ def _notes(allowed: frozenset) -> str:
     return "\n".join([WAITING_NOTE, *(text for kind, text in _ACTION_HINTS if kind in allowed)])
 
 
+# A panel that is opened again starts a new chat, but "draw a chart of that" is
+# still about the text edited a minute ago.
+RECAP_SECONDS = 600.0
+_RECAP_CHARS = 2500
+
+
+def _short(text: str) -> str:
+    text = text.strip()
+    return text if len(text) <= _RECAP_CHARS else text[:_RECAP_CHARS] + " [...]"
+
+
+def _recap(asked: str, answered: str) -> str:
+    return (
+        "A moment ago, in another chat, the user asked you the request below. Use it only if "
+        "this question refers to it. Otherwise ignore it and do not mention it.\n"
+        "<earlier_request>\n" + _short(asked) + "\n</earlier_request>\n"
+        "<earlier_answer>\n" + (_short(answered) or "(no answer)") + "\n</earlier_answer>"
+    )
+
+
 class _Board:
     """Gets a drawing written at once, by rules that the model follows.
 
@@ -183,6 +204,10 @@ class HermesAsker:
         self._gateway = gateway
         self._hands = hands
         self.last_walkthrough: Optional[str] = None
+        self._last: Optional[Tuple[float, str, str]] = None  # when, request, answer
+
+    def uses(self, gateway, hands: Hands) -> bool:
+        return self._gateway is gateway and self._hands is hands
 
     def ask(
         self,
@@ -205,6 +230,9 @@ class HermesAsker:
         self.last_walkthrough = None
         allowed = frozenset(allowed)
         extra = {"note": _notes(allowed)}
+        last, self._last = self._last, (time.monotonic(), prompt, "")
+        if new_chat and last is not None and time.monotonic() - last[0] < RECAP_SECONDS:
+            extra["note"] += "\n\n" + _recap(last[1], last[2])
         if drawing_guide is None:
             token = self._hands.open_turn(allowed)
         else:
@@ -228,6 +256,12 @@ class HermesAsker:
         finally:
             action = self._hands.close_turn(token)
 
+        said = read_reply(reply, True)
+        self._last = (
+            time.monotonic(), prompt,
+            action.text if action is not None and action.kind == "replace"
+            else " ".join(filter(None, [said.words, *spoken_lines(said.program)])),
+        )
         used_screen = bool(images)
         if action is None:
             return AskResult("answer", reply, used_screen=used_screen)
