@@ -41,7 +41,8 @@ from .onboarding import (
 )
 
 # post() wakes the window thread at once. This looks for work that a wake-up missed.
-POLL_MS = 250
+POLL_MS = 1000
+WAKE_RETRY_SECONDS = 0.25
 WAKE = "<<PassportWork>>"
 UI_HANG_SECONDS = 30
 UI_HANG_REARM_SECONDS = 5
@@ -158,7 +159,8 @@ class Ui:
             try:
                 self.root.event_generate(WAKE)
             except Exception:  # the window loop has not started, or has ended
-                time.sleep(POLL_MS / 1000)
+                time.sleep(WAKE_RETRY_SECONDS)
+                self._posted.set()
 
     def _poll(self) -> None:
         self._poll_after = self.root.after(POLL_MS, self._poll)

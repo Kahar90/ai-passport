@@ -2868,7 +2868,7 @@ class AskTrayTests(unittest.TestCase):
         controller.on_conversation(answered, AskResult("answer", "this"))
         root.drain()
         self.assertEqual(controller._view_state().mode, "closed")
-        self.assertTrue(all(panel.view.mode == "closed" for panel in state["panels"]))
+        self.assertTrue(all(panel.view is None or panel.view.mode == "closed" for panel in state["panels"]))
 
     def test_replace_failure_without_clipboard_does_not_claim_copy(self):
         from bridge.ask import AskResult

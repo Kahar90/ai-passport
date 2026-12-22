@@ -264,6 +264,15 @@ class UpdateSelectionTests(unittest.TestCase):
         self.assertLess(size_place["y"], 50)
         self.assertEqual(overlay._lifts, ["highlight", "size", "hint"])
 
+    def test_the_bright_picture_is_there_for_the_first_drag_and_made_once(self):
+        overlay = self._overlay()
+        overlay._display = Image.new("RGB", (40, 30), "white")
+        overlay._selection_image_item = 1
+        with patch("bridge.snip.ImageTk.PhotoImage") as photo:
+            overlay._update_selection((10, 20, 30, 40))
+            overlay._update_selection((10, 20, 32, 40))
+        photo.assert_called_once()
+
     def test_empty_selection_hides_frame(self):
         overlay = self._overlay()
         overlay._update_selection((10, 20, 30, 40))

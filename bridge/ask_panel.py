@@ -530,6 +530,18 @@ def reads_right_to_left(text: str) -> bool:
     return False
 
 
+def answer_lines(text: str) -> List[Tuple[Tuple[str, bool], ...]]:
+    """The words of an answer line by line, each as (text, bold) runs."""
+
+    lines: List[List[Tuple[str, bool]]] = [[]]
+    for run, bold in answer_spans(text):
+        for number, piece in enumerate(run.split("\n")):
+            if number:
+                lines.append([])
+            lines[-1].append((piece, bold))
+    return [tuple(line) for line in lines]
+
+
 def wrap_words(text: str, measure: Callable[[str], int], room: int) -> List[str]:
     """Break a line where a text box would. A word longer than a row keeps its own row."""
 
@@ -943,31 +955,39 @@ def _dwm_flush() -> None:
 
 
 def _repaint_now(top: tk.Misc) -> None:
-    """Redraw every widget synchronously.
+    """Redraw every widget that shows, at once.
 
     Tk answers WM_PAINT by queueing Expose events and drawing later, so after a
     frozen rebuild the window would show old pixels mixed with new ones for a
     frame or two. Exposing each widget and running the idle redraws paints the
-    new layout in one pass.
+    new layout in one pass. Windows asks for the rest when it scrolls into view.
     """
+    call = top.tk.call
     try:
         top.update_idletasks()  # settle geometry first so nothing moves after paint
     except tk.TclError:
         return
-    stack = [top]
+    # A window that still grows shows more soon, so the edges of the outer one don't count.
+    stack = [(str(top), 0, 0, 1 << 15, 1 << 15)]
     while stack:
-        widget = stack.pop()
+        path, left, upper, right, lower = stack.pop()
         try:
-            widget.event_generate(
-                "<Expose>",
-                x=0,
-                y=0,
-                width=max(1, widget.winfo_width()),
-                height=max(1, widget.winfo_height()),
+            size, x, y = str(call("winfo", "geometry", path)).split("+", 2)
+            width, height = map(int, size.split("x"))
+            if path != str(top):
+                x, y = int(x), int(y)
+                left, upper, right, lower = left - x, upper - y, right - x, lower - y
+            left, upper, right, lower = max(0, left), max(0, upper), min(width, right), min(height, lower)
+            if right <= left or lower <= upper or not call("winfo", "ismapped", path):
+                continue
+            call(
+                "event", "generate", path, "<Expose>",
+                "-x", left, "-y", upper, "-width", right - left, "-height", lower - upper,
             )
-            stack.extend(widget.winfo_children())
-        except tk.TclError:
+            inside = top.tk.splitlist(call("winfo", "children", path))
+        except (tk.TclError, ValueError):
             continue
+        stack.extend((child, left, upper, right, lower) for child in inside)
     try:
         top.update_idletasks()
     except tk.TclError:
@@ -994,6 +1014,100 @@ def _keep_pixels(top: tk.Toplevel) -> None:
             hwnd = ctypes.c_void_p(handle)
             style = _user32.GetClassLongW(hwnd, _GCL_STYLE)
             _user32.SetClassLongW(hwnd, _GCL_STYLE, style & ~(_CS_VREDRAW | _CS_HREDRAW))
+
+
+class _Editor(tk.BaseWidget):
+    """A second, hidden view of a read-only text box, to change its words.
+
+    Making the box itself writable for a moment lays all of it out again.
+    """
+
+    def __init__(self, box: tk.Text) -> None:
+        self.box = box
+        tk.BaseWidget._setup(self, box.master, {})
+        self.tk.call(box._w, "peer", "create", self._w, "-state", "normal")
+
+    def insert(self, index: str, words: str, *tags: Any) -> None:
+        self.tk.call((self._w, "insert", index, words) + tags)
+
+    def window_create(self, index: str, **options: Any) -> None:
+        self.box.window_create(index, **options)
+
+    def delete(self, start: str, end: str) -> None:
+        self.tk.call(self._w, "delete", start, end)
+
+
+class _Answer:
+    """An answer in its text box. New words change only the lines that differ."""
+
+    def __init__(self, box: tk.Text, holder: tk.Frame, row: tk.Frame, width: int) -> None:
+        self.box, self.holder, self.row, self.width = box, holder, row, width
+        self.pieces: List[Any] = []  # the lines, tables and code it is made of
+        self.lines: List[int] = []  # how many lines of the box each piece takes
+        self.windows: List[Any] = []  # and its table or code
+        self.rows: List[int] = []  # the rows on the screen, of the pieces measured so far
+        self.rows_width = 0
+        self.room = 0  # the height of the box itself; more than shows while words come in
+        self.growing = False
+        self.editor: Optional[_Editor] = None
+
+    def change(
+        self,
+        pieces: List[Any],
+        put: Callable[[Any, Any], Tuple[int, Any]],
+        grow: Callable[[Any, Any], bool] = lambda _window, _piece: False,
+    ) -> bool:
+        """Show these pieces. ``put`` adds one at the end and says how many lines it took.
+        ``grow`` turns the table or code of a piece into that of the next, if it can."""
+        same = 0
+        for old, new in zip(self.pieces, pieces):
+            if old is not new and old != new:
+                break
+            same += 1
+        if same == len(self.pieces) == len(pieces):
+            return False
+        if same < len(self.pieces) and same < len(pieces) and self.windows[same] is not None:
+            if grow(self.windows[same], pieces[same]):
+                self.pieces[same] = pieces[same]
+                same += 1
+                if same == len(self.pieces) == len(pieces):
+                    return True
+        target: Any = self.box
+        cut = same < len(self.pieces)
+        if self.pieces:
+            target = self.editor = self.editor or _Editor(self.box)
+            for window in self.windows[same:]:
+                if window is not None:
+                    window.destroy()
+            if cut:
+                start = f"{1 + sum(self.lines[:same])}.0"
+                # The line break before it stays for the next piece, if there is one.
+                target.delete(start + " - 1c" if same == len(pieces) and same else start, "end-1c")
+        for kept in (self.pieces, self.lines, self.windows, self.rows):
+            del kept[same:]
+        for number, piece in enumerate(pieces[same:], same):
+            if number and (number > same or not cut):
+                target.insert("end", "\n")
+            lines, window = put(target, piece)
+            self.pieces.append(piece)
+            self.lines.append(lines)
+            self.windows.append(window)
+        return True
+
+    def count_rows(self) -> int:
+        """The rows of the answer on the screen. Only new pieces are counted again."""
+        width = self.box.winfo_width()
+        if width != self.rows_width:
+            self.rows, self.rows_width = [], width
+        line = 1 + sum(self.lines[:len(self.rows)])
+        for number in range(len(self.rows), len(self.pieces)):
+            after = line + self.lines[number]
+            last = number == len(self.pieces) - 1
+            counted = self.box.count(f"{line}.0", "end-1c" if last else f"{after}.0 - 1c", "displaylines")
+            counted = counted[0] if isinstance(counted, tuple) else counted
+            self.rows.append((counted or 0) + 1)
+            line = after
+        return max(1, sum(self.rows))
 
 
 class _PanelGuard:
@@ -1126,6 +1240,10 @@ class _PanelGuard:
 class AskPanel:
     """Tk panel driven only by PanelView; actions leave through on_action."""
 
+    _anim_id: Optional[str] = None
+    _fade_id: Optional[str] = None
+    _wave_id: Optional[str] = None
+    _fine = False  # the 1 ms timer of Windows
     _glyphs: Dict[str, str] = SYMBOL_GLYPHS
 
     def __init__(
@@ -1145,9 +1263,7 @@ class AskPanel:
         self._content: Optional[tk.Frame] = None
         self._guard = _PanelGuard()
         self._animations = _animations_enabled()
-        self._anim_id: Optional[str] = None
         self._anim: Optional[Dict[str, Any]] = None
-        self._wave_id: Optional[str] = None
         self._wave_canvas: Optional[tk.Canvas] = None
         self._wave_bars: List[Tuple[int, float]] = []
         self._wave_bar_width = 3.0
@@ -1161,7 +1277,6 @@ class AskPanel:
         self._click_id: Optional[str] = None
         self._buttons_down = False
         self._notice_id: Optional[str] = None
-        self._fade_id: Optional[str] = None
         self._fade_start: Optional[float] = None
         self._veil: Optional[Veil] = None
         self._visible = False
@@ -1199,6 +1314,8 @@ class AskPanel:
         self._turns_key: Any = None
         # What was drawn around the coming answer, its frame, and the texts before it.
         self._pending_part: Optional[Tuple[Any, tk.Frame, int]] = None
+        self._coming: Optional[Tuple[Any, _Answer]] = None  # its words so far, and the question
+        self._waiting_row: Optional[tk.Frame] = None  # "Thinking" under those words
         self._actions: Optional[tk.Frame] = None
         self._actions_key: Any = None
         self._show_all: Optional[tk.Misc] = None
@@ -1211,6 +1328,8 @@ class AskPanel:
         self.voice_waits: Callable[[], bool] = lambda: False  # behind this answer
         self._latest_answer_widget: Optional[tk.Text] = None
         self._texts: List[Tuple[tk.Text, tk.Frame, str, Optional[int]]] = []
+        self._answers: Dict[str, _Answer] = {}  # by the name of the text box
+        self._small_cap: Optional[int] = None  # the height of an answer on a low screen
         self._photos: Dict[Any, Any] = {}
         self._fonts: Dict[str, tkfont.Font] = {}
 
@@ -1341,8 +1460,45 @@ class AskPanel:
         )
         return fonts
 
+    def _only_more_words(self, view: PanelView, previous: PanelView) -> bool:
+        """Draw new words of the coming answer in place. False when more has to change."""
+        if (
+            not self._visible or not previous.partial or not view.partial or view.notice is not None
+            or view.activity or previous.activity or self._coming is None or self._pending_part is None
+            or replace(previous, partial=view.partial) != view
+        ):
+            return False
+        expanded = view.mode == "expanded"
+        shown = self._coming[1]
+        words = view.partial if expanded else view.partial[: self._compact_max_lines() * 200]
+        self._view = view
+        turn = AskTurn(view.pending or "", words, typed=view.pending_typed)
+        try:
+            if not self._change_answer(shown, turn):
+                return True
+            height = str(shown.holder.cget("height"))
+            self._fit_texts(self._small_cap)
+            if str(shown.holder.cget("height")) != height:
+                if not expanded or self._turn_canvas is None:
+                    return False  # the panel grows
+                self._top.update_idletasks()
+                self._turn_canvas.configure(scrollregion=self._turn_canvas.bbox("all"))
+                self._place_talk(self._turn_canvas)
+            self._top.update_idletasks()
+        except tk.TclError:
+            return False
+        return True
+
+    def prepare(self) -> None:
+        """Build the hidden window ahead of the first question."""
+        self._ensure_window()
+        self._ensure_content()
+        self._ensure_input()
+
     def show(self, view: PanelView, activate: bool = False) -> None:
         previous = self._view
+        if not activate and self._only_more_words(view, previous):
+            return
         self._view = view
         if not view.busy:
             self._busy_since = None
@@ -1430,7 +1586,6 @@ class AskPanel:
             self._rect = start_rect
             self._apply_rect(start_rect)
             self._visible = True
-            _fine_timer(True)
             self._start_click_watch()
             if activate:
                 self.activate()
@@ -1471,8 +1626,7 @@ class AskPanel:
         self._stop_wave()
         self._wave_canvas = None
         self._wave_bars = []
-        if self._visible:
-            _fine_timer(False)
+        self._set_fine(False)
         self._stop_click_watch()
         self._visible = False
         self._anchor = None
@@ -1499,6 +1653,8 @@ class AskPanel:
         self._turns_host = None
         self._turns_key = None
         self._pending_part = None
+        self._coming = None
+        self._waiting_row = None
         self._actions = None
         self._actions_key = None
         self._footer = None
@@ -1512,6 +1668,7 @@ class AskPanel:
         self._turn_canvas = None
         self._latest_answer_widget = None
         self._texts = []
+        self._answers = {}
         self._photos = {}
         self._guard.restore()
 
@@ -1716,6 +1873,16 @@ class AskPanel:
         self._apply_rect(new_rect)
         self._set_alpha(1.0)
 
+    def _set_fine(self, on: bool) -> None:
+        if on != self._fine:
+            self._fine = on
+            _fine_timer(on)
+
+    def _next_frame(self, delay: int, work: Callable[[], None]) -> str:
+        """The fine timer costs battery. The click watch turns it off when nothing moves."""
+        self._set_fine(True)
+        return self._root.after(delay, work)
+
     def _cancel_anim(self) -> None:
         if self._anim_id is not None:
             try:
@@ -1783,7 +1950,7 @@ class AskPanel:
                     self._set_alpha(1.0)
                 return
         delay = next_frame_delay_ms(anim["start"], time.monotonic(), duration, ANIM_FPS)
-        self._anim_id = self._root.after(delay, self._tick_anim)
+        self._anim_id = self._next_frame(delay, self._tick_anim)
 
     def _hide_animated(self) -> None:
         self._stop_wave()
@@ -1805,8 +1972,7 @@ class AskPanel:
     def _finish_hide(self) -> None:
         self._cancel_anim()
         self._stop_wave()
-        if self._visible:
-            _fine_timer(False)
+        self._set_fine(False)
         self._stop_click_watch()
         self._visible = False
         self._entry_conversation = None  # a draft doesn't outlive the panel
@@ -1861,6 +2027,8 @@ class AskPanel:
         rect = self.bounds()
         if rect is None:
             return
+        if self._anim_id is None and self._fade_id is None and self._wave_id is None:
+            self._set_fine(False)
         down = _mouse_buttons_down()
         pressed = down and not self._buttons_down
         self._buttons_down = down
@@ -1949,7 +2117,7 @@ class AskPanel:
         except tk.TclError:
             self._fade_start = None
             return
-        self._fade_id = self._root.after(next_frame_delay_ms(start, time.monotonic(), ANSWER_FADE_MS), self._tick_fade)
+        self._fade_id = self._next_frame(next_frame_delay_ms(start, time.monotonic(), ANSWER_FADE_MS), self._tick_fade)
 
     def _copy_expired(self) -> None:
         self._copy_id = None
@@ -1983,7 +2151,7 @@ class AskPanel:
         self._wave_start = time.monotonic()
         self._update_wave()
         delay = wave_delay_ms(self._wave_start, time.monotonic(), WAVE_FPS)
-        self._wave_id = self._root.after(delay, self._tick_wave)
+        self._wave_id = self._next_frame(delay, self._tick_wave)
 
     def _tick_wave(self) -> None:
         self._wave_id = None
@@ -1991,7 +2159,7 @@ class AskPanel:
             return
         self._update_wave()
         delay = wave_delay_ms(self._wave_start, time.monotonic(), WAVE_FPS)
-        self._wave_id = self._root.after(delay, self._tick_wave)
+        self._wave_id = self._next_frame(delay, self._tick_wave)
 
     def _update_wave(self) -> None:
         canvas = self._wave_canvas
@@ -2292,6 +2460,12 @@ class AskPanel:
                 return measured if isinstance(measured, int) else int(measured[0])
             except (tk.TclError, TypeError, ValueError, IndexError):
                 pass
+        shown = self._answers.get(str(widget))
+        if shown is not None:
+            try:
+                return shown.count_rows() * line_px + 1
+            except (tk.TclError, TypeError, ValueError):
+                pass
         return self._display_lines(widget, answer) * line_px + 1
 
     def _fit_texts(self, cap_override: Optional[int] = None) -> None:
@@ -2316,13 +2490,14 @@ class AskPanel:
             clipped = clipped or cut
             try:
                 holder.configure(height=height)
+                self._size_box(self._answers.get(str(widget)), height, cut)
             except tk.TclError:
                 continue
             try:
-                if cut:
+                if cut and not widget.bind("<MouseWheel>"):
                     widget.bind("<MouseWheel>", self._on_answer_wheel)
                     widget.yview_moveto(0.0)
-                else:
+                elif not cut:
                     widget.unbind("<MouseWheel>")
             except tk.TclError:
                 pass
@@ -2335,6 +2510,22 @@ class AskPanel:
                     button.pack_forget()
             except tk.TclError:
                 pass
+
+    def _size_box(self, shown: Optional[_Answer], height: int, cut: bool) -> None:
+        """Give the text box its height.
+
+        A box draws all its lines again for each new height, so one that still gets
+        words is taller than its frame, which hides the empty rest.
+        """
+        if shown is None:
+            return
+        if cut or not shown.growing:
+            if shown.room:
+                shown.room = 0
+                shown.box.place_configure(relheight=1, height=0)
+        elif height > shown.room:
+            shown.room = max(MAX_TALK_PX + self.px(400), height)  # once, while it is still short
+            shown.box.place_configure(relheight=0, height=shown.room)
 
     def _talk_view_px(self) -> int:
         """How much of the talk the expanded panel shows at once."""
@@ -2528,67 +2719,79 @@ class AskPanel:
         answer.tag_configure("strong", font=self._fonts["answer_strong"])
         answer.tag_configure("strong_rtl", font=self._fonts["answer_strong_rtl"])
         answer.tag_configure("words_rtl", font=self._fonts["answer_rtl"])
-        typing = getattr(getattr(turn, "guide", None), "typing", "")
-        blocks = answer_blocks(turn.answer)
-        if typing:
-            blocks += (AnswerBlock("code", typing),)
-        for index, block in enumerate(blocks):
-            if index:
-                answer.insert("end", "\n")
-            if block.kind == "text":
-                self._insert_words(answer, block.text, width)
-            else:
-                make = self._table_block if block.kind == "table" else self._code_block
-                answer.window_create("end", window=make(answer, block, width), pady=self.px(4))
+        shown = _Answer(answer, holder, row, width)
+        self._put_words(shown, turn)
         answer.configure(state="disabled")
-        answer.pack(fill="both", expand=True)
+        answer.place(x=0, y=0, relwidth=1, relheight=1)
         answer.bind("<<Copy>>", lambda _event, w=answer: self._copy_selection(w))
-        self._texts.append((answer, holder, plain_answer(turn.answer), max_lines))
+        self._texts.append((answer, holder, turn.answer, max_lines))
+        self._answers[str(answer)] = shown
+        self._add_origin(row, turn)
+        return answer
+
+    def _add_origin(self, row: tk.Frame, turn: AskTurn) -> None:
+        """Where the answer comes from: web pages, or the user's screen."""
         if turn.mode == "answer":
             sites = source_sites(getattr(turn, "sources", ()))
             if sites:
                 self._add_sources(row, sites)
             if getattr(turn, "used_screen", False):
                 self._add_screen_chip(row, guide=getattr(turn, "guide", None) is not None)
-        return answer
+
+    def _put_words(self, shown: _Answer, turn: AskTurn) -> bool:
+        """Draw the lines, tables and code of an answer that are not there yet."""
+        blocks = answer_blocks(turn.answer)
+        typing = getattr(getattr(turn, "guide", None), "typing", "")
+        if typing:
+            blocks += (AnswerBlock("code", typing),)
+        pieces: List[Any] = []
+        for block in blocks:
+            if block.kind == "text":
+                pieces.extend(answer_lines(block.text))
+            else:
+                pieces.append(block)
+
+        def put(target: Any, piece: Any) -> Tuple[int, Any]:
+            if not isinstance(piece, AnswerBlock):
+                return self._insert_line(target, shown.box, piece, shown.width)
+            make = self._table_block if piece.kind == "table" else self._code_block
+            window = make(shown.box, piece, shown.width)
+            target.window_create("end", window=window, pady=self.px(4))
+            return 1, window
+
+        return shown.change(pieces, put, self._grow_block)
 
     def _font_for(self, role: str, text: str) -> tkfont.Font:
         rtl = self._fonts.get(role + "_rtl")
         return rtl if rtl is not None and has_right_to_left(text) else self._fonts[role]
 
-    def _insert_words(self, answer: tk.Text, text: str, width: int) -> None:
-        spans = answer_spans(text)
-        lines: List[List[Tuple[str, bool]]] = [[]]
-        for run, bold in spans:
-            for number, piece in enumerate(run.split("\n")):
-                if number:
-                    lines.append([])
-                lines[-1].append((piece, bold))
-        for number, line in enumerate(lines):
-            if number:
-                answer.insert("end", "\n")
-            words = "".join(piece for piece, _bold in line)
-            if reads_right_to_left(words):
-                strong = all(bold for piece, bold in line if piece.strip())
-                answer.window_create("end", window=self._right_to_left_line(answer, words, strong, width))
-                continue
-            tag = "_rtl" if has_right_to_left(words) else ""
-            cuts: List[int] = []
-            if len(words) > LONG_LINE:
-                # A text box lays out a long line again for each of its rows, which
-                # takes seconds for a page without line breaks.
-                bold_too = any(bold for _piece, bold in line)
-                font = self._fonts[("answer_strong" if bold_too else "answer") + tag]
-                cuts = wrap_points(words, font.measure, width - self.px(2))
-            done = 0
-            for piece, bold in line:
-                tags = ("strong" + tag,) if bold else ("words" + tag,) if tag else ()
-                while cuts and cuts[0] <= done + len(piece):
-                    first = cuts.pop(0) - done
-                    answer.insert("end", piece[:first], tags, "\n", ("wrap",))
-                    piece, done = piece[first:], done + first
-                answer.insert("end", piece, tags)
-                done += len(piece)
+    def _insert_line(self, target: Any, box: tk.Text, line: Any, width: int) -> Tuple[int, Any]:
+        """Add one line of words. Says how many lines it became, and its window if it has one."""
+        words = "".join(piece for piece, _bold in line)
+        if reads_right_to_left(words):
+            strong = all(bold for piece, bold in line if piece.strip())
+            window = self._right_to_left_line(box, words, strong, width)
+            target.window_create("end", window=window)
+            return 1, window
+        tag = "_rtl" if has_right_to_left(words) else ""
+        cuts: List[int] = []
+        if len(words) > LONG_LINE:
+            # A text box lays out a long line again for each of its rows, which
+            # takes seconds for a page without line breaks.
+            bold_too = any(bold for _piece, bold in line)
+            font = self._fonts[("answer_strong" if bold_too else "answer") + tag]
+            cuts = wrap_points(words, font.measure, width - self.px(2))
+        lines = 1 + len(cuts)
+        done = 0
+        for piece, bold in line:
+            tags = ("strong" + tag,) if bold else ("words" + tag,) if tag else ()
+            while cuts and cuts[0] <= done + len(piece):
+                first = cuts.pop(0) - done
+                target.insert("end", piece[:first], tags, "\n", ("wrap",))
+                piece, done = piece[first:], done + first
+            target.insert("end", piece, tags)
+            done += len(piece)
+        return lines, None
 
     def _right_to_left_line(self, parent: tk.Text, words: str, strong: bool, width: int) -> tk.Frame:
         """Arabic or Hebrew, wrapped here: a text box would put the words in the wrong order."""
@@ -2607,6 +2810,7 @@ class AskPanel:
         """A card inside the answer with its own Copy, for code and tables."""
 
         frame = tk.Frame(parent, bg=BLOCK_BG, width=width)
+        frame.block, frame.room = block, width
         frame.pack_propagate(False)
         copy = tk.Label(
             frame, text="Copy", font=self._fonts["muted"], bg=BLOCK_BG, fg=ICON_TEXT, cursor="hand2", bd=0,
@@ -2614,7 +2818,7 @@ class AskPanel:
         )
 
         def copied(_event: Any = None) -> str:
-            self._on_action("copy_part", block.plain)
+            self._on_action("copy_part", frame.block.plain)
             copy.configure(text="\u2713 Copied", fg=WAVE)
 
             def reset() -> None:
@@ -2637,21 +2841,39 @@ class AskPanel:
         else:
             copy.pack(side="top", anchor="e")
             body.pack(side="top", fill="x", padx=self.px(12), pady=(0, self.px(10)))
+        frame.body, frame.one_line = body, one_line
         frame.copy_width = copy.winfo_reqwidth() if one_line else self.px(12)
         return frame, body
 
     def _finish_block(self, frame: tk.Frame, body: tk.Frame) -> tk.Frame:
-        frame.update_idletasks()
-        beside = body.pack_info()["side"] == "left"
-        above = 0 if beside else max(
-            child.winfo_reqheight() for child in frame.winfo_children() if child is not body
-        )
-        frame.configure(height=body.winfo_reqheight() + self.px(20 if beside else 10) + above)
+        self._fit_block(frame, body)
         self._round_corners(frame, self._corner_photos(self.px(8), CARD_BG, BLOCK_BG))
         self._forward_wheel(frame)
         return frame
 
+    def _fit_block(self, frame: tk.Frame, body: tk.Frame) -> None:
+        frame.update_idletasks()
+        beside = body.pack_info()["side"] == "left"
+        above = 0 if beside else max(
+            child.winfo_reqheight() for child in frame.pack_slaves() if child is not body
+        )
+        frame.configure(height=body.winfo_reqheight() + self.px(20 if beside else 10) + above)
+
+    def _grow_block(self, frame: Any, block: Any) -> bool:
+        """Turn the table or code on the panel into this longer one. False when it can't."""
+        if not isinstance(block, AnswerBlock) or getattr(frame, "block", None) is None:
+            return False
+        if frame.block.kind != block.kind or frame.fill is None or not frame.fill(block):
+            return False
+        frame.block = block
+        self._fit_block(frame, frame.body)
+        self._forward_wheel(frame)
+        return True
+
     def _corner_photos(self, radius: int, outside: str, fill: str, border: str = "") -> List[Any]:
+        key = ("corners", radius, outside, fill, border)
+        if key in self._photos:
+            return self._photos[key]
         from PIL import Image, ImageDraw, ImageTk
 
         big = Image.new("RGB", (radius * 2 * SUPERSAMPLE,) * 2, outside)
@@ -2660,12 +2882,13 @@ class AskPanel:
         if border:
             draw.ellipse((SUPERSAMPLE, SUPERSAMPLE) + (big.width - 1 - SUPERSAMPLE,) * 2, fill=fill)
         disc = big.resize((radius * 2, radius * 2), Image.LANCZOS)
-        return [
+        self._photos[key] = [
             ImageTk.PhotoImage(
                 disc.crop((x * radius, y * radius, (x + 1) * radius, (y + 1) * radius)), master=self._root
             )
             for x, y in ((0, 0), (1, 0), (0, 1), (1, 1))
         ]
+        return self._photos[key]
 
     def _round_corners(self, frame: tk.Misc, photos: List[Any]) -> List[tk.Label]:
         """Lay rounded corners over the square ones of a flat frame."""
@@ -2699,14 +2922,26 @@ class AskPanel:
 
     def _code_block(self, parent: tk.Text, block: AnswerBlock, width: int) -> tk.Frame:
         frame, body = self._block_frame(parent, block, width)
-        block, more = shown_block(block)
-        tk.Label(
-            body, text=block.text.expandtabs(4), font=self._fonts["code"], bg=BLOCK_BG, fg=ANSWER_TEXT,
+        code = tk.Label(
+            body, font=self._fonts["code"], bg=BLOCK_BG, fg=ANSWER_TEXT,
             justify="left", anchor="w", wraplength=max(1, width - self.px(14) - frame.copy_width),
             bd=0, padx=0, pady=0,
-        ).pack(fill="x")
-        if more:
-            self._more_label(body, more).pack(fill="x", pady=(self.px(8), 0))
+        )
+        code.pack(fill="x")
+        note = self._more_label(body, "")
+
+        def fill(block: AnswerBlock) -> bool:
+            if frame.one_line != ("\n" not in block.text):
+                return False  # Copy moves from beside the code to above it
+            block, more = shown_block(block)
+            code.configure(text=block.text.expandtabs(4))
+            note.configure(text=more)
+            if more and not note.winfo_manager():
+                note.pack(fill="x", pady=(self.px(8), 0))
+            return True
+
+        fill(block)
+        frame.fill = fill
         return self._finish_block(frame, body)
 
     def _more_label(self, body: tk.Frame, text: str) -> tk.Label:
@@ -2716,11 +2951,41 @@ class AskPanel:
 
     def _table_block(self, parent: tk.Text, block: AnswerBlock, width: int) -> tk.Frame:
         frame, body = self._block_frame(parent, block, width)
+        cells: Dict[Tuple[int, int], Tuple[tk.Label, Dict[str, Any]]] = {}
+        side_by_side: Optional[bool] = None
+        cards: List[Tuple[Any, List[tk.Misc]]] = []  # each row with its labels and lines
+        note = self._more_label(body, "")
+
+        def fill(block: AnswerBlock) -> bool:
+            nonlocal side_by_side
+            before = frame.block.rows
+            if block.rows[0] != before[0] or len(block.rows) < len(before):
+                return False
+            (block, more, mirrored, fonts), widths = self._table_plan(block, width)
+            if side_by_side not in (None, widths is not None):
+                return False
+            side_by_side = widths is not None
+            if widths is None:
+                self._fill_cards(body, block, width - self.px(26), mirrored, cards)
+                last, columns = body.grid_size()[1], 2
+            else:
+                self._fill_cells(body, block, mirrored, fonts, widths, cells)
+                last, columns = len(block.rows) * 2, len(widths)
+            note.configure(text=more)
+            if more and not note.winfo_manager():
+                note.grid(row=last, column=0, columnspan=columns, sticky="ew", pady=(self.px(8), 0))
+            return True
+
+        fill(block)
+        frame.fill = fill
+        return self._finish_block(frame, body)
+
+    def _table_plan(self, block: AnswerBlock, width: int) -> Tuple[Any, Optional[List[int]]]:
+        """What to draw of a table, and the width of its columns if they fit side by side."""
         block, more = shown_block(block)
         mirrored = reads_right_to_left(" ".join(block.rows[0]))
         if mirrored:
             block = replace(block, rows=tuple(row[::-1] for row in block.rows))
-        gap = self.px(12)
         everything = " ".join(" ".join(row) for row in block.rows)
         fonts = [self._font_for("cell" if index else "cell_head", everything) for index in range(len(block.rows))]
         words = [
@@ -2729,63 +2994,89 @@ class AskPanel:
         ]
         widths = table_widths(
             [[font.measure(cell) for cell in row] for font, row in zip(fonts, block.rows)],
-            width - self.px(26) - gap * (len(block.rows[0]) - 1),
+            width - self.px(26) - self.px(12) * (len(block.rows[0]) - 1),
             self.px(48),
             words,
         )
-        if widths is None:
-            self._table_as_cards(body, block, width - self.px(26), mirrored)
-            if more:
-                self._more_label(body, more).grid(columnspan=2, sticky="ew", pady=(self.px(8), 0))
-            return self._finish_block(frame, body)
+        return (block, more, mirrored, fonts), widths
+
+    def _fill_cells(
+        self, body: tk.Frame, block: AnswerBlock, mirrored: bool, fonts: List[Any], widths: List[int],
+        cells: Dict[Tuple[int, int], Tuple[tk.Label, Dict[str, Any]]],
+    ) -> None:
+        """Draw a table, or what is new in it. ``cells`` has the labels that are there."""
+        gap = self.px(12)
         amounts = {
-            column for column, cells in enumerate(zip(*block.rows[1:]))
-            if any(cells) and all(not cell or _AMOUNT.match(cell) for cell in cells)
+            column for column, column_cells in enumerate(zip(*block.rows[1:]))
+            if any(column_cells) and all(not cell or _AMOUNT.match(cell) for cell in column_cells)
         }
+        drawn = max((index for index, _column in cells), default=-1)
         for index, row in enumerate(block.rows):
             for column, cell in enumerate(row):
                 number = mirrored or column in amounts
-                tk.Label(
-                    body, text=cell, font=fonts[index], bg=BLOCK_BG,
-                    fg=ANSWER_TEXT if index else BLOCK_HEAD, justify="right" if number else "left",
-                    anchor="ne" if number else "nw", wraplength=widths[column], bd=0, padx=0, pady=self.px(4),
-                ).grid(
+                look = {
+                    "text": cell, "font": fonts[index], "justify": "right" if number else "left",
+                    "anchor": "ne" if number else "nw", "wraplength": widths[column],
+                }
+                there = cells.get((index, column))
+                if there is not None:
+                    changed = {name: value for name, value in look.items() if there[1][name] != value}
+                    if changed:
+                        there[0].configure(**changed)
+                        there[1].update(changed)
+                    continue
+                label = tk.Label(
+                    body, bg=BLOCK_BG, fg=ANSWER_TEXT if index else BLOCK_HEAD, bd=0, padx=0, pady=self.px(4), **look
+                )
+                label.grid(
                     row=index * 2, column=column, sticky="new",
                     padx=(0, gap if column < len(row) - 1 else 0),
                 )
-            if index < len(block.rows) - 1:
+                cells[index, column] = (label, look)
+            if max(0, drawn) <= index < len(block.rows) - 1:
                 tk.Frame(body, bg=BLOCK_LINE, height=1).grid(
                     row=index * 2 + 1, column=0, columnspan=len(row), sticky="ew"
                 )
         for column, size in enumerate(widths):
             body.grid_columnconfigure(column, minsize=size + (gap if column < len(widths) - 1 else 0))
-        if more:
-            self._more_label(body, more).grid(columnspan=len(widths), sticky="ew", pady=(self.px(8), 0))
-        return self._finish_block(frame, body)
 
-    def _table_as_cards(self, body: tk.Frame, block: AnswerBlock, room: int, mirrored: bool) -> None:
-        """A table too wide for the panel, one row under the other."""
+    def _fill_cards(
+        self, body: tk.Frame, block: AnswerBlock, room: int, mirrored: bool,
+        cards: List[Tuple[Any, List[tk.Misc]]],
+    ) -> None:
+        """A table too wide for the panel, one row under the other. ``cards`` has what is there."""
         gap = self.px(12)
         head, *rows = (row[::-1] for row in block.rows) if mirrored else block.rows
         names = min(max(self._font_for("cell", name).measure(name) for name in head[1:]) + 1, room * 2 // 5)
-        line = 0
+        same = 0
+        while same < min(len(rows), len(cards)) and cards[same][0] == rows[same]:
+            same += 1
+        for _row, widgets in cards[same:]:
+            for widget in widgets:
+                widget.destroy()
+        del cards[same:]
+        line = sum(len({int(widget.grid_info()["row"]) for widget in widgets}) for _row, widgets in cards)
+        made: List[tk.Misc] = []
 
         def put(text: str, font: str, color: str, column: int, span: int, wrap: int, top: int) -> None:
-            tk.Label(
+            label = tk.Label(
                 body, text=text, font=self._font_for(font, text), bg=BLOCK_BG, fg=color,
                 justify="right" if mirrored else "left", anchor="ne" if mirrored else "nw",
                 wraplength=wrap, bd=0, padx=0, pady=self.px(1),
-            ).grid(
+            )
+            label.grid(
                 row=line, column=1 - column if mirrored and span == 1 else column, columnspan=span,
                 sticky="new", padx=(gap if mirrored else 0, 0 if mirrored else gap) if span == 1 and not column else 0,
                 pady=(top, 0),
             )
+            made.append(label)
 
-        for index, row in enumerate(rows):
+        for index, row in enumerate(rows[same:], same):
+            made = []
             if index:
-                tk.Frame(body, bg=BLOCK_LINE, height=1).grid(
-                    row=line, column=0, columnspan=2, sticky="ew", pady=(self.px(8), 0)
-                )
+                rule = tk.Frame(body, bg=BLOCK_LINE, height=1)
+                rule.grid(row=line, column=0, columnspan=2, sticky="ew", pady=(self.px(8), 0))
+                made.append(rule)
                 line += 1
             put(row[0] or head[0], "cell_head", ANSWER_TEXT, 0, 2, room, self.px(6) if index else 0)
             line += 1
@@ -2794,6 +3085,7 @@ class AskPanel:
                     put(name, "cell", BLOCK_HEAD, 0, 1, names, 0)
                     put(cell, "cell", ANSWER_TEXT, 1, 1, room - names - gap, 0)
                     line += 1
+            cards.append((row, made))
         body.grid_columnconfigure(int(mirrored), minsize=names + gap)
         body.grid_columnconfigure(int(not mirrored), weight=1)
 
@@ -2832,18 +3124,25 @@ class AskPanel:
             ).pack(fill="x", pady=(0, self.px(4)))
 
     def _add_pending(self, parent: tk.Misc, view: PanelView, width: int) -> None:
-        if view.about is not None:
+        if view.about is not None and self._coming is None:
             self._add_subject(parent, view.about, width)
         if view.partial:
             limit = self._compact_max_lines() if view.mode == "compact" else None
             # The small panel shows the first lines only, so leave the rest for the end.
             words = view.partial if limit is None else view.partial[: limit * 200]
             turn = AskTurn(view.pending or "", words, typed=view.pending_typed)
-            self._add_turn(parent, turn, width, limit)
+            asked = (view.pending, view.pending_typed, view.about)
+            if self._coming is not None and self._coming[0] == asked:
+                self._change_answer(self._coming[1], turn)
+            else:
+                box = self._add_turn(parent, turn, width, limit)
+                self._coming = (asked, self._answers[str(box)])
+                self._coming[1].growing = True
             if not view.activity:
                 return
         frame = tk.Frame(parent, bg=CARD_BG)
         frame.pack(fill="x")
+        self._waiting_row = frame
         if not view.partial:
             self._newest_row = frame
         if view.pending and not view.partial:
@@ -2890,6 +3189,46 @@ class AskPanel:
             words = view.step
         self._step_label = (label, words, max(1, width - self.px(60)), None)
         self._show_step()
+
+    def _change_answer(self, shown: _Answer, turn: AskTurn) -> bool:
+        """Show the new words of an answer that is already on the panel."""
+        changed = self._put_words(shown, turn)
+        self._texts = [
+            (box, holder, turn.answer if box is shown.box else words, limit)
+            for box, holder, words, limit in self._texts
+        ]
+        return changed
+
+    def _keep_answer(self, view: PanelView, inner_w: int) -> bool:
+        """The answer that was coming in is complete: keep its box and add what is missing."""
+        coming, part, turn, talk = self._coming, self._pending_part, view.latest_turn, view.conversation
+        if coming is None or part is None or turn is None or turn.guide is not None:
+            return False
+        (mode, before, width), holder, finished = part
+        if (
+            coming[0] != (turn.question, turn.typed, None)
+            or (mode, width) != (view.mode, inner_w)
+            or before is None
+            or _other_text(talk, before)
+            or (mode == "expanded" and talk.turns[:-1] != before.turns)
+        ):
+            return False
+        shown = coming[1]
+        self._drop_wave(holder)
+        if self._waiting_row is not None:
+            self._waiting_row.destroy()
+        self._pending_part = self._coming = self._waiting_row = None
+        self._change_answer(shown, turn)
+        self._add_origin(shown.row, turn)
+        if view.mode == "compact":
+            for child in self._turns_host.winfo_children():
+                if child is not holder:
+                    child.destroy()
+            holder.pack_configure(pady=0)
+            del self._texts[:finished]
+        self._answers = {str(entry[0]): self._answers[str(entry[0])] for entry in self._texts}
+        self._latest_answer_widget = shown.box
+        return True
 
     def _show_step(self) -> None:
         """One line: what is being done and, after a minute, for how long. The
@@ -3088,15 +3427,28 @@ class AskPanel:
             # Only the coming answer changed: leave the finished ones alone.
             _drawn, holder, finished = self._pending_part
             self._drop_wave(holder)
-            _empty(holder)
-            del self._texts[finished:]
+            asked = (view.pending, view.pending_typed, view.about)
+            if view.partial and self._coming is not None and self._coming[0] == asked:
+                if self._waiting_row is not None:
+                    self._waiting_row.destroy()
+                    self._waiting_row = None
+            else:
+                self._coming = self._waiting_row = None
+                _empty(holder)
+                for entry in self._texts[finished:]:
+                    self._answers.pop(str(entry[0]), None)
+                del self._texts[finished:]
             self._add_pending(holder, view, inner_w)
+            self._newest_row = holder
             return
-        self._pending_part = None
+        if not thinking and self._keep_answer(view, inner_w):
+            return
+        self._pending_part = self._coming = self._waiting_row = None
         self._drop_wave(host)
         self._newest_row = None
         _empty(host)
         self._texts = []
+        self._answers = {}
         self._turn_canvas = None
         self._latest_answer_widget = None
         try:
@@ -3148,6 +3500,7 @@ class AskPanel:
                 holder.pack(fill="x")
                 self._pending_part = (drawn, holder, len(self._texts))
                 self._add_pending(holder, view, inner_w)
+                self._newest_row = holder
         else:
             max_lines = self._compact_max_lines()
             if turns:
@@ -3679,6 +4032,7 @@ class AskPanel:
         else:
             content.pack(anchor="nw", fill="x", padx=pad_x, pady=pad_y)
         self._top.update_idletasks()
+        self._small_cap = None
         if self._texts:
             self._fit_texts()
             self._top.update_idletasks()
@@ -3691,6 +4045,7 @@ class AskPanel:
                     if natural <= avail_h or cap <= min_cap:
                         break
                     cap = max(min_cap, cap - (natural - avail_h))
+                    self._small_cap = cap
                     self._fit_texts(cap_override=cap)
                     self._top.update_idletasks()
                     natural = content.winfo_reqheight() + 2 * pad_y

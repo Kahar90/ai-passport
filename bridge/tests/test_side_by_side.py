@@ -264,6 +264,7 @@ class LongTalkTests(unittest.TestCase):
         panel = AskPanel.__new__(AskPanel)
         panel._docked = False
         panel._show_all = None
+        panel._answers = {}
         panel.px = int
         panel._answer_line_px = lambda: 20
         panel._talk_view_px = lambda: 900

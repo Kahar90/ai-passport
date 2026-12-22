@@ -2345,6 +2345,7 @@ class AskPanelController:
                     pass
         if self._root is not None:
             self._schedule(self._ensure_visuals)
+            self._schedule(self._prepare_panel)
             self._schedule(self.prepare_task)
         self._hand_over(pipeline)
 
@@ -2426,6 +2427,11 @@ class AskPanelController:
                 getattr(self._current_pipeline(), "ask_full", False) is True
             )
         return self._panel
+
+    def _prepare_panel(self) -> None:
+        prepare = getattr(self._ensure_panel(), "prepare", None)
+        if callable(prepare):
+            prepare()
 
     def _ensure_visuals(self) -> Any:
         if self._visuals is not None:
