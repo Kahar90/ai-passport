@@ -1373,7 +1373,12 @@
     const wait = 1000 / (window.drawStage.isCalm ? 30 : 60) - (performance.now() - startedMs) - 4;
     if (wait > 1) setTimeout(() => requestAnimationFrame(work), wait); else requestAnimationFrame(work);
   }
-  window.drawStage = { handle, reportHits, place, nextFrame, isAsleep: false, isCalm: false, restAfter: 60000 };
+  // Passport: the boxes of the words on the canvas, in page pixels, so a figure's tags keep off them.
+  const wordBoxes = () => {
+    const k = Math.min(window.innerWidth / W, window.innerHeight / H), ox = (window.innerWidth - W * k) / 2, oy = (window.innerHeight - H * k) / 2;
+    return labels.map(({ box }) => ({ x: ox + k * box.x, y: oy + k * box.y, w: k * box.w, h: k * box.h }));
+  };
+  window.drawStage = { wordBoxes, handle, reportHits, place, nextFrame, isAsleep: false, isCalm: false, restAfter: 60000 };
   reset();
   requestAnimationFrame(tick);
   send({ type: 'ready' });

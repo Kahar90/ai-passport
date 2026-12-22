@@ -338,7 +338,13 @@ numbers, never the user's words. It's safe to read and quote.
   [bridge/drawing/README.md](bridge/drawing/README.md) first. A COM callback object must live
   until the page closes. Freeing it inside its own call crashes some time later.
 - Hermes is bad at working out places. When its drawings of some kind come out as a tangle, give
-  it a tool that takes names and does the placing (`diagram()`, `f.stack()`), not more advice.
+  it a tool that takes names and does the placing (`diagram()`, `f.stack()`, `engine()`), not
+  more advice. Let that tool hand back the facts too (`e.order`), or Hermes makes them up.
+- Raise `TOOLS_VERSION` in `bridge/passport_mcp.py` when you change a tool. Hermes loads the
+  tools again only when their address changes.
+- Run one real-Hermes test at a time. Two Passports fight over the port and Hermes loses its tools.
+- Windows ransomware protection (Controlled folder access) can keep `Passport.exe` out of
+  Documents. Save the user's files in `results_dir()`, which tries the folder first.
 - A DeepSeek model with thinking on plans a whole drawing first: 90 seconds of nothing. "Low"
   doesn't help, only `none` does (about 9 seconds). Hermes applies a level that is set during
   a turn to the next turn, so `_Board` in `bridge/hermes_asker.py` turns it off with the

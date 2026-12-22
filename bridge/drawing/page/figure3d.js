@@ -1356,9 +1356,19 @@ function placeLabels(figure, dt) {
   // Tags on the same side keep a tag's height apart, so two parts near each other never print on top of each other.
   // They stack in the order of their parts (ties by the order they came in), so two tags at about the same height
   // don't swap places to and fro.
+  const words = window.drawStage && window.drawStage.wordBoxes ? window.drawStage.wordBoxes().sort((a, b) => a.y - b.y) : [];
   for (const side of [-1, 1]) {
     const column = inOrder(placed.filter(p => p.side === side));
-    for (let i = 1; i < column.length; i++) column[i].ly = Math.max(column[i].ly, column[i - 1].ly + column[i - 1].label.size * 1.75 + 6);
+    for (let i = 0; i < column.length; i++) {
+      const p = column[i], { size } = p.label;
+      if (i) p.ly = Math.max(p.ly, column[i - 1].ly + column[i - 1].label.size * 1.75 + 6);
+      // Passport: below the words that are written there already.
+      const wide = (p.label.width || p.label.text.textContent.length * size * 0.5) + 22;
+      const from = Math.max(rect.x + 4, Math.min(rect.x + rect.w - wide - 4, side > 0 ? p.lx : p.lx - wide));
+      for (const word of words) {
+        if (from < word.x + word.w && from + wide > word.x && Math.abs(p.ly - word.y - word.h / 2) < word.h / 2 + size * 0.8) p.ly = word.y + word.h + size * 0.8 + 4;
+      }
+    }
     const overflow = column.length ? column[column.length - 1].ly - floor : 0;
     if (overflow > 0) for (const p of column) p.ly -= overflow;
   }
