@@ -1,4 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
+import re
+import time
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
@@ -92,23 +94,37 @@ a = Analysis(
     noarchive=False,
 )
 pyz = PYZ(a.pure)
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
-    name="Passport",
+
+# The download carries a second, small exe. It is the one that setup installs: it runs from
+# the folder beside it, which bridge/install.py fills once, so that it unpacks nothing.
+version = re.search(r'__version__ = "(.+?)"', (ROOT / "bridge" / "__init__.py").read_text("utf-8"))[1]
+build = f"app-{version}-{int(time.time()):x}"
+options = dict(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+)
+installed = EXE(
+    pyz, a.scripts, [],
+    name="PassportInstalled",
+    exclude_binaries=True,
+    contents_directory=build,
+    **options,
+)
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas + [(f"installed/{build}/Passport.exe", installed.name, "DATA")],
+    [],
+    name="Passport",
+    runtime_tmpdir=None,
+    **options,
 )

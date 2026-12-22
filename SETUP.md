@@ -66,13 +66,13 @@ doesn't need it to stay open.
 
 Leave Passport on **Advanced → Type directly**. On external power with the
 settings above and a compatible Vulkan0 device, Passport processes speech as
-you talk and keeps the worker available for two idle minutes. On battery or
+you talk and keeps the speech model loaded for 30 idle minutes. On battery or
 with other models or devices, it transcribes after release. Both modes are
 local and need no API key.
 
-**Already paired with compatible firmware?** Quit the old Passport tray app,
-replace `%LOCALAPPDATA%\Programs\Passport\Passport.exe` with the new copy
-and start it. Keep your existing pairing and skip steps 3 and 4. Passport
+**Already paired with compatible firmware?** Quit the old Passport tray app
+and start the new download. It updates the installed copy by itself. Keep
+your existing pairing and skip steps 3 and 4. Passport
 uses the speech model, Custom Words and API key you already set in Minutes.
 If you installed Minutes only for Passport, quit it from its tray icon and
 turn off its start at login. If you have a custom `DictationEngine` folder

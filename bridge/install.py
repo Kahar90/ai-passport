@@ -1,4 +1,10 @@
-"""Idempotent per-user installation of Passport without administrator rights."""
+"""Idempotent per-user installation of Passport without administrator rights.
+
+The download is one file, which unpacks about 180 MB into a temporary folder at every
+start. So the installed copy is that folder, unpacked once: a small Passport.exe and
+the ``app-<build>`` folder whose name is written inside it. A new build brings a new
+folder, and replacing the small exe switches to it in one step.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +20,8 @@ EXE_NAME = "Passport.exe"
 SHORTCUT_NAME = "Passport.lnk"
 RUN_VALUE_NAME = "Passport"
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APP_FOLDERS = "app-*"
+BUNDLED_APP = "installed"
 COPY_CHUNK_BYTES = 1024 * 1024
 SHORTCUT_TIMEOUT = 30.0
 CREATE_NO_WINDOW = 0x08000000
@@ -171,6 +179,60 @@ def copy_exe(source: Path, target: Path) -> bool:
             temp.unlink()
         except OSError:
             pass
+
+
+def bundled_app() -> Optional[Path]:
+    """The small Passport.exe that the download carries, in a folder named as its build."""
+
+    root = getattr(sys, "_MEIPASS", None)
+    found = sorted(Path(root, BUNDLED_APP).glob(f"{APP_FOLDERS}/{EXE_NAME}")) if root else []
+    return found[0] if found else None
+
+
+def _remove_folder(folder: Path) -> None:
+    """Remove all of a folder or nothing: one that is in use can't be renamed."""
+
+    doomed = folder.with_name(folder.name + ".old")
+    try:
+        os.replace(folder, doomed)
+    except OSError:
+        return
+    shutil.rmtree(doomed, ignore_errors=True)
+
+
+def _app_folders(target: Path) -> list[Path]:
+    return [path for path in target.parent.glob(APP_FOLDERS) if path.is_dir()]
+
+
+def copy_app(app: Path, target: Path) -> bool:
+    """Install the unpacked files of this run as the app; False when it is there already."""
+
+    folder = target.with_name(app.parent.name)
+    if folder.is_dir() and _files_identical(app, target):
+        return False
+    fresh = folder.with_name(folder.name + ".new")
+    try:
+        shutil.rmtree(fresh, ignore_errors=True)
+        if not folder.is_dir():
+            root = app.parents[2]
+            shutil.copytree(
+                root, fresh,
+                ignore=lambda where, _names: [BUNDLED_APP] if Path(where) == root else [],
+            )
+            os.replace(fresh, folder)
+    except (OSError, shutil.Error) as exc:
+        shutil.rmtree(fresh, ignore_errors=True)
+        raise InstallError("cannot copy the Passport files") from exc
+    copy_exe(app, target)
+    for other in _app_folders(target):
+        if other != folder:
+            _remove_folder(other)
+    return True
+
+
+def _copy(source: Path, target: Path) -> bool:
+    app = bundled_app()
+    return copy_exe(source, target) if app is None else copy_app(app, target)
 
 
 class Registry:
@@ -408,7 +470,7 @@ def install(
     reg = registry if registry is not None else _default_registry()
     creator = shortcut_creator if shortcut_creator is not None else create_shortcut
 
-    copy_exe(source, target)
+    _copy(source, target)
     _write_shortcut(target, shortcut, creator)
     _registry_set(reg, RUN_VALUE_NAME, run_command(target))
     return target
@@ -422,7 +484,7 @@ def update_install(
     """Replace the installed copy with the one running now, when they differ.
 
     A downloaded release started after quitting Passport updates the installed
-    app this way. Only the executable changes: the shortcut points at the same
+    app this way. Only the program files change: the shortcut points at the same
     path, and the start-at-sign-in choice stays as the user left it. Returns
     True when the installed file changed. Before the first setup there is no
     installed copy, and nothing happens.
@@ -437,7 +499,7 @@ def update_install(
             return False
     except OSError:
         return False
-    return copy_exe(source, target)
+    return _copy(source, target)
 
 
 def is_installed(
@@ -490,6 +552,9 @@ def uninstall(
         except OSError as exc:
             errors.append(InstallError("cannot remove installed file"))
 
+    for folder in _app_folders(target):
+        _remove_folder(folder)
+
     try:
         target.parent.rmdir()
     except OSError:
@@ -506,7 +571,9 @@ __all__ = [
     "RUN_KEY_PATH",
     "RUN_VALUE_NAME",
     "SHORTCUT_NAME",
+    "bundled_app",
     "clear_start_at_signin",
+    "copy_app",
     "copy_exe",
     "create_shortcut",
     "install",
