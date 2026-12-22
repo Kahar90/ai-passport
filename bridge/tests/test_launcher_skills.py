@@ -320,10 +320,8 @@ class SaveModePreservesNewKeysTests(unittest.TestCase):
             self.assertEqual(data["default_skills"], {"excel": "x"})
 
 
-class SaveConfigKeepAskTests(unittest.TestCase):
-    def test_save_config_keep_ask_preserves_new_keys(self):
-        from bridge import ui as ui_module
-
+class SaveConfigTests(unittest.TestCase):
+    def test_saving_the_main_settings_keeps_the_other_keys(self):
         with _ConfigSandbox() as sandbox:
             sandbox.write(
                 {
@@ -335,7 +333,7 @@ class SaveConfigKeepAskTests(unittest.TestCase):
                 }
             )
             cfg = config.Config(name="PC2", mode="cable")
-            ui_module.save_config_keep_ask(cfg)
+            config.save(cfg)
             data = sandbox.read()
             self.assertEqual(data["default_skills"], {"excel": "x"})
             self.assertEqual(data["computer_use"], True)

@@ -253,6 +253,11 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
     def send(self, packet):
         self.transport.on_packet(encode_packet(packet))
 
+    def speak(self, session, frames=5):
+        for sequence in range(frames):
+            self.send(Packet(TYPE_AUDIO, session, sequence, b"\x01"))
+        self.send(Packet(TYPE_END, session, frames))
+
     async def start_runner(self, runner):
         self.stop = asyncio.Event()
         self.task = asyncio.create_task(runner.run(self.stop))
@@ -272,8 +277,7 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
         try:
             self.send(Packet(TYPE_EDIT_START, 20, 0))
             self.send(Packet(TYPE_EDIT_START, 20, 0))
-            self.send(Packet(TYPE_AUDIO, 20, 0, b"\x01"))
-            self.send(Packet(TYPE_END, 20, 1))
+            self.speak(20)
             await self.wait_for(editor.started.is_set)
 
             # Second press while the first edit is still running: the firmware
@@ -316,8 +320,7 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
             # Retry edit with a fresh session after the failure.
             self.send(Packet(TYPE_EDIT_START, 22, 0))
             self.send(Packet(TYPE_EDIT_START, 22, 0))
-            self.send(Packet(TYPE_AUDIO, 22, 0, b"\x01"))
-            self.send(Packet(TYPE_END, 22, 1))
+            self.speak(22)
             await self.wait_for(
                 lambda: DictationStatus.UPDATED(len("Hello.")) in self.statuses
             )
@@ -345,8 +348,7 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
         try:
             self.send(Packet(TYPE_EDIT_START, 25, 0))
             self.send(Packet(TYPE_EDIT_START, 25, 0))
-            self.send(Packet(TYPE_AUDIO, 25, 0, b"\x01"))
-            self.send(Packet(TYPE_END, 25, 1))
+            self.speak(25)
             await self.wait_for(editor.started.is_set)
 
             self.send(Packet(TYPE_EDIT_START, 26, 0))
@@ -404,8 +406,7 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
         try:
             self.send(Packet(TYPE_START, 30, 0))
             self.send(Packet(TYPE_START, 30, 0))
-            self.send(Packet(TYPE_AUDIO, 30, 0, b"\x01"))
-            self.send(Packet(TYPE_END, 30, 1))
+            self.speak(30)
             await self.wait_for(started.is_set)
 
             self.send(Packet(TYPE_START, 31, 0))
@@ -430,8 +431,7 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
 
             self.send(Packet(TYPE_START, 32, 0))
             self.send(Packet(TYPE_START, 32, 0))
-            self.send(Packet(TYPE_AUDIO, 32, 0, b"\x01"))
-            self.send(Packet(TYPE_END, 32, 1))
+            self.speak(32)
             await self.wait_for(lambda: self.paster.texts == ["first result", "second result"])
             self.assertTrue(self.pipeline.wait_idle(2.0))
             self.assertEqual(

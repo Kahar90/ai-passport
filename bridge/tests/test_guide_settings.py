@@ -11,7 +11,6 @@ from pathlib import Path
 from unittest import mock
 
 from bridge import config
-from bridge import ui as ui_module
 
 
 class _ConfigSandbox:
@@ -38,7 +37,7 @@ class _ConfigSandbox:
         return json.loads(self.path.read_text(encoding="utf-8"))
 
 
-class SaveConfigKeepAskTests(unittest.TestCase):
+class SaveConfigTests(unittest.TestCase):
     def test_pairing_preserves_ask_speak_and_other_flags(self):
         with _ConfigSandbox() as sandbox:
             sandbox.write(
@@ -56,7 +55,7 @@ class SaveConfigKeepAskTests(unittest.TestCase):
                 }
             )
             cfg = config.Config(name="New PC", mode="cable")
-            ui_module.save_config_keep_ask(cfg)
+            config.save(cfg)
             data = sandbox.read()
             self.assertEqual(data["name"], "New PC")
             self.assertEqual(data["mode"], "cable")
@@ -76,7 +75,7 @@ class SaveConfigKeepAskTests(unittest.TestCase):
                     "ask_speak": False,
                 }
             )
-            ui_module.save_config_keep_ask(
+            config.save(
                 config.Config(name="New PC", mode="cable")
             )
             data = sandbox.read()

@@ -6,7 +6,6 @@ import copy
 import ctypes
 import faulthandler
 import inspect
-import json
 import os
 import sys
 import threading
@@ -97,7 +96,13 @@ COMPANION_HOTKEY_ID = 3
 COMPANION_HOTKEY_VK = 0x20
 COMPANION_HOTKEY_LABEL = "Ctrl+Alt+Space"
 STARTING_TEXT = "Passport is still starting."
+RECOVERING_TEXT = "Recovering your last dictation"
+NOT_RECOVERED_TEXT = (
+    "The recording could not be turned into text. It is still kept, so you can try again."
+)
+INTERRUPTED_TEXT = "Passport had to stop this answer. Try again."
 BUSY_TEXT = "Passport is still working on your last request. Try again in a moment."
+BAD_SELECTION_TEXT = "Passport can't ask about that selection. Select less text."
 # A cancelled answer ends within hermes_gateway.CANCEL_GRACE; keep trying a bit longer.
 OPEN_RETRY_MS = 100
 OPEN_TRIES = 40
@@ -454,6 +459,11 @@ class TrayLauncher:
             progress.reset()
         except Exception:
             pass
+
+    @property
+    def recovering(self) -> bool:
+        with self._retry_lock:
+            return self._retry_in_progress
 
     @property
     def can_retry_last(self) -> bool:
@@ -827,15 +837,26 @@ class TrayLauncher:
         try:
             runner = self._retry_runner or self._run_default_retry
             success = bool(runner())
-        except Exception:
+            message = "Text copied, paste with Ctrl+V" if success else NOT_RECOVERED_TEXT
+        except Exception as exc:
             success = False
+            message = (
+                "There are no words in that recording."
+                if getattr(exc, "no_speech", False)
+                else NOT_RECOVERED_TEXT
+            )
         finally:
             with self._retry_lock:
                 self._retry_in_progress = False
                 self._retry_thread = None
-        self._notify_change()
         if success:
-            self._notify("Text copied, paste with Ctrl+V")
+            with self._state_lock:
+                self._failure_reason = None
+                if self._state == "failed":
+                    self._state = "ready"
+                    self._status = "Copied. Paste with Ctrl+V"
+        self._notify_change()
+        self._notify(message)
 
     def retry_last_dictation(self) -> bool:
         with self._retry_lock:
@@ -856,6 +877,7 @@ class TrayLauncher:
                 self._retry_in_progress = False
                 self._retry_thread = None
             return False
+        self._notify_change()
         return True
 
     def _make_done_handler(
@@ -1073,51 +1095,8 @@ def needs_setup() -> bool:
         return True
 
 
-ASK_CONFIG_KEYS = (
-    "ask",
-    "ask_speak",
-    "computer_use",
-    "task_access",
-    "default_skills",
-)
-
-
-def _saved_ask_keys() -> Dict[str, Any]:
-    try:
-        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {key: data[key] for key in ASK_CONFIG_KEYS if key in data}
-
-
-def _restore_ask_keys(values: Any) -> None:
-    if not isinstance(values, dict) or not values:
-        return
-    try:
-        path = Path(config.config_path())
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return
-        for key in ASK_CONFIG_KEYS:
-            if key in values:
-                data[key] = values[key]
-        temp = path.with_name(path.name + ".tmp")
-        temp.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(temp, path)
-    except Exception:
-        pass
-
-
 def _load_ask_flag(key: str) -> bool:
-    try:
-        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
-    except Exception:
-        return True
-    if not isinstance(data, dict):
-        return True
-    return data.get(key) is not False
+    return config.read_raw().get(key) is not False
 
 
 def load_ask() -> bool:
@@ -1125,22 +1104,11 @@ def load_ask() -> bool:
 
 
 def load_ask_speak() -> bool:
-    try:
-        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
-    except Exception:
-        return False
-    if not isinstance(data, dict):
-        return False
-    return data.get("ask_speak") is True
+    return config.read_raw().get("ask_speak") is True
 
 
 def load_computer_use() -> Optional[bool]:
-    try:
-        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
+    data = config.read_raw()
     value = data.get("task_access")
     if isinstance(value, bool):
         return value
@@ -1149,35 +1117,12 @@ def load_computer_use() -> Optional[bool]:
     return False if data.get("computer_use") is False else None
 
 
-def _save_ask_flag(key: str, enabled: bool) -> None:
-    path = Path(config.config_path())
-    data: Optional[dict] = None
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            data = dict(loaded)
-    except Exception:
-        data = None
-    if data is None:
-        data = {
-            "name": config.default_name(),
-            "mode": DEFAULT_MODE,
-            "polish": False,
-            "edit": False,
-        }
-    data[key] = bool(enabled)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(data), encoding="utf-8")
-    os.replace(temp, path)
-
-
 def save_ask(enabled: bool) -> None:
-    _save_ask_flag("ask", enabled)
+    config.set_key("ask", bool(enabled))
 
 
 def save_ask_speak(enabled: bool) -> None:
-    _save_ask_flag("ask_speak", bool(enabled))
+    config.set_key("ask_speak", bool(enabled))
 
 
 def hermes_desktop_installed() -> bool:
@@ -1190,43 +1135,14 @@ def hermes_desktop_installed() -> bool:
 
 
 def save_computer_use(enabled: bool) -> None:
-    _save_ask_flag("task_access", enabled)
-
-
-def _save_config_key(key: str, value: Any) -> None:
-    path = Path(config.config_path())
-    data: Optional[dict] = None
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            data = dict(loaded)
-    except Exception:
-        data = None
-    if data is None:
-        data = {
-            "name": config.default_name(),
-            "mode": DEFAULT_MODE,
-            "polish": False,
-            "edit": False,
-        }
-    data[key] = value
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(data), encoding="utf-8")
-    os.replace(temp, path)
+    config.set_key("task_access", bool(enabled))
 
 
 def load_default_skills() -> Dict[str, str]:
     from bridge import skills
 
     result: Dict[str, str] = dict(skills.DEFAULT_APP_SKILLS)
-    try:
-        data = json.loads(Path(config.config_path()).read_text(encoding="utf-8"))
-    except Exception:
-        return result
-    if not isinstance(data, dict):
-        return result
-    saved = data.get("default_skills")
+    saved = config.read_raw().get("default_skills")
     if not isinstance(saved, dict):
         return result
     for app in skills.SKILL_APPS:
@@ -1241,32 +1157,10 @@ def save_default_skill(app: str, skill_name: str) -> None:
 
     if app not in skills.SKILL_APPS:
         raise ValueError(f"invalid skill app: {app!r}")
-    path = Path(config.config_path())
-    data: Optional[dict] = None
-    try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            data = dict(loaded)
-    except Exception:
-        data = None
-    if data is None:
-        data = {
-            "name": config.default_name(),
-            "mode": DEFAULT_MODE,
-            "polish": False,
-            "edit": False,
-        }
-    defaults = data.get("default_skills")
-    if not isinstance(defaults, dict):
-        defaults = {}
-    else:
-        defaults = dict(defaults)
+    saved = config.read_raw().get("default_skills")
+    defaults = dict(saved) if isinstance(saved, dict) else {}
     defaults[app] = skill_name
-    data["default_skills"] = defaults
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(data), encoding="utf-8")
-    os.replace(temp, path)
+    config.set_key("default_skills", defaults)
 
 
 def build_task_workbench(
@@ -1342,34 +1236,17 @@ def build_task_workbench(
     )
 
 
+def _save_main(**changes: Any) -> None:
+    saved = config.load() or config.Config(name=config.default_name(), mode=DEFAULT_MODE)
+    config.save(replace(saved, **changes))
+
+
 def save_mode(mode: str) -> None:
-    ask_keys = _saved_ask_keys()
-    saved = config.load()
-    if saved is not None:
-        config.save(replace(saved, mode=mode))
-    else:
-        config.save(config.Config(name=config.default_name(), mode=mode))
-    _restore_ask_keys(ask_keys)
+    _save_main(mode=mode)
 
 
 def save_polish(enabled: bool) -> None:
-    ask_keys = _saved_ask_keys()
-    try:
-        saved = config.load()
-    except Exception:
-        saved = None
-    if saved is not None:
-        config.save(replace(saved, polish=bool(enabled)))
-        _restore_ask_keys(ask_keys)
-        return
-    config.save(
-        config.Config(
-            name=config.default_name(),
-            mode=DEFAULT_MODE,
-            polish=bool(enabled),
-        )
-    )
-    _restore_ask_keys(ask_keys)
+    _save_main(polish=bool(enabled))
 
 
 class _PolishingTranscriber:
@@ -2169,11 +2046,37 @@ class AskPanelController:
         if self._root is not None:
             self._schedule(self._ensure_visuals)
             self._schedule(self.prepare_task)
+        self._hand_over(pipeline)
+
+    def _hand_over(self, pipeline: Any) -> None:
+        """Let the open panel go on with a pipeline that has just started."""
+        view = self._view
+        conversation = getattr(view, "conversation", None)
+        adopt = getattr(pipeline, "adopt_conversation", None)
+        if conversation is None or view.mode == "closed" or not callable(adopt):
+            return
+        try:
+            adopt(conversation)
+        except Exception:
+            pass
 
     def detach_pipeline(self, pipeline: Any) -> None:
         with self._lock:
-            if self._pipeline is pipeline:
-                self._pipeline = None
+            if self._pipeline is not pipeline:
+                return
+            self._pipeline = None
+        view = self._view
+        if view is None or view.mode == "closed" or not view.busy:
+            return
+        epoch = self._epoch
+
+        def work() -> None:
+            # Nobody is left to finish this answer, so give the box back.
+            view = self._view
+            if self._epoch == epoch and view is not None and view.busy:
+                self._apply(("failed", INTERRUPTED_TEXT), False)
+
+        self._schedule(work)
 
     def prepare_task(self) -> None:
         try:
@@ -2433,12 +2336,13 @@ class AskPanelController:
             if self._epoch != epoch:
                 return
             pipeline = self._current_pipeline()
+            view = self._view_state()
             if (
                 pipeline is not None
                 and getattr(pipeline, "conversation", conversation) is not conversation
+                and not self._answer_from_before(pipeline, view, conversation)
             ):
                 return
-            view = self._view_state()
             mode = getattr(result, "mode", None)
             if (view.mode == "closed" or view.notice is not None) and mode in (
                 None,
@@ -2508,6 +2412,17 @@ class AskPanelController:
                 live.on_answer(conversation, result)
 
         self._schedule(work)
+
+    @staticmethod
+    def _answer_from_before(pipeline: Any, view: Any, conversation: Any) -> bool:
+        """An answer that the previous pipeline finished after a new one took over."""
+        adopt = getattr(pipeline, "adopt_conversation", None)
+        if not view.busy or view.conversation is None or not callable(adopt):
+            return False
+        try:
+            return bool(adopt(conversation, view.conversation))
+        except Exception:
+            return False
 
     def __call__(self, conversation: Any, result: Any = None) -> None:
         self.on_conversation(conversation, result)
@@ -2707,7 +2622,10 @@ class AskPanelController:
         except Exception:
             started = False
         if not started:
-            self._open_later(lambda left: self._open_snapshot(snapshot, left), tries)
+            if getattr(pipeline, "ask_busy", False):
+                self._open_later(lambda left: self._open_snapshot(snapshot, left), tries)
+            else:
+                self._apply(("notice", BAD_SELECTION_TEXT), False)
             return
         conversation = getattr(pipeline, "conversation", None)
         if conversation is None:
@@ -2716,7 +2634,7 @@ class AskPanelController:
         self._apply(("open", conversation), True)
 
     def _submit(self, question: str) -> None:
-        pipeline = self._current_pipeline()
+        pipeline = self._current_pipeline() or self._ensure_local_pipeline()
         if pipeline is None:
             self.interrupt()
             self._schedule(lambda: self._apply(("failed", None), False))
@@ -3348,12 +3266,13 @@ def run_tray(
             from bridge.overlay import breakdown_view
 
             breakdown = breakdown_view(snapshot)
+        recovering = launcher.recovering
         return HomeView(
-            state=launcher.state,
-            title=launcher.status,
-            detail=launcher.detail,
+            state="transcribing" if recovering else launcher.state,
+            title=RECOVERING_TEXT if recovering else launcher.status,
+            detail=DETAILS["transcribing"] if recovering else launcher.detail,
             can_retry=launcher.needs_retry,
-            can_recover=launcher.can_retry_last,
+            can_recover=launcher.can_retry_last and not recovering,
             start_at_signin=sign_in.enabled() if sign_in.available() else None,
             breakdown=breakdown,
         )
@@ -3691,7 +3610,8 @@ def run_tray(
             item("Remember spelling",
                  lambda *_: _in_thread(remember_spelling, "remember")),
             item("Recover last dictation", lambda *_: launcher.retry_last_dictation(),
-                 visible=lambda _: launcher.can_retry_last),
+                 visible=lambda _: launcher.can_retry_last,
+                 enabled=lambda _: not launcher.recovering),
             item("Copy last edit", lambda *_: launcher.copy_last_edit(),
                  visible=lambda _: launcher.can_copy_last_edit),
             item("Copy original", lambda *_: launcher.copy_original(),
@@ -3851,6 +3771,7 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
     sys.stdout = sys.stderr = _TimestampedLog(log_path())
     # A start line without a matching exit line means the process was killed.
     print(f"tray_start {os.getpid()}", flush=True)
+    config.keep_backup()
     try:
         # A newer download started after quitting Passport updates the install.
         if install.update_install():

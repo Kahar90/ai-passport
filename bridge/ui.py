@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import faulthandler
-import json
-import os
 import queue
 import sys
 import time
@@ -56,43 +54,6 @@ DOT = {
 SCREEN_SIZE = (168, 224)
 HOME_WIDTH = 396
 SETUP_SIZE = (680, 380)
-
-
-def save_config_keep_ask(cfg: Any) -> None:
-    from . import config as config_store
-
-    target = Path(config_store.config_path())
-    kept: dict = {}
-    try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            for key in (
-                "ask",
-                "ask_web",
-                "ask_speak",
-                "computer_use",
-                "task_access",
-                "default_skills",
-                "hermes_enabled",
-                "active_scope",
-            ):
-                if key in raw:
-                    kept[key] = raw[key]
-    except Exception:
-        kept = {}
-    config_store.save(cfg, target)
-    if not kept:
-        return
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return
-        data.update(kept)
-        temp = target.with_name(target.name + ".tmp")
-        temp.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(temp, target)
-    except Exception:
-        pass
 
 
 def screens_dir() -> Path:
@@ -834,7 +795,7 @@ class SetupWindow:
             post=ui.post,
             on_change=self._render,
             on_paired=on_paired,
-            save_config=save_config_keep_ask,
+            save_config=config.save,
         )
         self._render(self._controller.state)
 

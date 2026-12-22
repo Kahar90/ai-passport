@@ -339,6 +339,13 @@ class StandInHermes:
                          "api_origin": f"http://127.0.0.1:{port}"},
         }), "utf-8")
 
+    def restart(self) -> None:
+        """Hermes Desktop was closed and opened again: new port, old sockets gone."""
+        old = list(self.sockets)
+        self.start()
+        for socket in old:
+            socket.close()
+
     def set_offline(self, offline: bool) -> None:
         flag = self.home / "offline"
         if offline:
@@ -404,6 +411,11 @@ class StandInHermes:
                     answer({"session_id": chat, "stored_session_id": chat})
                 elif method == "session.resume":
                     record("hermes", method=method, chat=session)
+                    if self.fail is not None and self.fail[0] == "gone":
+                        self.fail = None
+                        socket.send(json.dumps({"jsonrpc": "2.0", "id": message.get("id"),
+                                                "error": {"code": 404, "message": "no such session"}}))
+                        continue
                     busy = self.fail is not None and self.fail[0] == "busy"
                     if busy:
                         self.fail = None
@@ -792,6 +804,8 @@ def command(request: dict):
             HERMES.reply = request["reply"]
         if request.get("tool"):
             HERMES.tool = tuple(request["tool"])
+        if request.get("restart"):
+            HERMES.restart()
         if request.get("fail"):
             HERMES.fail = (request["fail"], int(request.get("after") or 0))
         if request.get("delay") is not None:

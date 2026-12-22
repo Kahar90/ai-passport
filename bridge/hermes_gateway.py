@@ -971,6 +971,9 @@ class DesktopGateway:
             if submit_received and str(exc) == "gateway timeout":
                 # Hermes took the question and went quiet; it is not offline.
                 raise GatewayError("turn went quiet") from exc
+            if isinstance(exc, _GatewayDisconnected):
+                # Hermes quit or restarted halfway through the answer.
+                raise GatewayError("connection lost") from exc
             raise
 
     def _drop_connection(self, conn: _Connection) -> None:

@@ -1156,10 +1156,11 @@ class SpeakConfigTests(unittest.TestCase):
 
                 target.write_text(json.dumps({"ask_speak": "yes"}), encoding="utf-8")
                 self.assertFalse(passport.load_ask_speak())
+                passport.save_ask_speak(True)
                 target.write_text("not json", encoding="utf-8")
-                self.assertFalse(passport.load_ask_speak())
+                self.assertTrue(passport.load_ask_speak(), "the last good save counts")
         finally:
-            for path in (target, temp):
+            for path in (target, temp, passport.config.backup_path(target)):
                 try:
                     path.unlink()
                 except OSError:

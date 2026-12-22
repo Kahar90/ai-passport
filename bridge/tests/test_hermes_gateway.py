@@ -664,6 +664,16 @@ class DesktopGatewayTests(unittest.TestCase):
         self.assertEqual(raised, [hg.GatewayCancelled])
         self.assertTrue(ws.closed)
 
+    def test_a_connection_lost_halfway_is_not_reported_as_offline(self):
+        from bridge.hermes_asker import REASON_LOST, failure_text, reason_code
+
+        ws = FakeWS([_resume_ok("sess-1"), _submit_ok()])
+        threading.Timer(0.2, ws.close).start()
+        with self.assertRaises(hg.GatewayError) as caught:
+            self._run_ask(ws)
+        self.assertEqual(reason_code(caught.exception), REASON_LOST)
+        self.assertIn("Try again", failure_text(REASON_LOST))
+
     def test_a_quiet_turn_is_not_reported_as_offline(self):
         from bridge.hermes_asker import is_offline, reason_code
 

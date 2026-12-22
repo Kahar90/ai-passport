@@ -117,6 +117,10 @@ HEIGHT_ANIM_MS = 260
 MORPH_ANIM_MS = 280
 CLOSE_FADE_MS = 120
 COPIED_MS = 1200
+# Lines per notch of the mouse wheel, as in most Windows apps.
+WHEEL_LINES = 3
+# Below the 32767 pixels Windows can draw, with room for questions and dividers.
+MAX_TALK_PX = 28000
 NOTICE_MS = 2500
 ANSWER_FADE_MS = 240
 SLIDE_PX = 8
@@ -963,6 +967,9 @@ class AskPanel:
         self._entry_var: Optional[tk.StringVar] = None
         self._hint: Optional[tk.Label] = None
         self._entry_conversation: Any = None
+        self._newest_row: Any = None
+        self._scroll_held: Optional[int] = None  # where the user scrolled the talk to
+        self._scroll_thread: Optional[str] = None
         self._input_frame: Optional[tk.Frame] = None
         self._turn_canvas: Optional[tk.Canvas] = None
         self._panel_content: Optional[tk.Frame] = None
@@ -1983,7 +1990,10 @@ class AskPanel:
             return "break"
         if delta:
             try:
-                widget.yview_scroll(-1 if delta > 0 else 1, "units")
+                before = widget.yview()
+                widget.yview_scroll(-WHEEL_LINES if delta > 0 else WHEEL_LINES, "units")
+                if widget.yview() == before:
+                    self._on_wheel(event)  # at its edge: move the whole talk
             except tk.TclError:
                 pass
         return "break"
@@ -2005,9 +2015,15 @@ class AskPanel:
         if cap_override is not None:
             cap = max(line_px, min(cap, int(cap_override)))
         clipped = False
-        for widget, holder, answer, max_lines in self._texts:
-            full = self._answer_height(widget, answer)
+        heights = [self._answer_height(widget, answer) for widget, _h, answer, _m in self._texts]
+        # Windows can't draw a window taller than 32767 pixels, so in a very long
+        # talk the long answers scroll inside themselves.
+        tallest = max(self.px(400), MAX_TALK_PX // max(1, len(heights)))
+        long_talk = sum(heights) > MAX_TALK_PX
+        for (widget, holder, _answer, max_lines), full in zip(self._texts, heights):
             height = full
+            if long_talk and max_lines is None:
+                height = min(full, tallest, self._talk_view_px() or tallest)
             if max_lines is not None:
                 height = min(full, max_lines * line_px + 1, max(line_px, cap // line_px * line_px + 1), cap)
             height = max(line_px, height)
@@ -2034,6 +2050,35 @@ class AskPanel:
                     button.pack_forget()
             except tk.TclError:
                 pass
+
+    def _talk_view_px(self) -> int:
+        """How much of the talk the expanded panel shows at once."""
+        canvas = self._turn_canvas
+        try:
+            return int(canvas.winfo_height()) if canvas is not None else 0
+        except tk.TclError:
+            return 0
+
+    def _place_talk(self, canvas: tk.Canvas) -> None:
+        """Show the newest question from its top, or the end when it all fits."""
+        view = self._view
+        thread = (view.pending if view.busy else None) or getattr(view.latest_turn, "question", None)
+        if thread != self._scroll_thread:
+            self._scroll_thread = thread
+            self._scroll_held = None
+        bbox = canvas.bbox("all")
+        total = max(1, (bbox[3] - bbox[1]) if bbox else 1)
+        room = self._talk_view_px()
+        top = total - room
+        newest = self._newest_row
+        if newest is not None:
+            try:
+                top = min(top, int(newest.winfo_y()))
+            except tk.TclError:
+                pass
+        if self._scroll_held is not None:
+            top = self._scroll_held
+        canvas.yview_moveto(max(0, top) / total)
 
     def _copy_selection(self, widget: tk.Text) -> str:
         try:
@@ -2128,6 +2173,7 @@ class AskPanel:
     ) -> tk.Text:
         row = tk.Frame(parent, bg=CARD_BG)
         row.pack(fill="x")
+        self._newest_row = row
         question_row = tk.Frame(row, bg=CARD_BG)
         question_row.pack(fill="x")
         glyph_space = 0 if hide_glyph else self.px(22)
@@ -2378,6 +2424,7 @@ class AskPanel:
             return
         frame = tk.Frame(parent, bg=CARD_BG)
         frame.pack(fill="x")
+        self._newest_row = frame
         if view.pending:
             question = tk.Label(
                 frame,
@@ -2426,6 +2473,7 @@ class AskPanel:
             steps = -1 if delta > 0 else 1
         try:
             canvas.yview_scroll(steps, "units")
+            self._scroll_held = int(canvas.canvasy(0))
         except tk.TclError:
             pass
 
@@ -2569,6 +2617,7 @@ class AskPanel:
         if host is None:
             return
         self._drop_wave(host)
+        self._newest_row = None
         _empty(host)
         self._texts = []
         self._turn_canvas = None
@@ -3130,7 +3179,7 @@ class AskPanel:
                 bbox = canvas.bbox("all")
                 if bbox:
                     canvas.configure(scrollregion=bbox)
-                canvas.yview_moveto(1.0)
+                self._place_talk(canvas)
             if self._guide_view(view):
                 self._target_rect = self._guide_placement(
                     width, avail_h, work, margin, True

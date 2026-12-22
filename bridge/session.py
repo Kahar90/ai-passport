@@ -369,6 +369,10 @@ class Receiver:
         if self.state is not State.ACTIVE or self._session is None or self._released:
             return
         total = self._total if self._total is not None else self._expected
+        if total < getattr(self._audio, "min_frames", 0):
+            # A tap, not speech: free the device at once and transcribe nothing.
+            self._abort(now, send_cancel=True)
+            return
         completed = False
         try:
             self._control.send(Packet(TYPE_DONE, self._session, total))

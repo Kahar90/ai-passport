@@ -83,6 +83,9 @@ MAX_OPUS_FRAMES = 6000
 MAX_OPUS_BYTES = 720000
 # Under half a second (60 ms a frame) there is nothing worth keeping.
 MIN_KEPT_FRAMES = 8
+# A press of under 0.3 s is an accidental tap. Transcribing its silence would
+# keep the Passport busy for seconds.
+MIN_SPOKEN_FRAMES = 5
 MAX_TRANSCRIBE_TIMEOUT = 300.0
 MAX_WORKER_STDOUT_BYTES = 1_000_000
 MAX_WORKER_STDERR_BYTES = 65_536
@@ -91,6 +94,7 @@ IO_JOIN_SECONDS = 3.0
 CREATE_NO_WINDOW = 0x08000000
 FAILED_DIR_NAME = "failed"
 FAILED_WAV_KEEP = 5
+SILENT_SUFFIX = "_silent"
 MAX_FAILED_WAV_BYTES = MAX_PCM_BYTES + 4096
 FAILED_COPY_CHUNK_BYTES = 65_536
 MAX_TASK_CONTEXT_CHARS = 400
@@ -162,6 +166,12 @@ class TranscriptionError(DirectError):
     """Minutes transcription failed or produced invalid output."""
 
 
+class NoSpeechError(TranscriptionError):
+    """The recording holds no words."""
+
+    no_speech = True
+
+
 class PasteError(DirectError):
     """Text could not be pasted."""
 
@@ -180,7 +190,10 @@ def _failed_wav_stamp(stamp_ns: int) -> str:
 
 
 def list_failed_wavs(directory: Optional[Any] = None) -> List[Path]:
-    """Saved WAV files, newest first (timestamp names sort chronologically)."""
+    """Saved WAV files, newest first (timestamp names sort chronologically).
+
+    Recordings without words come last, so they never hide one that has them.
+    """
 
     target = Path(directory) if directory is not None else failed_wav_dir()
     try:
@@ -194,7 +207,7 @@ def list_failed_wavs(directory: Optional[Any] = None) -> List[Path]:
                 wavs.append(entry)
         except OSError:
             continue
-    wavs.sort(key=lambda path: path.name, reverse=True)
+    wavs.sort(key=lambda path: (not _is_silent(path), path.name), reverse=True)
     return wavs
 
 
@@ -203,8 +216,23 @@ def latest_failed_wav(directory: Optional[Any] = None) -> Optional[Path]:
     return wavs[0] if wavs else None
 
 
+def _is_silent(path: Path) -> bool:
+    return path.stem.endswith(SILENT_SUFFIX)
+
+
+def _mark_silent(path: Path) -> None:
+    if not _is_silent(path):
+        try:
+            path.rename(path.with_name(path.stem + SILENT_SUFFIX + path.suffix))
+        except OSError:
+            pass
+
+
 def _prune_failed_wavs(directory: Path, keep: int) -> None:
-    for old in list_failed_wavs(directory)[keep:]:
+    wavs = list_failed_wavs(directory)
+    spoken = [path for path in wavs if not _is_silent(path)]
+    silent = [path for path in wavs if _is_silent(path)]
+    for old in spoken[keep:] + silent[1:]:
         try:
             old.unlink()
         except OSError:
@@ -217,8 +245,12 @@ def save_failed_wav(
     directory: Optional[Any] = None,
     keep: int = FAILED_WAV_KEEP,
     now_ns: Optional[int] = None,
+    silent: bool = False,
 ) -> Path:
-    """Copy one failed WAV into the failed directory and keep the newest ``keep``."""
+    """Copy one failed WAV into the failed directory and keep the newest ``keep``.
+
+    Only the newest ``silent`` one is kept, apart from the others.
+    """
 
     if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
         raise ValueError("keep must be a positive integer")
@@ -235,7 +267,9 @@ def save_failed_wav(
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
         while True:
-            dest = target_dir / (_failed_wav_stamp(stamp_ns) + ".wav")
+            dest = target_dir / (
+                _failed_wav_stamp(stamp_ns) + (SILENT_SUFFIX if silent else "") + ".wav"
+            )
             if not dest.exists():
                 break
             stamp_ns += 1
@@ -280,21 +314,28 @@ def retry_latest_failed_wav(
     *,
     directory: Optional[Any] = None,
 ) -> bool:
-    """Transcribe the newest saved WAV and copy its text; delete it on success.
+    """Transcribe the newest saved WAV with words and copy its text; delete it on success.
 
     Returns False when there is no saved WAV. Transcription, text and clipboard
     failures propagate and leave the WAV in place so it can be retried again.
     """
 
     target = Path(directory) if directory is not None else failed_wav_dir()
-    wav_path = latest_failed_wav(target)
-    if wav_path is None:
+    wavs = list_failed_wavs(target)
+    if not wavs:
         return False
-    text = transcriber.transcribe(str(wav_path))
-    if not isinstance(text, str) or len(text) > MAX_TEXT_CHARS:
-        raise TranscriptionError("invalid retry text from saved WAV")
+    text = ""
+    for wav_path in wavs:
+        if _is_silent(wav_path) and wav_path is not wavs[0]:
+            break
+        text = transcriber.transcribe(str(wav_path))
+        if not isinstance(text, str) or len(text) > MAX_TEXT_CHARS:
+            raise TranscriptionError("invalid retry text from saved WAV")
+        if text:
+            break
+        _mark_silent(wav_path)
     if not text:
-        raise TranscriptionError("empty retry text from saved WAV")
+        raise NoSpeechError("empty retry text from saved WAV")
     clipboard.set_text(text)
     try:
         wav_path.unlink()
@@ -1220,12 +1261,6 @@ class DirectPipeline:
         self._on_edit_recovery = on_edit_recovery
         self._on_conversation = on_conversation
         self._on_ask_state = on_ask_state
-        attach = getattr(on_conversation, "attach_pipeline", None)
-        if callable(attach):
-            try:
-                attach(self)
-            except Exception:
-                pass
         if self._web_enabled is None:
             getter = getattr(on_conversation, "web_enabled", None)
             if callable(getter):
@@ -1281,6 +1316,13 @@ class DirectPipeline:
         self._active_fast_session: Any = None
         self._active_dictation_session: Any = None
         self._transcript_last = 0.0
+        # Last, so nobody can use a half-built pipeline.
+        attach = getattr(on_conversation, "attach_pipeline", None)
+        if callable(attach):
+            try:
+                attach(self)
+            except Exception:
+                pass
 
     @staticmethod
     def _decoder_usable(decoder: Any) -> bool:
@@ -1569,11 +1611,11 @@ class DirectPipeline:
             return text, "skipped"
         return holder["text"], holder["outcome"]
 
-    def _keep_failed_wav(self, wav_path: Optional[str]) -> None:
+    def _keep_failed_wav(self, wav_path: Optional[str], silent: bool = False) -> None:
         if self._failed_dir is None or wav_path is None:
             return
         try:
-            save_failed_wav(wav_path, directory=self._failed_dir)
+            save_failed_wav(wav_path, directory=self._failed_dir, silent=silent)
         except Exception:
             pass
 
@@ -1602,7 +1644,7 @@ class DirectPipeline:
         except RuntimeError:
             pass
 
-    def _keep_failed_frames(self, frames: tuple) -> bool:
+    def _keep_failed_frames(self, frames: tuple, silent: bool = False) -> bool:
         """Save one WAV built from the received frames when no temp WAV exists."""
 
         if self._failed_dir is None or not frames:
@@ -1625,7 +1667,7 @@ class DirectPipeline:
             os.close(fd)
             fd = None
             write_wav(path, bytes(pcm))
-            self._keep_failed_wav(path)
+            self._keep_failed_wav(path, silent)
             return True
         except Exception:
             return False
@@ -1997,6 +2039,24 @@ class DirectPipeline:
             return False
         with self._lock:
             if self._closed or self._busy:
+                return False
+            self._conversation = conversation
+            self._ask_epoch += 1
+        return True
+
+    def adopt_conversation(
+        self,
+        conversation: AskConversation,
+        previous: Optional[AskConversation] = None,
+    ) -> bool:
+        """Go on with a conversation that another pipeline started.
+
+        It takes the place of ``previous`` only, never of a newer conversation.
+        """
+        if not isinstance(conversation, AskConversation):
+            return False
+        with self._lock:
+            if self._closed or self._busy or self._conversation is not previous:
                 return False
             self._conversation = conversation
             self._ask_epoch += 1
@@ -3609,9 +3669,9 @@ class DirectPipeline:
                 return
             saved_failed = True
             if temp_path is not None:
-                self._keep_failed_wav(temp_path)
+                self._keep_failed_wav(temp_path, last_event == "empty_text")
                 return
-            self._keep_failed_frames(frames)
+            self._keep_failed_frames(frames, last_event == "empty_text")
 
         def emit(event: str, number: int = 0) -> None:
             nonlocal last_event
@@ -3896,6 +3956,8 @@ def _numeric_code(exc: BaseException) -> int:
 
 class DirectSink:
     """Collect completed session Opus frames; only flush() submits work."""
+
+    min_frames = MIN_SPOKEN_FRAMES
 
     def __init__(
         self,
@@ -4525,6 +4587,7 @@ __all__ = [
     "FAILED_DIR_NAME",
     "FAILED_WAV_KEEP",
     "FailedWavError",
+    "NoSpeechError",
     "MAX_EDIT_STDOUT_BYTES",
     "MAX_POLISH_STDOUT_BYTES",
     "MAX_WORKER_STDOUT_BYTES",

@@ -1076,7 +1076,45 @@ class RetryLastDictationTests(unittest.TestCase):
         time.sleep(0.05)
         self.assertEqual(called, [])
 
-    def test_retry_failure_keeps_wav_and_skips_success_notification(self):
+    def test_a_recovery_that_finds_no_words_says_so(self):
+        from bridge.direct import NoSpeechError
+
+        notifications = []
+
+        def runner():
+            raise NoSpeechError("empty retry text")
+
+        _fake, launcher = self.make_launcher(
+            failed_wav_exists=lambda: True,
+            retry_runner=runner,
+            on_notify=lambda message, title: notifications.append(message),
+        )
+        self.assertTrue(launcher.retry_last_dictation())
+        self.assertTrue(wait_until(lambda: notifications))
+        self.assertEqual(notifications, ["There are no words in that recording."])
+
+    def test_a_recovery_clears_the_failed_status(self):
+        release = threading.Event()
+        changes = []
+        _fake, launcher = self.make_launcher(
+            failed_wav_exists=lambda: True,
+            retry_runner=lambda: release.wait(3.0),
+        )
+        launcher.set_on_change(lambda: changes.append(launcher.recovering))
+        launcher.handle_dictation_status(
+            SimpleNamespace(code=passport.protocol.STATUS_FAILED, value=4)
+        )
+        self.assertEqual(launcher.state, "failed")
+        changes.clear()
+        self.assertTrue(launcher.retry_last_dictation())
+        self.assertTrue(launcher.recovering)
+        release.set()
+        self.assertTrue(wait_until(lambda: len(changes) == 2))
+        self.assertEqual(changes, [True, False])
+        self.assertEqual(launcher.state, "ready")
+        self.assertEqual(launcher.status, "Copied. Paste with Ctrl+V")
+
+    def test_retry_failure_keeps_wav_and_says_so(self):
         notifications = []
 
         def runner():
@@ -1088,8 +1126,8 @@ class RetryLastDictationTests(unittest.TestCase):
             on_notify=lambda message, title: notifications.append((message, title)),
         )
         self.assertTrue(launcher.retry_last_dictation())
-        self.assertTrue(wait_until(lambda: not launcher._retry_in_progress))
-        self.assertEqual(notifications, [])
+        self.assertTrue(wait_until(lambda: notifications))
+        self.assertEqual(notifications, [(passport.NOT_RECOVERED_TEXT, "Passport")])
         self.assertTrue(launcher.can_retry_last)
 
     def test_default_retry_uses_minutes_and_clipboard(self):
@@ -1908,9 +1946,7 @@ class VoiceEditConfigTests(unittest.TestCase):
             passport.config.Config("Office", "direct", False, True)
         )
 
-    def test_save_config_keep_ask_preserves_ask_key(self):
-        from bridge.ui import save_config_keep_ask
-
+    def test_saving_the_settings_preserves_ask_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "config.json"
             target.write_text(
@@ -1926,18 +1962,19 @@ class VoiceEditConfigTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with patch.object(passport.config, "config_path", return_value=target):
-                save_config_keep_ask(
+                passport.config.save(
                     passport.config.Config("Desk PC", "direct", False, False)
                 )
             data = json.loads(target.read_text(encoding="utf-8"))
             self.assertEqual(data["name"], "Desk PC")
             self.assertEqual(data["mode"], "direct")
             self.assertIs(data["ask"], False)
-            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["config.json"])
+            self.assertEqual(
+                    sorted(p.name for p in Path(tmp).iterdir()),
+                    ["config.json", "config.json.bak"],
+                )
 
-    def test_save_config_keep_ask_without_ask_key(self):
-        from bridge.ui import save_config_keep_ask
-
+    def test_saving_the_settings_without_ask_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "config.json"
             target.write_text(
@@ -1945,7 +1982,7 @@ class VoiceEditConfigTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with patch.object(passport.config, "config_path", return_value=target):
-                save_config_keep_ask(
+                passport.config.save(
                     passport.config.Config("Desk PC", "direct", True, False)
                 )
             data = json.loads(target.read_text(encoding="utf-8"))
@@ -3270,7 +3307,10 @@ class ComputerUseConfigTests(unittest.TestCase):
                 self.assertIs(data["edit"], False)
                 passport.save_computer_use(False)
                 self.assertIs(passport.load_computer_use(), False)
-                self.assertEqual([p.name for p in Path(tmp).iterdir()], ["config.json"])
+                self.assertEqual(
+                    sorted(p.name for p in Path(tmp).iterdir()),
+                    ["config.json", "config.json.bak"],
+                )
 
     def test_computer_use_is_preserved_by_other_saves(self):
         with tempfile.TemporaryDirectory() as tmp:

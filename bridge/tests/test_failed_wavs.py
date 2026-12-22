@@ -244,13 +244,54 @@ class RetryTests(unittest.TestCase):
             self.assertEqual(transcriber.paths, [str(saved)])
             self.assertTrue(saved.is_file())
 
+    def test_a_silent_recording_never_hides_one_with_words(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "failed"
+            source = make_wav(Path(tmp) / "source.wav")
+            spoken = save_failed_wav(source, directory=target, now_ns=1000)
+            for stamp in range(2000, 9000, 1000):
+                silent = save_failed_wav(
+                    source, directory=target, now_ns=stamp, silent=True
+                )
+            self.assertEqual(list_failed_wavs(target), [spoken, silent])
+            clipboard = FakeClipboard()
+            transcriber = FakeTranscriber(text="hello")
+            self.assertTrue(
+                retry_latest_failed_wav(transcriber, clipboard, directory=target)
+            )
+            self.assertEqual(transcriber.paths, [str(spoken)])
+            self.assertEqual(list_failed_wavs(target), [silent])
+
+    def test_a_recording_found_empty_is_set_aside_for_the_one_before_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "failed"
+            source = make_wav(Path(tmp) / "source.wav")
+            older = save_failed_wav(source, directory=target, now_ns=1000)
+            newest = save_failed_wav(source, directory=target, now_ns=2000)
+            transcriber = FakeTranscriber()
+            transcriber.on_transcribe = lambda path: setattr(
+                transcriber, "text", "" if path == str(newest) else "older words"
+            )
+            clipboard = FakeClipboard()
+            self.assertTrue(
+                retry_latest_failed_wav(transcriber, clipboard, directory=target)
+            )
+            self.assertEqual(clipboard.texts, ["older words"])
+            self.assertEqual(transcriber.paths, [str(newest), str(older)])
+            self.assertEqual(len(list_failed_wavs(target)), 1)
+            transcriber.on_transcribe, transcriber.text = None, ""
+            with self.assertRaises(TranscriptionError) as caught:
+                retry_latest_failed_wav(transcriber, clipboard, directory=target)
+            self.assertTrue(caught.exception.no_speech)
+            self.assertEqual(len(list_failed_wavs(target)), 1)
+
     def test_invalid_text_keeps_wav(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "failed"
             saved = save_failed_wav(
                 make_wav(Path(tmp) / "source.wav"), directory=target, now_ns=1000
             )
-            for text in ("", "x" * (MAX_TEXT_CHARS + 1), None, 42):
+            for text in ("x" * (MAX_TEXT_CHARS + 1), None, 42):
                 with self.subTest(text_type=type(text).__name__):
                     transcriber = FakeTranscriber(text=text)
                     clipboard = FakeClipboard()

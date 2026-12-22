@@ -605,8 +605,11 @@ class PipelineEditTests(unittest.TestCase):
         receiver = Receiver(sink, control)
         try:
             receiver.feed(encode_packet(Packet(TYPE_EDIT_START, 14, 0)), 1.0)
-            receiver.feed(encode_packet(Packet(2, 14, 0, b"\x01")), 1.01)
-            receiver.feed(encode_packet(Packet(TYPE_END, 14, 1)), 1.02)
+            for sequence in range(5):
+                receiver.feed(
+                    encode_packet(Packet(2, 14, sequence, b"\x01")), 1.01
+                )
+            receiver.feed(encode_packet(Packet(TYPE_END, 14, 5)), 1.02)
             self.assertTrue(pipeline.wait_idle(5.0))
         finally:
             pipeline.close()
@@ -658,8 +661,11 @@ class PipelineEditTests(unittest.TestCase):
         receiver = Receiver(sink, control)
         try:
             receiver.feed(encode_packet(Packet(TYPE_EDIT_START, 15, 0)), 1.0)
-            receiver.feed(encode_packet(Packet(2, 15, 0, b"\x01")), 1.01)
-            receiver.feed(encode_packet(Packet(TYPE_END, 15, 1)), 1.02)
+            for sequence in range(5):
+                receiver.feed(
+                    encode_packet(Packet(2, 15, sequence, b"\x01")), 1.01
+                )
+            receiver.feed(encode_packet(Packet(TYPE_END, 15, 5)), 1.02)
             self.assertTrue(pipeline.wait_idle(5.0))
         finally:
             pipeline.close()
@@ -1135,8 +1141,11 @@ class EndToEndEditTests(unittest.TestCase):
         receiver.feed(encode_packet(Packet(TYPE_EDIT_START, 12, 0)), 1.0)
         self.assertEqual(selection.captures, 1)
         self.assertIs(selection.snapshot, snapshot)
-        receiver.feed(encode_packet(Packet(2, 12, 0, b"\x01")), 1.01)
-        receiver.feed(encode_packet(Packet(TYPE_END, 12, 1)), 1.02)
+        for sequence in range(5):
+            receiver.feed(
+                encode_packet(Packet(2, 12, sequence, b"\x01")), 1.01
+            )
+        receiver.feed(encode_packet(Packet(TYPE_END, 12, 5)), 1.02)
         self.assertTrue(pipeline.wait_idle(5.0))
         try:
             status_packets = [p for p in outbound.sent if p.type == TYPE_STATUS]

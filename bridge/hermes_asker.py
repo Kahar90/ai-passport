@@ -19,12 +19,14 @@ REASON_NOT_REACHABLE = 2
 REASON_REJECTED = 3
 REASON_OTHER = 4
 REASON_BUSY = 5
+REASON_LOST = 6
 
 _FAILURE_TEXT = {
     REASON_NOT_INSTALLED: "Hermes is offline. Install Hermes Desktop, then try again.",
     REASON_NOT_REACHABLE: "Hermes is offline. Start Hermes Desktop, then try again.",
     REASON_REJECTED: "Hermes couldn't answer. Check its model setup in Hermes Desktop.",
     REASON_BUSY: "Hermes is still busy in this chat. Try again in a moment.",
+    REASON_LOST: "Hermes stopped before it finished the answer. Try again.",
 }
 
 
@@ -64,6 +66,8 @@ def reason_code(exc: BaseException) -> int:
     message = str(exc).strip().lower()
     if message in ("session busy", "gateway busy"):
         return REASON_BUSY
+    if message == "connection lost":
+        return REASON_LOST
     if any(word in message for word in _NOT_REACHABLE_WORDS):
         return REASON_NOT_REACHABLE
     return REASON_OTHER

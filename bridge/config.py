@@ -6,7 +6,7 @@ import json
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 NAME_MAX_BYTES = 20
 MODES = ("direct", "cable")
@@ -41,33 +41,91 @@ def default_name() -> str:
     return clean_name(os.environ.get("COMPUTERNAME") or "This computer") or "This computer"
 
 
-def load(path: Optional[Path] = None) -> Optional[Config]:
-    """The saved settings, or None before setup has run or when the file is unreadable."""
+def backup_path(path: Optional[Path] = None) -> Path:
+    target = path or config_path()
+    return target.with_name(target.name + ".bak")
 
+
+def _read_dict(path: Path) -> Optional[dict]:
     try:
-        raw = json.loads((path or config_path()).read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(raw, dict):
-        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def read_raw(path: Optional[Path] = None) -> dict:
+    """Every saved key, or an empty dict before setup has run.
+
+    A damaged file falls back to the copy of the last good save, so a crash or
+    a full disk does not send the user through setup again.
+    """
+
+    target = Path(path or config_path())
+    raw = _read_dict(target)
+    if raw is None and target.exists():
+        raw = _read_dict(backup_path(target))
+    return raw or {}
+
+
+def _replace_file(target: Path, text: str) -> None:
+    temp = target.with_name(target.name + ".tmp")
+    with open(temp, "w", encoding="utf-8") as writer:
+        writer.write(text)
+        writer.flush()
+        os.fsync(writer.fileno())
+    os.replace(temp, target)
+
+
+def write_raw(data: dict, path: Optional[Path] = None) -> None:
+    """Write through a temporary file and rename, so a crash never leaves half a file."""
+
+    target = Path(path or config_path())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data)
+    _replace_file(target, text)
+    try:
+        _replace_file(backup_path(target), text)
+    except OSError:
+        pass
+
+
+def set_key(key: str, value: Any) -> None:
+    """Save one setting and keep the others."""
+
+    write_raw({**asdict(Config(name=default_name())), **read_raw(), key: value})
+
+
+def keep_backup(path: Optional[Path] = None) -> None:
+    """Copy readable settings once, for files written before backups existed."""
+
+    target = Path(path or config_path())
+    raw = _read_dict(target)
+    if raw is None or _read_dict(backup_path(target)) == raw:
+        return
+    try:
+        _replace_file(backup_path(target), json.dumps(raw))
+    except OSError:
+        pass
+
+
+def load(path: Optional[Path] = None) -> Optional[Config]:
+    """The saved settings, or None before setup has run or when nothing is readable."""
+
+    raw = read_raw(path)
     name = clean_name(raw.get("name", ""))
-    mode = raw.get("mode", "direct")
-    if not name or mode not in MODES:
+    if not name:
         return None
-    polish = raw.get("polish", False)
-    if not isinstance(polish, bool):
-        polish = False
-    edit = raw.get("edit", False)
-    if not isinstance(edit, bool):
-        edit = False
-    return Config(name=name, mode=mode, polish=polish, edit=edit)
+    mode = raw.get("mode", "direct")
+    return Config(
+        name=name,
+        mode=mode if mode in MODES else "direct",
+        polish=raw.get("polish") is True,
+        edit=raw.get("edit") is True,
+    )
 
 
 def save(config: Config, path: Optional[Path] = None) -> None:
-    """Write through a temporary file and rename, so a crash never leaves half a file."""
+    """Save the main settings and keep every other key in the file."""
 
-    target = path or config_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temp = target.with_suffix(".tmp")
-    temp.write_text(json.dumps(asdict(config)), encoding="utf-8")
-    os.replace(temp, target)
+    write_raw({**read_raw(path), **asdict(config)}, path)
