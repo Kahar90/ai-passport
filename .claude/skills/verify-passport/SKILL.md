@@ -5,8 +5,9 @@ description: Launch and drive the real Passport Windows tray app (passport.py, b
 
 # Verify Passport
 
-Passport is a Windows tray app. People touch it through a Bluetooth handset (hold ▲ to
-dictate, hold ▼ to ask), global shortcuts, a tray menu and a few Tk windows.
+Passport is a Windows tray app. People touch it through the keyboard and the PC's microphone
+(hold Right Ctrl to dictate, tap or hold Ctrl+Alt+Space to ask), through a Bluetooth handset
+(▲ and ▼), a tray menu and a few Tk windows. Both ways in must be as good as each other.
 
 `scripts/verify.py` runs the real `passport.main()` from this checkout on a hidden
 Windows desktop. Nothing appears on the user's screen, and their own Passport keeps
@@ -18,6 +19,7 @@ running. Only the outside world is replaced:
 | Minutes, the speech engine, with the user's model | Hermes: a `hermes.cmd` and a local WebSocket gateway |
 | Passport's own MCP server, called over HTTP | The app in front: a window called `Document (stand-in)` |
 | Quit and second start, through the app's own signals | Clipboard, Ctrl+V, browser, global shortcut keys |
+| The key rules, on their own thread | The keys themselves, and the microphone: a quiet room until `v hold` speaks |
 
 Run everything from the repository root in PowerShell. Shell functions don't survive
 between tool calls, so start each call with these two lines:
@@ -80,6 +82,9 @@ Read the matching file in [features/](features/README.md) first. The main comman
 | `v click "Continue"` | Clicks a button or switch by the text `tree` shows |
 | `v type "words"`, `v key Return` | Sends real key events to the text box |
 | `v hotkey companion` | Ctrl+Alt+Space. `ask` is Ctrl+Alt+/, `escape` is Esc while Ask is open |
+| `v hold dictate "words"` | Holds Right Ctrl, says the words into the PC's microphone, lets go. `v hold ask` holds Ctrl+Alt+Space. `--hands-free` taps twice and once more at the end, `--cancel` presses Esc |
+| `v tap ask`, `v tap dictate --times 2` | Taps a key. Any letter works too, to prove that shortcuts still do |
+| `v mic muted`, `v mic gone` | Takes the microphone away. `v mic on` brings it back |
 | `v speak "words"` | Holds ▲, says the words in real time, lets go. `--button down` for ▼ |
 | `v speak "words" --cut 20` | The Bluetooth link drops after 20 packets. `v passport on` brings the handset back. `--lose 5` loses every fifth packet once |
 | `v type "a long text" --paste` | Puts text in the box at once, as Ctrl+V does. Without it, line breaks press Return |
@@ -87,6 +92,7 @@ Read the matching file in [features/](features/README.md) first. The main comman
 | `v menu`, `v menu Advanced "Speak Ask answers"` | Prints the tray menu, or chooses an item |
 | `v hermes reply "text"`, `v hermes offline` | Scripts the next answer, or breaks the connection |
 | `v hermes fail error`, `v hermes delay 0.5`, `v hermes restart` | Makes the next answer fail (`error`, `drop`, `hang`, `deaf`, `busy`, `gone`, `stopped`), slows answers, or restarts Hermes |
+| `v hermes starting 6` | Hermes was closed, and needs 6 seconds to start at the next request |
 | `v hermes fail approval`, `v hermes approve` | Hermes stops to ask for permission, then gets it |
 | `v hermes draw_to_explain "topic"`, `v drawing NAME` | Hermes asks for the drawing rules in the next answer; script the program with `v hermes reply`. `v drawing` tells how far the drawing is and saves a picture of it |
 | `v passport off` | Turns the handset off or on |
@@ -135,6 +141,7 @@ Say so when a change touches one of these. Don't count a run of this skill as pr
 | Real Bluetooth and a real handset | `python checks/drive_passport.py COM11 state`, and the user |
 | Ctrl+V into other apps, reading a selection from other apps | The user dictates into Notepad with their Passport |
 | Screen snips, questions about the screen, walkthroughs | Screen capture is blocked. Unit tests in `checks/test_guide_*.py` |
+| The real Right Ctrl and Ctrl+Alt+Space, and a real voice | The user, or `keyboard listening=True` in `bridge.log` for the first half |
 | Computer tasks | DeepSeek Harness is hidden from the run. `python checks/render_motion.py out` films the card |
 | Real Hermes answers | `v start --hermes real`, only if the user agrees: it costs money, leaves its chats in the user's Hermes, and Hermes can run commands on the PC. Quit the installed Passport first and start it again afterwards, because Hermes calls Passport's tools at one fixed address |
 | Packaged `Passport.exe`, install, start at sign-in | `packaging\build.ps1`, then `dist\Passport.exe --version` |

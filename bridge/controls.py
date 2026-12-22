@@ -85,20 +85,33 @@ def ready_text() -> str:
     return ""
 
 
-def keyboard_help() -> Tuple[Tuple[str, str], ...]:
-    """What the keys do, for the main window: (keys, meaning)."""
+def help_rows() -> Tuple[Tuple[Tuple[str, ...], str], ...]:
+    """What to press, for the main window: (keys that do the same, meaning).
 
+    "up", "down" and "OK" are the Passport's buttons. Without any key it is empty.
+    """
+
+    key, device = _dictation_key(), _state["device"]
+    up, down = (("up",), ("down",)) if device else ((), ())
     rows = []
-    key = _dictation_key()
     if key:
-        rows.append((key, "Hold it and talk to type with your voice. Press it twice quickly to keep "
-                          "listening, and once more to finish."))
+        rows.append(((*up, key), f"Hold it and talk to type. Press {key} "
+                                 "twice for hands-free, once to finish."))
+    elif device and _state["typing"]:
+        rows.append((up, "Hold it and talk to type."))
     if _state["typing"]:
-        rows.append((ASK_KEYS, "Tap it to type a request, about the text you selected or anything else."
-                     + (" Hold it to say one." if _state["voice"] else "")))
-        rows.append((AREA_KEYS, "Ask about the selected text, or about a part of the screen."))
-    if key or (rows and _state["voice"]):
-        rows.append(("Esc", "Drop what you are saying."))
+        if not device and not _state["voice"]:
+            meaning = "Press it to type a request."
+        elif not _state["voice"]:  # no microphone on the PC, so only the button hears a request
+            meaning = f"Hold \u25bc to say a request. Tap {ASK_KEYS} to type one."
+        else:
+            meaning = f"Hold it to say a request. Tap {ASK_KEYS if device else 'it'} to type one."
+        rows.append(((*down, ASK_KEYS), meaning))
+        rows.append(((AREA_KEYS,), "Ask about a part of the screen."))
+    if rows and _state["voice"]:
+        rows.append((("Esc",), "Drop what you are saying."))
+    if rows and device:
+        rows.append((("OK",), "Open the Passport's menu."))
     return tuple(rows)
 
 
@@ -130,7 +143,7 @@ __all__ = [
     "has_device",
     "has_voice",
     "in_words",
-    "keyboard_help",
+    "help_rows",
     "ready_text",
     "say_again",
     "speak",

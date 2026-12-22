@@ -263,7 +263,7 @@ class SetupController:
             self._work(
                 self._scan,
                 lambda address: ScanFinished(address or ""),
-                lambda exc: ScanFinished(error="Turn on Bluetooth in Windows to continue."),
+                lambda exc: ScanFinished(error="To connect a Passport, turn on Bluetooth in Windows."),
                 delay=1.0 if isinstance(event, ScanFinished) and event.error else 0.0,
             )
         elif current.step is Step.LINK and previous.step is Step.FIND:

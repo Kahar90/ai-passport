@@ -24,7 +24,7 @@ Preconditions:
 
 - **Open from the tray.** Run `v menu "Open Passport" --run NAME` and `v wait "Buttons on the Passport" --run NAME`. The heading is `Ready`.
 - **Open by starting again.** In a new run, run `v open --run NAME`. It prints `second start exited with 0`, and the same window opens.
-- **Handset leaves.** Run `v passport off --run NAME` and `v wait "Waiting for Passport" --run NAME`. The detail says how to wake it.
+- **Handset leaves.** Run `v passport off --run NAME` and `v wait "Your Passport isn't connected" --run NAME`. The title stays `Ready`, because the keyboard works. With **Ask** and the **Dictation key** off, it is `Waiting for Passport`.
 - **Handset returns.** Run `v passport on --run NAME` and `v wait "Ready" --timeout 40 --run NAME`.
 - **Change a setting.** Run `v menu Advanced "Speak Ask answers" --run NAME`. `v menu` shows it with `[x]`, and `v settings` has `"ask_speak": true`. Choose it again to turn it off.
 - **Quit.** Run `v menu Quit --run NAME`, then `v stop --run NAME`. In `evidence\bridge.log`, the last line is `tray_exit 0`, and `evidence\run.json` has `"clean": true`.

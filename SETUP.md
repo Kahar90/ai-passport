@@ -1,7 +1,8 @@
 # Set up AI Passport on Windows
 
-This guide takes a FoloToy AI Passport and a Windows computer to your first
-dictation. Plan for about 20 minutes. You don't need to build anything.
+This guide takes a Windows computer to your first dictation, with or without a
+FoloToy AI Passport. Plan for about 5 minutes without one and 20 with one. You
+don't need to build anything.
 
 If you'd rather have an AI coding agent do the install, give it this
 repository and ask it to follow [AGENTS.md](AGENTS.md). You still type the
@@ -9,10 +10,10 @@ pairing code yourself.
 
 ## What you need
 
-- A FoloToy AI Passport (ESP32-C3) and a USB-C data cable. A charge-only
+- A Windows 10 or 11 x64 computer with a microphone.
+- Optional: a FoloToy AI Passport (ESP32-C3), and for it a USB-C data cable,
+  Bluetooth, and Chrome or Edge to flash it from the browser. A charge-only
   cable doesn't work.
-- A Windows 10 or 11 x64 computer with Bluetooth.
-- Chrome or Edge, to flash the Passport from the browser.
 - Optional: a [DeepSeek API key](https://platform.deepseek.com/api_keys), for
   AI polishing, editing by voice, questions and computer use.
 - Optional: the [DeepSeek Harness](https://www.deepseek.com/en/harness/)
@@ -20,6 +21,8 @@ pairing code yourself.
 - Optional: [Hermes Desktop](https://hermesagent.com/docs/user-guide/desktop)
   with a working default model, so ▼ requests go to Hermes and its memory.
   See [Set up Hermes](#set-up-hermes).
+
+**No FoloToy Passport?** Download only `Passport.exe` in step 1 and skip step 3.
 
 **Adding a second computer?** Follow [Add another computer](#add-another-computer)
 instead of steps 1 to 4.
@@ -114,7 +117,7 @@ py -m pip install esptool
 py -m esptool --chip esp32c3 --port COM5 write_flash 0x0 ai-passport-firmware.bin
 ```
 
-## 4. Pair the Passport with the computer
+## 4. Set up the computer
 
 1. Run `Passport.exe`. The **Set up Passport** window opens.
 2. Type a name for this computer, up to 20 characters. The Passport shows it
@@ -122,14 +125,15 @@ py -m esptool --chip esp32c3 --port COM5 write_flash 0x0 ai-passport-firmware.bi
 3. If the window asks for a speech model, select **Choose a model…**, pick
    one in the Minutes window and wait for the download. Setup continues by
    itself.
-4. When the window finds the Passport, the Passport shows a 6-digit code.
-   Type that code in the window.
-5. Try the first dictation in the box that the window shows. Hold ▲, talk,
-   and let go.
+4. **Without a Passport**, choose **No, use my keyboard**. **With one**, wait until
+   the window finds it. The Passport then shows a 6-digit code. Type that code in
+   the window.
+5. Try the first dictation in the box that the window shows. Hold Right Ctrl, or
+   ▲ on the Passport, talk, and let go.
 
-No Passport yet? Choose **Use without a Passport** while the window looks for
-it. Ask, walkthroughs and tasks work from the keyboard and the computer's
-microphone. Dictation with ▲ starts once you pair a Passport.
+If your keyboard has no Right Ctrl key, right-click the tray icon and choose
+**Advanced → Dictation key → Ctrl+Win**. You can pair a Passport at any time later
+with **Set up Passport…**.
 
 After setup, the app copies itself to `%LOCALAPPDATA%\Programs\Passport`,
 adds a Start menu shortcut, and starts when you sign in. You can turn off the
@@ -176,13 +180,11 @@ Hermes, Passport shows **Hermes is offline**. ▲ dictation works without Hermes
    **Type directly** is selected.
 7. In the same menu, check **Polish dictation with AI**.
 
-Press Ctrl+Alt+Space for the hardware-free companion. It opens the Ask panel
-without a Bluetooth Passport and without a text selection, so you can ask a
-question from the keyboard alone. Ctrl+Alt+/ keeps its selection-or-snip
-behavior: it asks about the selected text, or starts a drag-to-capture overlay
-when nothing is selected.
+On the keyboard, tap Ctrl+Alt+Space to type a request or hold it to say one. It
+does everything that ▼ does. Ctrl+Alt+/ asks about the selected text, or about a
+part of the screen when nothing is selected.
 
-Plain questions spoken with ▼ and typed with Ctrl+Alt+Space share Hermes
+Questions spoken with ▼ and typed with Ctrl+Alt+Space share Hermes
 memory. In press-on/off mode, tap ▼ to start and tap again to send. In
 hold mode, release ▼ to send. Answers appear as Hermes writes them.
 ▲ dictation, selected text, screenshots, walkthroughs and computer tasks
@@ -269,6 +271,16 @@ Passport use my computer**.
 
 ## Use it
 
+On the keyboard:
+
+| Keys | What they do |
+|---|---|
+| Right Ctrl | Hold, talk, and let go. Your words appear at the cursor. Press it twice to keep listening, and once more to finish. |
+| Ctrl+Alt+Space | Tap to type a request, or hold to say one. Select text first to ask about it or change it. |
+| Esc | Drop what you are saying. |
+
+On the Passport:
+
 | Button | What it does |
 |---|---|
 | ▲ | Hold, talk, and let go. Your words appear where the cursor is. |
@@ -290,6 +302,7 @@ see the [README](README.md#use-the-passport).
 | **Hermes is offline** on the Passport | Install and open Hermes Desktop, set a default model, and run the check in [Set up Hermes](#set-up-hermes). |
 | **Sign in to DeepSeek Harness first** | Open the DeepSeek Harness app, sign in or add your API key, and ask again. |
 | **Waiting for Passport** | Press any button on the Passport. Keep it within a few metres. |
+| Right Ctrl does nothing | Choose **Ctrl+Win** under **Advanced → Dictation key** in the tray menu. For a message about the microphone, see the [README](README.md#troubleshooting). |
 | Setup says Windows still remembers an old pairing | Open **Settings > Bluetooth & devices**, remove **Passport Minutes**, and select **Try again**. |
 | **Select text first** with text selected | Click in the text field again, select the text, and retry. In a terminal, voice editing is off on purpose. |
 | ▼ answers don't show up, or the Passport shows **Hermes is offline** | Run the check in [Set up Hermes](#set-up-hermes) and fix the default model. |

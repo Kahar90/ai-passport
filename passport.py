@@ -3918,8 +3918,7 @@ def run_tray(
             can_recover=launcher.can_retry_last and not recovering,
             start_at_signin=sign_in.enabled() if sign_in.available() else None,
             breakdown=breakdown,
-            keys=controls.keyboard_help(),
-            has_passport=launcher.passport_known or controls.has_device() or not controls.usable(),
+            keys=controls.help_rows(),
         )
 
     def refresh() -> None:

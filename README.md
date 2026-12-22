@@ -2,10 +2,11 @@
 
 # AI Passport dictation for Minutes
 
-Talk into a FoloToy AI Passport and your words are typed on your Windows
-computer, wherever the cursor is. The Passport records and sends the audio
-over Bluetooth LE. A small tray app receives it, and Minutes turns it into
-text on your computer. On compatible laptops, Passport starts transcribing
+Talk and your words are typed on your Windows computer, wherever the cursor
+is. Hold a key and talk into the computer's microphone, or hold a button on a
+FoloToy AI Passport, which sends the audio over Bluetooth LE. The same small
+tray app does everything either way. Minutes turns the audio into text on your
+computer. On compatible laptops, Passport starts transcribing
 while you speak, even through long sentences. Audio stays local. Optional
 AI polishing and voice editing send text to the configured provider.
 
@@ -14,8 +15,9 @@ AI polishing and voice editing send text to the configured provider.
 
 ## Set it up
 
-You need a FoloToy AI Passport (ESP32-C3), a USB-C data cable, and a Windows
-10 or 11 x64 computer with Bluetooth.
+You need a Windows 10 or 11 x64 computer with a microphone. A FoloToy AI
+Passport (ESP32-C3) is optional. It needs a USB-C data cable and a computer with
+Bluetooth.
 
 - To install from the ready-made files, follow [SETUP.md](SETUP.md). You
   don't need to build anything.
@@ -58,13 +60,36 @@ program files and builds `dist\Passport.exe`. It takes Minutes from
 ### 3. Follow the setup window
 
 The first start opens **Set up Passport**. It asks for a name for this
-computer, asks for a speech model if there is none yet, and finds the Passport. When the
-Passport shows a 6-digit code, type it in the window. At the end, try a first
+computer, asks for a speech model if there is none yet, and looks for a Passport.
+Without one, choose **No, use my keyboard**. With one, type the 6-digit code that
+it shows. At the end, try a first
 dictation in the box that the window shows.
 
 After setup, the app copies itself to
 `%LOCALAPPDATA%\Programs\Passport`, adds a Start menu shortcut and starts when
 you sign in. You can turn that off in the app window.
+
+## Use the keyboard
+
+| Keys | What they do |
+|---|---|
+| Right Ctrl | Hold it and talk. Let go and your words are typed. Press it twice quickly to keep listening without holding, and once more to finish. |
+| Ctrl+Alt+Space | Tap it to type a request. Hold it to say one. |
+| Ctrl+Alt+/ | Ask about the selected text. With nothing selected, drag over a part of the screen. |
+| Esc | Drop what you are saying, or close the panel. |
+
+Right Ctrl still works in shortcuts. When you press another key or click with it, Passport
+drops the recording. To use Ctrl+Win instead, or no key at all, right-click the tray icon and
+choose **Advanced → Dictation key**.
+
+Passport uses the microphone that Windows has as its default. It opens the microphone when you
+press the key and closes it when you let go. A recording stops by itself after 5 minutes, and
+also when you lock the computer.
+
+Right Ctrl doesn't work while a program that runs as administrator is in front. Windows
+keeps its keys from other apps.
+
+When a Passport is connected, both work. Each one waits until the other has finished recording.
 
 ## Use the Passport
 
@@ -91,16 +116,19 @@ minutes. If a dictation fails, the computer keeps the audio. Choose
 ## Use the tray app
 
 Click the tray icon to open the app window. It shows the status, what the
-buttons do, and **Set up Passport…** to pair again or pair another Passport.
+keys and buttons do, and **Set up Passport…** to pair again or pair another Passport.
 The icon colour shows the status at a glance.
 
 | Colour | Status |
 |---|---|
-| Green | Ready. Hold ▲ and talk. |
+| Green | Ready. Hold Right Ctrl or ▲ and talk. |
 | Amber | Turning speech into text. |
 | Red | The last dictation failed. Its audio is kept. |
-| Blue | The Passport is in use on another computer, or is pairing. |
-| Grey | Waiting for the Passport. Press any button on it to wake it. |
+| Blue | The Passport is in use on another computer, or is pairing, and the keyboard is off. |
+| Grey | Waiting for the Passport, and the keyboard is off. |
+
+While the keyboard works, Passport is ready with or without a Passport nearby. The app window
+says when yours isn't connected.
 
 ### See what Passport is doing
 
@@ -109,10 +137,10 @@ window, so it follows you between monitors. It never takes focus.
 
 | You do | The pill shows |
 |---|---|
-| Hold ▲ and talk | **Recording** and the seconds so far |
-| Let go of ▲ | **Transcribing**, then **Polishing** if AI polishing is on, each with its own timer. After 5 seconds of polishing, **Use original** types the transcript without waiting. |
-| Hold ▼ and say what you want | **Listening**, **Transcribing command**, then **Thinking**. While Hermes is still busy with your last request, it shows **Next in line**. |
-| Finish | **Typed** or **Updated** with the total time. A failed edit says what to do next, such as **Select text first** or **Press ▼ to retry**. |
+| Hold Right Ctrl or ▲ and talk | **Recording** and the seconds so far |
+| Let go | **Transcribing**, then **Polishing** if AI polishing is on, each with its own timer. After 5 seconds of polishing, **Use original** types the transcript without waiting. |
+| Hold Ctrl+Alt+Space or ▼ and say what you want | **Listening**, **Transcribing command**, then **Thinking**. While Hermes is still busy with your last request, it shows **Next in line**. |
+| Finish | **Typed** or **Updated** with the total time. A failed edit says what to do next, such as **Select text first**. |
 
 The app window keeps the times of the last dictation or edit.
 
@@ -161,7 +189,9 @@ response, Passport uses the original transcript. Older Minutes builds also
 give you the original. Changing windows still prevents a paste into the
 wrong app.
 
-### Edit selected text with ▼
+### Edit selected text by voice
+
+This section says ▼. On the keyboard, hold Ctrl+Alt+Space instead, or tap it and type.
 
 Use the matching Passport firmware and Windows app, and Minutes from the
 [latest release](https://github.com/Kahar90/ai-passport/releases/latest). This
@@ -218,29 +248,37 @@ Hermes.
 Spoken ▼ requests go to Hermes Desktop, which decides whether to answer,
 replace your selection, run a task or show a walkthrough.
 
-Press Ctrl+Alt+/ to open the Ask panel for the selection. Type a question in
-the panel or hold ▼ and say it. The panel shows the answer. Follow-ups,
+Tap Ctrl+Alt+Space anywhere to type a request. Everything that a spoken request can do, a typed
+one can do too: answer, change the selected text, show you where to click or carry out a task.
+The panel's first line says what the request is about, for example **Excel · B4:F28** or
+**Word · 126 words**. To ask about something else, press Backspace in the empty box or click
+the ×.
+
+| In the box | What it does |
+|---|---|
+| Enter | Sends the request. Shift+Enter starts a new line. |
+| Ctrl+Enter | Uses the answer: it replaces the selected text, or goes in at the cursor when nothing was selected. If you have moved to another place, or took the name out of the first line, it is copied instead. |
+| ↑ and ↓ | Bring back your recent requests. Passport forgets them when it quits. |
+| Ctrl+Shift+S | Adds a part of the screen. What you typed stays. |
+| Ctrl+C | Copies the answer when no text in the box is selected. |
+| Esc | Closes the panel. |
+
+You can also hold Ctrl+Alt+Space or ▼ and say the next question. Follow-ups,
 spoken or typed, refer to the same selection until the panel closes.
-**Replace** puts the answer into the editable selection, **Copy** copies the
-answer, and Esc closes the panel. A click elsewhere closes it too, unless an
+**Replace** puts the answer into the editable selection and **Copy** copies the
+answer. A click elsewhere closes it too, unless an
 answer is still coming, a drawing is up or you have typed something. You can type the next
 question while Hermes answers: Enter sends it when the answer is complete.
 
 To ask about a screen area instead of text, select nothing and press
 Ctrl+Alt+/. Drag a rectangle over the part of the screen you want to ask
-about; press Esc or right-click to cancel. Type a question in the panel or
-hold ▼ and say it.
+about; press Esc or right-click to cancel. Then type or say your question.
 
 Ask sends the selected text, or the captured screen area as an image, to
-Hermes Desktop. When an answer uses the web, up to three source sites appear
+Hermes Desktop. When a request needs the screen, such as “what does this error mean?”,
+Passport also sends a picture of the window that the panel names. Remove the name to keep it out. When an answer uses the web, up to three source sites appear
 under the answer. Click a site to open it in your browser. Audio never leaves
 the computer.
-
-Press Ctrl+Alt+Space for the hardware-free companion. It opens the Ask panel
-without a Bluetooth Passport and without a text selection, so you can ask a
-question from the keyboard alone. Ctrl+Alt+/ keeps its selection-or-snip
-behavior: it asks about the selected text, or starts a drag-to-capture overlay
-when nothing is selected.
 
 ### See it drawn on your screen
 
@@ -295,7 +333,8 @@ the request needs the screen, Passport sends a picture of the window. A plain
 question never sends a picture. Passport carries out whatever Hermes asks for
 with its existing code.
 
-If Hermes Desktop is not running yet or the gateway fails, Passport shows
+If Hermes isn't running, Passport starts it in the background. Your request waits, the
+panel says **Hermes is starting**, and Esc cancels. If Hermes can't start, Passport shows
 **Hermes is offline** instead of answering.
 
 ▲ dictation keeps its existing route and works without Hermes.
@@ -419,7 +458,11 @@ Terminals are unsupported.
 
 | You see | Do this |
 |---|---|
-| **Waiting for Passport** | Press any button on the Passport. Keep it within a few metres. |
+| **Waiting for Passport** | Press any button on the Passport. Keep it within a few metres. To use the keyboard, right-click the tray icon, open **Advanced** and turn on **Type directly** and a **Dictation key**. |
+| Right Ctrl does nothing | Your keyboard may not have the key. Choose **Ctrl+Win** under **Advanced → Dictation key**. |
+| **This PC's microphone gives no sound** | Turn the microphone on in **Settings > System > Sound**, or with the key on your keyboard. |
+| **Passport can't use this PC's microphone** | Turn on **Let desktop apps access your microphone** in **Settings > Privacy & security > Microphone**. |
+| Ctrl+Alt+Space does nothing | Another program may use it. Passport says so when it starts. Close that program and start Passport again. |
 | **In use on another computer** | On the Passport, press OK and choose this computer. |
 | **Not set up with this computer** | In the app window, choose **Set up Passport…**. |
 | Setup says Windows still remembers an old pairing | Open **Settings > Bluetooth & devices**, remove **Passport Minutes**, and choose **Try again**. |
@@ -455,6 +498,7 @@ Run the tests:
 
 ```powershell
 python checks/contract.py
+$env:PASSPORT_BLOCK_KEYS = "1"
 .\.venv\Scripts\python.exe -m unittest discover -s bridge/tests
 .\.venv\Scripts\python.exe -m unittest checks.test_launcher
 ```
@@ -462,6 +506,9 @@ python checks/contract.py
 `contract.py` compiles and runs the firmware logic tests in C on your computer
 (it needs a C compiler: `zig cc`, or `cc` set in `CC`) and runs the bridge
 tests.
+
+`PASSPORT_BLOCK_KEYS` stops a test that has a mistake from pressing real keys in the app
+that you have in front.
 
 See every Passport screen without a device:
 

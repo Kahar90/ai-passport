@@ -81,8 +81,8 @@ class HomeView:
     can_recover: bool = False
     start_at_signin: Optional[bool] = None  # None hides the setting
     breakdown: Optional[BreakdownView] = None
-    keys: Tuple[Tuple[str, str], ...] = ()  # what this keyboard's keys do
-    has_passport: bool = True  # False hides the Passport's buttons
+    # What to press: (keys, meaning). Empty shows the Passport's buttons.
+    keys: Tuple[Tuple[Tuple[str, ...], str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -495,10 +495,10 @@ BREAKDOWN_GLYPHS = {
     "warning": "!",
 }
 PASSPORT_KEYS = (
-    ("up", "Talk. Hold it while you speak, or press once to start and once to send."),
-    ("down", "Ask a question or change selected text. Use it like \u25b2. "
+    (("up",), "Talk. Hold it while you speak, or press once to start and once to send."),
+    (("down",), "Ask a question or change selected text. Use it like \u25b2. "
              "While you talk with \u25b2, it cancels."),
-    ("OK", "Menu. Switch computer, pair another one, or choose hold or press for \u25b2."),
+    (("OK",), "Menu. Switch computer, pair another one, or choose hold or press for \u25b2."),
 )
 
 
@@ -607,7 +607,7 @@ class HomeWindow:
         else:
             self.detail.configure(text=view.detail)
             self.detail.grid()
-        self._show_keys(view.keys, view.has_passport)
+        self._show_keys(view.keys)
         self._update_breakdown(view.breakdown)
         shown_any = False
         for column, (button, shown) in enumerate(
@@ -626,28 +626,28 @@ class HomeWindow:
             self._signin.set(view.start_at_signin)
             self._signin_box.grid()
 
-    def _show_keys(self, keyboard: Tuple[Tuple[str, str], ...], has_passport: bool) -> None:
-        if self._keys_shown == (keyboard, has_passport):
+    def _show_keys(self, rows: Tuple[Tuple[Tuple[str, ...], str], ...]) -> None:
+        rows = rows or PASSPORT_KEYS
+        if self._keys_shown == rows:
             return
-        self._keys_shown = (keyboard, has_passport)
+        self._keys_shown = rows
         kit, px, width = self._ui.kit, self._ui.px, self._ui.px(HOME_WIDTH)
         for old in self._keys.winfo_children():
             old.destroy()
-        parts = [("On this keyboard", keyboard)] if keyboard else []
-        if has_passport:
-            parts.append(("Buttons on the Passport", PASSPORT_KEYS))
-        for number, (heading, rows) in enumerate(parts):
-            kit.label(self._keys, heading, "heading", k.TEXT).grid(
-                row=number * 2, column=0, sticky="w", pady=(px(28 if not number else 22), px(4)))
-            table = kit.frame(self._keys)
-            table.grid(row=number * 2 + 1, column=0, sticky="w")
-            caps = [Keycap(table, kit, key) for key, _meaning in rows]
-            room = max(cap.winfo_reqwidth() for cap in caps)
-            table.columnconfigure(0, minsize=room)
-            for row, (cap, (_key, meaning)) in enumerate(zip(caps, rows)):
-                cap.grid(row=row, column=0, sticky="nw", pady=(px(8), 0))
-                kit.label(table, meaning, "body", k.BODY, wraplength=width - room - px(14)).grid(
-                    row=row, column=1, sticky="nw", padx=(px(14), 0), pady=(px(9), 0))
+        kit.label(self._keys, "Buttons on the Passport" if rows is PASSPORT_KEYS else "What to press",
+                  "heading", k.TEXT).grid(row=0, column=0, columnspan=2, sticky="w", pady=(px(28), px(4)))
+        groups = []
+        for keys, _meaning in rows:
+            group = kit.frame(self._keys)
+            for column, key in enumerate(keys):
+                Keycap(group, kit, key).grid(row=0, column=column, padx=(px(6) if column else 0, 0))
+            groups.append(group)
+        self._keys.update_idletasks()
+        room = max(group.winfo_reqwidth() for group in groups)
+        for row, (group, (_keys, meaning)) in enumerate(zip(groups, rows), start=1):
+            group.grid(row=row, column=0, sticky="nw", pady=(px(8), 0))
+            kit.label(self._keys, meaning, "body", k.BODY, wraplength=width - room - px(14)).grid(
+                row=row, column=1, sticky="nw", padx=(px(14), 0), pady=(px(9), 0))
 
     def _update_breakdown(self, breakdown: Optional[BreakdownView]) -> None:
         if breakdown is None:

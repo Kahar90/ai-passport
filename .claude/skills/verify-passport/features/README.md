@@ -35,6 +35,7 @@ code works.
 
 ## Features
 
+- [Keyboard](./keyboard.md): dictate and ask with the keys and the PC's microphone. No handset.
 - [Dictation](./dictation.md): hold ▲, speak, and the words are typed. Cancel, no speech, recovery.
 - [Ask panel](./ask-panel.md): typed questions, follow-ups, copy, replace, Hermes offline.
 - [Drawing](./drawing.md): an answer drawn on the screen, follow-ups, save, replay, failures.

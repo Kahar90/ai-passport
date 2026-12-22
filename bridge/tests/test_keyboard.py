@@ -581,6 +581,24 @@ class Texts(unittest.TestCase):
         controls.update(dictation="ctrl_win", device=True)
         self.assertTrue(controls.ready_text().startswith("Hold \u25b2 on the Passport, or Ctrl+Win, and"))
 
+    def test_the_table_has_every_way_in_and_only_those(self):
+        def keys():
+            return [names for names, _meaning in controls.help_rows()]
+
+        self.assertEqual(keys(), [])
+        controls.update(typing=True)
+        self.assertEqual(keys(), [("Ctrl+Alt+Space",), ("Ctrl+Alt+/",)])
+        self.assertNotIn("say", controls.help_rows()[0][1])
+        controls.update(voice=True)
+        self.assertEqual(keys(), [("Right Ctrl",), ("Ctrl+Alt+Space",), ("Ctrl+Alt+/",), ("Esc",)])
+        controls.update(device=True)
+        self.assertEqual(keys(), [("up", "Right Ctrl"), ("down", "Ctrl+Alt+Space"), ("Ctrl+Alt+/",),
+                                  ("Esc",), ("OK",)])
+        controls.update(voice=False)  # no microphone on the PC
+        self.assertIn("Hold ▼ to say", controls.help_rows()[1][1])
+        controls.update(typing=False, dictation="off")
+        self.assertEqual(keys(), [])  # only the Passport is left, and the window has its buttons
+
     def test_texts_for_the_buttons_name_the_keys_instead(self):
         text = "Hold \u25bc and say it again."
         self.assertEqual(controls.in_words(text), text)

@@ -33,9 +33,13 @@ Preconditions:
 - **Ask ahead.** With `v hermes delay 0.4`, ask, then type and press Return again before the answer is complete. The panel's last line says `Sends after this answer`. The second question goes to Hermes when the first answer is in. After an error it stays in the box.
 - **Copy.** Run `v click Copy --run NAME` and `v wait "Copied" --run NAME`. `v sent clipboard` holds the answer.
 - **Close.** Run `v hotkey escape --run NAME` and `v wait "Ask Passport" --gone --run NAME`.
+- **What it's about.** Run `v document "Some words here" --select`, `v tap ask` and `v tree`. The first line says `Notepad · 3 words`. `v key BackSpace` in the empty box takes it away, and the next prompt in `v sent hermes` has no `Selected text:`.
+- **Use the answer.** Ask, then `v key Control-Return`. With a selection, `v document` has the answer in its place. Without one, it is in at the cursor, and the panel closes.
+- **Recent requests.** After an answer, `v key Up` brings the question back and `v key Down` the empty box.
+- **Hermes starts.** Run `v hermes starting 6`, ask, and `v wait "Hermes is starting"`. The answer arrives by itself. In a second try, `v key Escape` closes the panel at once.
 - **Click elsewhere.** Run `v click-away --run NAME`. The panel closes after an answer. It stays while Hermes is answering, and while the box holds a draft.
 - **Window follows.** With the handset connected, run `v open --run NAME`. The main window's heading is `Answered`. If you press Esc before the answer is complete, it goes back to `Ready` after `event cancelled` is logged.
-- **Ask about a selection.** Run `v document "Ask me" --select --run NAME`, `v hotkey ask --run NAME` and `v wait "Selected text" --run NAME`. Ask `Shorten it`. The prompt in `v sent hermes` has the question and `Selected text:` with `Ask me`.
+- **Ask about a selection.** Run `v document "Ask me" --select --run NAME`, `v hotkey ask --run NAME` and `v wait "Notepad · 2 words" --run NAME`. Ask `Shorten it`. The prompt in `v sent hermes` has the question and `Selected text:` with `Ask me`.
 - **Replace.** Run `v click "Replace selection" --run NAME` and `v wait "Replaced the selection" --run NAME`. `v document` holds the answer.
 - **Offline.** Run `v hermes offline --run NAME` and ask. `v wait "Hermes is offline. Start Hermes Desktop, then try again." --run NAME` succeeds. Run `v hermes online --run NAME` and `v click Retry --run NAME`. The answer arrives.
 - **Long questions.** Shift+Enter adds a line, and the box grows to six lines. Paste a big text with `v type "..." --paste --window "Ask panel" --run NAME`. The box shows a marker such as `[Pasted text, 401 lines]`, and `v sent hermes` has the whole text.

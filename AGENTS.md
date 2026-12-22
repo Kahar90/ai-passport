@@ -1,14 +1,20 @@
 # Install AI Passport for a user
 
-Follow this file when a user asks you to set up their FoloToy AI Passport on
-their Windows computer. At the end, the Passport is flashed and paired, and a
-held ▲ types the user's words wherever the cursor is.
+Follow this file when a user asks you to set up AI Passport on their Windows
+computer. At the end, a held Right Ctrl types the user's words wherever the
+cursor is. With a FoloToy AI Passport, it is flashed and paired, and a held ▲
+does the same.
 
 [SETUP.md](SETUP.md) is the same install written for a person. Use it to
 explain a step to the user. For development work in this repository, see the
 [Develop](README.md#develop) section of the README. To run the app and prove a
 change works, follow
 [verify-passport](.claude/skills/verify-passport/SKILL.md).
+
+**Ask first whether the user has a FoloToy AI Passport.** Without one, Bluetooth, Python and
+the firmware file don't matter: do steps 1, 2 and 3, skip step 4, and in step 5 the user chooses
+**No, use my keyboard** and holds Right Ctrl instead of ▲. In step 6, the log ends with
+`event pasted` and there is no state line.
 
 ## Rules
 
@@ -225,11 +231,9 @@ panel and type or speak the question. With nothing selected, Ctrl+Alt+/ starts
 a drag-to-capture overlay for a screen area. Answers appear in a panel, with up
 to three clickable source sites when web search was used.
 
-**Ask with Ctrl+Alt+Space** is the hardware-free companion. It opens the Ask
-panel without a Bluetooth Passport and without a text selection, so the user
-can ask a question from the keyboard alone. Ctrl+Alt+/ keeps its
-selection-or-snip behavior: it asks about the selected text, or starts a
-drag-to-capture overlay when nothing is selected.
+**Ctrl+Alt+Space** does everything that ▼ does, without a Passport: tap it to
+type a request, or hold it to say one. It knows the selection and the window
+in front, and the panel's first line names them.
 
 Plain questions spoken with ▼ and typed with Ctrl+Alt+Space share Hermes
 memory. In press-on/off mode, tap ▼ to start and tap again to send. In
@@ -363,6 +367,19 @@ numbers, never the user's words. It's safe to read and quote.
   It is part of the address that Hermes gets. A running Hermes lists the tools again only
   when that address changes, and gives up on Passport when Hermes started first, so
   Passport also asks for `reload.mcp` at every start.
+- There are two ways in, the Passport and the keyboard with the PC's microphone. Each has its own
+  `DirectSink` and `DirectControl` on one `DirectPipeline`, so a Bluetooth drop never touches what
+  the PC records. `bridge/gestures.py` has the key rules and knows nothing about Windows.
+- A text that tells the user what to press goes through `bridge/controls.py`. It knows whether the
+  Passport, a microphone and the keys are there.
+- Raw Input has one target window per process for the keyboard. A second `RegisterRawInputDevices`
+  call for it takes the dictation key away from `bridge/keyboard.py`.
+- Run the tests with `PASSPORT_BLOCK_KEYS=1`. A test once reached the real Ctrl+C code because a
+  fake no longer covered it. Tests that need the keyboard focus fail when others run at the same
+  time. Run those alone before you believe them.
+- A tray test must pass its own `save_…` functions, or it writes the user's real `config.json`.
+- The verify-passport stand-ins hid two bugs for months, because they gave the document the
+  keyboard whatever was in front. They now say who has it. Keep that when you add a stand-in.
 - Never send keys or clicks to the user's own desktop to test Passport: another window, even
   a Windows Security prompt, can be in front. Use the `verify-passport` skill, which works on
   a hidden desktop. Its `--hermes real` option also reaches the user's own Hermes.
