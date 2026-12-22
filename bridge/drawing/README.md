@@ -24,9 +24,13 @@ Passport changed these things:
   are off, because the page gets nothing from the network.
 - `takeaway(words)` writes the last line on a strip along the bottom of the card, and moved
   labels stay out of it.
-- Words written where an earlier beat's words are take their place.
+- Words written where an earlier beat's words are take their place. Words with no free place
+  are written smaller, or take the place of an earlier beat's.
+- `diagram()` places boxes and finds the arrows' way round them. `f.stack()` puts 3D parts on
+  each other. Both exist because Hermes gets such places wrong when it works them out itself.
 - 3D tags keep their order while the parts move, and grow with the drawing on a big screen.
 - At most 60 pictures a second while drawing, 30 when finished, and none after a minute
   without the mouse.
 
-Run `node --test checks/drawing/*.test.mjs` after a change to the page.
+Run `node --test checks/drawing/*.test.mjs` after a change to the page. `checks/drawing/replay.mjs`
+runs many programs that Hermes wrote and lists errors and overlapping words.

@@ -19,7 +19,7 @@ export function openStage(options = {}) {
 
   class FakeNode {
     constructor(tagName) {
-      Object.assign(this, { tagName, attributes: {}, children: [], style: {}, parentNode: null, hidden: false, textContent: '', dataset: {}, disabled: false, className: '', offsetWidth: 0, offsetHeight: 0 });
+      Object.assign(this, { tagName, attributes: {}, children: [], style: { setProperty() {} }, parentNode: null, hidden: false, textContent: '', dataset: {}, disabled: false, className: '', offsetWidth: 0, offsetHeight: 0 });
       this.classList = { toggle() {}, add() {}, remove() {} };
     }
     setAttribute(name, value) { this.attributes[name] = String(value); }
@@ -66,6 +66,7 @@ export function openStage(options = {}) {
   const document = {
     body,
     getElementById: id => byId[id] || null,
+    createElement: name => new FakeNode(name),
     createElementNS: (_, name) => { const node = new FakeNode(name); page.made.push(node); return node; }
   };
 

@@ -107,6 +107,24 @@ class WantsDrawingTests(unittest.TestCase):
             self.assertFalse(explain.wants_drawing(text), text)
 
 
+    def test_a_drawing_that_forgot_its_first_step(self):
+        program = "// a rocket\nconst c = {x: 24, y: 24, w: 940, h: 560}\ncard(c.x, c.y, c.w, c.h, {title: 'Saturn V'})\nconst f = figure(c.x + 20, c.y + 60, c.w - 40, c.h - 130)"
+        reply = explain.read_reply("```js\n" + program + "\n```", done=True)
+        self.assertEqual(("", program), (reply.words, reply.program.strip()))
+        # While it streams, nothing of it is shown as an answer.
+        for end in range(8, len(program), 7):
+            part = explain.read_reply("```js\n" + program[:end])
+            self.assertEqual("", part.words, program[:end])
+        # Code the user asked for stays an answer.
+        for code in (
+            "const total = items.reduce((a, b) => a + b, 0);\nconsole.log(total);",
+            "const chart = new Chart(canvas, {type: 'bar'});\nchart.render();",
+            "function card(name, price) {\n  return name + price;\n}",
+        ):
+            text = "Here you go:\n```js\n" + code + "\n```"
+            self.assertEqual(text, explain.read_reply(text, done=True).words)
+            self.assertFalse(explain.read_reply(text, done=True).program)
+
     def test_changes_to_the_drawing_that_is_up(self):
         for text in (
             "Zoom in on the escapement and show me, step by step, why it ticks.",

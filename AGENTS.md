@@ -337,6 +337,8 @@ numbers, never the user's words. It's safe to read and quote.
 - Drawings (`bridge/drawing`, `bridge/explain*.py`, `bridge/webview.py`): read
   [bridge/drawing/README.md](bridge/drawing/README.md) first. A COM callback object must live
   until the page closes. Freeing it inside its own call crashes some time later.
+- Hermes is bad at working out places. When its drawings of some kind come out as a tangle, give
+  it a tool that takes names and does the placing (`diagram()`, `f.stack()`), not more advice.
 - A DeepSeek model with thinking on plans a whole drawing first: 90 seconds of nothing. "Low"
   doesn't help, only `none` does (about 9 seconds). Hermes applies a level that is set during
   a turn to the next turn, so `_Board` in `bridge/hermes_asker.py` turns it off with the

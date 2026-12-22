@@ -177,3 +177,84 @@ test('a comment after a statement never costs a name', () => {
   assert.equal(marks.filter(m => m.do === 'part3d')[1].params.name, 'x, // y');
   assert.deepEqual(marks.filter(m => m.do === 'change3d').map(m => m.params.hidden), [true]);
 });
+
+test('words with no free place are written smaller, or take the place of an earlier beat', () => {
+  // A column full of lines, and one more line that starts at another place.
+  const rows = [125, 150, 175, 200].map((y, i) => `text(130, ${y}, "row ${i} is full of words", {size: 20, align: "start"});`).join(' ');
+  const full = 'rect(120, 105, 250, 125); ' + rows, more = 'text(245, 150, "one more line", {size: 20});';
+  const page = run(full + 'step(2); say("b"); ' + more);
+  assert.deepEqual([0, 1, 2, 3].map(i => gone(page, `row ${i} is full of words`)), [false, true, false, false]);
+  assert.equal(Number(find(page, 'one more line').attributes['font-size']), 20);
+  // Of one beat both stay.
+  const both = run(full + more);
+  assert.ok([0, 1, 2, 3].every(i => !gone(both, `row ${i} is full of words`)));
+  // A little too wide for the gap: smaller, and nothing goes.
+  const tight = run('rect(120, 105, 250, 125); ' + rows.replaceAll('is full of words', 'here') + 'step(2); say("b"); text(290, 150, "fifteen letters", {size: 22});');
+  assert.ok([0, 1, 2, 3].every(i => !gone(tight, `row ${i} here`)));
+  assert.ok(Number(find(tight, 'fifteen letters').attributes['font-size']) < 22);
+});
+
+// A diagram's marks: its boxes, its arrows' straight pieces and its words' boxes.
+function diagramOf(options, ...calls) {
+  const marks = marksOf('chart(100, 100, 200, 200, {})', `const d = diagram(60, 90, 890, 430, ${options})`, ...calls);
+  const from = marks.findIndex(m => m.do === 'rect'), own = marks.slice(from);
+  return {
+    marks: own, boxes: own.filter(m => m.do === 'rect' && !m.dashed).map(m => ({ x: m.at[0], y: m.at[1], w: m.w, h: m.h })),
+    arrows: own.filter(m => m.do === 'arrow'), words: own.filter(m => m.do === 'text'),
+  };
+}
+const crosses = ([ax, ay], [bx, by], b) => Math.max(ax, bx) > b.x + 1 && Math.min(ax, bx) < b.x + b.w - 1 && Math.max(ay, by) > b.y + 1 && Math.min(ay, by) < b.y + b.h - 1;
+
+test('a diagram\'s arrows go round its boxes, from one to the other', () => {
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'];
+  const rows = "{rows: [['a: Browser', 'b: Load balancer', 'c: Web server'], ['d: Cache', 'e: Queue', 'f: Worker'], ['g: Database', 'h: Files', 'i: Mail service']]}";
+  for (const from of ids) for (const to of ids) {
+    if (from === to) continue;
+    const { boxes, arrows } = diagramOf(rows, `d.arrow('${from}', '${to}', 'sends')`);
+    assert.equal(boxes.length, 9);
+    const pts = arrows[0].pts, name = from + ' to ' + to;
+    for (let i = 1; i < pts.length; i++) {
+      assert.ok(Math.abs(pts[i][0] - pts[i - 1][0]) < 2.5 || Math.abs(pts[i][1] - pts[i - 1][1]) < 2.5, name + ' is not straight: ' + JSON.stringify(pts));
+      for (const box of boxes) assert.ok(!crosses(pts[i - 1], pts[i], box), name + ' goes through a box: ' + JSON.stringify(pts));
+    }
+    const touches = (p, b) => p[0] >= b.x - 5 && p[0] <= b.x + b.w + 5 && p[1] >= b.y - 5 && p[1] <= b.y + b.h + 5;
+    assert.ok(touches(pts[0], boxes[ids.indexOf(from)]) && touches(pts.at(-1), boxes[ids.indexOf(to)]), name);
+  }
+});
+
+test('arrows between the same boxes stay apart, and notes take each other\'s place', () => {
+  const { arrows, marks } = diagramOf("{rows: [['cpu: Processor', 'ram: Memory']]}", "d.arrow('cpu', 'ram', 'address')", "d.arrow('ram', 'cpu', 'data')", "d.arrow('Processor', 'memory', 'again')", "d.note('ram', '15')", "d.note('ram', '16')");
+  const heights = arrows.map(m => Math.round(m.pts[0][1] / 4));
+  assert.equal(new Set(heights).size, 3, JSON.stringify(heights));
+  const first = marks.find(m => m.text === '15');
+  assert.ok(marks.some(m => m.do === 'change2d' && m.target === first.n && m.hidden));
+});
+
+test('a diagram forgives short rows, plain names, odd ids and boxes that are not there', () => {
+  const { boxes, words } = diagramOf("{rows: [['Start'], ['Is it raining?', {title: 'Take an umbrella', color: 'red'}], 'Go out']}", "d.arrow('Start', 'is it raining')", "d.arrow('start', 'nowhere')", "d.mark('Go out')", "d.clear()", "d.arrow('Take an umbrella', 'Go out', {label: 'then'})");
+  assert.equal(boxes.length, 4);
+  assert.ok(words.some(m => m.text === 'then'));
+});
+
+test('a column of a diagram that nobody is in takes no room', () => {
+  const wide = diagramOf("{rows: [['a: One', 'b: Two'], [null, 'c: Three']]}").boxes, other = diagramOf("{rows: [['a: One', 'b: Two', null], [null, 'c: Three', null]]}").boxes;
+  assert.deepEqual(other, wide);
+});
+
+test('several names declared at once are kept', () => {
+  run('const a = {x: 120}; const b = {x: 300}; text(a.x, 200, "left"); text(b.x, 200, "right");');
+  run('const [left, top = 5] = [120, 130]; const {x: far, y} = {x: 400, y: 300}; const [first, ...others] = range(4); text(left, top + 60, "one"); text(far, y, "two"); text(others[2] * 100 + 100, 400, "three");');
+});
+
+test('stacked parts touch', () => {
+  const parts = marksOf('chart(100, 100, 200, 200, {})', 'const f = figure(200, 120, 400, 300)', "const [base, ball, tip] = f.stack([['cyl', {r: 1, h: 2}], ['sphere', {r: 0.5}], {kind: 'cone', r: 0.5, h: 1}], {at: [1, -3, 0]})", "tip.label('tip')", "f.stack([['box', {w: 2, h: 1}], ['cyl', {r: 1, h: 4}]], {axis: 'x'})").filter(m => m.do === 'part3d');
+  assert.deepEqual(parts.map(m => m.params.at), [[1, -2, 0], [1, -0.5, 0], [1, 0.5, 0], [1, 0, 0], [4, 0, 0]]);
+});
+
+test('charts and timelines keep out of the takeaway strip', () => {
+  const page = run("const t = timeline(120, 530, 560, {from: 1, to: 9, step: 1}); t.event(4, 'landing', {side: 'below'}); t.event(7, 'home', {side: 'below'}); takeaway('there and back');");
+  const strip = find(page, 'there and back');
+  assert.ok(!gone(page, 'there and back') && !gone(page, 'landing'));
+  for (const words of ['landing', 'home', '5']) assert.ok(find(page, words).getBBox().y + 10 < 490, words);
+  assert.ok(Number(strip.attributes.y) > 490);
+});

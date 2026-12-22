@@ -103,7 +103,9 @@
   }
 
   // A new stream of statements: nothing pending, no lines, no button (what is drawn stays).
+  let streams = 0;
   function restartStream() {
+    streams++;
     clearTimeout(runTimer);
     running = null;
     source = '';
@@ -205,12 +207,13 @@
     if (!code.startsWith(source)) log('feed: the program changed under the stream; continuing from the new text');
     source = code;
     for (const end of statementEnds(source, scanned)) {
-      const statement = source.slice(scanned, end).trim();
-      if (statement && statement !== ';') pending.push(statement);
+      // The ';' after a '}' comes along with the statement behind it, and would hide its const from the worker.
+      const statement = source.slice(scanned, end).replace(/^[\s;]+/, '').trim();
+      if (statement) pending.push(statement);
       scanned = end;
     }
     if (message.done) {
-      const rest = source.slice(scanned).trim();
+      const rest = source.slice(scanned).replace(/^[\s;]+/, '').trim();
       if (rest) pending.push(rest);
       scanned = source.length;
       feedDone = true;
@@ -283,7 +286,7 @@
       const label = labels.find(one => one.n === move.target);
       if (label) label.box = Object.assign({}, label.box, { x: label.from.x + label.dx + move.dx });
     }
-    if (mark.do === 'text') placeLabel(mark);
+    if (mark.do === 'text') { mark.beat = `${streams}.${mark.step}`; placeLabel(mark); }
     else if (mark.do === 'card') addCard(mark);
     else { followLabels(mark); addStroke(mark); }
     // A 3D piece the app makes: asked for as soon as its statement runs, so it is being made while the voice talks.
@@ -446,6 +449,8 @@
   });
   const titleAttributes = (x, y) => ({ x: x + 22, y: y + 34, 'font-size': 26, 'font-weight': 700 });
   const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+  // Letters through letters: more than the bare edge around them touches.
+  const through = (a, b) => overlaps({ x: a.x + LABEL_PAD, y: a.y + LABEL_PAD, w: a.w - 2 * LABEL_PAD, h: a.h - 2 * LABEL_PAD }, { x: b.x + LABEL_PAD, y: b.y + LABEL_PAD, w: b.w - 2 * LABEL_PAD, h: b.h - 2 * LABEL_PAD });
   const inside = (a, frame) => a.x >= frame.x && a.y >= frame.y && a.x + a.w <= frame.x + frame.w && a.y + a.h <= frame.y + frame.h;
   const distanceTo = (p, b) => Math.hypot(Math.max(b.x - p[0], 0, p[0] - b.x - b.w), Math.max(b.y - p[1], 0, p[1] - b.y - b.h));
 
@@ -499,10 +504,26 @@
     labels.push({ from: title, box: title, dx: 0, dy: 0 });
   }
 
+  function takeAway(m, old) {
+    for (const label of old) items.push({ mark: { do: 'change2d', target: label.n, hidden: true, step: m.step }, line: lines.length - 1, timing: Pen.naturalTiming({ do: 'change2d' }), index: items.length, path: undefined });
+    labels = labels.filter(label => !old.includes(label));
+  }
+
   function placeLabel(m) {
     let from = measure(labelAttributes(m), m.text);
     if (!(from.w > 0 && from.h > 0)) return;
     let centre = [from.x + from.w / 2, from.y + from.h / 2];
+    if (m.placed) { labels.push({ n: m.n, beat: m.beat, from, box: from, dx: 0, dy: 0 }); return; } // a diagram's words
+    if (m.foot) { // the takeaway: its strip is its own
+      const card = cards.slice().reverse().find(one => distanceTo(centre, one) === 0);
+      if (card && from.w > card.w - 2 * CARD_EDGE) {
+        m.size = Math.floor(labelAttributes(m)['font-size'] * (card.w - 2 * CARD_EDGE) / from.w * 10) / 10;
+        from = measure(labelAttributes(m), m.text);
+      }
+      takeAway(m, labels.filter(other => through(from, other.box)));
+      labels.push({ n: m.n, beat: m.beat, from, box: from, dx: 0, dy: 0 });
+      return;
+    }
     // The card it is written on: the one its middle is on, else the one it covers most (words that start on a card
     // and run off its edge belong on it), else the whole canvas.
     const areaOn = card => Math.max(0, Math.min(from.x + from.w, card.x + card.w) - Math.max(from.x, card.x))
@@ -543,7 +564,7 @@
     if (cards.includes(card) && from.y + from.h <= strip && frame.y + frame.h > strip) frame = Object.assign({}, frame, { h: strip - frame.y });
     const fits = box => inside(box, frame) && !labels.some(other => overlaps(box, other.box));
     let dx = 0, dy = 0;
-    if (!fits(from)) {
+    const freeSpot = () => {
       // Spots on a grid of half a line around it, nearest first: a step sideways costs more than one up or down, one
       // towards the labels it covers more than one away from them, and a spot on a stroke more than a short way on.
       // A label below (or above) one it covers stays below (or above) it: "runs back" / "to the sea" still read in order.
@@ -567,16 +588,39 @@
           best = cost; dx = i * step; dy = j * step;
         }
       }
-      // No free spot near it: words that stick out of their card are still brought onto it, by the shortest way,
-      // even over another label. Words off the paper are worse than words that touch.
-      if (best === Infinity && !inside(from, frame) && !(box && inside(from, card) && !covered.length)) {
-        const into = (low, size, frameLow, frameSize) => (size > frameSize ? frameLow + (frameSize - size) / 2 - low
-          : Math.max(frameLow - low, Math.min(0, frameLow + frameSize - size - low)));
-        dx = into(from.x, from.w, frame.x + CARD_EDGE, frame.w - 2 * CARD_EDGE);
-        dy = into(from.y, from.h, frame.y, frame.h);
+      return best < Infinity;
+    };
+    // Words that stick out of their card, brought onto it by the shortest way.
+    const ontoCard = () => {
+      const into = (low, size, frameLow, frameSize) => (size > frameSize ? frameLow + (frameSize - size) / 2 - low
+        : Math.max(frameLow - low, Math.min(0, frameLow + frameSize - size - low)));
+      return { x: from.x + into(from.x, from.w, frame.x + CARD_EDGE, frame.w - 2 * CARD_EDGE), y: from.y + into(from.y, from.h, frame.y, frame.h), w: from.w, h: from.h };
+    };
+    const clear = spot => !labels.some(other => overlaps(spot, other.box));
+    if (!fits(from) && !freeSpot() && !(box && inside(from, card) && clear(from))) {
+      // No free spot near it. First it is written smaller. If that is not enough, words of an earlier beat that are in
+      // its way go: the drawing has moved on, and two lines through each other can't be read.
+      const size = labelAttributes(m)['font-size'];
+      let found = clear(ontoCard());
+      if (found) { dx = ontoCard().x - from.x; dy = ontoCard().y - from.y; }
+      for (const k of found ? [] : [0.85, 0.72]) {
+        m.size = Math.floor(size * k * 10) / 10;
+        from = measure(labelAttributes(m), m.text);
+        centre = [from.x + from.w / 2, from.y + from.h / 2];
+        if ((found = fits(from) || freeSpot())) break;
       }
+      if (!found) {
+        m.size = size;
+        from = measure(labelAttributes(m), m.text);
+        centre = [from.x + from.w / 2, from.y + from.h / 2];
+        const old = labels.filter(other => other.own && other.beat !== m.beat && through(from, other.box));
+        takeAway(m, old);
+        found = (inside(from, frame) && !labels.some(other => through(from, other.box))) || freeSpot();
+      }
+      // They come onto their card even over another label: words off the paper are worse than words that touch.
+      if (!found && !inside(from, frame)) { dx = ontoCard().x - from.x; dy = ontoCard().y - from.y; }
     }
-    labels.push({ n: m.n, from, box: { x: from.x + dx, y: from.y + dy, w: from.w, h: from.h }, dx, dy });
+    labels.push({ n: m.n, own: m.own, beat: m.beat, from, box: { x: from.x + dx, y: from.y + dy, w: from.w, h: from.h }, dx, dy });
     if (!dx && !dy) return;
     log(`label "${m.text}" moved by ${Math.round(dx)}, ${Math.round(dy)} to keep off another${inside(from, frame) ? '' : ' and on its card'}`);
     m.at = [m.at[0] + dx, m.at[1] + dy];
@@ -884,8 +928,9 @@
   function changeOne(target, m, ms) {
     const group = drawn.get(target);
     if (!group) { log('change: no mark ' + target + ' on the stage'); return; }
-    if (m.hidden === true) group.animate([{ opacity: 1 }, { opacity: 0 }], { duration: ms, fill: 'forwards' });
+    if (m.hidden === true && !group.away) group.animate([{ opacity: 1 }, { opacity: 0 }], { duration: ms, fill: 'forwards' });
     if (m.hidden === false) group.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms, fill: 'forwards' });
+    if (typeof m.hidden === 'boolean') group.away = m.hidden;
     const color = m.color ? tone(m.color, null) : null;
     if (color) {
       for (const node of group.querySelectorAll('.pen')) node.setAttribute('stroke', color);
@@ -918,7 +963,6 @@
   function paint(item, seconds, wait, t) {
     const m = item.mark, seed = item.index + 1;
     if (m.do === 'change2d') { change2d(m, seconds); return; }
-    if (m.do === 'quiz') { drawQuiz(m, seconds); return; }
     if (m.do === 'quiz') { drawQuiz(m, seconds); return; }
     const group = el('g');
     if (m.do === 'text') labelLayer.appendChild(group); else svg.insertBefore(group, labelLayer);

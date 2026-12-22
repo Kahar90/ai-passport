@@ -77,7 +77,7 @@ function write(x, y, words, o) {
     if (same) changeDrawn(one.mark, { hidden: true });
     return !same;
   });
-  const mark = push({ do: 'text', at: [x, y], text: words }, o);
+  const mark = push({ do: 'text', at: [x, y], text: words, own: true }, o);
   written.push({ x, y, align, step: currentStep, mark });
   return mark;
 }
@@ -95,7 +95,7 @@ function takeaway(words, o) {
   });
   const size = Math.max(14, Math.min(24, Math.floor(24 * (w - 30) / textWidth(words, 24))));
   const strip = push({ do: 'highlight', at: [x, y], w, h: STRIP, foot: true }, { color: o.color || 'yellow' });
-  takeawayMarks = [strip, push({ do: 'text', at: [x + w / 2, y + STRIP / 2], text: words }, { size, align: 'middle' })];
+  takeawayMarks = [strip, push({ do: 'text', at: [x + w / 2, y + STRIP / 2], text: words, foot: true }, { size, align: 'middle' })];
   return takeawayMarks[1];
 }
 
@@ -130,7 +130,7 @@ const api = {
   highlight: (x, y, w, h, o) => needs('highlight', [x, y, w, h].every(finite)) ? push({ do: 'highlight', at: [x, y], w, h }, o) : null,
   card: (x, y, w, h, o) => needs('card', [x, y, w, h].every(finite)) ? push({ do: 'card', at: [x, y], w, h }, o, lastCard = { x, y, w, h }) : null,
   photo: (x, y, w, h, o) => needs('photo', [x, y, w, h].every(finite) && options(o).query) ? push({ do: 'photo', at: [x, y], w, h }, o) : null,
-  chart, timeline,
+  chart, timeline, diagram,
 
   figure: (x, y, w, h, o) => {
     if (![x, y, w, h].every(finite) || w < 40 || h < 40) {
@@ -138,9 +138,11 @@ const api = {
       return new Proxy({}, { get: () => () => new Proxy({}, { get: () => () => null }) });
     }
     const id = 'fig' + (++figureCount);
+    h = aboveStrip(x, y, h);
     push({ do: 'figure', id, at: [x, y], w, h }, o);
     const figure = { id };
     for (const kind of PART_KINDS) figure[kind] = opts => part3d(id, kind, opts);
+    figure.stack = (layers, opts) => stack(figure, layers, opts);
     figure.label = (part, words, opts) => { push({ do: 'label3d', fig: id, part: part && part.id, text: String(words) }, opts); return figure; };
     figure.view = opts => { push({ do: 'view3d', fig: id }, opts); return figure; };
     // Every motion in the figure at this speed (0.5 half, 2 twice as fast), and its labels shown or not.
@@ -240,6 +242,7 @@ const nothing = () => new Proxy({}, { get: () => () => null });
 
 function chart(x, y, w, h, o) {
   if (![x, y, w, h].every(finite) || w < 120 || h < 100) { warn('chart() needs x, y, width and height (at least 120 by 100); skipped'); return nothing(); }
+  h = aboveStrip(x, y, h);
   const opts = options(o), sx = scale(opts.x, 'chart x'), sy = scale(opts.y, 'chart y');
   const ink = opts.color || 'ink';
   const top = y + (sy.label ? 40 : 14), bottom = y + h - TICK - TICK_SIZE - 14 - (sx.label ? 32 : 0);
@@ -439,9 +442,276 @@ function chart(x, y, w, h, o) {
 
 // A timeline across at height y. Each label goes on a stem, above or below: the shortest stem where it touches no other
 // label and no stem runs through it, centred on its stem or starting or ending by it, straight up or leaning a little.
+// Passport: boxes and arrows by name. Models that place every box and arrow by hand get a tangle, so here they only say
+// which boxes there are, in rows, and what goes to what. The boxes get even places with room between them, and every
+// arrow finds its way round the boxes, off the other arrows, with its words where nothing else is.
+const NOTE_SIZE = 17, LINK_SIZE = 18;
+
+// Words over as many lines as they need to be at most `wide`.
+function wrapWords(words, size, wide) {
+  const lines = [];
+  for (const word of String(words).split(/\s+/).filter(Boolean)) {
+    const last = lines.length - 1;
+    if (last >= 0 && textWidth(lines[last] + ' ' + word, size) <= wide) lines[last] += ' ' + word;
+    else lines.push(word);
+  }
+  return lines;
+}
+// The words in at most `most` lines in a box, as big as they fit.
+function fitWords(words, wide, most, sizes) {
+  let lines = [], size = sizes[0];
+  for (size of sizes) {
+    lines = wrapWords(words, size, wide);
+    if (lines.length <= most && lines.every(line => textWidth(line, size) <= wide)) break;
+  }
+  return { lines, size };
+}
+
+// How far down something in the newest card may go: the strip along its bottom is takeaway()'s.
+function stripTop(x, y) {
+  const c = lastCard;
+  return c && x >= c.x - 5 && x < c.x + c.w && y > c.y && y < c.y + c.h ? c.y + c.h - 60 : Infinity;
+}
+const aboveStrip = (x, y, h) => (y + h > stripTop(x, y) && stripTop(x, y) - y > h * 0.6 ? stripTop(x, y) - y - 4 : h);
+
+function diagram(x, y, w, h, o) {
+  const opts = options(o);
+  let rows = (Array.isArray(opts.rows) ? opts.rows : []).map(row => (Array.isArray(row) ? row : [row]));
+  // A column nobody is in only takes room away from the others.
+  if (rows.every(row => row.length === rows[0].length && row.every(item => !(item && item.span)))) {
+    const used = rows.length ? rows[0].map((_, i) => rows.some(row => row[i])) : [];
+    rows = rows.map(row => row.filter((_, i) => used[i]));
+  }
+  if (![x, y, w, h].every(finite) || w < 200 || h < 100 || !rows.some(row => row.some(Boolean))) {
+    warn("diagram() needs x, y, width and height (at least 200 by 100) and rows of boxes, like {rows: [['a: First', 'b: Second']]}; skipped");
+    return nothing();
+  }
+  h = aboveStrip(x, y, h);
+  const groups = (Array.isArray(opts.groups) ? opts.groups : []).filter(group => group && Array.isArray(group.of));
+  const whole = { x, y, w, h };
+  if (groups.length) { x += 14; w -= 28; y += 26; h -= 40; }
+  const most = Math.max(...rows.map(row => row.reduce((sum, item) => sum + Math.max(1, Math.round(item && item.span) || 1), 0)));
+  const cellW = w / most, cellH = h / rows.length;
+  const gapX = Math.min(130, Math.max(36, cellW * (cellW < 190 ? 0.5 : 0.42))), gapY = Math.min(76, Math.max(34, cellH * 0.42));
+  const boxW = Math.min(cellW - gapX, 230), boxH = Math.min(cellH - gapY, 104);
+  const nodes = [];
+  rows.forEach((row, r) => {
+    const cells = row.map(item => Math.max(1, Math.round(item && item.span) || 1));
+    const wide = w / cells.reduce((sum, n) => sum + n, 0);
+    let at = x;
+    row.forEach((item, i) => {
+      const left = at, span = cells[i];
+      at += span * wide;
+      if (!item) return;
+      const given = typeof item === 'object' ? item : {}, words = typeof item === 'object' ? String(item.title || item.name || item.label || item.id || '') : String(item);
+      const parts = typeof item === 'object' ? null : /^\s*([\w$-]{1,24})\s*:\s*(.+)$/.exec(words);
+      const title = parts ? parts[2] : words, bw = span > 1 ? span * wide - gapX : boxW;
+      nodes.push({ id: String(given.id || (parts ? parts[1] : title)), title, color: given.color || opts.color || 'blue', first: given.note,
+        x: left + (span * wide - bw) / 2, y: y + r * cellH + (cellH - boxH) / 2, w: bw, h: boxH, marks: null, noteMark: null });
+    });
+  });
+  const plainName = name => String(name).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  const find = name => {
+    const want = name && typeof name === 'object' ? name.id : name;
+    const node = nodes.find(n => n.id === want) || nodes.find(n => plainName(n.id) === plainName(want) || plainName(n.title) === plainName(want));
+    if (!node) warn('diagram: there is no box ' + JSON.stringify(want) + ' (there are ' + nodes.map(n => n.id).join(', ') + ')');
+    return node || null;
+  };
+
+  let links = [];        // every arrow's marks
+  let pieces = [];       // the straight pieces of the arrows there are
+  let words = [];        // boxes of the words outside the boxes
+  let marked = null;
+  const borders = [];    // the groups' edges: words keep off them, arrows may cross them
+  const along = (p, q, t) => [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+  const out = (box, by) => ({ x: box.x - by, y: box.y - by, w: box.w + 2 * by, h: box.h + 2 * by });
+
+  for (const group of groups) {
+    const inside = group.of.map(find).filter(Boolean);
+    if (!inside.length) continue;
+    const pad = Math.min(18, gapX * 0.3, gapY * 0.4), color = group.color || 'grey', title = String(group.title || group.name || '');
+    const x0 = Math.min(...inside.map(n => n.x)) - pad, x1 = Math.max(...inside.map(n => n.x + n.w)) + pad;
+    const y0 = Math.min(...inside.map(n => n.y)) - pad - (title ? 16 : 0), y1 = Math.max(...inside.map(n => n.y + n.h)) + pad;
+    borders.push([x0, y0, x1, y0], [x1, y0, x1, y1], [x1, y1, x0, y1], [x0, y1, x0, y0]);
+    push({ do: 'rect', at: [x0, y0], w: x1 - x0, h: y1 - y0 }, { color, dashed: true, width: 2.4, fill: color, fillOpacity: 0.07 });
+    if (title) {
+      const size = 18, at = [x0 + 12, y0 + 14];
+      push({ do: 'text', placed: true, at, text: title }, { size, color, align: 'start', bold: true });
+      words.push({ x: at[0], y: at[1] - 10, w: textWidth(title, size), h: 20 });
+    }
+  }
+
+  function show(node, quick) {
+    if (!node || node.marks) return;
+    const rect = push({ do: 'rect', at: [node.x, node.y], w: node.w, h: node.h }, { color: node.color, fill: node.color, fillOpacity: 0.2, width: 3 });
+    const roomy = node.h >= 62, { lines, size } = fitWords(node.title, node.w - 14, roomy ? 2 : 1, [22, 20, 18, 16, 14, 12]);
+    const middle = node.y + node.h * (roomy ? (lines.length > 1 ? 0.34 : 0.38) : 0.5);
+    const texts = lines.map((line, i) => push({ do: 'text', placed: true, at: [node.x + node.w / 2, middle + (i - (lines.length - 1) / 2) * size * 1.05], text: line }, { size, bold: true, color: 'ink' }));
+    node.marks = { rect, texts };
+    node.noteAt = roomy ? node.y + node.h - 17 : node.y + node.h + 13;
+    if (node.first) note(node, node.first);
+  }
+  function note(node, text, o2) {
+    show(node);
+    if (node.noteMark) changeDrawn(node.noteMark, { hidden: true });
+    node.noteMark = null;
+    if (text == null || text === '') return null;
+    const { lines, size } = fitWords(text, node.w - 12, 1, [NOTE_SIZE, 16, 15, 14, 13, 12, 11, 10]);
+    node.noteMark = push({ do: 'text', placed: true, at: [node.x + node.w / 2, node.noteAt], text: lines.join(' ') }, Object.assign({ size, color: 'red' }, options(o2)));
+    return node.noteMark;
+  }
+
+  // The lines an arrow may run along: through the middle and the quarters of every box, and in the spaces between them.
+  const grid = (low, high, start, size, gap) => {
+    const all = [low + 4, high - 4];
+    for (const n of nodes) for (const at of [n[start] + n[size] / 2, n[start] + n[size] / 4, n[start] + n[size] * 3 / 4, n[start] - gap * 0.3, n[start] - gap / 2, n[start] + n[size] + gap * 0.3, n[start] + n[size] + gap / 2]) if (at > low && at < high) all.push(at);
+    return all.sort((a, b) => a - b).filter((v, i, list) => !i || v - list[i - 1] > 2);
+  };
+  const xs = grid(whole.x, whole.x + whole.w, 'x', 'w', gapX), ys = grid(whole.y, whole.y + whole.h, 'y', 'h', gapY);
+  const nearest = (list, v) => list.reduce((best, one, i) => (Math.abs(one - v) < Math.abs(list[best] - v) ? i : best), 0);
+  const SIDES = [[1, 0], [0, 1], [-1, 0], [0, -1]]; // right, down, left, up
+
+  // What a straight piece of an arrow costs: its length, and what it runs over.
+  function price(piece) {
+    const [x1, y1, x2, y2] = piece, long = Math.abs(x2 - x1) + Math.abs(y2 - y1), flat = y1 === y2;
+    let cost = long;
+    for (const [a1, b1, a2, b2] of pieces) {
+      if (flat === (b1 === b2)) {
+        const [p1, p2, q1, q2, off] = flat ? [Math.min(x1, x2), Math.max(x1, x2), Math.min(a1, a2), Math.max(a1, a2), Math.abs(y1 - b1)] : [Math.min(y1, y2), Math.max(y1, y2), Math.min(b1, b2), Math.max(b1, b2), Math.abs(x1 - a1)];
+        const along = Math.min(p2, q2) - Math.max(p1, q1);
+        if (off < 9 && along > 0) cost += 60 + along * 3;
+      } else if (crossesBox(piece, { x: Math.min(a1, a2), y: Math.min(b1, b2), w: Math.abs(a2 - a1), h: Math.abs(b2 - b1) })) cost += 45;
+    }
+    for (const box of words) if (crossesBox(piece, box)) cost += 80;
+    return cost;
+  }
+
+  function route(a, b) {
+    // Where it can leave a box, and the first point outside: [column, row, direction, cost, the point on the box].
+    const ports = node => SIDES.flatMap(([dx, dy], dir) => [0.5, 0.25, 0.75].map(k => {
+      const on = dx ? [node.x + (dx > 0 ? node.w : 0), node.y + node.h * k] : [node.x + node.w * k, node.y + (dy > 0 ? node.h : 0)];
+      const off = [on[0] + dx * gapX * 0.3, on[1] + dy * gapY * 0.3];
+      const taken = pieces.filter(p => [[p[0], p[1]], [p[2], p[3]]].some(end => Math.hypot(end[0] - on[0], end[1] - on[1]) < 10)).length;
+      return { c: nearest(xs, off[0]), r: nearest(ys, off[1]), dir, cost: (k === 0.5 ? 0 : 14) + taken * 60, on, ok: off[0] > whole.x && off[0] < whole.x + whole.w && off[1] > whole.y && off[1] < whole.y + whole.h };
+    })).filter(port => port.ok);
+    const walls = nodes.map(node => out(node, 5));
+    const key = (c, r, dir) => (r * xs.length + c) * 4 + dir;
+    const best = new Map(), open = [], ends = new Map();
+    for (const port of ports(b)) {
+      const k = key(port.c, port.r, (port.dir + 2) % 4), before = ends.get(k);
+      if (!before || before.cost > port.cost) ends.set(k, port);
+    }
+    const reach = (c, r, dir, cost, from, port) => {
+      const k = key(c, r, dir);
+      if (best.has(k) && best.get(k).cost <= cost) return;
+      const spot = { c, r, dir, cost, from, port, k, done: false };
+      best.set(k, spot);
+      open.push(spot);
+    };
+    for (const port of ports(a)) reach(port.c, port.r, port.dir, port.cost, null, port);
+    let found = null;
+    while (open.length) {
+      let i = 0;
+      for (let j = 1; j < open.length; j++) if (open[j].cost < open[i].cost) i = j;
+      const spot = open.splice(i, 1)[0];
+      if (best.get(spot.k) !== spot) continue;
+      if (found && spot.cost >= found.cost) break;
+      const end = ends.get(spot.k);
+      if (end && (!found || spot.cost + end.cost < found.cost)) found = { cost: spot.cost + end.cost, spot, end };
+      SIDES.forEach(([dx, dy], dir) => {
+        if (dir === (spot.dir + 2) % 4) return;
+        const c = spot.c + dx, r = spot.r + dy;
+        if (c < 0 || r < 0 || c >= xs.length || r >= ys.length) return;
+        const piece = [xs[spot.c], ys[spot.r], xs[c], ys[r]];
+        if (walls.some(wall => crossesBox(piece, wall))) return;
+        reach(c, r, dir, spot.cost + price(piece) + (dir === spot.dir ? 0 : 50), spot, null);
+      });
+    }
+    if (!found) return [[a.x + a.w / 2, a.y + a.h / 2], [b.x + b.w / 2, b.y + b.h / 2]];
+    const pts = [found.end.on];
+    let first = null;
+    for (let spot = found.spot; spot; spot = spot.from) { pts.unshift([xs[spot.c], ys[spot.r]]); first = spot; }
+    pts.unshift(first.port.on);
+    // Only the corners, each straight above, below or beside the next (a grid line can be a hair off a box's middle).
+    const flatFrom = i => Math.abs(pts[i][0] - pts[i - 1][0]) >= Math.abs(pts[i][1] - pts[i - 1][1]);
+    const corners = [pts[0]];
+    for (let i = 1; i < pts.length - 1; i++) if (flatFrom(i) !== flatFrom(i + 1)) corners.push(pts[i]);
+    corners.push(pts[pts.length - 1]);
+    return corners;
+  }
+
+  // Where an arrow's words go: beside its longest pieces, off the boxes, the other words and the other arrows.
+  function wordsBeside(pts, text) {
+    let best = null;
+    const one = [String(text)], two = wrapWords(text, 16, Math.max(60, textWidth(text, 16) * 0.62));
+    for (const [lines, size, extra] of [[one, LINK_SIZE, 0], [one, 15, 14], [one, 13, 30], ...(two.length === 2 ? [[two, 16, 10], [two, 13, 24]] : [])]) {
+      const wide = Math.max(...lines.map(line => textWidth(line, size))), high = lines.length * size * 1.05;
+      for (let i = 1; i < pts.length; i++) {
+        const [ax, ay] = pts[i - 1], [bx, by] = pts[i], flat = Math.abs(bx - ax) >= Math.abs(by - ay), long = Math.hypot(bx - ax, by - ay);
+        for (const t of [0.5, 0.35, 0.65, 0.2, 0.8]) {
+          const px = ax + (bx - ax) * t, py = ay + (by - ay) * t;
+          for (const side of [-1, 1]) {
+            const box = flat ? { x: px - wide / 2, y: side < 0 ? py - 7 - high : py + 7, w: wide, h: high } : { x: side > 0 ? px + 9 : px - 9 - wide, y: py - high / 2, w: wide, h: high };
+            const near = out(box, 2);
+            let cost = extra + Math.abs(t - 0.5) * 30 + (side === (flat ? -1 : 1) ? 0 : 4) - Math.min(long, 200) * 0.12;
+            cost += nodes.filter(node => boxesMeet(node, near)).length * 200 + words.filter(other => boxesMeet(other, near)).length * 120;
+            cost += pieces.concat(borders).filter(piece => crossesBox(piece, near)).length * 40;
+            if (box.x < whole.x || box.x + box.w > whole.x + whole.w || box.y < whole.y - 4 || box.y + box.h > whole.y + whole.h + 4) cost += 150;
+            if (!best || cost < best.cost) best = { cost, box, lines, size };
+          }
+        }
+      }
+    }
+    return best;
+  }
+
+  function link(from, to, text, o2) {
+    if (text && typeof text === 'object') { o2 = text; text = o2.label; }
+    const a = find(from), b = find(to);
+    if (!a || !b) return null;
+    show(a); show(b);
+    const color = options(o2).color || 'ink', marks = [];
+    const { both, dashed } = options(o2);
+    if (a === b) { warn('diagram: an arrow from a box to itself is a note'); return note(a, text, o2); }
+    const pts = route(a, b);
+    for (let i = 1; i < pts.length; i++) pieces.push([...pts[i - 1], ...pts[i]]);
+    const short = (p, q) => { const d = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1, k = Math.min(4, d / 4); return [p[0] + (q[0] - p[0]) / d * k, p[1] + (q[1] - p[1]) / d * k]; };
+    const drawnPts = [short(pts[0], pts[1]), ...pts.slice(1, -1), short(pts[pts.length - 1], pts[pts.length - 2])];
+    marks.push(push({ do: 'arrow', followed: true, pts: drawnPts }, { color, dashed, width: options(o2).width || 3 }));
+    if (both) marks.push(push({ do: 'arrow', followed: true, pts: [along(drawnPts[0], drawnPts[1], 0.4), drawnPts[0]] }, { color, width: options(o2).width || 3 }));
+    if (text != null && String(text).trim()) {
+      const spot = wordsBeside(pts, String(text).trim());
+      words.push(spot.box);
+      spot.lines.forEach((line, i) => marks.push(push({ do: 'text', placed: true, at: [spot.box.x + spot.box.w / 2, spot.box.y + (i + 0.5) * spot.size * 1.05], text: line }, { size: spot.size, color, align: 'middle' })));
+    }
+    links.push(marks);
+    return marks;
+  }
+
+  if (!opts.hidden) nodes.forEach(node => show(node));
+  const handle = {
+    show: (...names) => { names.flat().forEach(name => show(find(name))); return handle; },
+    arrow: link, link, connect: link,
+    note: (name, text, o2) => { const node = find(name); return node ? note(node, text, o2) : null; },
+    // The box this beat is about: one at a time, and the one before gets its own colour back.
+    mark: (name, color) => {
+      const node = name == null ? null : find(name);
+      if (marked && marked !== node) changeDrawn(marked.marks.rect, { color: marked.color });
+      marked = node;
+      if (node) { show(node); changeDrawn(node.marks.rect, { color: typeof color === 'string' ? color : options(color).color || 'orange' }); }
+      return handle;
+    },
+    clear: () => { links.forEach(marks => changeDrawn(marks, { hidden: true })); links = []; pieces = []; words = words.slice(0, groups.length); return handle; },
+    at: name => { const node = find(name); return node ? [node.x + node.w / 2, node.y + node.h / 2] : [x + w / 2, y + h / 2]; },
+    box: name => { const node = find(name); return node ? { x: node.x, y: node.y, w: node.w, h: node.h } : null; },
+  };
+  return handle;
+}
+
 function timeline(x, y, w, o) {
   if (![x, y, w].every(finite) || w < 120) { warn('timeline() needs x, y and a width of at least 120; skipped'); return nothing(); }
-  const opts = options(o), s = scale(opts, 'timeline'), ink = opts.color || 'ink';
+  const opts = options(o), s = scale(opts, 'timeline'), ink = opts.color || 'ink', floor = stripTop(x, y);
+  y = Math.min(y, floor - TICK - 24); // its numbers stay above the takeaway strip
   const left = x + 16, right = x + w - 24;
   const ticks = s.ticks(Math.max(2, Math.floor((right - left) / 80)));
   const px = v => left + (v - s.from) / (s.to - s.from) * (right - left);
@@ -470,7 +740,8 @@ function timeline(x, y, w, o) {
   let turn = -1;
   function tag(foot, words, o2) {
     const o3 = options(o2), size = finite(o3.size) ? o3.size : 22, wide = Math.max(size, textWidth(words, size)) + 6;
-    const sides = o3.side === 'above' ? [-1] : o3.side === 'below' ? [1] : [turn, -turn];
+    const asked = o3.side === 'above' ? [-1] : o3.side === 'below' ? [1] : [turn, -turn];
+    const sides = asked.includes(-1) || y + depth(1, 0) + 14 + size / 2 <= floor ? asked : [1, -1]; // below there is only the strip
     let best = null;
     for (let level = 0; level < 5; level++) {
       for (const side of sides) {
@@ -478,7 +749,8 @@ function timeline(x, y, w, o) {
           const head = foot + dx;
           for (const [align, shift, x0] of [['middle', 0, head - wide / 2], ['start', -10, head - 10], ['end', 10, head + 10 - wide]]) {
             const x1 = x0 + wide, me = { side, level, foot, head };
-            let cost = level * 2 + ALIGN_COST[align] + Math.abs(dx) / 40 * 2.2 + (side === sides[0] ? 0 : 0.5) + (x0 < x || x1 > x + w ? 40 : 0);
+            let cost = level * 2 + ALIGN_COST[align] + Math.abs(dx) / 40 * 2.2 + (side === sides[0] ? 0 : 0.5) + (x0 < x || x1 > x + w ? 40 : 0)
+              + (side > 0 && y + depth(1, level) + 14 + size / 2 > floor ? 60 : 0);
             for (const b of placed) {
               if (b.side !== side) continue;
               if (b.level === level && b.x0 < x1 + 4 && x0 < b.x1 + 4) cost += 100;                     // on the same row
@@ -565,6 +837,36 @@ function part3d(fig, kind, o) {
   handle.hide = opts => handle.change(Object.assign({}, options(opts), { hidden: true }));
   handle.show = opts => handle.change(Object.assign({}, options(opts), { hidden: false }));
   return handle;
+}
+
+// Passport: things that stand on each other (a rocket's stages, a burger, the layers of a battery), from the bottom up.
+// Placed one by one by their middles, models leave gaps between them or push them into each other.
+function stack(figure, layers, o) {
+  const opts = options(o), m = /^(-?)([xyz])$/.exec(String(opts.axis || 'y')) || ['', '', 'y'], along = 'xyz'.indexOf(m[2]), way = m[1] ? -1 : 1;
+  const at = point3(opts.at) ? opts.at.slice() : [0, 0, 0], gap = finite(opts.gap) ? opts.gap : 0, made = [];
+  for (const layer of Array.isArray(layers) ? layers : []) {
+    // ['cyl', {r: 1, h: 2}] or {kind: 'cyl', r: 1, h: 2} or {cyl: {r: 1, h: 2}}
+    const named = options(layer), kind = Array.isArray(layer) ? layer[0] : named.kind || named.shape || PART_KINDS.find(k => named[k]);
+    if (!PART_KINDS.includes(kind)) { warn('stack(): a layer is like ["cyl", {r: 1, h: 2}]; one was skipped'); continue; }
+    const p = Object.assign({}, options(Array.isArray(layer) ? layer[1] : named[kind] || named));
+    const num = (v, or) => (finite(v) ? v : or), ys = Array.isArray(p.points) ? p.points.filter(point).map(q => q[1]) : [];
+    let low = 0, high; // where its ends are, counted from its place
+    if (kind === 'box') high = num(p['whd'[along]], 1);
+    else if (kind === 'sphere') high = 2 * num(p.r, 0.5);
+    else if (kind === 'torus') high = 2 * num(p.tube, 0.15);
+    else if (kind === 'gear' || kind === 'extrude') high = num(p.depth, 0.3);
+    else if (kind === 'capsule') high = num(p.h, 1) + 2 * num(p.r, 0.3);
+    else if (kind === 'lathe' && ys.length) { low = Math.min(...ys); high = Math.max(...ys); }
+    else high = num(p.h, 1);
+    if (kind !== 'lathe' || !ys.length) { low = -high / 2; high = high / 2; }
+    if (kind !== 'box' && kind !== 'sphere' && !p.axis) p.axis = m[1] + m[2];
+    const spot = at.slice(), off = point3(p.at) ? p.at : [0, 0, 0];
+    spot[along] += way * -low;
+    p.at = spot.map((v, i) => v + (i === along ? 0 : off[i]));
+    at[along] += way * (high - low + gap);
+    made.push(figure[kind](p));
+  }
+  return made;
 }
 
 // A builder's figure switches on the builder too: cl.labels(false), b.tempo(0.5) (models write it that way).
@@ -2253,7 +2555,21 @@ function rewrite(statement) {
   }
   const fn = /^\s*(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(/.exec(statement);
   if (fn) return '__scope.' + fn[1] + ' = ' + statement.trim().replace(/;$/, '');
-  if (/^\s*(?:const|let|var)\s*[[{]/.test(statement)) warn('destructuring declarations are not kept between statements');
+  const several = /^\s*(?:const|let|var)\s*([[{])/.exec(statement);
+  if (several) {
+    // const [a, b] = …   const {x, y: top} = …
+    const list = several[1] === '[', from = statement.indexOf(several[1]), to = statement.indexOf(list ? ']' : '}', from);
+    const names = splitTopLevelCommas(statement.slice(from + 1, to)).map(name => name.trim());
+    const kept = names.map(name => {
+      const m = list ? /^(\.{3})?()([A-Za-z_$][\w$]*)(\s*=[^=].*)?$/.exec(name) : /^(\.{3})?(?:([A-Za-z_$][\w$]*)\s*:\s*)?([A-Za-z_$][\w$]*)(\s*=[^=].*)?$/.exec(name);
+      if (!m) return name ? null : '';
+      return (m[1] || '') + (list || m[1] ? '' : (m[2] || m[3]) + ': ') + '__scope.' + m[3] + (m[4] || '');
+    });
+    if (to > 0 && /^\s*=[^=]/.test(statement.slice(to + 1)) && !kept.includes(null)) {
+      return '(' + (list ? '[' : '{') + kept.join(', ') + statement[to] + statement.slice(to + 1).trim().replace(/;$/, '') + ');';
+    }
+    warn('this destructuring declaration is not kept between statements');
+  }
   return statement;
 }
 

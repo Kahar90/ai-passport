@@ -198,14 +198,27 @@ def _tidy(body: str) -> str:
     return _HASH.sub(r"\1//", body)
 
 
-def _is_program(body: str) -> Optional[bool]:
+MAX_UNSURE = 400
+_DECLARES = re.compile(r"(?:c(?:o(?:n(?:st?)?)?)?|l(?:et?)?|var?)(?:\s|\Z)")
+# A statement that draws on the board, with its place: ``card(c.x, c.y, …``.
+_DRAWS = re.compile(
+    r"^[ \t]*(?:(?:const|let|var)\s+[\w$]+\s*=\s*)?(?:card|figure|chart|timeline|diagram|molecule|cell"
+    r"|mechanism|mitosis|circulation|dna)\(\s*[\w$.+\-*/ ]+,[\w$.+\-*/ ]+,",
+    re.MULTILINE,
+)
+
+
+def _is_program(body: str, alone: bool = True) -> Optional[bool]:
     """Whether code is a drawing. None while it is too short to tell."""
     start = body[_COMMENTS.match(body).end():]
     if start.startswith(_FIRST):
         return True
     if any(first.startswith(start) for first in _FIRST) or start.startswith("/"):
         return None
-    return False
+    if _DRAWS.search(body):  # it forgot to start with step(1)
+        return True
+    # A drawing without its first step() starts with its card's box. Other code does too.
+    return None if alone and _DECLARES.match(start) and len(start) < MAX_UNSURE else False
 
 
 _STRINGS = re.compile(r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`""")
@@ -215,7 +228,7 @@ _BEAT = re.compile(r"\b(?:step|say)\([^)]*\)[ \t]*;?")
 _STEP = re.compile(r"\bstep\(\s*(\d+)")
 # What only a new drawing starts with.
 _BOARD = re.compile(
-    r"\b(?:card|figure|photo|chart|timeline|molecule|cell|mechanism|mitosis"
+    r"\b(?:card|figure|photo|chart|timeline|diagram|molecule|cell|mechanism|mitosis"
     r"|circulation|dna)\("
 )
 
@@ -252,13 +265,13 @@ def goes_on(program: str, before: str, done: bool = False) -> Optional[bool]:
 
 def read_reply(text: str, done: bool = False) -> Reply:
     """Take a whole reply, or as much of it as has come, apart."""
-    if _is_program(text):  # the code block's fence was forgotten
+    if "```" not in text and _is_program(text):  # the code block's fence was forgotten
         return Reply("", text[:MAX_PROGRAM])
     for fence in _FENCE.finditer(text):
         if fence.group(1).lower() not in ("", "js", "javascript"):
             continue
         body = _tidy(text[fence.end():])
-        verdict = _is_program(body)
+        verdict = _is_program(body, not text[: fence.start()].strip())
         if verdict is None and not done and not _END.search(body):
             return Reply(text[: fence.start()].strip(), waiting=True)
         if verdict:

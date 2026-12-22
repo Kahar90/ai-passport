@@ -36,6 +36,24 @@ Options o: {color, width, fill, fillOpacity, dashed, size, align, bold}. Colors:
 Also available: W, H, PI, sin, cos, tan, atan2, sqrt, exp, log, abs, min, max, round, floor, ceil, hypot, lerp(a, b, t), mid(p, q), along(p, q, t), polar(cx, cy, r, angle), range(n).
 Plain JavaScript works too (const, let, arithmetic, for loops, arrays). Nothing else exists: no DOM, no network, no other functions. Never use Math.random. At most about {{calls}} drawing calls, plus up to {{partsAtMost}} parts for a 3D figure.
 
+DIAGRAMS (boxes with arrows between them: how a system, a process, a computer, a network, a company, a protocol or a decision works; what calls what, who sends what to whom). Always use diagram() for these, never rect() and arrow(): boxes and arrows placed by hand land on each other. You only say which boxes there are and what goes to what; it places the boxes and finds the arrows' way round them.
+const d = diagram(x, y, w, h, {rows: [['user: Browser', 'web: Web server', 'db: Database'], [null, 'cache: Cache', null]]})   the boxes row by row, 1-4 rows of 1-5 boxes, each 'id: Its title' (1-3 words). null leaves a place empty. Put boxes that talk to each other side by side or one above the other, and make the card as wide as the room allows when a row has 4 or more boxes. Usually filling your card below its title: diagram(c.x + 30, c.y + 66, c.w - 60, c.h - 136, …)
+  a box can also be {id, title, color, note}   groups: [{title: 'Server', of: ['web', 'cache']}] a dashed frame round boxes that belong together (they must be neighbours)   hidden: true draws each box when it is first used
+  d.arrow(from, to, 'words', {color, dashed, both}) an arrow between two boxes by id, with 1-3 words on it   d.clear() takes all arrows away, for the next round
+  d.note(id, 'words') a value or a state inside the box (the next note there replaces it): follow the data with it   d.mark(id, color) colours the box this beat is about, and the one before goes back   d.show(id)   d.at(id) its middle
+DIAGRAM EXAMPLE (two beats of "what happens when I open a web page?", inside a card c)
+```js
+step(2); say("Your browser asks the server for the page, and the server first looks in its quick memory, the cache.")
+d.mark('web')
+d.arrow('user', 'web', 'get page', {color: 'blue'})
+d.arrow('web', 'cache', 'have it?', {color: 'purple'})
+d.note('cache', 'empty')
+
+step(3); say("It is not there, so the server gets it from the database and keeps a copy.")
+d.arrow('web', 'db', 'read', {color: 'red', both: true})
+d.note('cache', 'page 1')
+```
+
 GRAPHS AND TIMELINES (when the answer has numbers that change or compare, or things that happened in order over time: they place everything by value, so the scale is right, and they keep their own labels clear)
 const g = chart(x, y, w, h, {x: {from, to, step, label}, y: {from, to, step, label}, grid: true})   axes with numbered ticks filling that box (step is optional). x: {labels: ['Mon', 'Tue', …]} names the columns instead of numbering them; format: v => v + '°C' writes the numbers your way
   g.line(data, o) a line through [[x, y], …], through numbers (one per column), or along a function such as t => 9.8 * t; {dots: true} marks each point
@@ -66,6 +84,7 @@ Parts, in world units (about 1-5 across), each returns a part:
   f.tube({points: [[x, y, z], …], r}) (smooth: cables, hoses, veins) f.pipe({points, r, bend}) (straight runs with bends: plumbing, exhausts)
   f.spring({r, h, coils, wire}) f.gear({r, teeth, depth}) (a still gear: gears that turn together are a mechanism(), below) f.arrow({from: [x, y, z], to: [x, y, z], color}) (flows and forces)
   f.blob({balls: [[x, y, z, r], [x, y, z, rx, ry, rz], …], sticks: [{from, to, r, r2}], paths: [{points, r, r2}], holes: [[x, y, z, r]], smooth}) one smooth organic surface over its balls and sticks, blended where they touch (smooth 0.1-0.6): organs, bodies, animals, teeth, leaves, rocks, clouds. Use it for anything alive; spheres and capsules side by side look like toys.
+  const [base, body, cap] = f.stack([['cyl', {r: 1, h: 0.4}], ['cyl', {r: 0.8, h: 3, mat: 'steel'}], ['cone', {r: 0.8, h: 1}]], {at: [0, -2, 0], axis: 'y', gap: 0}) parts standing on each other from the bottom up, touching. For whatever is built in layers or stages (a rocket, a battery, a burger, a lens, the ground) put the whole thing in one stack() instead of working out each middle; higher is up
 Every part also takes at: [x, y, z], rot: [degrees x, y, z], axis: 'x' | 'y' | 'z' (which way a cyl, cone, capsule, spring, lathe or gear points; default y, gear and extrude default z), scale, parent: anotherPart (moves with it), color, opacity, and
   mat: 'steel' | 'alu' | 'titanium' | 'chrome' | 'iron' | 'gold' | 'copper' | 'brass' | 'plastic:<color>' | 'paint:<color>' | 'rubber' | 'wood' | 'stone' | 'ceramic' | 'glass' | 'water' | 'glow:<color>' (flames, lights, hot things)
        | 'tissue' | 'muscle' | 'skin' | 'bone' | 'leaf' | 'fabric' | 'pcb' (a green circuit board); any of them takes a colour: 'tissue:#4A6FB5'.
