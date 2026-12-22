@@ -2677,11 +2677,20 @@ class AskPanelController:
         self._epoch += 1
         self._apply(("open", conversation), True)
 
-    def _submit(self, question: str) -> None:
+    def _submit(self, question: str, tries: int = 20) -> None:
         pipeline = self._current_pipeline() or self._ensure_local_pipeline()
         if pipeline is None:
             self.interrupt()
             self._schedule(lambda: self._apply(("failed", None), False))
+            return
+        after = getattr(self._root, "after", None)
+        if tries and callable(after) and getattr(pipeline, "ask_busy", False) is True:
+            # The last request is still winding down. That takes a moment.
+            epoch = self._epoch
+            after(
+                50,
+                lambda: self._submit(question, tries - 1) if epoch == self._epoch else None,
+            )
             return
         desktop_target = None
         if self._desktop_enabled() and callable(

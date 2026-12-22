@@ -216,7 +216,9 @@ Press Ctrl+Alt+/ to open the Ask panel for the selection. Type a question in
 the panel or hold ▼ and say it. The panel shows the answer. Follow-ups,
 spoken or typed, refer to the same selection until the panel closes.
 **Replace** puts the answer into the editable selection, **Copy** copies the
-answer, and Esc closes the panel.
+answer, and Esc closes the panel. A click elsewhere closes it too, unless an
+answer is still coming or you have typed something. You can type the next
+question while Hermes answers: Enter sends it when the answer is complete.
 
 To ask about a screen area instead of text, select nothing and press
 Ctrl+Alt+/. Drag a rectangle over the part of the screen you want to ask

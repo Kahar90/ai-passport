@@ -139,6 +139,9 @@ ANIM_FPS = 60
 WAVE_FPS = 30
 WAVE_BARS = 5
 CLICK_POLL_MS = 30
+HINT_TEXT = "Press \u25bc to ask by voice \u00b7 Esc to close"
+WAITING_TEXT = "Enter sends your next question after this answer"
+QUEUED_TEXT = "Sends after this answer \u00b7 Esc to close"
 
 
 @dataclass(frozen=True)
@@ -1067,6 +1070,8 @@ class AskPanel:
         self._show_all: Optional[tk.Misc] = None
         self._footer: Optional[tk.Frame] = None
         self._footer_key: Any = None
+        # The text in the box when Enter was pressed while Hermes was answering.
+        self._send_next: Optional[str] = None
         self._latest_answer_widget: Optional[tk.Text] = None
         self._texts: List[Tuple[tk.Text, tk.Frame, str, Optional[int]]] = []
         self._photos: Dict[Any, Any] = {}
@@ -1199,6 +1204,7 @@ class AskPanel:
         previous = self._view
         self._view = view
         if view.mode == "closed":
+            self._send_next = None
             self._cancel_timers()
             if self._visible:
                 self._hide_animated()
@@ -1224,6 +1230,11 @@ class AskPanel:
             except tk.TclError:
                 client = 0
         frozen = bool(client)
+        if self._send_next is not None and not view.busy:
+            self._send_next = None
+            # After an error or when a walkthrough starts, the user decides.
+            if view.error is None and view.notice is None and not self._guide_view(view):
+                self._root.after_idle(self._on_entry_return)
         if frozen:
             _set_redraw(client, False)
         try:
@@ -1663,6 +1674,15 @@ class AskPanel:
                 pass
             self._click_id = None
 
+    def _stays_open(self) -> bool:
+        """A click elsewhere must not throw away an answer on its way or a draft."""
+        if self._guide_view() or self._view.busy:
+            return True
+        try:
+            return self._entry is not None and bool(self._entry.value.strip())
+        except tk.TclError:
+            return False
+
     def _tick_click_watch(self) -> None:
         self._click_id = None
         rect = self.bounds()
@@ -1677,7 +1697,7 @@ class AskPanel:
             if point is not None and not (
                 x <= point[0] < x + width and y <= point[1] < y + height
             ):
-                if not self._guide_view():
+                if not self._stays_open():
                     self._on_action("close", None)
                     return
         self._click_id = self._root.after(CLICK_POLL_MS, self._tick_click_watch)
@@ -2745,7 +2765,7 @@ class AskPanel:
         inner.pack(fill="x")
         entry = AskBox(
             inner,
-            self._sync_hint,
+            self._entry_changed,
             self._input_height_changed,
             INPUT_PLACEHOLDER,
             width=1,
@@ -3039,6 +3059,8 @@ class AskPanel:
             view.hands_free,
             view.hands_free_hint,
             show_hands_free,
+            view.busy,
+            self._send_next is not None,
         )
         if self._footer_key == key:
             return
@@ -3084,8 +3106,7 @@ class AskPanel:
         tk.Label(
             footer,
             text=hint
-            if hint
-            else "Press \u25bc to ask by voice \u00b7 Esc to close",
+            or (QUEUED_TEXT if self._send_next is not None else WAITING_TEXT if view.busy else HINT_TEXT),
             font=self._fonts["muted"],
             bg=CARD_BG,
             fg=ERROR if hint else MUTED_TEXT,
@@ -3397,6 +3418,13 @@ class AskPanel:
             pass
         self._sync_hint()
 
+    def _entry_changed(self) -> None:
+        entry = self._entry
+        if self._send_next is not None and entry is not None and entry.shown != self._send_next:
+            self._send_next = None  # edited after Enter: wait for the next Enter
+            self._render_footer(self._view)
+        self._sync_hint()
+
     def _sync_hint(self) -> None:
         entry, hint = self._entry, self._hint
         if entry is None or hint is None:
@@ -3451,13 +3479,18 @@ class AskPanel:
 
     def _on_entry_return(self, _event: Any = None) -> str:
         entry = self._entry
-        if entry is None or self._view.busy:
+        if entry is None:
             return "break"
         try:
             text = entry.value.strip()
         except tk.TclError:
             return "break"
         if not text:
+            return "break"
+        if self._view.busy:
+            if not (self._view.listening or self._view.replacing):
+                self._send_next = entry.shown
+                self._render_footer(self._view)
             return "break"
         try:
             entry.clear()

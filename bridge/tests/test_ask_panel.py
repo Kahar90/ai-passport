@@ -703,6 +703,8 @@ class ClickOutsideTests(unittest.TestCase):
         panel._root = self.FakeRoot()
         panel._on_action = lambda name, payload: actions.append(name)
         panel._visible = True
+        panel._view = PanelView(mode="compact")
+        panel._entry = None
         panel._rect = (100, 100, 400, 300)
         panel._click_id = None
         state = {"down": held, "pos": (0, 0)}
@@ -723,6 +725,30 @@ class ClickOutsideTests(unittest.TestCase):
         panel._tick_click_watch()
         self.assertEqual(actions, ["close"])
 
+    def press_outside(self, panel, state):
+        state.update(down=False)
+        panel._tick_click_watch()
+        state.update(down=True, pos=(50, 50))
+        panel._tick_click_watch()
+
+    def test_press_outside_keeps_an_answer_that_is_on_its_way(self):
+        panel, state, actions = self.panel(held=False)
+        panel._view = PanelView(mode="compact", busy=True, pending="Why?")
+        self.press_outside(panel, state)
+        self.assertEqual(actions, [])
+        panel._view = PanelView(mode="compact")
+        self.press_outside(panel, state)
+        self.assertEqual(actions, ["close"])
+
+    def test_press_outside_keeps_a_draft(self):
+        panel, state, actions = self.panel(held=False)
+        panel._entry = SimpleNamespace(value="half a quest")
+        self.press_outside(panel, state)
+        self.assertEqual(actions, [])
+        panel._entry.value = " \n"
+        self.press_outside(panel, state)
+        self.assertEqual(actions, ["close"])
+
     def test_press_inside_keeps_panel_open(self):
         panel, state, actions = self.panel(held=False)
         state.update(down=True, pos=(250, 200))
@@ -740,6 +766,72 @@ class ClickOutsideTests(unittest.TestCase):
         state.update(down=True)
         panel._tick_click_watch()
         self.assertEqual(actions, ["close"])
+
+
+class NextQuestionTests(unittest.TestCase):
+    """Enter while Hermes is answering sends the question once the answer is in."""
+
+    def setUp(self):
+        try:
+            import tkinter as tk
+
+            self.root = tk.Tk()
+        except Exception:
+            self.skipTest("no display for tkinter")
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+        self.actions = []
+        self.panel = AskPanel(self.root, lambda name, payload: self.actions.append((name, payload)))
+        self.addCleanup(self.panel.close)
+        self.view = reduce(
+            PanelView(), ("open", AskConversation.companion(0, web=False))
+        )
+        self.panel.show(self.view)
+        self.step(("typed_submit", "First?"))
+
+    def step(self, event):
+        self.view = reduce(self.view, event)
+        self.panel.show(self.view)
+        self.root.update()
+
+    def enter(self, text):
+        self.panel._entry.insert("end", text)
+        self.panel._on_entry_return()
+        self.root.update()
+
+    def sent(self):
+        return [payload for name, payload in self.actions if name == "typed_submit"]
+
+    def answered(self):
+        talk = self.view.conversation.after("First?", AskResult("answer", "Yes."), typed=True)
+        self.step(("answered", talk))
+
+    def test_waits_for_the_answer(self):
+        self.enter("Second?")
+        self.step(("stream", "Ye"))
+        self.assertEqual(self.sent(), [])
+        self.answered()
+        self.assertEqual(self.sent(), ["Second?"])
+        self.assertEqual(self.panel._entry.shown, "")
+
+    def test_an_edit_waits_for_enter_again(self):
+        self.enter("Second")
+        self.panel._entry.insert("end", " thought")
+        self.root.update()
+        self.answered()
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.panel._entry.shown, "Second thought")
+
+    def test_an_error_keeps_the_draft(self):
+        self.enter("Second?")
+        self.step(("failed", "Hermes is offline."))
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.panel._entry.shown, "Second?")
+
+    def test_closing_forgets_it(self):
+        self.enter("Second?")
+        self.step(("close", None))
+        self.assertIsNone(self.panel._send_next)
 
 
 class ScreenChipTests(unittest.TestCase):

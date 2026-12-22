@@ -85,6 +85,7 @@ class ClickWatchContinuityTests(unittest.TestCase):
         panel._rect = (100, 100, 400, 300)
         panel._click_id = None
         panel._view = view
+        panel._entry = None
         state = {"down": False, "pos": (10, 10)}
         for name, value in (
             ("_IS_WINDOWS", True),

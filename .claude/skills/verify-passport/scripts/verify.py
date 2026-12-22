@@ -400,6 +400,7 @@ def parser() -> argparse.ArgumentParser:
     one = add("key", simple("key", "key", "window"), "press Return, Escape, space...")
     one.add_argument("key")
     one.add_argument("--window", default="")
+    add("click-away", simple("click-away"), "press the mouse in another app")
     one = add("hotkey", simple("hotkey", "key"), "fire a global shortcut")
     one.add_argument("key", choices=("ask", "companion", "escape"),
                      help="ask: Ctrl+Alt+/   companion: Ctrl+Alt+Space   escape: Esc while the panel is open")

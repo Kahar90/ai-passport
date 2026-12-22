@@ -823,6 +823,12 @@ def command(request: dict):
             on_tk(lambda: document().set(request["text"], request.get("select", False)))
             HOLDER["touched"] = int(time.monotonic() * 1000)
         return on_tk(lambda: {"text": document().content(), "selected": document().selected()})
+    if name == "click-away":
+        HOLDER["mouse"] = True
+        time.sleep(0.2)
+        HOLDER["mouse"] = False
+        time.sleep(0.2)
+        return "pressed the mouse away from every Passport window"
     if name == "menu":
         return menu(request.get("path") or [])
     if name == "hotkey":
@@ -962,6 +968,8 @@ def install_stand_ins() -> None:
         HOLDER["panel"] = self
 
     ask_panel.AskPanel.__init__ = panel_init
+    ask_panel._mouse_buttons_down = lambda: HOLDER.get("mouse", False)
+    ask_panel._cursor_pos = lambda: (-30000, -30000)
 
     real_icon = pystray.Icon.__init__
 

@@ -12,7 +12,7 @@ Passport. With text selected, the answer can replace the selection.
 - `ask-copy` copies the answer.
 - `ask-replace` puts the answer in place of the selection.
 - `ask-offline` says that Hermes is offline and offers `Retry`.
-- `ask-close` closes with Esc or the close icon.
+- `ask-close` closes with Esc, the close icon or a click elsewhere.
 
 ## How to get to it (user POV)
 
@@ -30,8 +30,10 @@ Preconditions:
 - **Ask.** Run `v type "What is a tide?" --run NAME`, then `v key Return --run NAME` and `v wait "Stand-in Hermes got: What is a tide?" --run NAME`. The question and the answer are both in the panel.
 - **Hermes got it.** Run `v sent hermes --run NAME`. There is one `session.create` and one `prompt.submit` with the exact question.
 - **Follow up.** Type a second question the same way. `v sent hermes` now shows `session.resume` with the same `chat` as before, not another `session.create`.
+- **Ask ahead.** With `v hermes delay 0.4`, ask, then type and press Return again before the answer is complete. The panel's last line says `Sends after this answer`. The second question goes to Hermes when the first answer is in. After an error it stays in the box.
 - **Copy.** Run `v click Copy --run NAME` and `v wait "Copied" --run NAME`. `v sent clipboard` holds the answer.
 - **Close.** Run `v hotkey escape --run NAME` and `v wait "Ask Passport" --gone --run NAME`.
+- **Click elsewhere.** Run `v click-away --run NAME`. The panel closes after an answer. It stays while Hermes is answering, and while the box holds a draft.
 - **Window follows.** With the handset connected, run `v open --run NAME`. The main window's heading is `Answered`. If you press Esc before the answer is complete, it goes back to `Ready` after `event cancelled` is logged.
 - **Ask about a selection.** Run `v document "Ask me" --select --run NAME`, `v hotkey ask --run NAME` and `v wait "Selected text" --run NAME`. Ask `Shorten it`. The prompt in `v sent hermes` has the question and `Selected text:` with `Ask me`.
 - **Replace.** Run `v click "Replace selection" --run NAME` and `v wait "Replaced the selection" --run NAME`. `v document` holds the answer.
