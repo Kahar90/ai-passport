@@ -324,9 +324,10 @@ numbers, never the user's words. It's safe to read and quote.
   tables are cut in `shown_block`, and their Copy keeps everything.
 - While an answer streams, draw only the newest text and only the part that
   changed. Queued redraws hold back Esc and clicks.
-- One spoken request can wait while Hermes answers. In
-  `AskPanelController`,
+- One spoken request can wait while Hermes answers. In `AskPanelController`,
   `interrupt()` stops the answer and drops the one that waits. Use `_settle()`
   to make room for a new request without that.
+- Give every PyAV `AudioResampler` `threads=1`. FFmpeg otherwise starts one
+  thread for each processor core, for every recording.
 - Test with Latin alphabets only. Don't spend time on Arabic, Chinese or
   Japanese text.

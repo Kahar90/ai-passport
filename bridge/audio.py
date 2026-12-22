@@ -50,9 +50,15 @@ class _PyAvBackend:
                 raise DecoderUnavailable("PyAV (av) is not installed") from exc
         self._av = av_module
         self._codec = self._create_codec()
-        self._resampler = av_module.AudioResampler(
-            format="s16", layout="mono", rate=SAMPLE_RATE
-        )
+        self._resampler = self._create_resampler()
+
+    def _create_resampler(self) -> Any:
+        sound = {"format": "s16", "layout": "mono", "rate": SAMPLE_RATE}
+        try:
+            # FFmpeg starts one thread for each processor core otherwise, for every recording.
+            return self._av.AudioResampler(threads=1, **sound)
+        except TypeError:  # an older PyAV
+            return self._av.AudioResampler(**sound)
 
     def _create_codec(self) -> Any:
         av = self._av
@@ -110,9 +116,7 @@ class _PyAvBackend:
 
     def reset(self) -> None:
         self._codec = self._create_codec()
-        self._resampler = self._av.AudioResampler(
-            format="s16", layout="mono", rate=SAMPLE_RATE
-        )
+        self._resampler = self._create_resampler()
 
 
 def create_opus_decoder(av_module: Any = None) -> "_OpusDecoder":

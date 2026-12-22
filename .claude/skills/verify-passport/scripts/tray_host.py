@@ -258,7 +258,7 @@ def opus_frames(wav: str) -> list:
     encoder.bit_rate = 14000
     encoder.options = {"frame_duration": "60", "vbr": "off", "application": "voip"}
     encoder.open()
-    resampler = av.AudioResampler(format="s16", layout="mono", rate=16000, frame_size=960)
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=16000, frame_size=960, threads=1)
     packets = []
     with av.open(wav) as source:
         for frame in source.decode(audio=0):

@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import wave
 
+from bridge import audio
 from bridge.audio import (
     FRAME_BYTES,
     FRAME_MS,
@@ -110,6 +111,15 @@ class FakeBackend:
 
 
 class CreateOpusDecoderTests(unittest.TestCase):
+    def test_a_recording_takes_one_thread_not_one_for_each_core(self):
+        try:
+            import av
+        except ImportError:
+            self.skipTest("PyAV is not installed")
+        backend = audio._PyAvBackend(av)
+        backend.reset()
+        self.assertEqual(backend._resampler.threads, 1)
+
     def test_create_opus_decoder_does_not_treat_factory_as_backend(self):
         av = FakeAvModule()
         decoder = create_opus_decoder(av)
