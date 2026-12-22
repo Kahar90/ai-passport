@@ -186,6 +186,46 @@ test('two named series have one colour each, that of their name', () => {
   assert.deepEqual([...now.values()], ['blue', 'blue', 'blue', 'purple', 'purple', 'purple']);
 });
 
+test('everything in an engine keeps time', () => {
+  for (const [cylinders, strokes, order, pairs] of [[1, 4, '1', 'none'], [2, 4, '1-2', '1 and 2'], [3, 4, '1-3-2', 'none'], [4, 4, '1-3-4-2', '1 and 4, 2 and 3'],
+    [6, 4, '1-5-3-6-2-4', '1 and 6, 2 and 5, 3 and 4'], [1, 2, '1', 'none'], [4, 2, '1-3-4-2', 'none']]) {
+    const marks = marksOf(`const e = engine(0, 0, 800, 500, {cylinders: ${cylinders}, strokes: ${strokes}, speed: 20})`, 'text(9, 9, e.order + " / " + e.pairs)');
+    assert.equal(marks.at(-1).text, order + ' / ' + pairs);
+    const path = id => marks.find(m => m.do === 'motion3d' && m.part === id && m.kind === 'path')?.params;
+    const made = (kind, test) => marks.filter(m => m.do === 'part3d' && m.kind === kind && test(m.params)).map(m => m.id);
+    const pistons = made('cyl', p => p.r === 0.5 && p.h === 0.75), rods = made('box', p => p.h === 1.7);
+    assert.equal(pistons.length, cylinders);
+    const turns = strokes / 2, valves = color => made('cyl', p => String(p.mat).includes(color) && p.r2);
+    order.split('-').forEach((no, k) => {
+      const { frames, period } = path(pistons[no - 1]), n = frames.length, fires = Math.round(k * n / cylinders);
+      assert.equal(period, 3 * turns);
+      const height = i => frames[((i % n) + n) % n][1], top = Math.max(...frames.map(f => f[1]));
+      assert.ok(top - height(fires) < 0.01, `piston ${no} is not at the top when it fires`);
+      assert.ok(height(fires + n / turns / 2) - Math.min(...frames.map(f => f[1])) < 0.01); // half a turn on: at the bottom
+      // The rod reaches from the pin to the piston all the time, so its middle never leaves the crank's reach.
+      for (const [, y, z] of path(rods[no - 1]).frames) assert.ok(Math.abs(z) < 0.26 && y > 0.3 && y < 1.4);
+      if (strokes === 4) for (const [color, from] of [['#D64545', 0.25], ['#3B82D6', 0.5]]) {
+        const lift = path(valves(color)[no - 1]).frames.map(f => f[1]), shut = Math.max(...lift);
+        lift.forEach((v, i) => { const at = (((i - fires) % n) + n) % n / n; if (at < from - 0.01 || at > from + 0.26) assert.ok(shut - v < 0.01, `valve ${color} of ${no} is open at ${at}`); });
+        assert.ok(shut - lift[(fires + Math.round((from + 0.125) * n)) % n] > 0.2);
+      }
+    });
+  }
+  const marks = marksOf('const e = engine(0, 0, 800, 500, {cylinders: 3})', 'e.only("crank", "pistons")', 'e.part("piston 2").change({color: "red"})', 'e.part("turbo").hide()');
+  assert.ok(marks.filter(m => m.do === 'change3d' && m.params.hidden).flatMap(m => m.part).length > 10);
+  assert.equal(marks.filter(m => m.do === 'change3d' && m.params.color === 'red').length, 1);
+});
+
+test('a name that was never made costs only itself', () => {
+  // Written by Hermes: the quiz never came, and a loop over ten parts stopped at the first.
+  const marks = marksOf('const f = figure(100, 100, 400, 300); const p1 = f.box({w: 1}); const p2 = f.box({w: 1})', 'for (const p of [pin1, p1, p2]) p.hide()',
+    'say("Ready?").quiz([{q: "Which?", choices: ["a", "b"], answer: 1, part: pin9}])', 'circle(nowhere + 5, 100, 20)', 'line([[0, 0], [9, 9]])');
+  assert.equal(marks.filter(m => m.do === 'change3d').length, 2);
+  assert.equal(marks.filter(m => m.do === 'quiz').length, 1);
+  assert.equal(marks.filter(m => m.do === 'ellipse').length, 0);
+  assert.equal(marks.at(-1).do, 'line');
+});
+
 test('a chart label stays by the chart', () => {
   // Written by Hermes: canvas places instead of values, and the words ran off the card.
   for (const line of ["g.label(140, 150, 'sum so far: RM 1,200 + RM 1,500 = RM 2,700', {align: 'start', size: 20})", "g.label(2, 20, 'words that are much too long for this place in the chart')"]) {

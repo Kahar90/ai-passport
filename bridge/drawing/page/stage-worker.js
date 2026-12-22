@@ -115,7 +115,7 @@ const api = {
   erase: (...targets) => { targets.forEach(target => changeDrawn(target, { hidden: true })); return null; },
   quiz: (...args) => quiz(...args),
   step: n => { if (finite(n)) currentStep = n; },
-  say: words => { says.push({ text: String(words), step: currentStep, at: total }); },
+  say: words => { says.push({ text: String(words), step: currentStep, at: total }); return api; }, // say("…").quiz([…]) works too
 
   line: (pts, o) => { const p = points(pts); return needs('line', p.length >= 2) ? push({ do: 'line', pts: p }, o) : null; },
   curve: (pts, o) => { const p = points(pts); return needs('curve', p.length >= 2) ? push({ do: 'line', pts: p, smooth: true }, o) : null; },
@@ -1886,6 +1886,130 @@ function mechanism(x, y, w, h, o) {
 const noMechanism = () => new Proxy({}, { get: (_, key) => key === 'figure' ? nothing() : key === 'part' || key === 'atom' ? () => nothing() : () => null });
 api.mechanism = withFigure(mechanism);
 
+// Passport: a piston engine: engine(x, y, w, h, {cylinders, strokes, speed}). Placed by hand, models get a heap of parts
+// where nothing meets and the wrong pistons go together, so everything that has to agree is worked out here: the throws
+// of the crankshaft from the firing order, the pistons and rods from the crank, the valves and cams at half its speed,
+// the spark at the top. Cylinders stand in a row along x, the crankshaft at y = 0, the front is open.
+const ENGINE_ORDER = { 1: [1], 2: [1, 2], 3: [1, 3, 2], 4: [1, 3, 4, 2], 5: [1, 2, 4, 5, 3], 6: [1, 5, 3, 6, 2, 4] };
+const ENGINE_NAMES = {
+  crank: 'crankshaft', 'crank shaft': 'crankshaft', cam: 'camshaft', cams: 'camshaft', 'cam shaft': 'camshaft', 'connecting rods': 'rods', conrods: 'rods',
+  'con rods': 'rods', plugs: 'spark plugs', sparks: 'spark plugs', belt: 'timing belt', chain: 'timing belt', 'engine block': 'block',
+  'cylinder block': 'block', crankcase: 'block', 'cylinder head': 'head', cylinder: 'cylinders', inlet: 'intake valves', 'inlet valves': 'intake valves',
+  intake: 'intake valves', exhaust: 'exhaust valves', flames: 'fire', flame: 'fire', explosion: 'fire', 'intake ports': 'intake', 'exhaust ports': 'exhaust',
+};
+function engine(x, y, w, h, o) {
+  const opts = options(o);
+  if (![x, y, w, h].every(finite) || w < 60 || h < 60) { warn('engine() needs x, y, width and height (at least 60 each); skipped'); return noEngine(); }
+  const n = Math.max(1, Math.min(6, Math.round(finite(opts.cylinders) ? opts.cylinders : 4))), two = Number(opts.strokes) === 2;
+  const turnTime = 60 / (finite(opts.speed) && opts.speed > 0 ? Math.max(4, Math.min(60, opts.speed)) : 20), cycle = two ? turnTime : 2 * turnTime;
+  const f = api.figure(x, y, w, h, { tilt: finite(opts.tilt) ? opts.tilt : 12, turn: finite(opts.turn) ? opts.turn : -28, zoom: opts.zoom, ground: false });
+  const GAP = 1.5, ARM = 0.5, ROD = 1.7, BORE = 0.55, TOP = 2.95, CAM_Y = 4.4, order = ENGINE_ORDER[n];
+  const placeOf = i => (i - (n - 1) / 2) * GAP, wide = n * GAP, left = -wide / 2, right = wide / 2;
+  // How far the crankshaft has turned when a cylinder fires, in radians; its throw stands at the top then.
+  const fires = Array.from({ length: n }, (_, i) => order.indexOf(i + 1) * (two ? 2 : 4) * Math.PI / n);
+  const groups = new Map(), put = (names, ...made) => { for (const name of [].concat(names)) groups.set(name, (groups.get(name) || []).concat(made)); return made[0]; };
+  const FRAMES = 96, us = Array.from({ length: FRAMES }, (_, k) => k / FRAMES);
+  const played = (part, frame) => part.path({ frames: us.map(u => frame(u * (two ? 2 : 4) * Math.PI)), period: cycle, sync: true });
+  const wristAt = a => ARM * Math.cos(a) + Math.sqrt(ROD * ROD - (ARM * Math.sin(a)) ** 2);
+  const degrees = a => a * 180 / Math.PI;
+
+  // Behind the works: the block and the crankcase, open at the front.
+  put('block', f.box({ w: wide + 0.3, h: TOP + 0.95, d: 0.12, round: 0.05, at: [0, (TOP - 0.95) / 2, -0.95], mat: 'paint:#7C8794' }));
+  put('head', f.box({ w: wide + 0.3, h: two ? 0.35 : 0.55, d: 0.9, round: 0.04, at: [0, TOP + (two ? 0.2 : 0.3), -0.45], mat: 'alu' }));
+
+  // The crankshaft: one piece that turns. Everything on it is a child of a speck in its middle.
+  const crank = f.sphere({ r: 0.02, at: [0, 0, 0], mat: 'steel' });
+  const on = (what, params) => f[what](Object.assign({ parent: crank, mat: 'steel' }, params));
+  for (let i = 0; i <= n; i++) {
+    const from = i ? placeOf(i - 1) + 0.3 : left - 0.35, to = i < n ? placeOf(i) - 0.3 : right + 0.35;
+    put('crankshaft', on('cyl', { r: 0.16, h: to - from, axis: 'x', at: [(from + to) / 2, 0, 0] }));
+  }
+  for (let i = 0; i < n; i++) {
+    const a = -fires[i], c = Math.cos(a), s = Math.sin(a);
+    for (const side of [-0.25, 0.25]) put('crankshaft', on('box', { w: 0.12, h: ARM * 2.1, d: 0.42, round: 0.05, at: [placeOf(i) + side, c * ARM * 0.32, s * ARM * 0.32], rot: [degrees(a), 0, 0], mat: 'iron' }));
+    put('crankshaft', on('cyl', { r: 0.13, h: 0.5, axis: 'x', at: [placeOf(i), c * ARM, s * ARM] }));
+  }
+  put('flywheel', on('cyl', { r: 0.95, h: 0.2, axis: 'x', at: [right + 0.42, 0, 0], mat: 'iron' }),
+    on('cyl', { r: 0.09, h: 0.26, axis: 'x', at: [right + 0.42, 0.62, 0], around: { n: 6, axis: 'x', center: [right + 0.42, 0, 0] }, mat: 'chrome' }));
+  crank.spin({ axis: 'x', period: turnTime, sync: true });
+  put('crankshaft', crank);
+
+  for (let i = 0; i < n; i++) {
+    const at = placeOf(i), no = i + 1, turned = t => t - fires[i]; // 0 when it fires
+    const middle = (t, off) => wristAt(turned(t)) + off;
+    const rod = f.box({ w: 0.2, h: ROD, d: 0.2, round: 0.06, at: [at, ROD / 2 + ARM, 0], mat: 'titanium' });
+    played(rod, t => { const a = turned(t), py = ARM * Math.cos(a), pz = ARM * Math.sin(a), wy = wristAt(a); return [at, (py + wy) / 2, pz / 2, Math.atan2(-pz, wy - py), 0, 0]; });
+    const piston = f.cyl({ r: BORE - 0.05, h: 0.75, at: [at, wristAt(turned(0)) + 0.15, 0], mat: 'alu' });
+    for (const ring of [0.2, 0.3]) f.torus({ r: BORE - 0.05, tube: 0.022, at: [0, ring, 0], parent: piston, mat: 'iron' });
+    played(piston, t => [at, middle(t, 0.15), 0]);
+    const fire = f.sphere({ r: 0.36, at: [at, 1.9, 0], scale: [1, 0.55, 1], mat: 'glow:orange' });
+    // It burns from the top of the stroke until about halfway down, and is a speck in the piston otherwise.
+    played(fire, t => {
+      const full = (two ? 2 : 4) * Math.PI, a = ((turned(t) % full) + full) % full, k = a < 0.15 ? a / 0.15 : Math.max(0, 1 - (a - 0.15) / 2.4);
+      const crown = middle(t, 0.525);
+      return k > 0.02 ? [at, (crown + TOP) / 2 + 0.05, 0, 0, 0, 0, 0.35 + 0.65 * k] : [at, middle(t, 0.1), 0, 0, 0, 0, 0.05];
+    });
+    const liner = f.cyl({ r: BORE, h: TOP - 0.85, open: true, at: [at, (TOP + 0.85) / 2, 0], mat: 'glass' });
+    const plug = f.cyl({ r: 0.075, h: 0.75, at: [at, TOP + 0.4, 0.05], mat: 'ceramic' });
+    f.cyl({ r: 0.03, h: 0.12, at: [0, -0.42, 0], parent: plug, mat: 'iron' });
+    put('rods', rod); put(['pistons', 'piston ' + no], piston); put(['fire', 'fire ' + no], fire);
+    put('cylinders', liner); put('cylinder ' + no, liner, piston); put(['spark plugs', 'spark plug ' + no], plug); put('rod ' + no, rod);
+    if (two) {
+      // Holes in the wall that the piston covers and uncovers: out on one side, in on the other (behind, in a row).
+      const pipe = (name, side, height, mat) => put(name, n === 1
+        ? f.cyl({ r: 0.17, h: 0.6, axis: 'x', at: [at + side * (BORE + 0.3), height, 0], mat })
+        : f.cyl({ r: 0.15, h: 0.5, axis: 'z', at: [at + side * 0.27, height, -BORE - 0.2], mat }));
+      pipe('exhaust', 1, 1.95, 'paint:#D64545'); pipe('intake', -1, 1.72, 'paint:#3B82D6');
+      continue;
+    }
+    // After the power stroke the exhaust valve opens for half a turn, then the intake valve.
+    for (const [name, side, from, mat] of [['exhaust valves', 0.27, Math.PI, 'paint:#D64545'], ['intake valves', -0.27, 2 * Math.PI, 'paint:#3B82D6']]) {
+      const spot = [at + side, TOP + 0.02, 0], valve = f.cyl({ r: 0.2, r2: 0.12, h: 0.09, at: spot, mat });
+      f.cyl({ r: 0.045, h: CAM_Y - 0.16 - TOP, at: [0, (CAM_Y - 0.16 - TOP) / 2, 0], parent: valve, mat: 'steel' });
+      f.spring({ r: 0.12, h: 0.45, coils: 5, wire: 0.022, at: [0, 0.88, 0], parent: valve, mat: 'steel' });
+      played(valve, t => { const a = ((turned(t) - from) % (4 * Math.PI) + 4 * Math.PI) % (4 * Math.PI); return [spot[0], spot[1] - (a < Math.PI ? 0.27 * Math.sin(a) ** 2 : 0), 0]; });
+      put([name, 'valves', name.replace(/s$/, ' ') + no], valve);
+      // Its cam points down halfway through that, at half the crankshaft's speed.
+      const cam = f.extrude({ points: circleOutline(1, 40).map(([a, b]) => [a * 0.16, b > 0 ? b * (0.16 + 0.27 * b * b) : b * 0.16]), depth: 0.16, axis: 'x', at: [at + side, CAM_Y, 0], mat: 'brass' });
+      played(cam, t => [at + side, CAM_Y, 0, Math.PI + (turned(t) - from - Math.PI / 2) / 2, 0, 0]);
+      put('camshaft', cam);
+    }
+  }
+  if (!two) {
+    groups.get('camshaft').unshift(f.cyl({ r: 0.08, h: wide + 0.7, axis: 'x', at: [-0.1, CAM_Y, 0], mat: 'steel' }));
+    // The belt from the crankshaft to the camshaft: the wheel on the camshaft is twice as big, so it turns half as fast.
+    const at = left - 0.32, loop = beltLoop([0, 0], 0.24, [0, CAM_Y], 0.48, false);
+    const wheel = (r, height, period) => f.gear({ r, teeth: r > 0.3 ? 24 : 12, depth: 0.16, axis: 'x', at: [at, height, 0], mat: 'steel' }).spin({ axis: 'x', period, sync: true });
+    put('timing belt', f.tube({ points: loop.pts.map(([a, b]) => [at, b, a]), r: 0.05, closed: true, mat: 'rubber' }), wheel(0.22, 0, turnTime), wheel(0.46, CAM_Y, cycle));
+  }
+  const named = name => {
+    const k = String(name).trim().toLowerCase().replace(/_/g, ' ');
+    const one = [k, ENGINE_NAMES[k], ENGINE_NAMES[k + 's'], k + 's', k.replace(/s$/, '')].find(key => key && groups.has(key));
+    return one ? groups.get(one) : null;
+  };
+  const part = name => (named(name) ? partGroup(named(name)) : noPart('engine', name));
+  if (opts.labels !== false) {
+    const tags = [['crankshaft', 'crankshaft'], ['piston ' + n, 'piston'], ['rod 1', 'connecting rod'], ['spark plug ' + n, 'spark plug'], ['flywheel', 'flywheel'],
+      ...(two ? [['intake', 'intake port'], ['exhaust', 'exhaust port']] : [['camshaft', 'camshaft'], ['intake valves', 'intake valve'], ['exhaust valve ' + n, 'exhaust valve'], ['timing belt', 'timing belt']])];
+    for (const [name, words] of tags) part(name).label(words);
+  }
+  // Pistons whose throws stand the same way go up and down together.
+  const same = new Map();
+  fires.forEach((a, i) => { const k = Math.round(degrees(a)) % 360; same.set(k, (same.get(k) || []).concat(i + 1)); });
+  const together = [...same.values()].filter(list => list.length > 1);
+  return {
+    figure: f, part, order: order.join('-'), cylinders: n, strokes: two ? 2 : 4,
+    pairs: together.length ? together.map(list => list.join(' and ')).join(', ') : 'none',
+    parts: [...groups.keys()],
+    label: (name, words, o2) => part(name).label(String(words), o2),
+    only: (...names) => { f.only(...names.flat().map(name => (typeof name === 'string' ? named(name) : name)).filter(Boolean).flat()); return f; },
+    view: o2 => f.view(o2),
+  };
+}
+// What engine() hands back when it couldn't build one: calls on it do nothing.
+const noEngine = () => new Proxy({}, { get: (_, key) => key === 'figure' ? nothing() : key === 'part' ? () => nothing() : () => null });
+api.engine = withFigure(engine);
+
 // DNA: dna(x, y, w, h, {sequence, form}) builds a double helix (or a flat ladder) in a 3D figure from the letters of
 // one strand. The other strand is worked out here (A pairs with T, G with C), the helix has its real shape (ten base
 // pairs a turn, 0.34 nm apart, the two backbones offset so the grooves show), and d.unzip(), d.copy() and
@@ -2612,7 +2736,18 @@ function run(statement) {
   // The program sees the drawing language and its own names; `with` keeps the language out of the global scope.
   // eslint-disable-next-line no-new-func
   const body = new Function('__api', '__scope', 'with (__api) { with (__scope) {\n' + rewrite(statement) + '\n} }');
-  body(api, scope);
+  // Passport: one name that was never made (a part of an earlier drawing, a guess) would cost the whole statement: a quiz,
+  // a loop over ten parts. It stands for nothing instead, unless the statement had drawn already.
+  for (let tries = 0; ; tries++) {
+    const before = [marks.length, says.length];
+    try { body(api, scope); break; } catch (e) {
+      const unknown = e instanceof ReferenceError && /^([A-Za-z_$][\w$]*) is not defined$/.exec(e.message);
+      if (!unknown || tries > 8 || marks.length !== before[0]) throw e;
+      says.length = before[1];
+      warn('there is no ' + unknown[1] + '; passed over');
+      scope[unknown[1]] = new Proxy({}, { get: (_, key) => (key === Symbol.toPrimitive ? () => NaN : key === Symbol.iterator ? undefined : () => null) });
+    }
+  }
   // const liftFan = f.cyl(…): the part is named after its variable ("lift fan"), so a click on it asks about that.
   const named = /^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[A-Za-z_$][\w$]*\s*\.\s*[a-z]+\s*\(/.exec(statement);
   const part = named && named[1].length > 2 && marks.find(m => m.do === 'part3d' && !m.params.name);
