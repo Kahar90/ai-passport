@@ -223,12 +223,30 @@ class DictationProgress:
 
     _stop_recording = _end_recording
 
-    def _begin_transcription(self, edit: bool = False) -> int:
-        """Start the first timed stage, adopting the handed-off recording job."""
+    def _handed_off(self) -> Optional[int]:
+        """The job whose recording just ended and whose transcription hasn't begun."""
+
+        with self._lock:
+            waiting = self._phase in _FIRST_STAGES and self._transcription_started is None
+            return self._job_id if waiting else None
+
+    def _superseded(self, job_id: int) -> bool:
+        """Whether a newer job took over the display."""
+
+        with self._lock:
+            return self._job_id > job_id
+
+    def _begin_transcription(self, edit: bool = False, job_id: Optional[int] = None) -> int:
+        """Start the first timed stage, adopting the handed-off recording job.
+
+        ``job_id`` is a job that had to wait. If a newer one shows by now, it stays.
+        """
 
         phase = "edit_transcribing" if edit else "transcribing"
         recording = "recording_edit" if edit else "recording"
         with self._lock:
+            if job_id is not None and self._job_id > job_id:
+                return job_id
             handed_off = self._job_id > 0 and (
                 self._phase == recording
                 or (self._phase == phase and self._transcription_started is None)

@@ -13,6 +13,7 @@ from unittest import mock
 from bridge.ask import AskConversation, AskImage, AskResult
 from bridge.audio import AudioError
 from bridge.direct import (
+    MAX_DICTATIONS,
     DirectControl,
     DirectError,
     DirectPipeline,
@@ -308,7 +309,7 @@ class PipelineTests(unittest.TestCase):
         self.assertIn(("cancelled", 0), statuses)
         pipeline.close()
 
-    def test_overlap_skipped(self):
+    def test_dictations_wait_in_line_up_to_a_limit(self):
         started = threading.Event()
         release = threading.Event()
 
@@ -322,11 +323,16 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: True))
         self.assertTrue(started.wait(5.0))
         self.assertTrue(pipeline.busy)
-        self.assertFalse(pipeline.submit([b"\x02"], 2, 7, lambda t: True))
+        for token in range(2, MAX_DICTATIONS + 1):
+            self.assertFalse(pipeline.dictation_full)
+            self.assertTrue(pipeline.submit([b"\x02"], token, 7, lambda t: True))
+        self.assertTrue(pipeline.dictation_full)
+        self.assertFalse(pipeline.submit([b"\x02"], 9, 7, lambda t: True))
         self.assertIn(("overlap_skipped", 0), statuses)
         release.set()
         self.assertTrue(pipeline.wait_idle(5.0))
-        self.assertEqual(len(paster.texts), 1)
+        self.assertFalse(pipeline.busy)
+        self.assertEqual(len(paster.texts), MAX_DICTATIONS)
         pipeline.close()
 
     def test_submit_validation(self):
@@ -823,6 +829,18 @@ class DirectControlTests(unittest.TestCase):
         pipeline.busy = False
         control.press()
         self.assertEqual(control.presses, 1)
+
+    def test_a_new_press_keeps_the_earlier_dictation(self):
+        control = DirectControl(FakeSink(), FakeFocus(), FakeOutbound())
+        control.press()
+        control.press()
+        self.assertTrue(control.is_valid(1))
+        control.abort()
+        self.assertTrue(control.is_valid(1))
+        self.assertFalse(control.is_valid(2))
+        control.press()
+        self.assertTrue(control.is_valid(3))
+        self.assertFalse(control.is_valid(2))
 
     def test_shutdown_and_closed_press(self):
         sink = FakeSink()

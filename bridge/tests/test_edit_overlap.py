@@ -385,15 +385,13 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await self.finish_runner()
 
-    async def test_overlap_during_dictation_keeps_active_paste_and_next_press_works(self):
+    async def test_dictations_spoken_ahead_are_typed_in_order(self):
         started = threading.Event()
         release = threading.Event()
-        texts = iter(["first result", "second result"])
+        texts = iter(["first result", "second one"])
         transcriber = FakeTranscriber()
-        original_transcribe = transcriber.transcribe
 
         def transcribe(path):
-            transcriber.paths.append(path)
             text = next(texts)
             if text == "first result":
                 started.set()
@@ -405,45 +403,63 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
         await self.start_runner(runner)
         try:
             self.send(Packet(TYPE_START, 30, 0))
-            self.send(Packet(TYPE_START, 30, 0))
             self.speak(30)
             await self.wait_for(started.is_set)
 
             self.send(Packet(TYPE_START, 31, 0))
             self.send(Packet(TYPE_START, 31, 0))
-            await asyncio.sleep(0.05)
+            self.speak(31)
+            await self.wait_for(lambda: any(
+                p.type == TYPE_DONE and p.session == 31 for p in self.sender.packets))
+            self.assertFalse([p for p in self.sender.packets if p.type == TYPE_CANCEL])
 
-            self.assertNotIn("receive_error", [name for name, _ in self.events])
-            cancels = [
-                p
-                for p in self.sender.packets
-                if p.type == TYPE_CANCEL and p.session == 31
-            ]
-            self.assertEqual(len(cancels), 1)
+            # A third one that the user drops must not touch the two before it.
+            stopped = []
+            self.pipeline.cancel_fast = lambda: stopped.append(True)
+            self.send(Packet(TYPE_START, 32, 0))
+            self.send(Packet(TYPE_AUDIO, 32, 0, b"\x01"))
+            self.send(Packet(TYPE_CANCEL, 32, 0))
+            await self.wait_for(lambda: self.control.aborts == 1)
+            self.assertEqual(stopped, [])
 
             release.set()
-            await self.wait_for(lambda: self.paster.texts == ["first result"])
+            await self.wait_for(lambda: self.paster.texts == ["first result", "second one"])
             self.assertTrue(self.pipeline.wait_idle(2.0))
-            self.assertEqual(
-                self.statuses,
-                [DictationStatus.TRANSCRIBING, DictationStatus.TYPED(len("first result"))],
-            )
+        finally:
+            await self.finish_runner()
 
-            self.send(Packet(TYPE_START, 32, 0))
-            self.send(Packet(TYPE_START, 32, 0))
-            self.speak(32)
-            await self.wait_for(lambda: self.paster.texts == ["first result", "second result"])
+    async def test_the_passport_only_hears_about_the_newest_dictation(self):
+        started = threading.Event()
+        release = threading.Event()
+        texts = iter(["first result", "second one"])
+        transcriber = FakeTranscriber()
+
+        def transcribe(path):
+            text = next(texts)
+            if text == "first result":
+                started.set()
+                release.wait(5.0)
+            return text
+
+        transcriber.transcribe = transcribe
+        runner = self.build(transcriber=transcriber)
+        await self.start_runner(runner)
+        try:
+            for session in (30, 31):
+                self.send(Packet(TYPE_START, session, 0))
+                self.speak(session)
+                await self.wait_for(started.is_set)
+            await self.wait_for(lambda: any(
+                p.type == TYPE_DONE and p.session == 31 for p in self.sender.packets))
+            release.set()
+            await self.wait_for(lambda: len(self.paster.texts) == 2)
             self.assertTrue(self.pipeline.wait_idle(2.0))
-            self.assertEqual(
-                self.statuses,
-                [
-                    DictationStatus.TRANSCRIBING,
-                    DictationStatus.TYPED(len("first result")),
-                    DictationStatus.TRANSCRIBING,
-                    DictationStatus.TYPED(len("second result")),
-                ],
-            )
-            self.assertNotIn("receive_error", [name for name, _ in self.events])
+            sent = [p for p in self.sender.packets if p.type == TYPE_STATUS]
+            self.assertEqual(sent, [
+                status_packet(30, DictationStatus.TRANSCRIBING),
+                status_packet(31, DictationStatus.TRANSCRIBING),
+                status_packet(31, DictationStatus.TYPED(len("second one"))),
+            ])
         finally:
             await self.finish_runner()
 

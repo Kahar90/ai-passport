@@ -786,9 +786,9 @@ class PipelineProgressTests(unittest.TestCase):
         original_begin = progress._begin_transcription
         control_holder = {"control": control}
 
-        def racing_begin():
+        def racing_begin(**waited):
             control_holder["control"].abort()
-            return original_begin()
+            return original_begin(**waited)
 
         progress._begin_transcription = racing_begin
         control.press()
@@ -1084,6 +1084,25 @@ class CliProgressWiringTests(unittest.TestCase):
             )
         self.assertEqual(code, 0)
         self.assertIs(captured.get("progress"), progress)
+
+
+class WaitingJobTests(unittest.TestCase):
+    def test_a_waiting_job_leaves_a_newer_recording_on_show(self):
+        progress = DictationProgress()
+        first = progress._begin_recording()
+        progress._end_recording(first, handoff=True)
+        self.assertEqual(progress._handed_off(), first)
+        second = progress._begin_recording()
+        self.assertIsNone(progress._handed_off())
+        self.assertEqual(progress._begin_transcription(job_id=first), first)
+        self.assertEqual(progress.snapshot().phase, "recording")
+        self.assertTrue(progress._superseded(first))
+        progress._finish(first, "typed", "off")
+        progress._cancel(first)
+        self.assertEqual(progress.snapshot()[:2], ("recording", second))
+        progress._end_recording(second, handoff=True)
+        self.assertEqual(progress._begin_transcription(job_id=second), second)
+        self.assertEqual(progress.snapshot().phase, "transcribing")
 
 
 if __name__ == "__main__":

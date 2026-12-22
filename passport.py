@@ -556,6 +556,8 @@ class TrayLauncher:
                 self._interrupt_ask_voice()
             if event == "recording_lost":
                 self._recording_lost(bool(number), generation)
+            if event == "press_refused":
+                self._notify(BUSY_TEXT)
             if event == "hermes_waiting":
                 self._needs_ok(generation)
             if event == "hermes_unavailable":

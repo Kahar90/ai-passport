@@ -323,28 +323,7 @@ class LaneTests(unittest.TestCase):
             release.set()
             self.assertTrue(pipeline.wait_idle(5.0))
 
-    def test_second_dictation_during_dictation_is_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            started = threading.Event()
-            release = threading.Event()
-            transcriber = FakeTranscriber(text="hello")
-
-            def transcribe(path):
-                transcriber.paths.append(path)
-                started.set()
-                release.wait(5.0)
-                return "hello"
-
-            transcriber.transcribe = transcribe
-            pipeline, statuses = self.make(tmp, transcriber=transcriber)
-            self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: True))
-            self.assertTrue(started.wait(5.0))
-            self.assertFalse(pipeline.submit([b"\x02"], 2, 7, lambda t: True))
-            self.assertIn("overlap_skipped", [name for name, _ in statuses])
-            release.set()
-            self.assertTrue(pipeline.wait_idle(5.0))
-
-    def test_edit_press_during_dictation_is_refused(self):
+    def test_a_request_may_start_while_words_are_being_typed(self):
         with tempfile.TemporaryDirectory() as tmp:
             started = threading.Event()
             release = threading.Event()
@@ -372,8 +351,14 @@ class LaneTests(unittest.TestCase):
             )
             self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: True))
             self.assertTrue(started.wait(5.0))
+            self.assertTrue(control.press_edit())
+            with pipeline._lock:
+                pipeline._busy = True
             with self.assertRaises(OverlapError):
                 control.press_edit()
+            self.assertIn(("press_refused", 0), statuses)
+            with pipeline._lock:
+                pipeline._busy = False
             release.set()
             self.assertTrue(pipeline.wait_idle(5.0))
 
