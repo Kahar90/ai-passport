@@ -1124,6 +1124,8 @@ class AskPanel:
         self._thumb_key: Any = None
         self._turns_host: Optional[tk.Frame] = None
         self._turns_key: Any = None
+        # What was drawn around the coming answer, its frame, and the texts before it.
+        self._pending_part: Optional[Tuple[Any, tk.Frame, int]] = None
         self._actions: Optional[tk.Frame] = None
         self._actions_key: Any = None
         self._show_all: Optional[tk.Misc] = None
@@ -1408,6 +1410,7 @@ class AskPanel:
         self._thumb_key = None
         self._turns_host = None
         self._turns_key = None
+        self._pending_part = None
         self._actions = None
         self._actions_key = None
         self._footer = None
@@ -2903,6 +2906,19 @@ class AskPanel:
         host = self._turns_host
         if host is None:
             return
+        thinking = view.busy and not view.listening and not view.replacing
+        # A failed question stays on screen, with the part of the answer that came.
+        thinking = thinking or bool(view.error and view.pending)
+        drawn = (view.mode, view.conversation, inner_w)
+        if thinking and self._pending_part is not None and self._pending_part[0] == drawn:
+            # Only the coming answer changed: leave the finished ones alone.
+            _drawn, holder, finished = self._pending_part
+            self._drop_wave(holder)
+            _empty(holder)
+            del self._texts[finished:]
+            self._add_pending(holder, view, inner_w)
+            return
+        self._pending_part = None
         self._drop_wave(host)
         self._newest_row = None
         _empty(host)
@@ -2916,9 +2932,6 @@ class AskPanel:
             pass
         conversation = view.conversation
         turns = conversation.turns if conversation is not None else ()
-        thinking = view.busy and not view.listening and not view.replacing
-        # A failed question stays on screen, with the part of the answer that came.
-        thinking = thinking or bool(view.error and view.pending)
         if view.mode == "expanded" and conversation is not None:
             wrap = tk.Frame(host, bg=CARD_BG)
             wrap.pack(fill="both", expand=True)
@@ -2950,7 +2963,10 @@ class AskPanel:
             if thinking:
                 if turns:
                     self._divider(inner)
-                self._add_pending(inner, view, inner_w)
+                holder = tk.Frame(inner, bg=CARD_BG)
+                holder.pack(fill="x")
+                self._pending_part = (drawn, holder, len(self._texts))
+                self._add_pending(holder, view, inner_w)
         else:
             max_lines = self._compact_max_lines()
             if turns:
@@ -2963,6 +2979,7 @@ class AskPanel:
             if thinking:
                 holder = tk.Frame(host, bg=CARD_BG)
                 holder.pack(fill="x", pady=(gap if turns else 0, 0))
+                self._pending_part = (drawn, holder, len(self._texts))
                 self._add_pending(holder, view, inner_w)
 
     def _render_actions(self, view: PanelView, inner_w: int, gap: int) -> None:

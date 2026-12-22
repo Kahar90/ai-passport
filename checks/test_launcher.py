@@ -3224,6 +3224,25 @@ class CompanionVisualsWiringTests(unittest.TestCase):
         self.assertIsNotNone(state["visuals"])
         self.assertTrue(state.get("prepared"))
 
+    def test_words_that_arrive_faster_than_they_are_drawn_are_drawn_once(self):
+        waiting, drawn = [], []
+        controller, _state = ask_controller(post=waiting.append)
+        controller._apply = lambda event, activate=False: drawn.append(event)
+        for text in ("a", "a b", "a b c"):
+            controller.on_companion_event("stream", {"text": text})
+        while waiting:
+            waiting.pop(0)()
+        self.assertEqual(drawn, [("stream", "a b c")])
+        controller.on_companion_event("stream", {"text": "a b c d"})
+        controller._epoch += 1  # the panel closed
+        while waiting:
+            waiting.pop(0)()
+        self.assertEqual(len(drawn), 1)
+        controller.on_companion_event("stream", {"text": "new"})
+        while waiting:
+            waiting.pop(0)()
+        self.assertEqual(drawn[-1], ("stream", "new"))
+
     def test_closing_panel_clears_visuals(self):
         controller, events, state = self._controller()
         from bridge.ask_panel import PanelView

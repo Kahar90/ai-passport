@@ -1527,6 +1527,8 @@ class AskPanelController:
         self._view: Any = None
         self._pipeline: Any = None
         self._last_question: Optional[str] = None
+        self._stream: Optional[Tuple[int, str]] = None  # text that waits to be drawn
+        self._stream_lock = threading.Lock()
         self._epoch = 0
         self._opening = 0
         self._replacing = False
@@ -2282,13 +2284,19 @@ class AskPanelController:
             payload = data if isinstance(data, dict) else {}
             text = payload.get("text")
             if isinstance(text, str):
-                epoch = self._epoch
+                # Words can come faster than they are drawn. Drawing only the
+                # newest text keeps the panel quick to answer Esc and clicks.
+                with self._stream_lock:
+                    waiting, self._stream = self._stream, (self._epoch, text)
 
                 def paint_stream() -> None:
-                    if self._epoch == epoch:
-                        self._apply(("stream", text))
+                    with self._stream_lock:
+                        newest, self._stream = self._stream, None
+                    if newest is not None and newest[0] == self._epoch:
+                        self._apply(("stream", newest[1]))
 
-                self._schedule(paint_stream)
+                if waiting is None:
+                    self._schedule(paint_stream)
         def work() -> None:
             visuals = self._visuals if name == "level" else self._ensure_visuals()
             if visuals is None:

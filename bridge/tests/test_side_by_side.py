@@ -213,6 +213,16 @@ class SavedSettingsTests(unittest.TestCase):
         self.path.write_text('{"name": "Desk", "mode": "banana", "polish": 3}')
         self.assertEqual(config.load(self.path), config.Config("Desk"))
 
+    def test_a_byte_order_mark_from_notepad_is_fine(self):
+        self.path.write_bytes(b'\xef\xbb\xbf{"name": "Desk"}')
+        self.assertEqual(config.load(self.path), config.Config("Desk"))
+
+    def test_settings_that_cannot_be_read_ask_for_setup(self):
+        for text in ('{"name": 5}', '{"name": null}', '{"name": ' + "[" * 100000):
+            with self.subTest(text=text[:12]):
+                self.path.write_text(text)
+                self.assertIsNone(config.load(self.path))
+
     def test_settings_from_an_older_version_get_a_backup(self):
         self.path.write_text('{"name": "Desk", "ask": false}')
         config.keep_backup(self.path)

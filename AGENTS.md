@@ -318,3 +318,9 @@ numbers, never the user's words. It's safe to read and quote.
   has ended. Send them to the Tk thread, and stop them when Passport quits.
 - Read the body of an HTTP request before you refuse it. With unread bytes
   left, Windows resets the connection and the caller never sees the answer.
+- A Tk text box takes seconds to lay out one very long line (4,000 words took
+  17). `wrap_points` in `bridge/ask_panel.py` cuts long lines into rows first.
+- Windows draws nothing of a window taller than 32,767 pixels. Long code and
+  tables are cut in `shown_block`, and their Copy keeps everything.
+- While an answer streams, draw only the newest text and only the part that
+  changed. Queued redraws hold back Esc and clicks.

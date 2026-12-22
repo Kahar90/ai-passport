@@ -53,6 +53,7 @@ and has been greeted, the shortcuts are registered and Hermes knows Passport's t
 `--first-run`, it returns when the setup window is visible. It starts from an empty settings folder
 each time. Other options: `--passport off|pairing`, `--hermes absent`,
 `--scale 100|150|200` for the size of everything on such a display.
+`--settings TEXT` writes that text into `config.json`, broken or not.
 
 Pick a new `--run` name for each proof. Runs with different names can go at the same time,
 so drive unrelated features in parallel. One name is one app: `start` refuses a name that is

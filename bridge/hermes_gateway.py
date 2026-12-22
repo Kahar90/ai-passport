@@ -351,6 +351,8 @@ class DesktopGateway:
     ) -> None:
         self._configured = configured
         self._chat_path = os.fspath(chat_path) if chat_path is not None else None
+        self._last_chat: Dict[str, Any] = {}
+        self._unsaved_chat: Optional[Dict[str, Any]] = None  # the file could not be written
         self._lock = threading.Lock()
         self._conn: Optional[_Connection] = None
         self._inflight = False
@@ -696,8 +698,14 @@ class DesktopGateway:
         return _config.app_dir() / "hermes_chat.json"
 
     def _read_chat_state(self) -> Dict[str, Any]:
+        if self._unsaved_chat is not None:
+            return self._unsaved_chat
         try:
             raw = self._chat_file().read_text(encoding="utf-8")
+        except PermissionError:
+            # Another program holds the file for a moment. Without this, a
+            # follow-up would start a new chat that knows nothing of this one.
+            return self._last_chat
         except (OSError, ValueError):
             return {}
         try:
@@ -710,6 +718,7 @@ class DesktopGateway:
 
     def _write_chat_state(self, record: Dict[str, Any]) -> None:
         path = self._chat_file()
+        self._last_chat = self._unsaved_chat = record
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, temp_name = tempfile.mkstemp(
@@ -725,6 +734,7 @@ class DesktopGateway:
                 except OSError:
                     pass
                 raise
+            self._unsaved_chat = None
         except OSError:
             pass
 

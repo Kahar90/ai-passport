@@ -828,6 +828,22 @@ class NextQuestionTests(unittest.TestCase):
         self.assertEqual(self.sent(), [])
         self.assertEqual(self.panel._entry.shown, "Second?")
 
+    def test_new_words_leave_the_finished_answers_alone(self):
+        self.answered()
+        for mode in ("compact", "expand"):
+            with self.subTest(mode=mode):
+                self.step((mode, None))
+                self.step(("typed_submit", "Next?"))
+                before, answers = self.panel._texts[0][0], len(self.view.conversation.turns)
+                answers = answers if mode == "expand" else 1
+                self.step(("stream", "Some"))
+                self.step(("stream", "Some words"))
+                self.assertIs(self.panel._texts[0][0], before)
+                self.assertEqual(len(self.panel._texts), answers + 1)
+                self.assertEqual(self.panel._texts[-1][0].get("1.0", "end-1c"), "Some words")
+                self.answered()
+                self.assertFalse(before.winfo_exists())
+
     def test_closing_forgets_it(self):
         self.enter("Second?")
         self.step(("close", None))

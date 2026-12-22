@@ -1,9 +1,11 @@
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -850,6 +852,21 @@ class DesktopGatewayTests(unittest.TestCase):
             "result": {"session_id": session_id, "stored_session_id": stored},
         }
 
+    def test_a_locked_chat_file_does_not_lose_the_chat(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "hermes_chat.json"
+            client = hg.DesktopGateway(chat_path=path)
+            self.addCleanup(client.close)
+            client._write_chat_state({"version": 1, "session": "one"})
+            with mock.patch.object(Path, "read_text", side_effect=PermissionError):
+                self.assertEqual(client._read_chat_state()["session"], "one")
+            with mock.patch.object(hg.os, "replace", side_effect=PermissionError):
+                client._write_chat_state({"version": 1, "session": "two"})
+            self.assertEqual(client._read_chat_state()["session"], "two")
+            client._write_chat_state({"version": 1, "session": "three"})
+            path.write_text('{"version": 1, "session": "four"}')
+            self.assertEqual(client._read_chat_state()["session"], "four")
+
     def _run_passport_ask(self, ws, chat_path, text="hi"):
         fake = FakeConnect(ws)
         with self._patch_discovery(), mock.patch(
@@ -862,8 +879,6 @@ class DesktopGatewayTests(unittest.TestCase):
                 client.close()
 
     def test_passport_chat_first_ask_creates_submits_and_saves(self):
-        import tempfile
-        from pathlib import Path
 
         with tempfile.TemporaryDirectory() as root:
             chat_path = Path(root) / "hermes_chat.json"
@@ -886,8 +901,6 @@ class DesktopGatewayTests(unittest.TestCase):
             self.assertEqual(saved, {"version": 1, "session": "stored-1"})
 
     def test_passport_chat_cancel_interrupts_created_session(self):
-        import tempfile
-        from pathlib import Path
 
         with tempfile.TemporaryDirectory() as root:
             chat_path = Path(root) / "hermes_chat.json"
@@ -934,8 +947,6 @@ class DesktopGatewayTests(unittest.TestCase):
             self.assertEqual(saved, {"version": 1, "session": "stored-1"})
 
     def test_passport_chat_second_ask_resumes_saved_id(self):
-        import tempfile
-        from pathlib import Path
 
         with tempfile.TemporaryDirectory() as root:
             chat_path = Path(root) / "hermes_chat.json"
@@ -953,8 +964,6 @@ class DesktopGatewayTests(unittest.TestCase):
             self.assertNotIn("session.create", methods)
 
     def test_passport_new_chat_creates_instead_of_resuming(self):
-        import tempfile
-        from pathlib import Path
 
         with tempfile.TemporaryDirectory() as root:
             chat_path = Path(root) / "hermes_chat.json"
@@ -1005,8 +1014,6 @@ class DesktopGatewayTests(unittest.TestCase):
         self.assertNotIn("session.create", methods)
 
     def test_passport_chat_failing_resume_creates_once(self):
-        import tempfile
-        from pathlib import Path
 
         with tempfile.TemporaryDirectory() as root:
             chat_path = Path(root) / "hermes_chat.json"
@@ -1027,8 +1034,6 @@ class DesktopGatewayTests(unittest.TestCase):
             self.assertEqual(saved, {"version": 1, "session": "stored-2"})
 
     def test_passport_chat_busy_resume_raises_without_creating(self):
-        import tempfile
-        from pathlib import Path
 
         with tempfile.TemporaryDirectory() as root:
             chat_path = Path(root) / "hermes_chat.json"
@@ -1046,8 +1051,6 @@ class DesktopGatewayTests(unittest.TestCase):
             self.assertEqual(saved, {"version": 1, "session": "stored-1"})
 
     def test_passport_chat_corrupt_file_counts_as_missing(self):
-        import tempfile
-        from pathlib import Path
 
         with tempfile.TemporaryDirectory() as root:
             chat_path = Path(root) / "hermes_chat.json"
@@ -1062,8 +1065,6 @@ class DesktopGatewayTests(unittest.TestCase):
             self.assertEqual(methods[0], "session.create")
 
     def test_passport_chat_invalid_create_result_raises(self):
-        import tempfile
-        from pathlib import Path
 
         with tempfile.TemporaryDirectory() as root:
             chat_path = Path(root) / "hermes_chat.json"
@@ -1174,8 +1175,6 @@ class DesktopGatewayTests(unittest.TestCase):
         self.assertNotIn("prompt.submit", methods)
 
     def test_passport_chat_attach_rejected_raises_without_creating(self):
-        import tempfile
-        from pathlib import Path
 
         from bridge.ask import AskImage
 

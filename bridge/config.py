@@ -48,8 +48,9 @@ def backup_path(path: Optional[Path] = None) -> Path:
 
 def _read_dict(path: Path) -> Optional[dict]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        # Notepad and PowerShell can put a byte order mark in front.
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
         return None
     return raw if isinstance(raw, dict) else None
 
@@ -113,7 +114,8 @@ def load(path: Optional[Path] = None) -> Optional[Config]:
     """The saved settings, or None before setup has run or when nothing is readable."""
 
     raw = read_raw(path)
-    name = clean_name(raw.get("name", ""))
+    name = raw.get("name")
+    name = clean_name(name) if isinstance(name, str) else ""
     if not name:
         return None
     mode = raw.get("mode", "direct")
