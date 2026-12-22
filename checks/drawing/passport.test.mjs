@@ -160,6 +160,34 @@ test('other values over the same columns stand beside the first', () => {
   assert.ok(names[1].at[0] > names[0].at[0] + 40);
 });
 
+test('bars that fill in beat by beat stay one bar per column', () => {
+  // Written by Hermes: each bar stood there three times.
+  const marks = marksOf(CHART, "g.bars([12, 0, 0], {values: true, colors: ['blue', 'grey', 'grey']})", "g.bars([12, 15, 0], {values: true, colors: ['blue', 'teal', 'grey']})",
+    "g.bars([12, 15, 36], {values: true, colors: ['blue', 'teal', 'red']})", "g.bars([12, 15, 36], {values: true, colors: ['green', 'teal', 'red']})");
+  const gone = new Set(marks.filter(m => m.hidden).flatMap(m => m.targets)), left = marks.filter(m => !gone.has(m.n));
+  assert.deepEqual(barsOf(left).map(m => m.h > 1 && Math.round(m.at[0])), barsOf(marks).slice(0, 3).map(m => Math.round(m.at[0])));
+  assert.deepEqual(wordsIn(left), ['12', '15', '36']);
+  assert.equal(marks.filter(m => m.moves).length, 0);
+  assert.equal(marks.filter(m => m.do === 'change2d').at(-1).color, 'green');
+  // One column at a time, and a list that gets longer.
+  for (const lines of [['g.bars([12, 0, 0])', 'g.bars([0, 15, 0])', 'g.bars([0, 0, 36])'], ['g.bars([12])', 'g.bars([12, 15])', 'g.bars([12, 15, 36])']]) {
+    const all = marksOf(CHART, ...lines), away = new Set(all.filter(m => m.hidden).flatMap(m => m.targets));
+    assert.equal(barsOf(all).filter(m => !away.has(m.n)).length, 3, lines[0]);
+    assert.equal(all.filter(m => m.moves).length, 0);
+  }
+  // Two names are two series, whatever the values.
+  assert.equal(marksOf(CHART, "g.bars([12, 0, 0], {label: 'a'})", "g.bars([0, 15, 0], {label: 'b'})").filter(m => m.moves).length, 1);
+});
+
+test('a chart label stays by the chart', () => {
+  // Written by Hermes: canvas places instead of values, and the words ran off the card.
+  for (const line of ["g.label(140, 150, 'sum so far: RM 1,200 + RM 1,500 = RM 2,700', {align: 'start', size: 20})", "g.label(2, 20, 'words that are much too long for this place in the chart')"]) {
+    const words = marksOf(CHART, line).find(m => /^(sum|words)/.test(m.text || ''));
+    const wide = words.text.length * words.size * 0.42, from = words.align === 'end' ? words.at[0] - wide : words.align === 'start' ? words.at[0] : words.at[0] - wide / 2;
+    assert.ok(from >= 95 && from + wide <= 705, JSON.stringify(words));
+  }
+});
+
 test('moved and recoloured bars play on the page', () => {
   const page = run("const g = chart(120, 120, 560, 340, {x: {labels: ['a', 'b']}, y: {from: 0, to: 40}}); g.bars([10, 30], {values: true}); step(2); say('b');"
     + "g.bars([10, 30], {colors: ['blue', 'red']}); g.bars([20, 5], {color: 'teal', values: true});");

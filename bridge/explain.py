@@ -167,7 +167,9 @@ _CHANGE = re.compile(
     r"|what (?:happens|would happen) (?:when|if|next))\b"
     r"|^\W*(?:(?:and|now|then|ok(?:ay)?|please|can you|could you)[ ,]+)*"
     r"(?:show(?: me)?|make|add|hide|remove|take away|bring back|highlight|mark|colou?r|rotate|turn|spin|flip|move"
-    r"|slow|speed|play|enlarge|shrink|explode|open|cut|circle|continue|go on|next)\b"
+    r"|slow|speed|play|enlarge|shrink|explode|open|cut|circle|continue|go on|next"
+    r"|go back|undo|redo|redraw|restore|change|replace|rename|swap|switch|split|merge|combine|group"
+    r"|shorten|simplify|expand|extend|double|halve|bigger|smaller|put|use|include|leave out|drop|delete)\b"
 )
 _STEPS = re.compile(r"\b(?:how (?:to|do i|can i|would i|do you)|where)\b")
 

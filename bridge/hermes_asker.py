@@ -9,6 +9,7 @@ plus ``bridge.ask`` and ``bridge.passport_mcp`` only.
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from typing import Callable, Iterable, Optional, Sequence, Tuple
 
 from .ask import AskImage, AskResult
@@ -145,13 +146,40 @@ def _short(text: str) -> str:
     return text if len(text) <= _RECAP_CHARS else text[:_RECAP_CHARS] + " [...]"
 
 
-def _recap(asked: str, answered: str) -> str:
-    return (
-        "A moment ago, in another chat, the user asked you the request below. Use it only if "
-        "this question refers to it. Otherwise ignore it and do not mention it.\n"
-        "<earlier_request>\n" + _short(asked) + "\n</earlier_request>\n"
-        "<earlier_answer>\n" + (_short(answered) or "(no answer)") + "\n</earlier_answer>"
-    )
+@dataclass
+class _Before:
+    """What a new chat should know about the one before it."""
+
+    when: float = float("-inf")
+    asked: str = ""
+    answered: str = ""
+    stopped: str = ""  # asked after that, and then stopped or failed
+    program: str = ""  # of the last drawing
+
+
+def _recap(before: _Before, drawing_up: bool) -> str:
+    parts = []
+    if before.asked:
+        parts.append(
+            "A moment ago, in another chat, the user asked you the request below. Use it only if "
+            "this question refers to it. Otherwise ignore it and do not mention it.\n"
+            "<earlier_request>\n" + _short(before.asked) + "\n</earlier_request>\n"
+            "<earlier_answer>\n" + (_short(before.answered) or "(no answer)")
+            + "\n</earlier_answer>"
+        )
+    if before.stopped:
+        parts.append(
+            "The user then asked the request below and stopped it. Do not carry it out, "
+            "unless this question asks for it again.\n"
+            "<stopped_request>\n" + _short(before.stopped) + "\n</stopped_request>"
+        )
+    if drawing_up and before.program:
+        parts.append(
+            "This program made the drawing that is on the user's screen now. A change to "
+            "the drawing starts from it.\n"
+            "<drawing_on_screen>\n" + before.program + "\n</drawing_on_screen>"
+        )
+    return "\n\n".join(parts)
 
 
 class _Board:
@@ -208,7 +236,7 @@ class HermesAsker:
         self._gateway = gateway
         self._hands = hands
         self.last_walkthrough: Optional[str] = None
-        self._last: Optional[Tuple[float, str, str]] = None  # when, request, answer
+        self._before = _Before()
 
     def uses(self, gateway, hands: Hands) -> bool:
         return self._gateway is gateway and self._hands is hands
@@ -234,9 +262,13 @@ class HermesAsker:
         self.last_walkthrough = None
         allowed = frozenset(allowed)
         extra = {"note": _notes(allowed)}
-        last, self._last = self._last, (time.monotonic(), prompt, "")
-        if new_chat and last is not None and time.monotonic() - last[0] < RECAP_SECONDS:
-            extra["note"] += "\n\n" + _recap(last[1], last[2])
+        before = self._before
+        if new_chat:
+            if time.monotonic() - before.when >= RECAP_SECONDS:
+                before = _Before(program=before.program)
+            extra["note"] = "\n\n".join(filter(None, [extra["note"], _recap(before, drawing_up)]))
+        before.when, before.stopped = time.monotonic(), prompt
+        self._before = before
         if drawing_guide is None:
             token = self._hands.open_turn(allowed)
         else:
@@ -261,10 +293,11 @@ class HermesAsker:
             action = self._hands.close_turn(token)
 
         said = read_reply(reply, True)
-        self._last = (
+        self._before = _Before(
             time.monotonic(), prompt,
             action.text if action is not None and action.kind == "replace"
             else " ".join(filter(None, [said.words, *spoken_lines(said.program)])),
+            program=said.program or before.program,
         )
         used_screen = bool(images)
         if action is None:

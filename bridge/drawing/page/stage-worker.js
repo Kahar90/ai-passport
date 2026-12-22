@@ -277,6 +277,12 @@ function chart(x, y, w, h, o) {
   const writeClear = (spots, words, o2) => {
     const size = finite(o2.size) ? o2.size : 22;
     let best = spots[0], least = Infinity;
+    // Passport: words that would leave the chart come back inside it.
+    const most = x + w, wide = Math.max(size, textWidth(words, size));
+    spots = spots.map(([sx2, sy2, align]) => {
+      const from = align === 'end' ? sx2 - wide : align === 'start' ? sx2 : sx2 - wide / 2;
+      return [sx2 + Math.max(0, x - from) - Math.max(0, Math.min(from + wide - most, from - x)), sy2, align];
+    });
     spots.forEach((spot, i) => {
       const box = boxOf(spot, words, size, spot[2]);
       const cost = i * 0.04 + pieces.filter(piece => crossesBox(piece, box)).length + 3 * labelBoxes.filter(b => boxesMeet(b, box)).length
@@ -355,6 +361,15 @@ function chart(x, y, w, h, o) {
     byColor.forEach((targets, color) => push({ do: 'change2d', targets }, { color }));
   };
 
+  const drawBar = (d, across, aside, color, o3) => {
+    const value = Math.max(sy.from, Math.min(sy.to, d[1])), cx = px(d[0]) + aside, top2 = Math.min(py(value), baseY), tall = Math.abs(py(value) - baseY);
+    const mark = push({ do: 'rect', at: [cx - across / 2, top2], w: across, h: Math.max(1, tall) },
+      Object.assign({ width: 2.5, fillOpacity: 0.55 }, o3, { color, fill: o3.fill || color }));
+    keep([[cx - across / 2, top2 + tall], [cx - across / 2, top2], [cx + across / 2, top2], [cx + across / 2, top2 + tall]]);
+    const tag = o3.values ? write([cx, d[1] >= zeroY ? top2 - 16 : top2 + tall + 16], sy.write(d[1]), { size: 20, color, bold: true }, 'middle') : null;
+    return { at: d[0], value: d[1], color, mark, tag, home: cx, wide: across };
+  };
+
   return {
     at, x: px, y: py,
     line: (data, o2) => {
@@ -377,6 +392,7 @@ function chart(x, y, w, h, o) {
       const unit = sx.names ? 1 : xTicks.length > 1 ? xTicks[1] - xTicks[0] : (sx.to - sx.from) / 5;
       const colorOf = i => (colors && colors[i % colors.length]) || o3.color || 'blue';
       const list = values(data).filter(d => d && finite(d[1]) && d[0] >= sx.from && d[0] <= sx.to);
+      const name = typeof o3.label === 'string' ? o3.label : '';
       const again = list.length && barSeries.find(s => list.every(d => s.some(b => sameColumn(b.at, d[0]) && b.value === d[1])));
       if (again) {
         recolour(again, list, colorOf);
@@ -385,6 +401,20 @@ function chart(x, y, w, h, o) {
           b.tag = b.tag || write([b.home, b.value >= zeroY ? Math.min(tip, baseY) - 16 : Math.max(tip, baseY) + 16], sy.write(b.value), { size: 20, color: b.color, bold: true }, 'middle');
         }
         return again[0].mark;
+      }
+      // Passport: models fill a chart in beat by beat: [5, 0, 0], then [5, 8, 0]. A bar with a value takes the place of
+      // the empty one, and the bars that are up stay as they are.
+      const only = barSeries.length === 1 ? barSeries[0] : null;
+      const old = d => only.find(b => sameColumn(b.at, d[0]));
+      if (only && list.length && (!name || name === only.name) && list.every(d => !old(d) || !old(d).value || !d[1] || old(d).value === d[1])) {
+        const kept = list.filter(d => old(d) && (old(d).value || !d[1]));
+        recolour(only, kept.filter(d => d[1]), k => colorOf(list.indexOf(kept.filter(d => d[1])[k])));
+        const fresh = list.filter(d => !kept.includes(d)), empty = fresh.map(old).filter(Boolean);
+        if (empty.length) push({ do: 'change2d', targets: empty.flatMap(b => [b.mark.id].concat(b.tag ? b.tag.id : [])) }, { hidden: true });
+        empty.forEach(b => only.splice(only.indexOf(b), 1));
+        const wide = Math.max(4, Math.abs(px(unit) - px(0)) * (finite(o3.barWidth) ? o3.barWidth : 0.6));
+        fresh.forEach(d => only.push(drawBar(d, wide, 0, colorOf(list.indexOf(d)), o3)));
+        return only[only.length - 1].mark;
       }
       let across = Math.max(4, Math.abs(px(unit) - px(0)) * (finite(o3.barWidth) ? o3.barWidth : 0.6)), aside = 0;
       const beside = barSeries.filter(s => s.some(b => list.some(d => sameColumn(b.at, d[0]))));
@@ -400,18 +430,8 @@ function chart(x, y, w, h, o) {
         push({ do: 'change2d', moves });
         aside = room / 2 - across / 2;
       }
-      let first = null;
-      const series = [];
-      list.forEach((d, i) => {
-        const value = Math.max(sy.from, Math.min(sy.to, d[1])), cx = px(d[0]) + aside, top2 = Math.min(py(value), baseY), tall = Math.abs(py(value) - baseY);
-        const color = colorOf(i);
-        const mark = push({ do: 'rect', at: [cx - across / 2, top2], w: across, h: Math.max(1, tall) },
-          Object.assign({ width: 2.5, fillOpacity: 0.55 }, o3, { color, fill: o3.fill || color }));
-        keep([[cx - across / 2, top2 + tall], [cx - across / 2, top2], [cx + across / 2, top2], [cx + across / 2, top2 + tall]]);
-        first = first || mark;
-        const tag = o3.values ? write([cx, d[1] >= zeroY ? top2 - 16 : top2 + tall + 16], sy.write(d[1]), { size: 20, color, bold: true }, 'middle') : null;
-        series.push({ at: d[0], value: d[1], color, mark, tag, home: cx, wide: across });
-      });
+      const series = list.map((d, i) => drawBar(d, across, aside, colorOf(i), o3)), first = series.length ? series[0].mark : null;
+      series.name = name;
       if (first) barSeries.push(series);
       if (first && typeof o3.label === 'string' && o3.label) named(o3.label, colorOf(0));
       if (!first) warn('chart bars() had no values inside its axes; skipped');
@@ -424,8 +444,10 @@ function chart(x, y, w, h, o) {
       if (o3.label) writeClear(around(p, 12), o3.label, { color: o3.color, size: o3.size });
       return mark;
     },
-    label: (vx, vy, words, o2) => needs('chart label', [vx, vy].every(finite))
-      ? writeClear([[px(vx), py(vy) - 22, 'middle']].concat(around(at(vx, vy), 10)), words, options(o2)) : null,
+    label: (vx, vy, words, o2) => !needs('chart label', [vx, vy].every(finite)) ? null
+      // Passport: a place on the canvas instead of a value on the axes.
+      : !inside([vx, vy]) && vx >= x && vx <= x + w && vy >= y && vy <= y + h ? writeClear([[vx, vy, options(o2).align || 'start']], words, options(o2))
+      : writeClear([[px(vx), py(vy) - 22, 'middle']].concat(around(at(vx, vy), 10)), words, options(o2)),
     hline: (vy, words, o2) => {
       if (!needs('chart hline', finite(vy))) return null;
       const o3 = Object.assign({ color: 'red', width: 2.5, dashed: true }, options(o2)), pts = [[left, py(vy)], [right, py(vy)]];
@@ -526,6 +548,7 @@ function diagram(x, y, w, h, o) {
   let links = [];        // every arrow's marks
   let pieces = [];       // the straight pieces of the arrows there are
   let words = [];        // boxes of the words outside the boxes
+  let tips = [];         // boxes of the arrowheads
   let marked = null;
   const borders = [];    // the groups' edges: words keep off them, arrows may cross them
   const along = (p, q, t) => [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
@@ -588,6 +611,7 @@ function diagram(x, y, w, h, o) {
       } else if (crossesBox(piece, { x: Math.min(a1, a2), y: Math.min(b1, b2), w: Math.abs(a2 - a1), h: Math.abs(b2 - b1) })) cost += 45;
     }
     for (const box of words) if (crossesBox(piece, box)) cost += 80;
+    for (const tip of tips) if (crossesBox(piece, tip)) cost += 90;
     return cost;
   }
 
@@ -680,6 +704,8 @@ function diagram(x, y, w, h, o) {
     if (a === b) { warn('diagram: an arrow from a box to itself is a note'); return note(a, text, o2); }
     const pts = route(a, b);
     for (let i = 1; i < pts.length; i++) pieces.push([...pts[i - 1], ...pts[i]]);
+    const [tipX, tipY] = along(pts[pts.length - 1], pts[pts.length - 2], 12 / (Math.hypot(pts[pts.length - 1][0] - pts[pts.length - 2][0], pts[pts.length - 1][1] - pts[pts.length - 2][1]) || 12));
+    tips.push({ x: tipX - 11, y: tipY - 11, w: 22, h: 22 }); // the arrowhead: other arrows keep off it
     const short = (p, q) => { const d = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1, k = Math.min(4, d / 4); return [p[0] + (q[0] - p[0]) / d * k, p[1] + (q[1] - p[1]) / d * k]; };
     const drawnPts = [short(pts[0], pts[1]), ...pts.slice(1, -1), short(pts[pts.length - 1], pts[pts.length - 2])];
     marks.push(push({ do: 'arrow', followed: true, pts: drawnPts }, { color, dashed, width: options(o2).width || 3 }));
@@ -706,7 +732,7 @@ function diagram(x, y, w, h, o) {
       if (node) { show(node); changeDrawn(node.marks.rect, { color: typeof color === 'string' ? color : options(color).color || 'orange' }); }
       return handle;
     },
-    clear: () => { links.forEach(marks => changeDrawn(marks, { hidden: true })); links = []; pieces = []; words = words.slice(0, groups.length); return handle; },
+    clear: () => { links.forEach(marks => changeDrawn(marks, { hidden: true })); links = []; pieces = []; tips = []; words = words.slice(0, groups.length); return handle; },
     at: name => { const node = find(name); return node ? [node.x + node.w / 2, node.y + node.h / 2] : [x + w / 2, y + h / 2]; },
     box: name => { const node = find(name); return node ? { x: node.x, y: node.y, w: node.w, h: node.h } : null; },
   };
