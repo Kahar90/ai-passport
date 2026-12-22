@@ -679,11 +679,13 @@ class Well(tk.Canvas):
 
 
 class Keycap(tk.Canvas):
-    """One of the Passport's buttons, drawn the way it looks on the device."""
+    """A key or a button, drawn the way it looks. A long name makes it wider."""
 
     def __init__(self, parent: tk.Misc, kit: Kit, key: str) -> None:
         px = kit.px
         width, height = px(34), px(26)
+        if key not in ("up", "down"):
+            width = max(width, kit.fonts["key"].measure(key) + px(16))
         super().__init__(parent, width=width, height=height, bg=_background(parent),
                          highlightthickness=0, bd=0)
         self.key = key

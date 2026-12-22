@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
+from bridge import controls
 from bridge.guide import classify_follow_up
 from bridge.screen import belongs_to
 from bridge.guide_listen import ERR_DEVICE, ERR_SILENCE
@@ -105,7 +106,7 @@ class GuideLive:
 
     def _notify(self, state: str, hint: Optional[str] = None) -> None:
         try:
-            self._on_update(None if state == OFF else state, hint)
+            self._on_update(None if state == OFF else state, controls.in_words(hint) if hint else hint)
         except Exception:
             pass
 

@@ -642,12 +642,30 @@ def _build_direct_runtime(
         edit_enabled=edit_enabled,
     )
     control_holder["control"] = control
+    # The keyboard and this PC's microphone. They have a recorder of their own, so
+    # the Bluetooth link can come and go without touching what they record.
+    voice_sink = DirectSink(pipeline, fast=fast, progress=progress)
+    voice_control = DirectControl(
+        voice_sink,
+        focus,
+        None,
+        pipeline=pipeline,
+        selection=selection,
+        edit_enabled=edit_enabled,
+    )
+    control.other, voice_control.other = voice_control, control
+    attach_voice = getattr(on_conversation, "attach_voice", None)
+    if callable(attach_voice):
+        attach_voice(voice_sink, voice_control)
     attach = getattr(on_conversation, "attach_device_status", None)
     if callable(attach):
         attach(control.send_status)
 
     def close() -> None:
         try:
+            if callable(attach_voice):
+                attach_voice(None, None)
+            voice_control.shutdown()
             control.shutdown()
         finally:
             try:

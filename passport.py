@@ -74,7 +74,7 @@ ICON_COLOURS = {
 WAITING = "Waiting for Passport"
 DETAILS = {
     "disconnected": "Press any button on the Passport to wake it. Keep it within a few metres.",
-    "ready": "Hold \u25b2 on the Passport and talk. Your words are typed where the cursor is.",
+    "ready": "Hold \u25b2 on the Passport and talk. Your words are typed at the cursor.",
     "transcribing": "Turning your speech into text\u2026",
     "failed": "Your recording was kept. Choose Recover last dictation to try it again.",
     "edit_failed": "Nothing was changed.",
@@ -94,9 +94,6 @@ HOTKEY_LABEL = "Ctrl+Alt+/"
 HOTKEY_ID = 1
 ESCAPE_HOTKEY_ID = 2
 ESCAPE_VK = 0x1B
-COMPANION_HOTKEY_ID = 3
-COMPANION_HOTKEY_VK = 0x20
-COMPANION_HOTKEY_LABEL = "Ctrl+Alt+Space"
 STARTING_TEXT = "Passport is still starting."
 RECOVERING_TEXT = "Recovering your last dictation"
 NOT_RECOVERED_TEXT = (
@@ -104,6 +101,10 @@ NOT_RECOVERED_TEXT = (
 )
 TYPING_STOPPED_TEXT = (
     "Passport stopped before your words were typed. Choose Recover last dictation."
+)
+CABLE_TEXT = "To talk with this PC's microphone, choose Type directly in the Advanced menu."
+ASK_KEYS_TAKEN_TEXT = (
+    f"Another program uses {controls.ASK_KEYS}, so Passport can't. Close it and start Passport again."
 )
 INTERRUPTED_TEXT = "Passport had to stop this answer. Try again."
 BUSY_TEXT = "Passport is still working on your last request. Try again in a moment."
@@ -314,6 +315,14 @@ class _ActiveSession:
         return not self._thread.is_alive()
 
 
+# What the main window adds under "Ready" for somebody who has a Passport that isn't here.
+AWAY_NOTES = {
+    "disconnected": "Your Passport isn't connected. Press any button on it to use it too.",
+    "elsewhere": "Your Passport is in use on another computer.",
+    "pairing": "Your Passport is waiting for a new computer. Press \u25bc on it to cancel.",
+    "not_paired": "The Passport nearby doesn't know this computer yet. Choose Set up Passport.",
+    "bluetooth_off": "Bluetooth is off, so your Passport can't connect.",
+}
 # The bridge keeps searching by itself, so none of these needs a retry from the user.
 EVENT_STATUS = {
     "searching": (WAITING, "disconnected"),
@@ -364,6 +373,11 @@ class TrayLauncher:
         self._mode = DEFAULT_MODE
         self._status = "Stopped"
         self._state = "stopped"
+        # The Bluetooth link, "connected" or a key of AWAY_NOTES. It is one way to talk
+        # to Passport, and the keyboard is another, so it isn't Passport's own state.
+        self._link = "disconnected"
+        self.passport_known = False  # a Passport has connected to this PC before
+        self._on_passport_known: Callable[[], None] = lambda: None
         self._needs_retry = False
         self._failure_reason: Optional[int] = None
         self._polishing = False
@@ -382,20 +396,26 @@ class TrayLauncher:
         with self._state_lock:
             self._on_notify = callback
 
+    def set_on_passport_known(self, callback: Callable[[], None]) -> None:
+        with self._state_lock:
+            self._on_passport_known = callback
+
+    def _ready_without_passport(self) -> bool:
+        return self._session is not None and self._state in AWAY_NOTES and controls.usable()
+
     @property
     def status(self) -> str:
         with self._state_lock:
-            return self._status
+            return "Ready" if self._ready_without_passport() else self._status
 
     @property
     def state(self) -> str:
         with self._state_lock:
-            return self._state
+            return "ready" if self._ready_without_passport() else self._state
 
     @property
     def icon_colour(self) -> Tuple[int, int, int, int]:
-        with self._state_lock:
-            return ICON_COLOURS.get(self._state, ICON_COLOURS["disconnected"])
+        return ICON_COLOURS.get(self.state, ICON_COLOURS["disconnected"])
 
     @property
     def icon_color(self) -> Tuple[int, int, int, int]:
@@ -403,10 +423,14 @@ class TrayLauncher:
 
     @property
     def detail(self) -> str:
-        with self._state_lock:
-            state = self._state
+        state = self.state
+        if state == "ready":
+            text = controls.ready_text() or DETAILS["ready"]
+            with self._state_lock:
+                away = AWAY_NOTES.get(self._link, "") if self.passport_known else ""
+            return f"{text}\n{away}" if away else text
         if state == "failed" and not self.has_saved_wav():
-            return "Nothing was typed. Hold \u25b2 and say it again."
+            return "Nothing was typed. " + controls.say_again()
         if state == "edit_failed":
             with self._edit_lock:
                 if self._edit_ready:
@@ -542,8 +566,13 @@ class TrayLauncher:
                 with self._state_lock:
                     if generation != self._generation:
                         return
+                    self._link = "connected"
+                    controls.update(device=True)
+                    new, self.passport_known = not self.passport_known, True
                     self._needs_retry = False
-                    if self._failure_reason is not None:
+                    if self._state == "transcribing":
+                        pass  # the PC heard something before the Passport came back
+                    elif self._failure_reason is not None:
                         self._state = "failed"
                         self._status = (
                             f"Failed: {failure_reason_text(self._failure_reason)}"
@@ -551,10 +580,23 @@ class TrayLauncher:
                     else:
                         self._state = "ready"
                         self._status = "Ready"
+                if new:
+                    self._on_passport_known()
                 self._notify_change()
             elif name in EVENT_STATUS:
                 text, state = EVENT_STATUS[name]
-                self._set_status(text, False, generation=generation, state=state)
+                with self._state_lock:
+                    if generation != self._generation:
+                        return
+                    self._link = state
+                    controls.update(device=False)
+                    # Without the Passport, work from the keyboard goes on and so does its news.
+                    keep = controls.usable() and self._state in (
+                        "transcribing", "failed", "edit_failed", "select_text")
+                if keep:
+                    self._notify_change()
+                else:
+                    self._set_status(text, False, generation=generation, state=state)
 
         return handler
 
@@ -939,6 +981,8 @@ class TrayLauncher:
                 self._status = "Stopped"
                 self._state = "stopped"
                 self._needs_retry = True
+                self._link = "disconnected"
+                controls.update(device=False)
             self._reset_progress(progress)
             self._notify_change()
 
@@ -993,7 +1037,8 @@ class TrayLauncher:
             generation = self._generation
             self._progress = progress
             self._status = WAITING
-            self._state = "disconnected"
+            self._state = self._link = "disconnected"
+            controls.update(device=False)
             self._needs_retry = False
             self._polishing = False
         self._notify_change()
@@ -1162,6 +1207,24 @@ def load_computer_use() -> Optional[bool]:
 
 def save_ask(enabled: bool) -> None:
     config.set_key("ask", bool(enabled))
+
+
+def load_dictation_key() -> str:
+    saved = config.read_raw().get("dictation_key")
+    known = (*controls.DICTATION_KEYS, controls.NO_DICTATION_KEY)
+    return saved if saved in known else controls.DEFAULT_DICTATION_KEY
+
+
+def save_dictation_key(key: str) -> None:
+    config.set_key("dictation_key", key)
+
+
+def load_passport_known() -> bool:
+    return config.read_raw().get("passport_known") is True
+
+
+def save_passport_known() -> None:
+    config.set_key("passport_known", True)
 
 
 def save_ask_speak(enabled: bool) -> None:
@@ -1607,6 +1670,8 @@ class AskPanelController:
         self._stream_lock = threading.Lock()
         self._epoch = 0
         self._opening = 0
+        self.voice: Any = None  # this PC's microphone (bridge.pc_voice)
+        self._voice_parts: Tuple[Any, Any] = (None, None)
         self._replacing = False
         self._scope_registry = scope_registry
         self._local_pipeline_factory = local_pipeline_factory
@@ -2809,6 +2874,16 @@ class AskPanelController:
         if isinstance(draft, str):
             self._remember(draft)
 
+    def attach_voice(self, sink: Any, control: Any) -> None:
+        """The recorder for this PC's microphone, or None while there is none."""
+        self._voice_parts = (sink, control)
+        if self.voice is not None:
+            self.voice.attach(sink, control)
+
+    def set_voice(self, voice: Any) -> None:
+        self.voice = voice
+        voice.attach(*self._voice_parts)
+
     def look(self) -> Look:
         """What is in front of the user at this moment, before Passport takes the keyboard.
 
@@ -2822,6 +2897,9 @@ class AskPanelController:
             handles() if callable(handles) else (),
         )
 
+    def _clipboard_lock(self) -> Any:
+        return getattr(self._current_pipeline(), "_keystroke_lock", None)
+
     def trigger(self) -> None:
         """Ctrl+Alt+/: ask about the selection, or about a part of the screen."""
         self._opening += 1
@@ -2830,21 +2908,20 @@ class AskPanelController:
             self._schedule(self._add_area)
             return
         self.interrupt()
-        look.finish()
+        look.finish(clipboard=self._clipboard_lock())
         if not look.text:
             self._schedule(self._start_snip)
             return
         self._schedule(lambda: self._open_look(look))
 
-    def trigger_companion(self) -> None:
-        """Ctrl+Alt+Space: open the box for whatever the user is working in."""
-        self.open_typed(self.look())
-
     def open_typed(self, look: Look) -> None:
-        """Open the box, or go to the one that is open. Not on the Tk thread: it can wait."""
+        """Ctrl+Alt+Space: open the box for what the user works in, or go to the open one.
+
+        Not on the Tk thread: it can wait.
+        """
         self._opening += 1
         if not look.own:
-            look.finish(quick=True)
+            look.finish(quick=True, clipboard=self._clipboard_lock())
         self._schedule(lambda: self._open_look(look))
 
     def _open_look(self, look: Look, tries: int = OPEN_TRIES) -> None:
@@ -3425,6 +3502,13 @@ class AskPanelController:
                 pass
 
 
+def _quietly(work: Callable[[], Any]) -> None:
+    try:
+        work()
+    except Exception as exc:
+        print(f"tray_error {type(exc).__name__}", flush=True)
+
+
 def _in_thread(work: Callable[[], Any], name: str) -> None:
     def run() -> None:
         try:
@@ -3566,7 +3650,11 @@ def run_tray(
     load_selection: Any = None,
     clipboard_factory: Any = None,
     last_window: Any = None,
-    companion_hotkey: Any = None,
+    keyboard: Any = None,
+    save_dictation_key: Callable[[str], None] = save_dictation_key,
+    load_dictation_key: Callable[[], str] = load_dictation_key,
+    save_passport_known: Callable[[], None] = save_passport_known,
+    load_passport_known: Callable[[], bool] = load_passport_known,
     scope_registry: Any = None,
     on_session_end: Optional[Callable[[], None]] = None,
 ) -> int:
@@ -3737,18 +3825,55 @@ def run_tray(
             hotkey.start()
         except Exception:
             pass
-    if companion_hotkey is None and ui_root is not None:
-        companion_hotkey = AskHotkey(
-            ask_controller.trigger_companion,
-            COMPANION_HOTKEY_ID,
-            HOTKEY_MOD_ALT | HOTKEY_MOD_CONTROL | HOTKEY_MOD_NOREPEAT,
-            COMPANION_HOTKEY_VK,
+    try:
+        launcher.passport_known = bool(load_passport_known())
+    except Exception:
+        pass
+    launcher.set_on_passport_known(lambda: _quietly(save_passport_known))
+    dictation = {"key": controls.DEFAULT_DICTATION_KEY}
+    try:
+        dictation["key"] = load_dictation_key()
+    except Exception:
+        pass
+    pc_mic_state = {"found": True}
+    voice: Any = None
+    if keyboard is None and ui_root is not None:
+        from bridge import keyboard as keyboard_module
+        from bridge import pc_mic, pc_voice
+
+        def mic_found(found: bool) -> None:
+            if pc_mic_state["found"] != found:
+                pc_mic_state["found"] = found
+                refresh()
+
+        voice = pc_voice.PcVoice(
+            look=ask_controller.look,
+            open_box=ask_controller.open_typed,
+            notify=lambda message: notify(message),
+            starting=lambda: notify(STARTING_TEXT if launcher.mode == "direct" else CABLE_TEXT),
+            mic_found=mic_found,
         )
-    if companion_hotkey is not None and ask_enabled:
-        try:
-            companion_hotkey.start()
-        except Exception:
-            pass
+        ask_controller.set_voice(voice)
+        keyboard = keyboard_module.Keyboard(voice, dictation=dictation["key"], ask=ask_enabled)
+
+    def sync_controls() -> None:
+        """Say which keys work, so that every hint names keys that do."""
+        listening = keyboard is not None and keyboard.listening
+        direct = launcher.mode == "direct"
+        controls.update(
+            voice=listening and direct and pc_mic_state["found"],
+            typing=keyboard is not None and launcher.ask and not keyboard.ask_failed,
+            dictation=dictation["key"],
+        )
+
+    def set_up_keyboard() -> None:
+        """Listen for the keys that the settings ask for."""
+        if keyboard is not None:
+            key = dictation["key"] if launcher.mode == "direct" else controls.NO_DICTATION_KEY
+            keyboard.configure(
+                dictation=None if key == controls.NO_DICTATION_KEY else key, ask=launcher.ask)
+        refresh()
+
     if sign_in is None:
         sign_in = SignIn()
     progress_source = lambda: getattr(launcher, "dictation_progress", None)
@@ -3788,9 +3913,12 @@ def run_tray(
             can_recover=launcher.can_retry_last and not recovering,
             start_at_signin=sign_in.enabled() if sign_in.available() else None,
             breakdown=breakdown,
+            keys=controls.keyboard_help(),
+            has_passport=launcher.passport_known or controls.has_device() or not controls.usable(),
         )
 
     def refresh() -> None:
+        sync_controls()
         icon = icon_ref.get("icon")
         if icon is not None:
             try:
@@ -3856,7 +3984,16 @@ def run_tray(
             save_mode(mode)
         except OSError as exc:
             print(f"config_error {type(exc).__name__}", flush=True)
-        _in_thread(lambda: launcher.switch_mode(mode), "mode")
+        _in_thread(lambda: (launcher.switch_mode(mode), set_up_keyboard()), "mode")
+
+    def choose_dictation_key(key: str) -> None:
+        dictation["key"] = key
+        try:
+            save_dictation_key(key)
+        except Exception as exc:
+            print(f"config_error {type(exc).__name__}", flush=True)
+            notify("Could not save the dictation key. It is used until Passport restarts.")
+        set_up_keyboard()
 
     def toggle_polish() -> None:
         enabled = not launcher.polish
@@ -3892,6 +4029,7 @@ def run_tray(
                 notify("Could not save the Ask shortcut setting. Ask stays off.")
                 return
             launcher.set_ask(False)
+            set_up_keyboard()
             if hotkey is not None:
                 try:
                     hotkey.stop()
@@ -3900,6 +4038,7 @@ def run_tray(
             notify("Ask is off for this session. Restart restores the saved setting.")
             return
         launcher.set_ask(enabled)
+        set_up_keyboard()
         if enabled:
             if hotkey is not None:
                 try:
@@ -4145,6 +4284,12 @@ def run_tray(
                          checked=lambda _: launcher.ask,
                          enabled=lambda _: not hotkey_failed(),
                          visible=lambda _: launcher.mode == "direct"),
+                    item("Dictation key", pystray_module.Menu(*[
+                        item(label, lambda *_, chosen=key: choose_dictation_key(chosen),
+                             checked=lambda _, chosen=key: dictation["key"] == chosen, radio=True)
+                        for key, label in (*controls.DICTATION_KEYS.items(),
+                                           (controls.NO_DICTATION_KEY, "None"))]),
+                         visible=lambda _: launcher.mode == "direct"),
                     item("Speak Ask answers", lambda *_: toggle_ask_speak(),
                          checked=lambda _: bool(speak_state["value"])),
                     item("Let Passport use my computer", lambda *_: toggle_computer_use(),
@@ -4214,6 +4359,13 @@ def run_tray(
         open_setup()
     else:
         launcher.start(args)
+    if keyboard is not None:
+        _quietly(keyboard.start)
+        if keyboard.ask_failed:
+            notify(ASK_KEYS_TAKEN_TEXT)
+    set_up_keyboard()
+    if voice is not None:
+        _in_thread(lambda: mic_found(pc_mic.available()), "mic-check")
     try:
         ui.run()
     finally:
@@ -4226,11 +4378,9 @@ def run_tray(
                 hotkey.stop()
             except Exception:
                 pass
-        if companion_hotkey is not None:
-            try:
-                companion_hotkey.stop()
-            except Exception:
-                pass
+        for part in (keyboard, voice):
+            if part is not None:
+                _quietly(part.stop if part is keyboard else part.close)
         close_windows = getattr(ask_controller, "close_windows", None)
         if callable(close_windows):
             try:

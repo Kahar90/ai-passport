@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 NAME_MAX_BYTES = 20
 MODES = ("direct", "cable")
+# Saving one setting reads the others first, and settings are saved from several threads.
+_saving = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -94,7 +97,8 @@ def write_raw(data: dict, path: Optional[Path] = None) -> None:
 def set_key(key: str, value: Any) -> None:
     """Save one setting and keep the others."""
 
-    write_raw({**asdict(Config(name=default_name())), **read_raw(), key: value})
+    with _saving:
+        write_raw({**asdict(Config(name=default_name())), **read_raw(), key: value})
 
 
 def keep_backup(path: Optional[Path] = None) -> None:
@@ -130,4 +134,5 @@ def load(path: Optional[Path] = None) -> Optional[Config]:
 def save(config: Config, path: Optional[Path] = None) -> None:
     """Save the main settings and keep every other key in the file."""
 
-    write_raw({**read_raw(path), **asdict(config)}, path)
+    with _saving:
+        write_raw({**read_raw(path), **asdict(config)}, path)

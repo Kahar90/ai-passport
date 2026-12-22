@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from . import config, kit as k
+from . import config, controls, kit as k
 from .kit import Button, Card, Device, Keycap, Kit, Spinner, Switch
 from .overlay import (
     EDIT_ACTIVE_PHASES,
@@ -36,6 +36,7 @@ from .onboarding import (
     SubmitCode,
     SubmitName,
     TryAgain,
+    UseKeyboard,
 )
 
 POLL_MS = 30
@@ -80,6 +81,8 @@ class HomeView:
     can_recover: bool = False
     start_at_signin: Optional[bool] = None  # None hides the setting
     breakdown: Optional[BreakdownView] = None
+    keys: Tuple[Tuple[str, str], ...] = ()  # what this keyboard's keys do
+    has_passport: bool = True  # False hides the Passport's buttons
 
 
 @dataclass(frozen=True)
@@ -564,16 +567,9 @@ class HomeWindow:
         self.retry = Button(self._buttons, kit, "Try again", actions.retry, "primary")
         self.recover = Button(self._buttons, kit, "Recover last dictation", actions.recover)
 
-        kit.label(frame, "Buttons on the Passport", "heading", k.TEXT).grid(
-            row=4, column=0, sticky="w", pady=(px(28), px(4))
-        )
-        keys = kit.frame(frame)
-        keys.grid(row=5, column=0, sticky="w")
-        for row, (key, meaning) in enumerate(PASSPORT_KEYS):
-            Keycap(keys, kit, key).grid(row=row, column=0, sticky="nw", pady=(px(8), 0))
-            kit.label(keys, meaning, "body", k.BODY, wraplength=width - px(48)).grid(
-                row=row, column=1, sticky="nw", padx=(px(14), 0), pady=(px(9), 0)
-            )
+        self._keys = kit.frame(frame)
+        self._keys.grid(row=4, column=0, sticky="w")
+        self._keys_shown: Any = None
 
         kit.hairline(frame).grid(row=6, column=0, sticky="ew", pady=(px(24), px(18)))
         foot = kit.frame(frame)
@@ -605,12 +601,13 @@ class HomeWindow:
                 or view.breakdown.phase in EDIT_ACTIVE_PHASES
             )
         )
-        self.title.configure(text="Connected" if live else view.title)
+        self.title.configure(text="Ready" if live else view.title)
         if live:
             self.detail.grid_remove()
         else:
             self.detail.configure(text=view.detail)
             self.detail.grid()
+        self._show_keys(view.keys, view.has_passport)
         self._update_breakdown(view.breakdown)
         shown_any = False
         for column, (button, shown) in enumerate(
@@ -628,6 +625,29 @@ class HomeWindow:
         else:
             self._signin.set(view.start_at_signin)
             self._signin_box.grid()
+
+    def _show_keys(self, keyboard: Tuple[Tuple[str, str], ...], has_passport: bool) -> None:
+        if self._keys_shown == (keyboard, has_passport):
+            return
+        self._keys_shown = (keyboard, has_passport)
+        kit, px, width = self._ui.kit, self._ui.px, self._ui.px(HOME_WIDTH)
+        for old in self._keys.winfo_children():
+            old.destroy()
+        parts = [("On this keyboard", keyboard)] if keyboard else []
+        if has_passport:
+            parts.append(("Buttons on the Passport", PASSPORT_KEYS))
+        for number, (heading, rows) in enumerate(parts):
+            kit.label(self._keys, heading, "heading", k.TEXT).grid(
+                row=number * 2, column=0, sticky="w", pady=(px(28 if not number else 22), px(4)))
+            table = kit.frame(self._keys)
+            table.grid(row=number * 2 + 1, column=0, sticky="w")
+            caps = [Keycap(table, kit, key) for key, _meaning in rows]
+            room = max(cap.winfo_reqwidth() for cap in caps)
+            table.columnconfigure(0, minsize=room)
+            for row, (cap, (_key, meaning)) in enumerate(zip(caps, rows)):
+                cap.grid(row=row, column=0, sticky="nw", pady=(px(8), 0))
+                kit.label(table, meaning, "body", k.BODY, wraplength=width - room - px(14)).grid(
+                    row=row, column=1, sticky="nw", padx=(px(14), 0), pady=(px(9), 0))
 
     def _update_breakdown(self, breakdown: Optional[BreakdownView]) -> None:
         if breakdown is None:
@@ -662,6 +682,8 @@ class HomeWindow:
 
 
 FIND_STEPS = (
+    "No? Then this PC's keyboard and microphone do everything.\n\n"
+    "Yes? Connect it now:\n"
     "1.  Press any button on the Passport to wake it.\n"
     "2.  Press OK to open the menu.\n"
     "3.  Press \u25bc until \u201cPair a computer\u201d is green, then press OK.\n\n"
@@ -688,8 +710,8 @@ def page_for(state: SetupState) -> Page:
     if step is Step.NAME:
         return Page(
             "Set up Passport",
-            "Talk to the Passport and your words are typed on this computer. Setup takes "
-            "about a minute.\n\nThe Passport shows this name when you switch computers:",
+            "Talk, and your words are typed wherever the cursor is. Setup takes about a "
+            "minute.\n\nThe name of this computer, as a FoloToy Passport shows it:",
             button="Continue",
             entry="name",
         )
@@ -714,9 +736,9 @@ def page_for(state: SetupState) -> Page:
         return Page("One moment", "", busy="Looking for Minutes\u2026")
     if step is Step.FIND:
         return Page(
-            "Put the Passport in pairing mode",
+            "Do you have a FoloToy Passport?",
             FIND_STEPS,
-            button="Use without a Passport",
+            button="No, use my keyboard",
             image="menu-pair",
             busy="Looking for your Passport\u2026",
         )
@@ -732,6 +754,17 @@ def page_for(state: SetupState) -> Page:
         )
     if step is Step.FINISH:
         return Page("Almost there", "Keep the Passport close.", busy="Pairing\u2026")
+    if step is Step.DONE and not state.address:
+        if not controls.dictate():
+            return Page("You\u2019re all set", controls.ready_text(), button="Finish")
+        return Page(
+            "You\u2019re all set. Try it",
+            f"Click in the box. Hold {controls.dictate()}, say something, and let go."
+            + (f"\n\nFor anything more than typing, tap {controls.ASK_KEYS} and write what you "
+               "need, or hold it and say it." if controls.has_voice() else ""),
+            button="Finish",
+            try_it=True,
+        )
     if step is Step.DONE:
         return Page(
             "You\u2019re all set. Try it",
@@ -888,7 +921,8 @@ class SetupWindow:
         ready = self._view is not None and self._view.state in ("ready", "transcribing", "failed")
         color = DOT.get(self._view.state, k.FAINT) if ready and self._view else k.FAINT
         self.status.configure(
-            text="  " + (self._view.title if ready else "Connecting to the Passport\u2026"),
+            text="  " + (self._view.title if ready else "Connecting to the Passport\u2026"
+                        if self._controller.state.address else "One moment\u2026"),
             foreground=k.OK if ready and self._view.state == "ready" else k.MUTED,
             image=self._ui.kit.icon("dot", self._ui.px(8), color),
         )
@@ -919,7 +953,9 @@ class SetupWindow:
                 self._controller.dispatch(CheckMinutesAgain())
         elif step is Step.CODE:
             self._controller.dispatch(SubmitCode(self.entry.get().replace(" ", "")))
-        elif step in (Step.FIND, Step.DONE):
+        elif step is Step.FIND:
+            self._controller.dispatch(UseKeyboard())
+        elif step is Step.DONE:
             self.close()
         elif step is Step.FAILED:
             self._controller.dispatch(TryAgain())

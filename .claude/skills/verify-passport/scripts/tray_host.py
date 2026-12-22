@@ -35,6 +35,7 @@ from bridge import (  # noqa: E402
     ask_panel, ble, cli, direct, engine, focus, office_com, onboarding, pairing, passport_mcp, protocol,
     single_instance,
 )
+from bridge import keyboard as bridge_keyboard, pc_mic  # noqa: E402
 from bridge import keys as bridge_keys  # noqa: E402
 from bridge import ui as bridge_ui  # noqa: E402
 
@@ -137,7 +138,8 @@ class StandInPaster:
             record("paste", chars=len(text), text=text, into="Ask panel")
             return
         on_tk(lambda: document().put(text))
-        record("paste", chars=len(text), text=text)
+        after = {"after_ms": round((time.monotonic() - HOLDER.pop("released")) * 1000)} if "released" in HOLDER else {}
+        record("paste", chars=len(text), text=text, **after)
 
 
 class StandInClipboard:
@@ -539,8 +541,7 @@ class SpareHotkey(passport.AskHotkey):
     the real chords (and a bare Esc) would be taken from the user's own Passport.
     """
 
-    NAMES = {passport.HOTKEY_ID: "ask", passport.ESCAPE_HOTKEY_ID: "escape",
-             passport.COMPANION_HOTKEY_ID: "companion"}
+    NAMES = {passport.HOTKEY_ID: "ask", passport.ESCAPE_HOTKEY_ID: "escape"}
     # Ctrl+Alt+Shift, Ctrl+Alt, Ctrl+Shift, Alt+Shift: with F13 to F24, enough for 16 runs.
     CHORDS = (0x4007, 0x4003, 0x4006, 0x4005)
 
@@ -562,6 +563,130 @@ class SpareHotkey(passport.AskHotkey):
             raise RuntimeError("this hotkey is not registered right now")
         ctypes.windll.user32.PostThreadMessageW(
             int(self._thread_id), WM_HOTKEY, self._hotkey_id, 0)
+
+
+# -- this PC's keyboard and microphone ------------------------------------------
+
+class SpareKeyboard(bridge_keyboard.Keyboard):
+    """The real key rules on their own thread. Its keys come from verify.py, not from Windows."""
+
+    KEYS = {"ctrl_right": (0xA3,), "ctrl_win": (0xA2, 0x5B)}
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.held: set = set()
+        HOLDER["keyboard"] = self
+
+    def _register(self, _key_id, _modifiers, _vk) -> bool:
+        return True  # never takes a shortcut from the user's own Passport
+
+    def _unregister(self, _key_id) -> None:
+        pass
+
+    def _is_down(self, vk) -> bool:
+        return vk in self.held
+
+    def _pc_locked(self) -> bool:
+        return False
+
+    def _press_nothing(self) -> None:
+        record("keys", pressed="the key that keeps Start closed")
+
+    def press(self, key: str, down: bool) -> None:
+        """key: dictate, ask, escape or a letter. Returns when the rules have seen it."""
+        done = threading.Event()
+
+        def work() -> None:
+            if key == "dictate":
+                for vk in self.KEYS.get(self._dictation, (0xA3,)):
+                    self.one(vk, down)
+            elif key == "ask":
+                for vk in (0xA2, 0xA4, 0x20) if down else (0x20, 0xA4, 0xA2):
+                    self.one(vk, down)
+            else:
+                self.one(0x1B if key == "escape" else ord(key.upper()), down)
+            done.set()
+
+        self.call(work)
+        if not done.wait(5):
+            raise RuntimeError("the keyboard thread doesn't answer")
+
+    def one(self, vk: int, down: bool) -> None:
+        self.held.add(vk) if down else self.held.discard(vk)
+        if down and vk == 0x20 and {0xA2, 0xA4} <= self.held:
+            if self._hotkeys.get(bridge_keyboard.ASK_ID):
+                self.on_hotkey(bridge_keyboard.ASK_ID)
+            return
+        self.on_key(vk, down)
+
+
+class StandInStream:
+    """The sound of a quiet room, 20 ms at a time, and of a recording while one plays."""
+
+    def __init__(self, callback) -> None:
+        if HOLDER.get("no_mic"):
+            raise OSError("no microphone")
+        self.running = True
+        threading.Thread(target=self.play, args=(callback,), daemon=True).start()
+
+    def play(self, callback) -> None:
+        import random
+
+        begin, block = time.monotonic(), 0
+        while self.running:
+            waiting = HOLDER.setdefault("speech", bytearray())
+            if HOLDER.get("muted"):
+                sound = bytes(640)
+            elif waiting:
+                sound = bytes(waiting[:640]).ljust(640, b"\0")
+                del waiting[:640]
+            else:
+                sound = b"".join(random.randint(-40, 40).to_bytes(2, "little", signed=True) for _ in range(320))
+            callback(sound, 320, None, None)
+            block += 1
+            time.sleep(max(0.0, begin + block * 0.02 - time.monotonic()))
+
+    def stop(self) -> None:
+        self.running = False
+
+    close = stop
+
+
+def pcm(wav: str) -> bytes:
+    import av
+
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=16000, threads=1)
+    with av.open(wav) as source:
+        pieces = [piece for frame in source.decode(audio=0) for piece in resampler.resample(frame)]
+    return b"".join(bytes(piece.planes[0])[:piece.samples * 2] for piece in pieces)
+
+
+def hold(request: dict) -> str:
+    """Hold the key, talk when Passport listens, let go. Hands-free: two taps, and one to end."""
+    board, key = HOLDER["keyboard"], request["key"]
+    sound = pcm(request["wav"])
+    HOLDER["speech"] = bytearray()
+    if request.get("hands_free"):
+        for down in (True, False, True, False):
+            board.press(key, down)
+            time.sleep(0.08)
+    else:
+        board.press(key, True)
+    time.sleep(0.15)  # nobody talks in the same instant
+    HOLDER["speech"] = bytearray(sound)
+    until = time.monotonic() + len(sound) / 32000 + 3
+    while HOLDER["speech"] and time.monotonic() < until:
+        time.sleep(0.02)
+    heard = len(sound) - len(HOLDER["speech"])
+    if request.get("cancel"):
+        board.press("escape", True)
+        board.press("escape", False)
+    if request.get("hands_free"):
+        board.press(key, True)
+        time.sleep(0.05)
+    board.press(key, False)
+    HOLDER["released"] = time.monotonic()
+    return f"held {key}; the microphone gave {heard // 32} of {len(sound) // 32} ms"
 
 
 # -- reading and driving the windows -------------------------------------------
@@ -883,7 +1008,8 @@ def command(request: dict):
                 "passport": PASSPORT.mode, "connected": PASSPORT.link is not None,
                 "hermes_command": passport.hermes_desktop_installed(),
                 "hermes_offline": (STATE / "hermes-stub" / "offline").exists(),
-                "hotkeys": {k: h.registered for k, h in HOLDER["hotkeys"].items()},
+                "hotkeys": {**{k: h.registered for k, h in HOLDER["hotkeys"].items()}, "companion": bool(
+                    HOLDER.get("keyboard") and HOLDER["keyboard"]._hotkeys.get(bridge_keyboard.ASK_ID))},
                 "windows": on_tk(lambda: [window_name(t) for t in windows()])}
     if name == "tree":
         return on_tk(tree)
@@ -917,6 +1043,23 @@ def command(request: dict):
         return "pressed the mouse away from every Passport window"
     if name == "menu":
         return menu(request.get("path") or [])
+    if name == "hold":
+        saved = passport.config.load()
+        if saved is not None and saved.polish:
+            raise RuntimeError("polish is on: it would send the text to the user's real AI provider")
+        return hold(request)
+    if name == "tap":
+        for _ in range(request.get("times") or 1):
+            HOLDER["keyboard"].press(request["key"], True)
+            time.sleep(0.05)
+            HOLDER["keyboard"].press(request["key"], False)
+            time.sleep(0.08)
+        return "tapped " + request["key"]
+    if name == "mic":
+        HOLDER["no_mic"], HOLDER["muted"] = request["mode"] == "gone", request["mode"] == "muted"
+        return "the microphone is " + request["mode"]
+    if name == "hotkey" and request["key"] == "companion":
+        return command({"do": "tap", "key": "ask"})
     if name == "hotkey":
         HOLDER["hotkeys"][request["key"]].fire()
         return "fired " + request["key"]
@@ -1042,6 +1185,10 @@ def install_stand_ins() -> None:
     focus.app_name = lambda window: "Notepad" if window else ""
 
     passport.AskHotkey = SpareHotkey
+    bridge_keyboard.Keyboard = SpareKeyboard
+    bridge_keyboard._open_raw_keyboard = lambda: 1  # no window, so no real key is ever seen
+    pc_mic.open_stream = StandInStream
+    pc_mic.available = lambda: not HOLDER.get("no_mic")
     if RUN["hermes"] == "real":
         from bridge import hermes_gateway
 

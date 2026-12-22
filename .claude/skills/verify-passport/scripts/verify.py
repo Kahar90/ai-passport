@@ -288,7 +288,8 @@ def cmd_wait(run: Run, args) -> str:
     return run.ask("tree")
 
 
-def cmd_speak(run: Run, args) -> str:
+def speech(run: Run, args) -> str:
+    """A recording of what the user says."""
     wav = run.state / "tmp" / "speech.wav"
     if args.wav:
         shutil.copyfile(args.wav, wav)
@@ -297,7 +298,7 @@ def cmd_speak(run: Run, args) -> str:
             sound.setparams((1, 2, 16000, 0, "NONE", ""))
             sound.writeframes(bytes(2 * 16000 * 2))
     elif not args.text:
-        raise Problem("speak needs text, --wav or --silence")
+        raise Problem("this needs text, --wav or --silence")
     else:
         script = ("Add-Type -AssemblyName System.Speech;"
                   "$f=New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000,'Sixteen','Mono');"
@@ -305,7 +306,16 @@ def cmd_speak(run: Run, args) -> str:
                   "$s.SetOutputToWaveFile($env:VERIFY_WAV,$f);$s.Speak($env:VERIFY_TEXT);$s.Dispose()")
         subprocess.run(["powershell", "-NoProfile", "-Command", script], check=True, timeout=60,
                        env={**os.environ, "VERIFY_WAV": str(wav), "VERIFY_TEXT": args.text})
-    return run.ask("speak", wav=str(wav), button=args.button, cancel=args.cancel,
+    return str(wav)
+
+
+def cmd_hold(run: Run, args) -> str:
+    return run.ask("hold", key=args.key, wav=speech(run, args), hands_free=args.hands_free,
+                   cancel=args.cancel)
+
+
+def cmd_speak(run: Run, args) -> str:
+    return run.ask("speak", wav=speech(run, args), button=args.button, cancel=args.cancel,
                    lose=args.lose, cut=args.cut, fast=args.fast)
 
 
@@ -443,6 +453,18 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--lose", type=int, default=0, metavar="N", help="lose every Nth audio packet once")
     one.add_argument("--cut", type=int, default=0, metavar="N", help="drop the Bluetooth link after N packets")
     one.add_argument("--fast", action="store_true", help="send a long recording faster than real time")
+    one = add("hold", cmd_hold, "hold a key on this PC's keyboard, speak into its microphone, let go")
+    one.add_argument("key", choices=("dictate", "ask"), help="dictate: Right Ctrl   ask: Ctrl+Alt+Space")
+    one.add_argument("text", nargs="?", default="")
+    one.add_argument("--wav", help="a recording to use instead of the Windows voice")
+    one.add_argument("--silence", action="store_true", help="two seconds of nothing")
+    one.add_argument("--hands-free", action="store_true", help="tap twice, talk, tap once")
+    one.add_argument("--cancel", action="store_true", help="press Esc instead of letting go")
+    one = add("tap", simple("tap", "key", "times"), "tap a key on this PC's keyboard")
+    one.add_argument("key", help="dictate, ask, escape or a letter")
+    one.add_argument("--times", type=int, default=1)
+    one = add("mic", simple("mic", "mode"), "switch this PC's microphone")
+    one.add_argument("mode", choices=("on", "muted", "gone"))
     one = add("passport", simple("passport", "mode"), "switch the stand-in Passport")
     one.add_argument("mode", choices=("on", "off", "pairing"))
     one = add("packet", simple("packet", "hex"), "send these bytes from the Passport as they are")

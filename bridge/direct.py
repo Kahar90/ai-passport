@@ -26,7 +26,7 @@ import wave
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple
 
 from . import cells, sums
 from .ask import (
@@ -4647,6 +4647,15 @@ class DirectSink:
             if callable(notify):
                 notify("listening", None)
 
+    @property
+    def recording(self) -> bool:
+        return self._capturing
+
+    def set_snapshot(self, snapshot: Any) -> None:
+        """The selection, when it could only be read after the recording began."""
+        if self._capturing and self._kind == "edit" and snapshot is not None:
+            self._snapshot = snapshot
+
     def write(self, payload: bytes) -> None:
         if not self._capturing or self._overflow:
             return
@@ -4809,6 +4818,8 @@ class DirectControl:
         self._cancelled_edits: set = set()
         self._recording_edit = False
         self._closed = False
+        # The control of the other way in: the Passport's or the keyboard's.
+        self.other: Any = None
         self._session_lock = threading.Lock()
         self._session: Optional[int] = None
         self.presses = 0
@@ -4852,14 +4863,29 @@ class DirectControl:
         except Exception:
             return False
 
-    def press(self) -> None:
+    @property
+    def recording(self) -> bool:
+        return getattr(self._sink, "recording", False) is True
+
+    def _other_records(self) -> bool:
+        return self.other is not None and self.other.recording
+
+    def _take_over(self) -> None:
+        """What happens from now on is no news about the other one's last recording."""
+        if self.other is not None and not self._pipeline_is("any_busy"):
+            with self.other._session_lock:
+                self.other._session = None
+
+    def press(self, stops_task: bool = True) -> None:
+        """``stops_task`` is false for a key that people also press for other reasons."""
         if self._closed:
             raise DirectError("direct control is closed")
         stop = getattr(self._sink, "stop_task_press", None)
-        if callable(stop) and stop():
+        if stops_task and callable(stop) and stop():
             raise TaskStopPress("the press stopped the running task")
-        if self._pipeline_is("dictation_full", "busy"):
+        if self._other_records() or self._pipeline_is("dictation_full", "busy"):
             self._refuse()
+        self._take_over()
         self._epoch += 1
         self._recording_edit = False
         hwnd = self._focus.current()
@@ -4868,15 +4894,7 @@ class DirectControl:
         self._sink.begin(self._epoch, hwnd, self.is_valid)
         self.presses += 1
 
-    def press_edit(self) -> bool:
-        if self._closed:
-            return False
-        if not self.edit_available():
-            return False
-        if self._pipeline_is("ask_full", "ask_busy", "busy"):
-            self._refuse()
-        self._edit_epoch += 1
-        self._recording_edit = True
+    def _what_is_in_front(self) -> Tuple[Any, Any]:
         # Copying a selection and typing a dictation both use the clipboard.
         typing = getattr(self._pipeline, "_keystroke_lock", None)
         held = typing is not None and typing.acquire(timeout=1.0)
@@ -4888,9 +4906,33 @@ class DirectControl:
             if held:
                 typing.release()
         try:
-            window = self._focus.current()
+            return snapshot, self._focus.current()
         except Exception:
-            window = 0
+            return snapshot, 0
+
+    def finish_look(self, look: Any) -> None:
+        """Read the selection that needed Ctrl+C, now that the shortcut's keys are up."""
+        look.finish(clipboard=getattr(self._pipeline, "_keystroke_lock", None))
+        self._sink.set_snapshot(look.snapshot)
+
+    def press_edit(self, look: Any = None) -> bool:
+        """``look`` is what was in front already, from ``bridge.press``."""
+        if self._closed:
+            return False
+        if not self.edit_available():
+            return False
+        if self._other_records() or self._pipeline_is("ask_full", "ask_busy", "busy"):
+            self._refuse()
+        self._take_over()
+        self._edit_epoch += 1
+        self._recording_edit = True
+        if look is None:
+            snapshot, window = self._what_is_in_front()
+        elif look.own:  # spoken into the open box: it goes on with that talk
+            snapshot = None
+            window = getattr(getattr(self._pipeline, "conversation", None), "window", 0)
+        else:
+            snapshot, window = look.snapshot, look.window
         if not isinstance(window, int) or isinstance(window, bool):
             window = 0
         desktop_target = None

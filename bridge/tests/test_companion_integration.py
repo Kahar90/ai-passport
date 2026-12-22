@@ -77,7 +77,7 @@ class TriggerCompanionTests(unittest.TestCase):
         controller._snip_factory = lambda *a, **k: snip_calls.append(1)
         try:
             with patch.object(passport, "hermes_desktop_installed", return_value=False):
-                controller.trigger_companion()
+                controller.open_typed(controller.look())
             self.assertEqual(len(pipeline.companion_calls), 1)
             self.assertFalse(pipeline.companion_calls[0][1])
             self.assertEqual(snip_calls, [])

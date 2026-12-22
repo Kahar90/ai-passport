@@ -16,6 +16,7 @@ import tkinter.font as tkfont
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
+from . import controls
 from .progress import OUTCOMES
 
 if TYPE_CHECKING:
@@ -403,9 +404,7 @@ def pill_view(snapshot: Any) -> PillView:
             outcome=outcome,
         )
     if phase in EDIT_DONE_PHASES:
-        label, hint, warning, _detail, _name = EDIT_RESULTS.get(
-            outcome, EDIT_RESULTS["error"]
-        )
+        label, hint, warning, _detail, _name = _edit_result(outcome)
         return PillView(
             visible=True,
             stage="typed",
@@ -454,7 +453,7 @@ def breakdown_view(snapshot: Any) -> Optional[BreakdownView]:
             detail=(
                 "Listening for your instruction to edit the selection."
                 if editing
-                else "Listening on the Passport."
+                else "Listening."
             ),
             outcome_label="In progress",
             transcription=elapsed,
@@ -555,6 +554,11 @@ def breakdown_view(snapshot: Any) -> Optional[BreakdownView]:
     )
 
 
+def _edit_result(outcome: str) -> Tuple[str, str, bool, str, str]:
+    label, hint, warning, detail, name = EDIT_RESULTS.get(outcome, EDIT_RESULTS["error"])
+    return label, controls.in_words(hint), warning, controls.in_words(detail), name
+
+
 def _edit_breakdown(phase: str, outcome: str, snapshot: Any) -> BreakdownView:
     """Home-window rows for a voice edit: the spoken command, then the edit."""
 
@@ -619,7 +623,7 @@ def _edit_breakdown(phase: str, outcome: str, snapshot: Any) -> BreakdownView:
             live=True,
             **labels,
         )
-    _label, _hint, warning, detail, name = EDIT_RESULTS.get(outcome, EDIT_RESULTS["error"])
+    _label, _hint, warning, detail, name = _edit_result(outcome)
     command_ran = outcome != "select_text"
     edit_ran = _number(_field(snapshot, "polishing_s", 0.0)) > 0.0 or outcome in (
         "updated",

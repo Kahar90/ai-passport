@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw
 
+from . import controls
 from .layered import SceneWindow
 from .motion import SWAP
 from .overlay import _rgb
@@ -602,7 +603,7 @@ def panel_picture(
 
     detail = view.detail or {"consent": CONSENT_DETAIL}.get(view.state, "")
     if view.state == "waiting":
-        detail = f"{detail}\n{WAITING_DETAIL}".strip()
+        detail = f"{detail}\n{controls.in_words(WAITING_DETAIL)}".strip()
     footer = _px(ACTIONS_GAP_TOP, scale) + _px(BUTTON_HEIGHT, scale) + 2 * pad
     room = round((work_area[3] - work_area[1]) * (1 - BOTTOM_FRACTION)) - _px(BACKGROUND_MARGIN, scale)
     start, line_h = y + _px(BLOCK_GAP, scale), _px(DETAIL_LINE_H, scale)

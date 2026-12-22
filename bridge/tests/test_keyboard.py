@@ -1,0 +1,594 @@
+"""The keys and the PC's microphone: from a key press to the recording it makes."""
+
+import threading
+import time
+import unittest
+
+from bridge import controls, pc_mic
+from bridge.arrays import np
+from bridge.gestures import ESCAPE, SPACE, Gestures, State
+from bridge.keyboard import (
+    ASK_ID, VK_LCONTROL, VK_LWIN, VK_NOTHING, VK_RCONTROL, Keyboard, key_of,
+)
+from bridge.pc_voice import MUTED_TEXT, PcVoice
+
+LETTER_C = 0x43
+MOUSE = 0x01
+
+
+class Recorder:
+    """Writes down what the gestures asked for."""
+
+    def __init__(self):
+        self.did = []
+        self.speech = False
+
+    def heard(self):
+        return self.speech
+
+    def __getattr__(self, name):
+        return lambda: self.did.append(name)
+
+
+class FakeKeyboard(Keyboard):
+    """The real rules, with a list instead of Windows."""
+
+    def __init__(self, **settings):
+        self.now = 100.0
+        self.actions = Recorder()
+        self.held = set()
+        self.claimed = {}
+        self.locked = False
+        self.timer = False
+        super().__init__(self.actions, clock=lambda: self.now, **settings)
+
+    def _register(self, key_id, modifiers, vk):
+        self.claimed[key_id] = (modifiers, vk)
+        return True
+
+    def _unregister(self, key_id):
+        self.claimed.pop(key_id)
+
+    def _is_down(self, vk):
+        return vk in self.held
+
+    def _pc_locked(self):
+        return self.locked
+
+    def _press_nothing(self):
+        self.actions.did.append("no start menu")
+
+    def _run_timer(self, on):
+        self.timer = on
+
+    def down(self, vk):
+        self.held.add(vk)
+        self.on_key(vk, True)
+
+    def up(self, vk):
+        self.held.discard(vk)
+        self.on_key(vk, False)
+
+    def chord(self):
+        self.held |= {VK_LCONTROL, 0xA4, SPACE}
+        self.on_key(VK_LCONTROL, True)
+        self.on_key(0xA4, True)
+        self.on_hotkey(ASK_ID)
+
+    def wait(self, seconds):
+        end = self.now + seconds
+        while self.now < end and self.timer:
+            self.now += 0.015
+            self.on_tick()
+        self.now = max(self.now, end)
+
+    def tap(self, vk=VK_RCONTROL, seconds=0.08):
+        self.down(vk)
+        self.wait(seconds)
+        self.up(vk)
+
+    @property
+    def did(self):
+        done, self.actions.did = self.actions.did, []
+        return done
+
+
+class DictationKey(unittest.TestCase):
+    def setUp(self):
+        self.keys = FakeKeyboard()
+
+    def test_hold_talk_let_go(self):
+        self.keys.down(VK_RCONTROL)
+        self.assertEqual(self.keys.did, ["arm"])
+        self.keys.wait(2.0)
+        self.assertEqual(self.keys.did, ["dictate"])
+        self.keys.up(VK_RCONTROL)
+        self.assertEqual(self.keys.did, ["finish"])
+        self.assertFalse(self.keys.timer)
+        self.assertEqual(self.keys.claimed, {})
+
+    def test_a_held_key_repeats_without_a_second_recording(self):
+        self.keys.down(VK_RCONTROL)
+        for _ in range(20):
+            self.keys.wait(0.03)
+            self.keys.down(VK_RCONTROL)
+        self.assertEqual(self.keys.did, ["arm", "dictate"])
+
+    def test_two_taps_listen_until_the_next_tap(self):
+        self.keys.tap()
+        self.keys.wait(0.1)
+        self.keys.tap()
+        self.assertEqual(self.keys.did, ["arm", "dictate"])
+        self.keys.wait(60)
+        self.keys.tap(LETTER_C)  # typing goes on meanwhile
+        self.assertEqual(self.keys.did, [])
+        self.keys.tap()
+        self.assertEqual(self.keys.did, ["finish"])
+
+    def test_one_tap_does_nothing(self):
+        self.keys.tap()
+        self.keys.wait(1)
+        self.assertEqual(self.keys.did, ["arm", "disarm"])
+
+    def test_a_shortcut_makes_no_recording(self):
+        self.keys.down(VK_RCONTROL)
+        self.keys.wait(0.05)
+        self.keys.tap(LETTER_C)
+        self.keys.wait(1)
+        self.keys.up(VK_RCONTROL)
+        self.assertEqual(self.keys.did, ["arm", "disarm"])
+
+    def test_a_slow_shortcut_drops_the_recording(self):
+        self.keys.down(VK_RCONTROL)
+        self.keys.wait(0.8)
+        self.keys.tap(LETTER_C)
+        self.assertEqual(self.keys.did, ["arm", "dictate", "cancel"])
+        self.keys.wait(1)
+        self.keys.up(VK_RCONTROL)
+        self.assertEqual(self.keys.did, [])
+
+    def test_a_key_touched_while_talking_does_not_lose_the_words(self):
+        self.keys.down(VK_RCONTROL)
+        self.keys.wait(3)
+        self.keys.actions.speech = True
+        self.keys.tap(LETTER_C)
+        self.keys.up(VK_RCONTROL)
+        self.assertEqual(self.keys.did, ["arm", "dictate", "finish"])
+
+    def test_ctrl_click_makes_no_recording(self):
+        self.keys.down(VK_RCONTROL)
+        self.keys.wait(0.05)
+        self.keys.held.add(MOUSE)
+        self.keys.wait(0.5)
+        self.assertEqual(self.keys.did, ["arm", "disarm"])
+
+    def test_ctrl_after_another_key_is_a_shortcut_too(self):
+        self.keys.down(0xA0)  # Shift, then Ctrl
+        self.keys.down(VK_RCONTROL)
+        self.keys.wait(1)
+        self.assertEqual(self.keys.did, [])
+
+    def test_a_key_up_that_never_came_blocks_nothing(self):
+        self.keys.down(LETTER_C)
+        self.keys.held.clear()  # it went up on the lock screen
+        self.keys.down(VK_RCONTROL)
+        self.keys.wait(0.5)
+        self.assertEqual(self.keys.did, ["arm", "dictate"])
+
+    def test_a_lost_release_ends_the_recording(self):
+        self.keys.down(VK_RCONTROL)
+        self.keys.wait(2)
+        self.keys.held.clear()
+        self.keys.wait(0.2)
+        self.assertEqual(self.keys.did, ["arm", "dictate", "finish"])
+
+    def test_escape_drops_it_and_reaches_no_other_app(self):
+        self.keys.down(VK_RCONTROL)
+        self.keys.wait(1)
+        self.assertIn((0x4000, ESCAPE), self.keys.claimed.values())
+        self.keys.tap(ESCAPE)
+        self.assertEqual(self.keys.did, ["arm", "dictate", "cancel"])
+        self.assertEqual(self.keys.claimed, {})
+        self.keys.up(VK_RCONTROL)
+        self.assertEqual(self.keys.did, [])
+
+    def test_locking_the_pc_ends_a_hands_free_dictation(self):
+        self.keys.tap()
+        self.keys.tap()
+        self.keys.locked = True
+        self.keys.wait(1.5)
+        self.assertEqual(self.keys.did, ["arm", "dictate", "finish"])
+
+    def test_an_endless_recording_is_ended_and_kept(self):
+        self.keys.tap()
+        self.keys.tap()
+        self.keys.wait(300)
+        self.assertEqual(self.keys.did, ["arm", "dictate", "finish"])
+
+    def test_left_ctrl_is_no_dictation_key(self):
+        self.keys.down(VK_LCONTROL)
+        self.keys.wait(1)
+        self.assertEqual(self.keys.did, [])
+
+    def test_no_key_at_all(self):
+        self.keys.configure(dictation=None)
+        self.keys.tap()
+        self.assertEqual(self.keys.did, [])
+
+
+class CtrlWin(unittest.TestCase):
+    def setUp(self):
+        self.keys = FakeKeyboard(dictation="ctrl_win")
+
+    def test_hold_both(self):
+        self.keys.down(VK_LCONTROL)
+        self.keys.down(VK_LWIN)
+        self.keys.wait(1)
+        self.keys.up(VK_LWIN)
+        self.assertEqual(self.keys.did, ["arm", "no start menu", "dictate", "finish"])
+        self.keys.up(VK_LCONTROL)
+        self.assertEqual(self.keys.did, [])
+
+    def test_ctrl_alone_and_win_alone_do_nothing(self):
+        for key in (VK_LCONTROL, VK_LWIN):
+            self.keys.down(key)
+            self.keys.wait(1)
+            self.keys.up(key)
+        self.assertEqual(self.keys.did, [])
+
+    def test_a_windows_shortcut_makes_no_recording(self):
+        self.keys.down(VK_LCONTROL)
+        self.keys.down(VK_LWIN)
+        self.keys.down(0x27)  # Ctrl+Win+Right: next desktop
+        self.keys.wait(1)
+        self.assertEqual(self.keys.did, ["arm", "no start menu", "disarm"])
+
+    def test_the_key_without_a_meaning_ends_nothing(self):
+        self.keys.down(VK_LCONTROL)
+        self.keys.down(VK_LWIN)
+        self.keys.on_key(VK_NOTHING, True)
+        self.keys.on_key(VK_NOTHING, False)
+        self.keys.wait(1)
+        self.assertEqual(self.keys.did, ["arm", "no start menu", "dictate"])
+
+
+class RequestKeys(unittest.TestCase):
+    def setUp(self):
+        self.keys = FakeKeyboard()
+
+    def test_a_tap_opens_the_box_and_the_microphone_stays_off(self):
+        self.keys.chord()
+        self.keys.wait(0.09)
+        self.keys.up(SPACE)
+        self.assertEqual(self.keys.did, ["look", "open_box"])
+
+    def test_a_hold_listens(self):
+        self.keys.chord()
+        self.keys.wait(1)
+        self.assertEqual(self.keys.did, ["look", "arm", "speak"])
+        self.keys.up(SPACE)
+        self.assertEqual(self.keys.did, ["finish"])
+
+    def test_space_types_nothing_while_the_chord_comes_up(self):
+        self.keys.chord()
+        self.keys.wait(0.5)
+        self.keys.up(VK_LCONTROL)
+        self.keys.up(0xA4)
+        self.assertIn((0, SPACE), self.keys.claimed.values())
+        self.assertEqual(self.keys.did, ["look", "arm", "speak"])
+        self.keys.up(SPACE)
+        self.assertEqual(self.keys.did, ["finish"])
+        self.assertEqual(self.keys.claimed, {})
+
+    def test_right_ctrl_in_the_chord_is_a_request(self):
+        self.keys.down(VK_RCONTROL)
+        self.keys.down(0xA4)
+        self.keys.held.add(SPACE)
+        self.keys.on_hotkey(ASK_ID)
+        self.keys.wait(0.5)
+        self.keys.up(SPACE)
+        self.keys.up(VK_RCONTROL)
+        self.assertEqual(self.keys.did, ["arm", "disarm", "look", "arm", "speak", "finish"])
+
+    def test_the_request_keys_do_not_break_a_hands_free_dictation(self):
+        self.keys.tap()
+        self.keys.tap()
+        self.keys.chord()
+        self.keys.up(SPACE)
+        self.assertEqual(self.keys.did, ["arm", "dictate"])
+        self.assertIs(self.keys.gestures.state, State.LOCKED)
+
+    def test_turning_requests_off_gives_the_keys_back(self):
+        self.keys.configure(ask=False)
+        self.keys.configure(ask=True)
+        self.assertIn(ASK_ID, self.keys.claimed)
+        self.keys.configure(ask=False)
+        self.assertEqual(self.keys.claimed, {})
+        self.assertFalse(self.keys.ask_failed)
+
+
+class RawKeys(unittest.TestCase):
+    def test_left_and_right_are_told_apart(self):
+        self.assertEqual(key_of(0x11, 0x1D, 2), (VK_RCONTROL, True))
+        self.assertEqual(key_of(0x11, 0x1D, 3), (VK_RCONTROL, False))
+        self.assertEqual(key_of(0x11, 0x1D, 0), (VK_LCONTROL, True))
+        self.assertEqual(key_of(0x10, 0x36, 0), (0xA1, True))
+        self.assertIsNone(key_of(0xFF, 0x1D, 4))
+
+
+class FakeMic:
+    made = []
+
+    def __init__(self, on_sound):
+        self.say = on_sound
+        self.speech = True
+        self.peak = 4000
+        self.stopped = False
+        FakeMic.made.append(self)
+
+    def start(self):
+        if FakeMic.broken:
+            raise pc_mic.MicError("no")
+
+    def stop(self):
+        self.stopped = True
+
+
+class FakeSink:
+    min_frames = 2
+
+    def __init__(self):
+        self.packets = []
+        self.flushed = 0
+
+    def write(self, packet):
+        self.packets.append(packet)
+
+    def flush(self):
+        self.flushed += 1
+
+
+class Overlap(RuntimeError):
+    overlap = True
+
+
+class FakeControl:
+    def __init__(self):
+        self.did = []
+        self.busy = False
+
+    def press(self, stops_task=True):
+        if self.busy:
+            raise Overlap()
+        self.did.append("press")
+
+    def press_edit(self, look=None):
+        self.did.append(("press_edit", look))
+        return True
+
+    def finish_look(self, look):
+        self.did.append("finish_look")
+
+    def release(self):
+        self.did.append("release")
+
+    def abort(self):
+        self.did.append("abort")
+
+
+class Frames:
+    """Every block of sound is one packet."""
+
+    def feed(self, sound):
+        return [sound]
+
+    def finish(self):
+        return [b"end"]
+
+
+class Look:
+    own = False
+
+
+class PcVoiceTests(unittest.TestCase):
+    def setUp(self):
+        FakeMic.made, FakeMic.broken = [], False
+        self.sink, self.control = FakeSink(), FakeControl()
+        self.notices, self.boxes, self.found, self.waits = [], [], [], []
+        self.look = Look()
+        self.voice = PcVoice(
+            look=lambda: self.look, open_box=self.boxes.append, notify=self.notices.append,
+            starting=lambda: self.waits.append(1), mic_found=self.found.append,
+            mic=FakeMic, encoder=Frames, log=lambda *_: None)
+        self.voice.attach(self.sink, self.control)
+        self.addCleanup(self.voice.close)
+
+    def settle(self):
+        done = threading.Event()
+        self.voice._put(done.set)
+        self.assertTrue(done.wait(3))
+
+    def record(self, start, *sounds):
+        self.voice.arm()
+        self.settle()
+        FakeMic.made[-1].say(b"before")
+        start()
+        self.settle()
+        for sound in sounds:
+            FakeMic.made[-1].say(sound)
+
+    def test_what_was_said_before_the_key_was_certain_is_kept(self):
+        self.record(self.voice.dictate, b"one", b"two")
+        self.voice.finish()
+        self.settle()
+        self.assertEqual(self.sink.packets, [b"before", b"one", b"two", b"end"])
+        self.assertEqual(self.control.did, ["press", "release"])
+        self.assertEqual(self.sink.flushed, 1)
+        self.assertTrue(FakeMic.made[-1].stopped)
+
+    def test_the_last_word_is_not_cut(self):
+        self.record(self.voice.dictate, b"one")
+        self.voice.finish()
+        time.sleep(0.03)
+        FakeMic.made[-1].say(b"tail")
+        self.settle()
+        self.assertIn(b"tail", self.sink.packets)
+
+    def test_a_press_that_comes_while_the_last_one_ends_is_not_lost(self):
+        self.record(self.voice.dictate, b"one", b"two")
+        self.voice.finish()
+        time.sleep(0.03)
+        self.voice.arm()
+        self.voice.dictate()
+        self.settle()
+        time.sleep(0.2)
+        self.settle()
+        self.assertEqual(self.control.did, ["press", "release", "press"])
+        self.assertEqual(len(FakeMic.made), 2)
+
+    def test_cancel_sends_nothing(self):
+        self.record(self.voice.dictate, b"one")
+        self.voice.cancel()
+        self.settle()
+        self.assertEqual(self.control.did, ["press", "abort"])
+        self.assertEqual(self.sink.flushed, 0)
+
+    def test_a_short_silent_hold_ends_without_a_word(self):
+        self.record(self.voice.dictate, b"one", b"two")
+        FakeMic.made[-1].speech = False
+        self.voice.finish()
+        self.settle()
+        self.assertEqual(self.control.did, ["press", "abort"])
+        self.assertEqual(self.notices, [])
+
+    def test_a_muted_microphone_is_named(self):
+        self.record(self.voice.dictate, b"one", b"two")
+        FakeMic.made[-1].peak = 0
+        self.voice.finish()
+        self.settle()
+        self.assertEqual(self.notices, [MUTED_TEXT])
+        self.assertEqual(self.control.did, ["press", "abort"])
+
+    def test_no_microphone_is_said_once_for_each_press(self):
+        FakeMic.broken = True
+        self.voice.arm()
+        self.voice.dictate()
+        self.voice.finish()
+        self.settle()
+        self.assertEqual(len(self.notices), 1)
+        self.assertEqual(self.found, [False])
+        self.assertEqual(self.control.did, [])
+
+    def test_an_arm_that_leads_nowhere_says_nothing(self):
+        FakeMic.broken = True
+        self.voice.arm()
+        self.voice.disarm()
+        self.settle()
+        self.assertEqual(self.notices, [])
+
+    def test_a_refused_press_closes_the_microphone(self):
+        self.control.busy = True
+        self.record(self.voice.dictate, b"one")
+        self.voice.finish()
+        self.settle()
+        self.assertTrue(FakeMic.made[-1].stopped)
+        self.assertEqual((self.sink.packets, self.sink.flushed), ([], 0))
+
+    def test_before_the_session_is_there_it_says_so(self):
+        self.voice.attach(None, None)
+        self.voice.arm()
+        self.voice.dictate()
+        self.settle()
+        self.assertEqual(self.waits, [1])
+
+    def test_a_spoken_request_is_about_what_was_in_front(self):
+        self.voice.look()
+        self.record(self.voice.speak, b"one", b"two")
+        self.voice.finish()
+        self.settle()
+        self.assertEqual(self.control.did, [("press_edit", self.look), "finish_look", "release"])
+
+    def test_a_tap_opens_the_box_about_what_was_in_front(self):
+        self.voice.look()
+        self.voice.open_box()
+        end = time.monotonic() + 3
+        while not self.boxes and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(self.boxes, [self.look])
+        self.assertEqual(FakeMic.made, [])
+
+
+class Microphone(unittest.TestCase):
+    def tone(self, seconds, loudness=8000):
+        steps = np.arange(int(16000 * seconds))
+        return (np.sin(steps * 0.1) * loudness).astype("<i2").tobytes()
+
+    def test_packets_are_like_the_passports(self):
+        from bridge.protocol import MAX_AUDIO_BYTES
+
+        frames = pc_mic.OpusFrames()
+        sound, packets = self.tone(1.0), []
+        for at in range(0, len(sound), 640):
+            packets += frames.feed(sound[at:at + 640])
+        packets += frames.finish()
+        self.assertIn(len(packets), (17, 18))
+        self.assertTrue(all(0 < len(packet) <= MAX_AUDIO_BYTES for packet in packets))
+
+    def test_the_receiver_hears_what_was_said(self):
+        from bridge.audio import create_opus_decoder
+
+        frames = pc_mic.OpusFrames()
+        packets = frames.feed(self.tone(1.0)) + frames.finish()
+        decoder = create_opus_decoder()
+        heard = np.frombuffer(b"".join(decoder.decode(packet) for packet in packets), dtype="<i2")
+        self.assertGreater(int(np.abs(heard[4000:12000]).max()), 5000)
+
+    def test_a_silent_room_is_no_speech_and_a_voice_is(self):
+        mic = pc_mic.PcMic(lambda sound: None, open_stream=lambda callback: None)
+        room = (np.random.default_rng(1).normal(0, 25, 320)).astype("<i2").tobytes()
+        for _ in range(20):
+            mic._block(room, 320, None, None)
+        self.assertFalse(mic.speech)
+        self.assertGreater(mic.peak, pc_mic.SILENT_PEAK)
+        for _ in range(3):
+            mic._block(self.tone(0.02, 3000), 320, None, None)
+        self.assertTrue(mic.speech)
+
+    def test_nothing_arrives_after_stop(self):
+        heard = []
+        mic = pc_mic.PcMic(heard.append, open_stream=lambda callback: None)
+        mic.start()
+        mic.stop()
+        mic._block(b"\0" * 640, 320, None, None)
+        self.assertEqual(heard, [])
+
+
+class Texts(unittest.TestCase):
+    def setUp(self):
+        before = dict(controls._state)
+        self.addCleanup(lambda: controls._state.update(before))
+        controls.update(device=False, voice=False, typing=False, dictation="ctrl_right")
+
+    def test_the_ready_line_names_only_what_works(self):
+        self.assertEqual(controls.ready_text(), "")
+        self.assertFalse(controls.usable())
+        controls.update(typing=True)
+        self.assertIn("Press Ctrl+Alt+Space and type", controls.ready_text())
+        controls.update(voice=True)
+        self.assertTrue(controls.ready_text().startswith("Hold Right Ctrl and talk."))
+        controls.update(dictation="off")
+        self.assertTrue(controls.ready_text().startswith("Hold Ctrl+Alt+Space and ask"))
+        controls.update(dictation="ctrl_win", device=True)
+        self.assertTrue(controls.ready_text().startswith("Hold \u25b2 on the Passport, or Ctrl+Win, and"))
+
+    def test_texts_for_the_buttons_name_the_keys_instead(self):
+        text = "Hold \u25bc and say it again."
+        self.assertEqual(controls.in_words(text), text)
+        controls.update(voice=True, typing=True)
+        self.assertEqual(controls.in_words(text), "Hold Ctrl+Alt+Space and say it again.")
+        controls.update(device=True)
+        self.assertEqual(controls.in_words(text), text)
+
+
+if __name__ == "__main__":
+    unittest.main()

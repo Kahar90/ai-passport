@@ -47,17 +47,24 @@ class Look:
     def elsewhere(self) -> "Look":
         return replace(self, window=0, snapshot=None, app="", own=False, adapter=None)
 
-    def finish(self, quick: bool = False) -> None:
-        """Ask the app with Ctrl+C where that is the only way. Waits for the keys to be up."""
+    def finish(self, quick: bool = False, clipboard: Any = None) -> None:
+        """Ask the app with Ctrl+C where that is the only way. Waits for the keys to be up.
+
+        ``clipboard`` is the lock of whoever else may be using it to type a dictation.
+        """
 
         adapter, self.adapter = self.adapter, None
         needs = getattr(adapter, "needs_copy", None)
         if self.own or not callable(needs) or self.snapshot is None or not needs(self.snapshot):
             return
+        held = clipboard is not None and clipboard.acquire(timeout=1.0)
         try:
             self.snapshot = adapter.copy(QUICK_COPY_SECONDS) if quick else adapter.copy()
         except Exception:
             pass
+        finally:
+            if held:
+                clipboard.release()
 
 
 def look(

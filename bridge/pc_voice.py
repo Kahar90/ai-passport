@@ -1,0 +1,301 @@
+"""Dictation and spoken requests with the PC's microphone and keyboard.
+
+The Passport and the keyboard are two ways in to the same place: each has its own
+recorder (a DirectSink with its DirectControl), and both hand their sound to one
+DirectPipeline. So a Bluetooth link that drops never touches what the PC records.
+
+The keyboard's thread calls the Actions of ``bridge.gestures``. They only put work
+in line; one thread does it in order, so an early release waits for the start.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from collections import deque
+from concurrent.futures import Future
+from typing import Any, Callable, Deque, Optional
+
+from .pc_mic import SILENT_PEAK, MicError, OpusFrames, PcMic
+
+# Sound from before the recording started: the microphone opens on the key press.
+KEEP_BEFORE_MS = 400
+# People let go of the key while the last word is still ringing.
+TAIL_SECONDS = 0.10
+# A silent press this short was a shortcut that never came, so it ends quietly.
+SHORT_SECONDS = 1.2
+LOOK_SECONDS = 1.5
+MIC_TEXT = (
+    "Passport can't use this PC's microphone. Check Windows Settings, Privacy & security, Microphone."
+)
+MUTED_TEXT = "This PC's microphone gives no sound. Check that it isn't muted."
+
+
+class PcVoice:
+    def __init__(
+        self,
+        *,
+        look: Callable[[], Any],
+        open_box: Callable[[Any], None],
+        notify: Callable[[str], None] = lambda message: None,
+        starting: Callable[[], None] = lambda: None,
+        mic_found: Callable[[bool], None] = lambda found: None,
+        mic: Callable[[Callable[[bytes], None]], Any] = PcMic,
+        encoder: Callable[[], Any] = OpusFrames,
+        clock: Callable[[], float] = time.monotonic,
+        log: Callable[[str, int], None] = lambda name, number: print(f"event {name} {number}", flush=True),
+    ) -> None:
+        self._look = look
+        self._open_box = open_box
+        self._notify = notify
+        self._starting = starting
+        self._mic_found = mic_found
+        self._new_mic = mic
+        self._new_encoder = encoder
+        self._clock = clock
+        self._log = log
+        # Work to do, a (microphone, sound) pair, or None at the end.
+        self._work: "queue.Queue[Any]" = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+        self._sink: Any = None
+        self._control: Any = None
+        self._mic: Any = None
+        self._mic_error = False
+        self._before: Deque[bytes] = deque()
+        self._before_bytes = 0
+        self._encoder: Any = None
+        self._recording = False
+        self._began = 0.0
+        self._packets = 0
+        self._seen: "Future[Any]" = Future()
+        self._request: Any = None  # the look of the spoken request that is being recorded
+        self._opened = 0.0
+
+    # -- the pipeline comes and goes with each session ---------------------------
+
+    def attach(self, sink: Any, control: Any) -> None:
+        self._put(lambda: self._attach(sink, control))
+
+    def _attach(self, sink: Any, control: Any) -> None:
+        if self._recording:
+            self._drop()
+        self._sink, self._control = sink, control
+
+    @property
+    def recording(self) -> bool:
+        return self._recording
+
+    def close(self) -> None:
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            self._work.put(self._drop)
+            self._work.put(None)
+            thread.join(1.0)
+
+    def _put(self, work: Callable[[], None]) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="passport-pc-voice", daemon=True)
+            self._thread.start()
+        self._work.put(work)
+
+    def _run(self) -> None:
+        while (work := self._work.get()) is not None:
+            try:
+                self._sound(*work) if isinstance(work, tuple) else work()
+            except Exception as exc:
+                self._log(f"pc_voice_error_{type(exc).__name__}", 0)
+                try:
+                    self._drop()
+                except Exception:
+                    pass
+
+    # -- Actions, called on the keyboard's thread --------------------------------
+
+    def arm(self) -> None:
+        self._put(self._arm)
+
+    def disarm(self) -> None:
+        self._put(self._close_mic)
+
+    def dictate(self) -> None:
+        self._put(lambda: self._start(self._press_dictation))
+
+    def look(self) -> None:
+        """Look at once: a moment later the user may be somewhere else."""
+        seen: "Future[Any]" = Future()
+        self._seen = seen
+
+        def work() -> None:
+            try:
+                seen.set_result(self._look())
+            except Exception as exc:
+                seen.set_exception(exc)
+
+        threading.Thread(target=work, name="passport-look", daemon=True).start()
+
+    def open_box(self) -> None:
+        seen = self._seen
+
+        def work() -> None:
+            try:
+                self._open_box(seen.result(LOOK_SECONDS))
+            except Exception as exc:
+                self._log(f"box_error_{type(exc).__name__}", 0)
+
+        threading.Thread(target=work, name="passport-open-box", daemon=True).start()
+
+    def speak(self) -> None:
+        seen = self._seen
+        self._put(lambda: self._start(lambda: self._press_request(seen)))
+
+    def finish(self) -> None:
+        self._put(self._finish)
+
+    def cancel(self) -> None:
+        self._put(self._drop)
+
+    def heard(self) -> bool:
+        mic = self._mic
+        return bool(mic is not None and mic.speech)
+
+    # -- the work, all on one thread ---------------------------------------------
+
+    def _arm(self) -> None:
+        if self._mic is not None or self._recording:
+            return
+        self._before.clear()
+        self._before_bytes = 0
+        self._mic_error = False
+        started = self._clock()
+        # The callback runs on the sound driver's thread and only passes the sound on.
+        mic = self._new_mic(lambda sound: self._work.put((mic, sound)))
+        try:
+            mic.start()
+        except MicError:
+            self._mic_error = True
+            return
+        self._mic = mic
+        self._opened = self._clock() - started
+
+    def _close_mic(self) -> None:
+        mic, self._mic = self._mic, None
+        if mic is not None:
+            mic.stop()
+        self._before.clear()
+        self._before_bytes = 0
+
+    def _sound(self, mic: Any, sound: bytes) -> None:
+        if mic is not self._mic:
+            return
+        if self._recording:
+            self._send(self._encoder.feed(sound))
+            return
+        self._before.append(sound)
+        self._before_bytes += len(sound)
+        while self._before_bytes > KEEP_BEFORE_MS * 32:  # 16 samples a millisecond, 2 bytes each
+            self._before_bytes -= len(self._before.popleft())
+
+    def _send(self, packets: Any) -> None:
+        for packet in packets:
+            self._sink.write(packet)
+            self._packets += 1
+
+    def _start(self, press: Callable[[], Any]) -> None:
+        self._arm()
+        if self._mic is None:
+            if self._mic_error:
+                self._log("mic_error", 0)
+                self._mic_found(False)
+                self._notify(MIC_TEXT)
+            return
+        if self._control is None:
+            self._close_mic()
+            self._starting()
+            return
+        self._request = None
+        self._encoder = self._new_encoder()
+        self._packets = 0
+        try:
+            if press() is False:  # requests can't be taken yet
+                self._close_mic()
+                self._starting()
+                return
+        except Exception as exc:
+            self._close_mic()
+            if getattr(exc, "overlap", False) is True:
+                return  # the control has said so
+            raise
+        self._mic_found(True)
+        self._recording = True
+        self._began = self._clock()
+        self._log("mic_ms", int(self._opened * 1000))
+        before, self._before = list(self._before), deque()
+        self._before_bytes = 0
+        for sound in before:
+            self._send(self._encoder.feed(sound))
+
+    def _press_dictation(self) -> None:
+        self._control.press(stops_task=False)
+
+    def _press_request(self, seen: "Future[Any]") -> bool:
+        try:
+            look = seen.result(LOOK_SECONDS)
+        except Exception:
+            look = None
+        self._request = look
+        return self._control.press_edit(look=look)
+
+    def _finish(self) -> None:
+        mic = self._mic
+        if not self._recording or mic is None:
+            self._close_mic()
+            return
+        self._listen_on(TAIL_SECONDS)
+        silent = not mic.speech
+        if silent and self._clock() - self._began < SHORT_SECONDS:
+            self._drop()
+            return
+        self._send(self._encoder.finish())
+        self._recording = False
+        self._close_mic()
+        if self._packets < getattr(self._sink, "min_frames", 0):
+            self._control.abort()
+            return
+        if mic.peak <= SILENT_PEAK:
+            self._control.abort()
+            self._log("mic_muted", mic.peak)
+            self._notify(MUTED_TEXT)
+            return
+        look, self._request = self._request, None
+        if look is not None and not look.own:
+            # Only now are the shortcut's keys up, so the app can be asked with Ctrl+C.
+            self._control.finish_look(look)
+        self._sink.flush()
+        self._control.release()
+
+    def _listen_on(self, seconds: float) -> None:
+        """Take in the sound that is still on its way."""
+        end = self._clock() + seconds
+        later = []
+        while (left := end - self._clock()) > 0:
+            try:
+                work = self._work.get(timeout=left)
+            except queue.Empty:
+                break
+            if isinstance(work, tuple):
+                self._sound(*work)
+            else:
+                later.append(work)  # a press that came meanwhile, for after this recording
+        for work in later:
+            self._work.put(work)
+
+    def _drop(self) -> None:
+        recording, self._recording = self._recording, False
+        self._close_mic()
+        self._request = None
+        if recording and self._control is not None:
+            self._control.abort()
+
+
+__all__ = ["MIC_TEXT", "MUTED_TEXT", "PcVoice"]

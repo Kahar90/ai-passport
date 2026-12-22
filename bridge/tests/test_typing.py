@@ -134,7 +134,7 @@ class Typing(unittest.TestCase):
     def tap(self, window=None):
         if window is not None:
             self.world.front = window
-        self.controller.trigger_companion()
+        self.controller.open_typed(self.controller.look())
 
     def ask(self, words, answer):
         self.asker.results.append(answer)
@@ -431,12 +431,12 @@ class Looking(unittest.TestCase):
 
 class Wording(unittest.TestCase):
     def setUp(self):
-        self.addCleanup(controls.update, device=False, voice=False)
+        self.addCleanup(controls.update, device=False, voice=False, typing=False)
 
     def test_names_only_what_is_there(self):
         controls.update(device=False, voice=False)
         self.assertEqual(controls.ask_hint(), "Esc to close")
-        controls.update(voice=True)
+        controls.update(voice=True, typing=True)
         self.assertEqual(controls.ask_hint(), "Hold Ctrl+Alt+Space to speak \u00b7 Esc to close")
         self.assertEqual(controls.dictate(), "Right Ctrl")
         controls.update(device=True)

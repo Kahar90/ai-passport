@@ -552,7 +552,7 @@ class UiOverlayTests(unittest.TestCase):
             str(home._breakdown_icon["transcription"].cget("foreground")),
             ui_module.DOT["recording"],
         )
-        self.assertEqual(home.title.cget("text"), "Connected")
+        self.assertEqual(home.title.cget("text"), "Ready")
         self.assertFalse(home.detail.winfo_manager())
 
         self.progress.set(total_s=3.4)
@@ -726,7 +726,7 @@ class UiOverlayTests(unittest.TestCase):
         )
         self._status()
         self.assertEqual(home._breakdown_heading.cget("text"), "Polishing")
-        self.assertEqual(home.title.cget("text"), "Connected")
+        self.assertEqual(home.title.cget("text"), "Ready")
         self.assertFalse(home.detail.winfo_manager())
         self.assertEqual(home._breakdown_total.cget("text"), "5s total")
         self.assertEqual(home._breakdown_time["transcription"].cget("text"), "3s")

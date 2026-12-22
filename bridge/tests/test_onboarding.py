@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from bridge import controls
 from bridge.config import Config
 from bridge.direct import MinutesNotFoundError
 from bridge.onboarding import (
@@ -21,6 +22,7 @@ from bridge.onboarding import (
     SubmitCode,
     SubmitName,
     TryAgain,
+    UseKeyboard,
     transition,
 )
 from bridge.pairing import PairOutcome
@@ -111,7 +113,7 @@ class PagesTests(unittest.TestCase):
         self.assertEqual(page.image, "menu-pair")
         self.assertIn("Pair a computer", page.body)
         # The companion works without the hardware, so setup never traps the user here.
-        self.assertEqual(page.button, "Use without a Passport")
+        self.assertEqual(page.button, "No, use my keyboard")
 
     def test_failed_step_shows_the_reason(self):
         failed = SetupState(step=Step.FAILED, error=FAILURES[PairOutcome.REJECTED])
@@ -195,6 +197,29 @@ class ControllerTests(unittest.TestCase):
         h.controller.dispatch(SubmitName("PC"))
         h.pump_until(Step.CODE)
         self.assertEqual(h.pair_calls, [ADDRESS])
+
+    def test_without_a_passport_setup_ends_with_the_keyboard(self):
+        h = Harness(self, scans=())
+        h.controller.dispatch(SubmitName("PC"))
+        h.pump_until(Step.FIND)
+        h.controller.dispatch(UseKeyboard())
+        self.assertEqual(h.controller.state.step, Step.DONE)
+        self.assertEqual((h.paired, h.pair_calls), (1, []))
+        h.controller.dispatch(ScanFinished(address=ADDRESS))  # the last scan ends late
+        self.assertEqual(h.controller.state.step, Step.DONE)
+
+    def test_the_last_page_names_the_keys_or_the_buttons(self):
+        before = dict(controls._state)
+        self.addCleanup(lambda: controls._state.update(before))
+        controls.update(device=False, voice=True, typing=True, dictation="ctrl_right")
+        page = page_for(SetupState(step=Step.DONE))
+        self.assertTrue(page.try_it)
+        self.assertFalse(page.image)
+        self.assertIn("Hold Right Ctrl", page.body)
+        self.assertIn("tap Ctrl+Alt+Space", page.body)
+        self.assertIn("on the Passport", page_for(SetupState(step=Step.DONE, address=ADDRESS)).body)
+        controls.update(voice=False)
+        self.assertFalse(page_for(SetupState(step=Step.DONE)).try_it)
 
     def test_missing_minutes_is_checked_again_on_request(self):
         h = Harness(self, minutes=False)

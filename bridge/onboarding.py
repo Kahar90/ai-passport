@@ -86,6 +86,11 @@ class TryAgain:
     pass
 
 
+@dataclass(frozen=True)
+class UseKeyboard:
+    """There is no Passport: this PC's keyboard and microphone do everything."""
+
+
 Event = Union[
     SubmitName,
     MinutesChecked,
@@ -95,6 +100,7 @@ Event = Union[
     SubmitCode,
     PairFinished,
     TryAgain,
+    UseKeyboard,
 ]
 
 FAILURES = {
@@ -140,6 +146,8 @@ def transition(state: SetupState, event: Event) -> SetupState:
         if event.outcome is PairOutcome.PAIRED:
             return replace(state, step=Step.DONE, error="")
         return replace(state, step=Step.FAILED, error=FAILURES[event.outcome])
+    if isinstance(event, UseKeyboard) and step is Step.FIND:
+        return replace(state, step=Step.DONE, address="", error="")
     if isinstance(event, TryAgain) and step is Step.FAILED:
         return replace(state, step=Step.FIND, address="", error="")
     return state
@@ -315,5 +323,6 @@ __all__: Tuple[str, ...] = (
     "SubmitCode",
     "SubmitName",
     "TryAgain",
+    "UseKeyboard",
     "transition",
 )
