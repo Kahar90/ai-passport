@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from . import raw_config
+
 NAME_MAX_BYTES = 20
 MODES = ("direct", "cable")
 # Saving one setting reads the others first, and settings are saved from several threads.
@@ -24,11 +26,11 @@ class Config:
 
 
 def app_dir() -> Path:
-    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Passport"
+    return Path(raw_config.path()).parent
 
 
 def config_path() -> Path:
-    return app_dir() / "config.json"
+    return Path(raw_config.path())
 
 
 def clean_name(raw: str) -> str:
@@ -45,31 +47,13 @@ def default_name() -> str:
 
 
 def backup_path(path: Optional[Path] = None) -> Path:
-    target = path or config_path()
-    return target.with_name(target.name + ".bak")
-
-
-def _read_dict(path: Path) -> Optional[dict]:
-    try:
-        # Notepad and PowerShell can put a byte order mark in front.
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, RecursionError):
-        return None
-    return raw if isinstance(raw, dict) else None
+    return Path(raw_config.backup(str(path or config_path())))
 
 
 def read_raw(path: Optional[Path] = None) -> dict:
-    """Every saved key, or an empty dict before setup has run.
+    """Every saved key, or an empty dict before setup has run."""
 
-    A damaged file falls back to the copy of the last good save, so a crash or
-    a full disk does not send the user through setup again.
-    """
-
-    target = Path(path or config_path())
-    raw = _read_dict(target)
-    if raw is None and target.exists():
-        raw = _read_dict(backup_path(target))
-    return raw or {}
+    return raw_config.read(str(path or config_path()))
 
 
 def _replace_file(target: Path, text: str) -> None:
@@ -105,8 +89,8 @@ def keep_backup(path: Optional[Path] = None) -> None:
     """Copy readable settings once, for files written before backups existed."""
 
     target = Path(path or config_path())
-    raw = _read_dict(target)
-    if raw is None or _read_dict(backup_path(target)) == raw:
+    raw = raw_config.read_dict(str(target))
+    if raw is None or raw_config.read_dict(str(backup_path(target))) == raw:
         return
     try:
         _replace_file(backup_path(target), json.dumps(raw))

@@ -12,9 +12,12 @@ import sys
 import threading
 import time
 from ctypes import wintypes
-from typing import Any, Callable, Dict, Optional, Set
 
 from .gestures import ESCAPE, SPACE, Actions, Gestures
+
+TYPE_CHECKING = False  # typing would take longer to import than this module
+if TYPE_CHECKING:
+    from typing import Any, Callable, Dict, Optional, Set
 
 VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN = 0xA2, 0xA3, 0x5B, 0x5C
 VK_LALT, VK_RALT = 0xA4, 0xA5
@@ -100,6 +103,9 @@ class Keyboard:
         done = threading.Event()
 
         def work() -> None:
+            if dictation in ("", self._dictation) and ask in (None, self._ask):
+                done.set()  # nothing new, so what the user is saying right now goes on
+                return
             self.gestures.reset()
             if dictation != "":
                 self._dictation = dictation

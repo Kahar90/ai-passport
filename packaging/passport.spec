@@ -93,6 +93,10 @@ a = Analysis(
     excludes=[],
     noarchive=False,
 )
+# These hooks of PyInstaller run before Passport and take 50 ms. They serve multiprocessing,
+# pkgutil and reading source code, which Passport doesn't use.
+SLOW_HOOKS = ("pyi_rth_multiprocessing", "pyi_rth_pkgutil", "pyi_rth_inspect")
+a.scripts = [script for script in a.scripts if script[0] not in SLOW_HOOKS]
 pyz = PYZ(a.pure)
 
 # The download carries a second, small exe. It is the one that setup installs: it runs from

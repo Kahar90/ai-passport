@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+if __name__ == "__main__":
+    import sys
+
+    from bridge import early
+
+    _EARLY = early.begin(sys.argv[1:])  # the keys listen while the rest of this file loads
+
 import copy
 import ctypes
 import faulthandler
@@ -3662,6 +3669,7 @@ def run_tray(
     load_passport_known: Callable[[], bool] = load_passport_known,
     scope_registry: Any = None,
     on_session_end: Optional[Callable[[], None]] = None,
+    early: Any = None,
 ) -> int:
     """Tk owns the main thread; the tray icon runs on its own thread."""
 
@@ -3841,6 +3849,7 @@ def run_tray(
     except Exception:
         pass
     pc_mic_state = {"found": True}
+    starting = {"now": not first_run}  # until the first session begins
     voice: Any = None
     if keyboard is None and ui_root is not None:
         from bridge import keyboard as keyboard_module
@@ -3851,15 +3860,20 @@ def run_tray(
                 pc_mic_state["found"] = found
                 refresh()
 
-        voice = pc_voice.PcVoice(
+        parts: Dict[str, Any] = dict(
             look=ask_controller.look,
             open_box=ask_controller.open_typed,
             notify=lambda message: notify(message),
             starting=lambda: notify(STARTING_TEXT if launcher.mode == "direct" else CABLE_TEXT),
             mic_found=mic_found,
+            coming=lambda: launcher.mode == "direct" and (starting["now"] or launcher.state != "stopped"),
         )
+        if early is not None:
+            voice, keyboard = early.connect(**parts), early.keyboard
+        else:
+            voice = pc_voice.PcVoice(**parts)
+            keyboard = keyboard_module.Keyboard(voice, dictation=dictation["key"], ask=ask_enabled)
         ask_controller.set_voice(voice)
-        keyboard = keyboard_module.Keyboard(voice, dictation=dictation["key"], ask=ask_enabled)
 
     def sync_controls() -> None:
         """Say which keys work, so that every hint names keys that do."""
@@ -4382,8 +4396,11 @@ def run_tray(
         open_setup()
     else:
         launcher.start(args)
+    starting["now"] = False
     if keyboard is not None:
         _quietly(keyboard.start)
+        if early is not None:
+            print(f"keys_ms {early.keys_ms()}", flush=True)
         print(f"keyboard listening={keyboard.listening} request_keys={not keyboard.ask_failed}", flush=True)
         if keyboard.ask_failed:
             notify(ASK_KEYS_TAKEN_TEXT)
@@ -4429,7 +4446,7 @@ def run_tray(
     return 0
 
 
-def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
+def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli, early: Any = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if "--quit" in raw:
         instance = single_instance.claim()
@@ -4451,7 +4468,7 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
         if code is None:
             return 0
         return int(code) if isinstance(code, int) else 1
-    instance = single_instance.claim()
+    instance = early.instance if early is not None else single_instance.claim()
     if instance is not None and not instance.first:
         instance.ask_first_to_show()
         return 0
@@ -4496,6 +4513,7 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli) -> int:
             first_run=needs_setup(),
             scope_registry=scope_registry,
             on_session_end=lambda: handle_session_end(run),
+            early=early,
         )
         return code
     finally:
@@ -4549,4 +4567,4 @@ class _TimestampedLog:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(early=_EARLY))
