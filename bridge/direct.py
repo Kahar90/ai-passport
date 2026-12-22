@@ -1428,6 +1428,7 @@ class DirectPipeline:
         self._lock = threading.Lock()
         self._busy = False
         self._dictations = 0  # running and waiting
+        self._recording_dictation = False
         self._closed = False
         self._edit_active = False
         self._executor: Optional[ThreadPoolExecutor] = None
@@ -1611,11 +1612,28 @@ class DirectPipeline:
     def expect_dictation(self) -> None:
         """The user has begun to talk: get ready what the end of a dictation needs."""
 
+        with self._lock:
+            self._recording_dictation = True
         get_ready = getattr(self._polisher, "get_ready", None)
         if callable(get_ready) and self._should_polish():
             get_ready()
 
     def expect_nothing(self) -> None:
+        """The recording ended without words to work on."""
+
+        with self._lock:
+            self._recording_dictation = False
+        self._let_go_unused()
+
+    def _let_go_unused(self) -> None:
+        """End a Minutes that waits for a text, once no text can come for it any more.
+
+        Polishing can be turned off while the user talks, so an ordinary end counts too.
+        """
+
+        with self._lock:
+            if not self._closed and (self._recording_dictation or self._dictations):
+                return
         let_go = getattr(self._polisher, "let_go", None)
         if callable(let_go):
             let_go()
@@ -1956,6 +1974,7 @@ class DirectPipeline:
                         max_workers=1, thread_name_prefix="bridge-dictation"
                     )
                 self._dictations += 1
+                self._recording_dictation = False
                 self._recordings += 1
                 number = self._recordings
                 self._refresh_idle_locked()
@@ -1985,6 +2004,7 @@ class DirectPipeline:
             with self._lock:
                 self._dictations -= 1
                 self._refresh_idle_locked()
+            self._let_go_unused()
             return False
         return True
 
@@ -4372,7 +4392,6 @@ class DirectPipeline:
             finished_at = time.monotonic()
             if not accepted:
                 cancel_session()
-                self.expect_nothing()
                 if progress_job is not None:
                     if last_event == "cancelled":
                         self._progress_cancel(progress_job)
@@ -4397,6 +4416,7 @@ class DirectPipeline:
                     self._active_dictation_session = None
                 self._dictations -= 1
                 self._refresh_idle_locked()
+            self._let_go_unused()
 
     def wait_idle(self, timeout: Optional[float] = None) -> bool:
         return self._idle.wait(timeout)
@@ -4694,6 +4714,8 @@ class DirectSink:
         note = self._task_active() or (not selected and self._task_takes_notes())
         if selected and not note:
             self._put_away_task_result()
+        if self._capturing:
+            self._expect_nothing()
         self._stop_recording()
         self._capturing = True
         self.handed_over = False
@@ -4765,6 +4787,7 @@ class DirectSink:
             self._session = None
             self._cancel_session(session)
             self._stop_recording()
+            self._expect_nothing()
             return
         self._frames.append(data)
         self._bytes += len(data)
@@ -4809,6 +4832,7 @@ class DirectSink:
         if overflow or not frames:
             self._cancel_session(session)
             self._stop_recording()
+            self._expect_nothing()
             if metered:
                 self._end_companion()
             return
@@ -4853,11 +4877,18 @@ class DirectSink:
             if session is not None:
                 self._cancel_session(session)
             self._cancel_progress(handoff_job)
+            self._expect_nothing()
             raise
         if accepted is False:
             if session is not None:
                 self._cancel_session(session)
             self._cancel_progress(handoff_job)
+            self._expect_nothing()
+
+    def _expect_nothing(self) -> None:
+        expect_nothing = getattr(self._pipeline, "expect_nothing", None)
+        if callable(expect_nothing):
+            expect_nothing()
 
     def salvage(self) -> None:
         """The link failed mid-recording: hand over what was heard before abort()."""
@@ -4880,9 +4911,7 @@ class DirectSink:
         metered, self._meter_active = self._meter_active, False
         self._cancel_session(session)
         self._stop_recording()
-        expect_nothing = getattr(self._pipeline, "expect_nothing", None)
-        if callable(expect_nothing):
-            expect_nothing()
+        self._expect_nothing()
         if metered:
             self._end_companion()
 

@@ -23,8 +23,9 @@ from .pc_mic import SILENT_PEAK, MicError, OpusFrames, PcMic
 KEEP_BEFORE_MS = 400
 # People let go of the key while the last word is still ringing.
 TAIL_SECONDS = 0.10
-# After this many quiet blocks of 20 ms no word rings on, so only the sound that Windows
-# still holds has to come in.
+# After this many blocks of 20 ms with nothing but the quiet room, no word rings on, so only
+# the sound that Windows still holds has to come in. Any sound in it brings back the full wait.
+# What the shorter wait leaves out is at most 40 ms behind 220 ms of quiet: no word fits there.
 QUIET_BLOCKS = 8
 # A silent press this short was a shortcut that never came, so it ends quietly.
 SHORT_SECONDS = 1.2

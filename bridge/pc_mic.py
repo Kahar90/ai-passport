@@ -11,6 +11,7 @@ from typing import Any, Callable, List, Optional
 
 from .arrays import np
 from .audio import FRAME_BYTES, FRAME_MS, SAMPLE_RATE
+from .room import Room
 
 BIT_RATE = 16000  # 120 bytes in 60 ms, the most that a packet may hold
 BLOCK_MS = 20
@@ -85,7 +86,7 @@ class PcMic:
         self._running = True
         self._loud = 0
         self._room = 0.0
-        self.quiet_blocks = 0  # since the last loud one
+        self._quiet = Room()
         self.delay = 0.06  # how old sound can be when it arrives
         self.speech = False
         self.peak = 0
@@ -96,6 +97,11 @@ class PcMic:
             self.delay = float(getattr(self._stream, "latency", 0.04)) + BLOCK_MS / 1000
         except Exception as exc:
             raise MicError(type(exc).__name__) from exc
+
+    @property
+    def quiet_blocks(self) -> int:
+        """Blocks in a row, up to now, with nothing but the quiet room in them."""
+        return self._quiet.still
 
     def _block(self, data: Any, _frames: int, _time: Any, _status: Any) -> None:
         if not self._running:
@@ -109,7 +115,7 @@ class PcMic:
                 self._room = min(self._room or level, level)
             loud = level >= max(SPEECH_RMS, self._room * SPEECH_OVER_ROOM)
             self._loud = self._loud + 1 if loud else 0
-            self.quiet_blocks = 0 if loud else self.quiet_blocks + 1
+            self._quiet.hear(sound)
             if self._loud >= SPEECH_BLOCKS:
                 self.speech = True
         self._on_sound(sound)

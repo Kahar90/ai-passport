@@ -472,6 +472,32 @@ class FastDictationTests(unittest.TestCase):
         session.wait_result(5)
         self.assertAlmostEqual(self.factory.instances[0].runs[-1]["audio_seconds"], 27 * 0.06, delta=0.03)
 
+    def heard(self, *parts):
+        """The seconds of sound that the last run got, for (level, blocks of 60 ms) parts."""
+        session = self.build_engine().begin_session()
+        self.decoders[-1].decode = lambda payload: struct.pack("<h", payload[0] * 10) * SAMPLE_FRAMES
+        for level, blocks in parts:
+            for _ in range(blocks):
+                session.append(bytes([level // 10]))
+        session.finalize()
+        session.wait_result(5)
+        return self.factory.instances[-1].runs[-1]["audio_seconds"]
+
+    def test_a_quieter_word_after_a_fading_one_is_not_lost(self):
+        # The fade would once have raised the limit so far that the second word was "quiet".
+        fade = ((2000, 10), (300, 1), (50, 1), (30, 1))
+        for pause, word in ((20, 50), (10, 60), (20, 40), (10, 30)):
+            with self.subTest(pause=pause, word=word):
+                parts = fade + ((pause, 4), (word, 6))
+                whole = sum(blocks for _level, blocks in parts) * 0.06
+                heard = self.heard(*parts)
+                self.assertAlmostEqual(heard, whole, delta=0.03)
+
+    def test_the_soft_end_of_a_word_is_not_taken_for_the_room(self):
+        # It is level for 180 ms, and only then the real room shows.
+        parts = ((2000, 10), (50, 3), (30, 1), (10, 1))
+        self.assertGreaterEqual(self.heard(*parts), 14 * 0.06)
+
     def test_no_model_is_loaded_after_the_end(self):
         asked, go = threading.Event(), threading.Event()
 

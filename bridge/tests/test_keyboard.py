@@ -508,6 +508,31 @@ class PcVoiceTests(unittest.TestCase):
         self.settle()
         self.assertEqual(self.sink.packets[-3:], [b"late", b"word", b"end"])
 
+    def test_a_soft_last_syllable_after_a_pause_is_kept(self):
+        # Two soft blocks and then louder ones, all below or near the limit for speech.
+        def block(level):
+            return (np.random.default_rng(1).normal(size=320) * level).astype("<i2").tobytes()
+
+        class Mic(pc_mic.PcMic):
+            def __init__(self, on_sound):
+                super().__init__(on_sound, open_stream=lambda callback: None)
+                FakeMic.made.append(self)
+                self.say = lambda sound: self._block(sound, 320, None, None)
+
+        self.voice._new_mic = Mic
+        self.record(self.voice.dictate, *([block(2000)] * 20 + [block(8)] * 8))
+        self.settle()
+        mic = FakeMic.made[-1]
+        self.assertGreaterEqual(mic.quiet_blocks, 8)
+        mic.delay = 0.04
+        self.voice.finish()
+        late = [block(level) for level in (90, 90, 230, 230, 230)]
+        for sound in late:
+            time.sleep(0.015)
+            mic.say(sound)
+        self.settle()
+        self.assertEqual(self.sink.packets[-6:-1], late)
+
     def test_a_press_that_comes_while_the_last_one_ends_is_not_lost(self):
         self.record(self.voice.dictate, b"one", b"two")
         self.voice.finish()
