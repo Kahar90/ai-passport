@@ -23,6 +23,7 @@ class Hermes:
         self.prompts = []
         self.chats = {}
         self.create_waits = None  # an Event that a create waits for
+        self.answers = True
         self.connections = 0
         self.last = None
 
@@ -92,6 +93,8 @@ class Socket:
             hermes.prompts.append((chat, params["text"]))
             name = f"question-{len(hermes.prompts)}"
             self.inbox.put(json.dumps({"id": message["id"], "result": {"admission_id": name}}))
+            if not hermes.answers:
+                return
             self.event("message.complete", chat, {"text": "re: " + params["text"]}, admission_id=name)
             self.event("session.info", chat, {"running": False, "pending": []})
             return
@@ -135,6 +138,26 @@ class OpenChatTests(unittest.TestCase):
         self.assertEqual(self.ask("three"), "re: three")
         self.assertEqual(self.hermes.count("session.resume"), 0)
         self.assertEqual(len({chat for chat, _ in self.hermes.prompts}), 1)
+
+    def test_stop_and_a_drawing_use_the_chat_of_the_follow_up(self):
+        self.ask("one", new=True)
+        chat = self.hermes.prompts[0][0]
+        reply = self.gateway.ask(
+            hg.PASSPORT_CHAT, "draw", then=lambda reply: "rules", then_text="now")
+        self.assertEqual(reply, "re: now")
+        self.assertEqual({where for where, _ in self.hermes.prompts}, {chat})
+        self.hermes.answers = False
+
+        def stop():
+            while len(self.hermes.prompts) < 4:
+                time.sleep(0.005)
+            time.sleep(0.05)  # Hermes has named the question by now
+            self.gateway.cancel()
+
+        threading.Thread(target=stop, daemon=True).start()
+        with mock.patch.object(hg, "CANCEL_GRACE", 0.2), self.assertRaises(hg.GatewayCancelled):
+            self.ask("two")
+        self.assertIn(("prompt.cancel", chat), self.hermes.calls)
 
     def test_a_chat_that_another_program_uses_is_busy(self):
         self.ask("one", new=True)

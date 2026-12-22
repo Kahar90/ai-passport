@@ -1003,6 +1003,7 @@ class DesktopGateway:
             # Cancelled while the connection was still coming up.
             raise GatewayCancelled("gateway cancelled")
         with self._lock:
+            self._active_session = session_id  # what cancel() stops, and what ``then`` goes on in
             self._active_admission = None
         submit_id = conn.next_id()
         whole = "\n\n".join(part for part in (text, note, hidden) if part)
