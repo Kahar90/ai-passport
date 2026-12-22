@@ -59,13 +59,13 @@ class HandsTest(unittest.TestCase):
         hands = pm.Hands()
         hands.open_turn(["replace"])
         with self.assertRaises(pm.HandsError):
-            hands.record("replace", "a" * 20001)
+            hands.record("replace", "a" * 200001)
 
     def test_text_at_limit(self):
         hands = pm.Hands()
         token = hands.open_turn(["replace"])
-        hands.record("replace", "a" * 20000)
-        self.assertEqual(len(hands.close_turn(token).text), 20000)
+        hands.record("replace", "a" * 200000)
+        self.assertEqual(len(hands.close_turn(token).text), 200000)
 
     def test_stale_token(self):
         hands = pm.Hands()
@@ -244,7 +244,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(resp.status, 404)
 
     def test_large_body_413(self):
-        big = b"{" + b" " * 70000 + b"}"
+        big = b"{" + b" " * pm.MAX_BODY + b"}"
         status, payload = self._post(None, raw=big)
         self.assertEqual(status, 413)
 

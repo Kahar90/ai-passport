@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from . import __version__
+from .ask import MAX_TEXT_CHARS
 from .config import app_dir
 from .hermes_command import find_hermes_command
 
@@ -30,9 +31,9 @@ _WINDOWS_ADDR_IN_USE = 10048
 
 KINDS = ("replace", "task", "walkthrough")
 TOOLS_VERSION = 4  # raise it when the tools change, so Hermes loads them again
-MAX_TEXT = 20000
-MAX_BODY = 65536
-MAX_DRAIN = 1024 * 1024
+MAX_GOAL = 20000
+MAX_BODY = 2 * 1024 * 1024  # the longest selection, with every letter as \\uXXXX
+MAX_DRAIN = 2 * MAX_BODY
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL = "2025-06-18"
 RECORD_RESULT = "Passport will do this after your reply."
@@ -152,7 +153,7 @@ class Hands:
         stripped = text.strip()
         if not stripped:
             raise HandsError("text is empty")
-        if len(text) > MAX_TEXT:
+        if len(text) > (MAX_TEXT_CHARS if kind == "replace" else MAX_GOAL):
             raise HandsError("text is too long")
         with self._lock:
             if not self._open:
