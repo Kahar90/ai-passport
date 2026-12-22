@@ -1323,8 +1323,10 @@ def _send_ctrl(letter: str) -> None:
         raise _UiaError("Windows required")
     if letter not in ("c", "v"):
         raise _UiaError("only copy and paste are sent")
-    from .keys import HoldKeyController, WindowsKeySink, parse_key_spec
+    from .keys import HoldKeyController, WindowsKeySink, parse_key_spec, wait_for_modifiers
 
+    if not wait_for_modifiers():
+        raise _UiaError("a modifier key is held down")
     controller = HoldKeyController(parse_key_spec(f"ctrl_left+{letter}"), WindowsKeySink())
     controller.press()
     controller.release()

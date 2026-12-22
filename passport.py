@@ -11,16 +11,18 @@ import sys
 import threading
 import time
 import webbrowser
+from collections import deque
 from ctypes import wintypes
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, Optional, Tuple
 
-from bridge import cli, config, install, lifecycle, protocol, single_instance
+from bridge import cli, config, controls, install, lifecycle, protocol, single_instance
 
 if TYPE_CHECKING:
     import asyncio
 
+    from bridge.press import Look
     from bridge.progress import DictationProgress
 
 # Heavy modules are imported on first use so ``--version`` and second-instance
@@ -107,6 +109,10 @@ INTERRUPTED_TEXT = "Passport had to stop this answer. Try again."
 BUSY_TEXT = "Passport is still working on your last request. Try again in a moment."
 BAD_SELECTION_TEXT = "Passport can't ask about that selection. Select less text."
 # A cancelled answer ends within hermes_gateway.CANCEL_GRACE; keep trying a bit longer.
+RECENT_REQUESTS = 20
+# Cells that were read longer ago than this may have changed since.
+CELLS_FRESH_SECONDS = 20.0
+CELLS_REREAD_SECONDS = 1.5
 OPEN_RETRY_MS = 100
 OPEN_TRIES = 40
 WM_HOTKEY = 0x0312
@@ -689,9 +695,7 @@ class TrayLauncher:
     def _edit_failure(self, reason: Any = 0) -> Tuple[str, str]:
         """The status and the notice for a request that failed."""
         if reason == protocol.FAILED_NO_SPEECH:
-            from bridge.ask_panel import UNHEARD_TEXT
-
-            return "No words heard", UNHEARD_TEXT
+            return "No words heard", controls.unheard()
         from bridge.hermes_asker import failure_text, is_offline
 
         code = self._hermes_code
@@ -1594,6 +1598,11 @@ class AskPanelController:
         self._view: Any = None
         self._pipeline: Any = None
         self._last_question: Optional[str] = None
+        self._recent: Deque[str] = deque(maxlen=RECENT_REQUESTS)  # the newest first, until Passport quits
+        self._came_from = 0  # the window that had the keyboard before the panel took it
+        self._reading: Any = None  # the selected cells of the window in _reading_from
+        self._reading_from = (0, 0.0)
+        self._look_app = ""
         self._stream: Optional[Tuple[int, str]] = None  # text that waits to be drawn
         self._stream_lock = threading.Lock()
         self._epoch = 0
@@ -2337,6 +2346,7 @@ class AskPanelController:
             from bridge.ask_panel import AskPanel
 
             self._panel = AskPanel(self._root, self._on_action, scale=self._scale)
+            self._panel.recent = lambda: self._recent
             self._panel.may_ask = lambda: (
                 getattr(self._current_pipeline(), "request_in_line", False) is not True
             )
@@ -2400,6 +2410,22 @@ class AskPanelController:
             return any(getattr(turn, "guide", None) is not None for turn in turns)
         except TypeError:
             return False
+
+    def yield_focus(self, window: int = 0) -> bool:
+        """Give the keyboard back to ``window`` when the panel has it. Any thread may ask.
+
+        False when the panel has it and the window doesn't take it.
+        """
+        from bridge.focus import give_focus
+
+        panel = self._panel
+        handles = getattr(panel, "handles", None)
+        if not callable(handles):
+            return True
+        given = give_focus(window or self._came_from, handles())
+        if given:
+            self._schedule(panel.release_focus)
+        return given
 
     def _restore_guide_focus(self, conversation: Any) -> None:
         presenter = self._guide
@@ -2738,6 +2764,7 @@ class AskPanelController:
                 self._drop_half_drawing()
             if state == "thinking" and isinstance(question, str) and question.strip():
                 self._last_question = question.strip()
+                self._remember(question)
             view = reduce(self._view_state(), event)
             if about is not None:
                 view = reduce(view, ("about", about))
@@ -2767,58 +2794,193 @@ class AskPanelController:
 
         after(OPEN_RETRY_MS, work)
 
+    def _remember(self, question: str) -> None:
+        """Keep a request for the Up key. Nothing is written to disk."""
+        from bridge.ask_panel import CHECK_STEP_TEXT, NEXT_STEP_TEXT, PRESSED_TEXT
+
+        question = question.strip()
+        if question and question not in (NEXT_STEP_TEXT, CHECK_STEP_TEXT, PRESSED_TEXT):
+            if question in self._recent:
+                self._recent.remove(question)
+            self._recent.appendleft(question)
+
+    def _keep_draft(self) -> None:
+        draft = getattr(self._panel, "draft", "")
+        if isinstance(draft, str):
+            self._remember(draft)
+
+    def look(self) -> Look:
+        """What is in front of the user at this moment, before Passport takes the keyboard.
+
+        Sends no keys, so the shortcut may still be held. Runs on any thread.
+        """
+        from bridge import press
+
+        handles = getattr(self._panel, "handles", None)
+        return press.look(
+            self._load_selection or cli._load_selection_adapter,
+            handles() if callable(handles) else (),
+        )
+
     def trigger(self) -> None:
+        """Ctrl+Alt+/: ask about the selection, or about a part of the screen."""
         self._opening += 1
+        look = self.look()
+        if look.own:
+            self._schedule(self._add_area)
+            return
         self.interrupt()
-        snapshot = None
-        try:
-            if self._load_selection is not None:
-                adapter = self._load_selection()
-            else:
-                adapter = cli._load_selection_adapter()
-            if adapter is not None:
-                snapshot = adapter.capture()
-        except Exception:
-            snapshot = None
-        text = getattr(snapshot, "text", None)
-        if not isinstance(text, str) or not text.strip():
+        look.finish()
+        if not look.text:
             self._schedule(self._start_snip)
             return
-        self._schedule(lambda: self._open_snapshot(snapshot))
+        self._schedule(lambda: self._open_look(look))
 
     def trigger_companion(self) -> None:
-        self._opening += 1
-        self._schedule(self._open_companion)
+        """Ctrl+Alt+Space: open the box for whatever the user is working in."""
+        self.open_typed(self.look())
 
-    def _open_companion(self, tries: int = OPEN_TRIES) -> None:
-        self.interrupt()
+    def open_typed(self, look: Look) -> None:
+        """Open the box, or go to the one that is open. Not on the Tk thread: it can wait."""
+        self._opening += 1
+        if not look.own:
+            look.finish(quick=True)
+        self._schedule(lambda: self._open_look(look))
+
+    def _open_look(self, look: Look, tries: int = OPEN_TRIES) -> None:
+        view = self._view_state()
         pipeline = self._current_pipeline()
-        if pipeline is None:
-            pipeline = self._ensure_local_pipeline()
+        open_talk = view.conversation if view.mode != "closed" and view.notice is None else None
+        if open_talk is not None and pipeline is not None and (
+            look.own or open_talk.is_follow_up(look.snapshot)
+        ):
+            self._go_on(pipeline, open_talk, look)
+            return
+        if look.own:
+            look = look.elsewhere()
+        self.interrupt()
+        pipeline = pipeline or self._ensure_local_pipeline()
         if pipeline is None:
             self._apply(("notice", STARTING_TEXT), False)
             return
-        starter = getattr(pipeline, "start_companion_conversation", None)
-        if not callable(starter):
-            return
         try:
-            started = bool(
-                starter(window=0, allow_without_asker=bool(self._desktop_enabled()))
-            )
+            if look.text:
+                started = bool(pipeline.start_conversation(look.snapshot, look.window))
+            else:
+                started = bool(pipeline.start_companion_conversation(
+                    window=look.window,
+                    allow_without_asker=bool(self._desktop_enabled()),
+                    too_long=look.too_long,
+                ))
         except Exception:
             started = False
         if not started:
-            self._open_later(self._open_companion, tries)
+            if look.text and not getattr(pipeline, "ask_busy", False):
+                self._apply(("notice", BAD_SELECTION_TEXT), False)
+            else:
+                self._open_later(lambda left: self._open_look(look, left), tries)
             return
-        self._open_conversation(pipeline)
+        self._open_conversation(pipeline, look)
 
-    def _open_conversation(self, pipeline: Any) -> None:
+    def _go_on(self, pipeline: Any, talk: Any, look: Look) -> None:
+        """The box is open already: take the keyboard to it and keep what is typed."""
+        if not look.own:
+            self._came_from = look.window
+            follow = getattr(pipeline, "look_at", None)
+            if callable(follow) and look.window != talk.window and follow(look.window):
+                self._talk_changed(pipeline, look.app)
+        activate = getattr(self._panel, "activate", None)
+        if callable(activate):
+            activate()
+
+    def _talk_changed(self, pipeline: Any, app: str = "") -> None:
+        """Show that the open talk is about something else now. What is typed stays."""
+        from bridge.ask_panel import reduce
+
+        talk = getattr(pipeline, "conversation", None)
+        if talk is None or talk is self._view_state().conversation:
+            return
+        self._look_app = app
+        view = reduce(self._view_state(), ("changed", talk))
+        self._show(reduce(view, ("context", self._context_words(talk))), False)
+        self._read_cells(talk)
+
+    def _context_words(self, talk: Any, cells: Any = None) -> str:
+        from bridge.press import context_words
+
+        return context_words(self._look_app, talk, cells)
+
+    def _read_cells(self, talk: Any) -> None:
+        """Read what is selected in Excel now, so the question doesn't have to wait for it."""
+        from bridge import cells
+
+        window = getattr(talk, "window", 0)
+        if self._reading is not None and self._reading_from[0] == window and (
+            time.monotonic() - self._reading_from[1] < CELLS_REREAD_SECONDS
+        ):
+            return
+        self._reading = cells.start_reading(window) if window and not talk.text else None
+        self._reading_from = (window, time.monotonic())
+        reading = self._reading
+        if reading is None:
+            return
+
+        def show() -> None:
+            view = self._view_state()
+            if self._reading is reading and view.conversation is not None and view.conversation.window == window:
+                self._apply(("context", self._context_words(view.conversation, reading.result())), False)
+
+        reading.add_done_callback(lambda _done: self._schedule(show))
+
+    def _fresh_cells(self, talk: Any) -> Any:
+        window, since = self._reading_from
+        if self._reading is None or window != getattr(talk, "window", 0):
+            return None
+        return self._reading if time.monotonic() - since < CELLS_FRESH_SECONDS else None
+
+    def _drop_context(self) -> None:
+        pipeline = self._current_pipeline()
+        drop = getattr(pipeline, "drop_context", None)
+        if callable(drop) and drop():
+            self._talk_changed(pipeline)
+
+    def _add_area(self) -> None:
+        """Take a picture of a part of the screen into the open talk."""
+        pipeline = self._current_pipeline()
+        view = self._view_state()
+        if pipeline is None or view.conversation is None or view.busy:
+            return
+        epoch = self._epoch
+
+        def done(image: Any) -> None:
+            self._snip = None
+            if self._epoch != epoch or self._view_state().mode == "closed":
+                return
+            if image is not None and pipeline.add_image(image):
+                self._talk_changed(pipeline, self._look_app)
+            activate = getattr(self._panel, "activate", None)
+            if callable(activate):
+                activate()
+
+        self._start_snip(lambda image: self._schedule(lambda: done(image)))
+
+    def _open_conversation(self, pipeline: Any, look: Any = None) -> None:
+        from bridge.ask_panel import reduce
+
         conversation = getattr(pipeline, "conversation", None)
         if conversation is None:
             return
+        self._keep_draft()
         self._epoch += 1
         self._clear_drawing()
-        self._apply(("open", conversation), True)
+        self._look_app = look.app if look is not None else ""
+        if look is not None:
+            self._came_from = look.window
+        view = reduce(self._view_state(), ("open", conversation))
+        if look is not None or conversation.image is not None:
+            view = reduce(view, ("context", self._context_words(conversation)))
+        self._show(view, True)
+        self._read_cells(conversation)
 
     def _ensure_local_pipeline(self) -> Any:
         factory = self._local_pipeline_factory
@@ -2851,7 +3013,7 @@ class AskPanelController:
         self.attach_pipeline(pipeline)
         return pipeline
 
-    def _start_snip(self) -> None:
+    def _start_snip(self, done: Optional[Callable[[Any], None]] = None) -> None:
         if self._snip is not None:
             return
         try:
@@ -2865,7 +3027,7 @@ class AskPanelController:
             if overlay is None:
                 return
             self._snip = overlay
-            overlay.capture(self._on_snip_done)
+            overlay.capture(done or self._on_snip_done)
         except Exception:
             self._snip = None
 
@@ -2890,24 +3052,6 @@ class AskPanelController:
             started = False
         if not started:
             self._open_later(lambda left: self._open_image(image, left), tries)
-            return
-        self._open_conversation(pipeline)
-
-    def _open_snapshot(self, snapshot: Any, tries: int = OPEN_TRIES) -> None:
-        self.interrupt()
-        pipeline = self._current_pipeline() or self._ensure_local_pipeline()
-        if pipeline is None:
-            self._apply(("notice", STARTING_TEXT), False)
-            return
-        try:
-            started = bool(pipeline.start_conversation(snapshot))
-        except Exception:
-            started = False
-        if not started:
-            if getattr(pipeline, "ask_busy", False):
-                self._open_later(lambda left: self._open_snapshot(snapshot, left), tries)
-            else:
-                self._apply(("notice", BAD_SELECTION_TEXT), False)
             return
         self._open_conversation(pipeline)
 
@@ -2936,13 +3080,14 @@ class AskPanelController:
                 desktop_target = pipeline.resolve_desktop_target(snapshot)
             except Exception:
                 desktop_target = None
+        extra: Dict[str, Any] = {}
+        if desktop_target is not None:
+            extra["desktop_target"] = desktop_target
+        reading = self._fresh_cells(getattr(pipeline, "conversation", None))
+        if reading is not None:
+            extra["reading"] = reading
         try:
-            if desktop_target is not None:
-                accepted = bool(
-                    pipeline.submit_typed(question, desktop_target=desktop_target)
-                )
-            else:
-                accepted = bool(pipeline.submit_typed(question))
+            accepted = bool(pipeline.submit_typed(question, **extra))
         except Exception:
             accepted = False
         if not accepted:
@@ -3039,12 +3184,55 @@ class AskPanelController:
             return False
         return True
 
-    def _replace(self) -> None:
+    def _use_answer(self) -> None:
+        """Ctrl+Enter: put the answer where the user was working, and get out of the way."""
+        from bridge.ask import plain_answer
+
+        view = self._view_state()
+        use = view.can_use
+        if use == "replace":
+            self._on_action("replace", True)
+            return
+        if not use:
+            return
+        answer = plain_answer(view.latest_turn.answer)
+        if use == "copy":
+            self._on_action("copy", answer)
+            return
+        pipeline = self._current_pipeline()
+        if self._replacing or pipeline is None:
+            return
+        self._replacing = True
+        self.interrupt()
+        epoch = self._epoch
+
+        def work() -> None:
+            try:
+                done = bool(pipeline.insert_answer())
+                copied = done or self._copy_text(answer)
+
+                def finish() -> None:
+                    if self._epoch != epoch:
+                        return
+                    if done:
+                        self._close_conversation()
+                    else:
+                        self._apply(("insert_failed", copied), False)
+
+                self._schedule(finish)
+            finally:
+                self._replacing = False
+
+        _in_thread(work, "ask-insert")
+
+    def _replace(self, close: bool = False) -> None:
         pipeline = self._current_pipeline()
         if pipeline is None:
             return
         if self._replacing or not self._view_state().replacing:
             return
+        from bridge.ask import plain_answer
+
         self._replacing = True
         epoch = self._epoch
         turn = self._view_state().latest_turn
@@ -3056,9 +3244,13 @@ class AskPanelController:
                     applied = bool(pipeline.apply_answer())
                 except Exception:
                     applied = False
-                if applied or self._epoch != epoch:
+                if self._epoch != epoch:
                     return
-                copied = isinstance(answer, str) and bool(answer) and self._copy_text(answer)
+                if applied:
+                    if close:
+                        self._schedule(lambda: self._close_conversation() if self._epoch == epoch else None)
+                    return
+                copied = isinstance(answer, str) and bool(answer) and self._copy_text(plain_answer(answer))
 
                 def failed() -> None:
                     if self._epoch != epoch:
@@ -3085,6 +3277,7 @@ class AskPanelController:
         self.interrupt()
         self._forget_muted()
         self._last_question = question
+        self._remember(question)
         self._apply(("typed_submit", question), False)
         self._submit(question)
 
@@ -3104,8 +3297,20 @@ class AskPanelController:
             except Exception:
                 pass
         self._last_question = None
+        self._reading = None
+        self._keep_draft()
+        self._give_back_keyboard()
         self._clear_drawing()
         self._apply(("close", None), False)
+
+    def _give_back_keyboard(self) -> None:
+        """Closing the box puts the user back where they were, ready to type."""
+        owns = getattr(self._panel, "owns_foreground", None)
+        if self._came_from and callable(owns) and owns():
+            from bridge.focus import bring_forward
+
+            bring_forward(self._came_from)
+        self._came_from = 0
 
     def _on_action(self, action: str, payload: Any) -> None:
         if action == "hands_free":
@@ -3123,9 +3328,9 @@ class AskPanelController:
                 return
             self._ask_again(payload.strip())
         elif action == "retry":
-            from bridge.ask_panel import NO_RETRY_ERRORS
+            from bridge.ask_panel import may_retry
 
-            if self._view_state().error in NO_RETRY_ERRORS:
+            if self._view_state().error is not None and not may_retry(self._view_state().error):
                 return
             question = self._last_question
             if question:
@@ -3149,7 +3354,17 @@ class AskPanelController:
             self._apply(("replace_started", None), False)
             if not self._view_state().replacing:
                 return
-            self._replace()
+            self._replace(close=payload is True)
+        elif action == "use":
+            self._use_answer()
+        elif action == "drop_context":
+            self._drop_context()
+        elif action == "add_area":
+            self._add_area()
+        elif action == "box_focus":
+            talk = self._view_state().conversation
+            if self._reading is not None and talk is not None:
+                self._read_cells(talk)  # another selection may have been made meanwhile
         elif action == "expand":
             self._apply("expand", False)
         elif action == "compact":

@@ -8,12 +8,16 @@ long line of text or emoji, and nobody can read it in a small box anyway.
 from __future__ import annotations
 
 import re
+import time
 import tkinter as tk
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Sequence
 
 MAX_LINES = 6
 PASTE_CHARS = 3000
 PASTE_LINES = 40
+# Backspace in an empty box means something else, but not at the end of a run
+# of Backspaces that emptied it.
+EMPTY_SECONDS = 0.6
 # What a question can't hold. Line breaks and tabs are fine.
 _CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]")
 
@@ -45,6 +49,18 @@ class AskBox(tk.Text):
         self._colors = (str(self.cget("foreground")), waiting_color)
         self._pastes: Dict[str, str] = {}
         self._width = 0
+        # Earlier requests, the newest first, and what Backspace in an empty box does.
+        self.recent: Callable[[], Sequence[str]] = tuple
+        self.on_backspace: Callable[[], None] = lambda: None
+        self._recalled: Optional[int] = None
+        self._recalled_shown = ""
+        self._draft = ""
+        self._backspace_down = False
+        self._emptied = 0.0
+        self.bind("<Up>", lambda _event: self._recall(1))
+        self.bind("<Down>", lambda _event: self._recall(-1))
+        self.bind("<BackSpace>", self._backspace)
+        self.bind("<KeyRelease-BackSpace>", self._backspace_up)
         self.bind("<<Modified>>", self._modified)
         self.bind("<<Paste>>", self._paste)
         self.bind("<Configure>", self._resized)
@@ -72,8 +88,54 @@ class AskBox(tk.Text):
         self.delete("1.0", "end")
         self.edit_reset()
         self._pastes.clear()
+        self._recalled = None
         self.configure(state=state)
         self._fit()
+
+    def put(self, text: str) -> None:
+        """Show ``text`` instead of what is there, with the cursor behind it."""
+        self.delete("1.0", "end")
+        self._pastes.clear()
+        self.paste_text(text)
+
+    def _recall(self, step: int) -> Optional[str]:
+        """Up goes to an older request and Down back, as in a terminal."""
+        if self.cget("state") != "normal":
+            return None
+        browsing = self._recalled is not None and self.shown == self._recalled_shown
+        if step > 0:
+            if self._rows("1.0", "insert"):
+                return None  # there are lines above to go to
+            wanted = self._recalled + 1 if browsing else 0
+        elif not browsing or self._rows("insert", "end-1c"):
+            return None
+        else:
+            wanted = self._recalled - 1
+        recent = self.recent()
+        if wanted >= len(recent):
+            return "break" if browsing else None
+        if not browsing:
+            self._draft = self.value
+        self.put(recent[wanted] if wanted >= 0 else self._draft)
+        self._recalled = wanted if wanted >= 0 else None
+        self._recalled_shown = self.shown
+        return "break"
+
+    def _rows(self, start: str, end: str) -> int:
+        counted = self.count(start, end, "displaylines")
+        return (counted[0] if isinstance(counted, tuple) else counted) or 0
+
+    def _backspace(self, _event: Any = None) -> Optional[str]:
+        held, self._backspace_down = self._backspace_down, True
+        if self.shown:
+            self._emptied = time.monotonic()
+            return None
+        if not held and time.monotonic() - self._emptied > EMPTY_SECONDS:
+            self.on_backspace()
+        return "break"
+
+    def _backspace_up(self, _event: Any = None) -> None:
+        self._backspace_down = False
 
     def set_waiting(self, waiting: bool) -> None:
         self.configure(
@@ -137,8 +199,7 @@ class AskBox(tk.Text):
         """Take as many lines as the text needs once it is laid out."""
         if self.winfo_width() <= 1:
             return
-        counted = self.count("1.0", "end-1c", "displaylines")
-        lines = (counted[0] if isinstance(counted, tuple) else counted or 0) + 1
+        lines = self._rows("1.0", "end-1c") + 1
         height = max(1, min(MAX_LINES, lines))
         if height != int(self.cget("height")):
             self.configure(height=height)

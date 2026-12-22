@@ -32,7 +32,8 @@ import tkinter as tk  # noqa: E402
 
 import passport  # noqa: E402
 from bridge import (  # noqa: E402
-    ask_panel, ble, cli, direct, engine, office_com, onboarding, pairing, passport_mcp, protocol, single_instance,
+    ask_panel, ble, cli, direct, engine, focus, office_com, onboarding, pairing, passport_mcp, protocol,
+    single_instance,
 )
 from bridge import keys as bridge_keys  # noqa: E402
 from bridge import ui as bridge_ui  # noqa: E402
@@ -113,6 +114,17 @@ def document() -> Document:
     return HOLDER["document"]
 
 
+def panel_in_front() -> bool:
+    """Whether the Ask panel has the keyboard. Then a paste goes there, as in real life."""
+    panel = HOLDER.get("panel")
+    return bool(HOLDER.get("panel_front") and panel is not None and panel.wrapper)
+
+
+def to_document(*_window) -> bool:
+    HOLDER["panel_front"] = False
+    return True
+
+
 class StandInPaster:
     """Replaces clipboard + Ctrl+V: the text lands at the document's cursor."""
 
@@ -120,6 +132,10 @@ class StandInPaster:
         pass
 
     def paste(self, text: str) -> None:
+        if panel_in_front():
+            on_tk(lambda: HOLDER["panel"]._entry.paste_text(text))
+            record("paste", chars=len(text), text=text, into="Ask panel")
+            return
         on_tk(lambda: document().put(text))
         record("paste", chars=len(text), text=text)
 
@@ -131,6 +147,8 @@ class StandInClipboard:
 
 class StandInFocus:
     def current(self) -> int:
+        if panel_in_front():
+            return HOLDER["panel"].wrapper
         doc = HOLDER.get("document")
         return doc.hwnd if doc is not None else 0
 
@@ -146,12 +164,14 @@ class StandInSelection:
     def capture(self):
         from bridge.selection import SelectionSnapshot
 
+        if panel_in_front():
+            return SelectionSnapshot()
         text = on_tk(lambda: document().selected())
         return SelectionSnapshot(text=text or None, editable=bool(text))
 
     def replace(self, snapshot, text: str) -> bool:
         def work() -> bool:
-            if document().selected() != snapshot.text:
+            if panel_in_front() or document().selected() != snapshot.text:
                 return False
             document().put(text)
             return True
@@ -740,7 +760,11 @@ def press_key(name: str, window: str) -> str:
         target = boxes[0] if len(boxes) == 1 else tops[0]
     where = window_name(target.winfo_toplevel())
     target.focus_force()
-    target.event_generate("<KeyPress>", keysym=name)
+    *held, key = name.split("-")  # Control-Return, Control-Shift-S
+    state = sum({"Control": 4, "Shift": 1, "Alt": 0x20000}[one] for one in held)
+    target.event_generate("<KeyPress>", keysym=key, state=state)
+    if target.winfo_exists():
+        target.event_generate("<KeyRelease>", keysym=key, state=state)
     return f"pressed {name} in {where}"
 
 
@@ -1010,6 +1034,13 @@ def install_stand_ins() -> None:
     bridge_keys.WindowsKeySink = BlockedKeySink
     cli._load_selection_adapter = StandInSelection
 
+    real_give = focus.give_focus
+    focus.foreground = StandInFocus().current
+    focus.bring_forward = to_document
+    focus.give_focus = lambda window, own: real_give(
+        window, own, front=StandInFocus().current, bring_forward=to_document, has_keyboard=lambda _w: True)
+    focus.app_name = lambda window: "Notepad" if window else ""
+
     passport.AskHotkey = SpareHotkey
     if RUN["hermes"] == "real":
         from bridge import hermes_gateway
@@ -1050,6 +1081,21 @@ def install_stand_ins() -> None:
         HOLDER["panel"] = self
 
     ask_panel.AskPanel.__init__ = panel_init
+    ask_panel.AskPanel.owns_foreground = lambda self: panel_in_front()
+
+    real_activate = ask_panel._PanelGuard.activate
+    real_show = ask_panel._PanelGuard.show_no_activate
+
+    def activate(self, top) -> None:
+        real_activate(self, top)
+        HOLDER["panel_front"] = True
+
+    def show_no_activate(self, top) -> None:
+        real_show(self, top)
+        HOLDER["panel_front"] = False
+
+    ask_panel._PanelGuard.activate = activate
+    ask_panel._PanelGuard.show_no_activate = show_no_activate
     ask_panel._mouse_buttons_down = lambda: HOLDER.get("mouse", False)
     ask_panel._cursor_pos = lambda: (-30000, -30000)
 

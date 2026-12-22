@@ -2288,13 +2288,13 @@ class FakeAskPipeline:
         self.apply_result = True
         self.web_callback = None
 
-    def start_conversation(self, snapshot):
+    def start_conversation(self, snapshot, window=0):
         if not self.accept:
             return False
         from bridge.ask import AskConversation
 
         self.started.append(snapshot)
-        self.conversation = AskConversation.start(snapshot)
+        self.conversation = AskConversation.start(snapshot, window)
         return True
 
     def start_image_conversation(self, image):

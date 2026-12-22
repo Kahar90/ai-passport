@@ -508,8 +508,9 @@ class WindowsClipboardPaster:
 
     def __init__(self, key_sink: Any) -> None:
         self._user32, self._kernel32 = _clipboard_libs()
-        from .keys import HoldKeyController, parse_key_spec
+        from .keys import HoldKeyController, parse_key_spec, wait_for_modifiers
 
+        self._wait_for_modifiers = wait_for_modifiers
         self._spec = parse_key_spec("ctrl_left+v")
         self._key_sink = key_sink
         self._controller_cls = HoldKeyController
@@ -528,6 +529,8 @@ class WindowsClipboardPaster:
             raise
         except Exception as exc:
             raise PasteError("clipboard operation failed") from exc
+        if not self._wait_for_modifiers():
+            raise PasteError("a modifier key is held down")
         controller = self._controller_cls(self._spec, self._key_sink)
         controller.press()
         try:
@@ -2176,7 +2179,7 @@ class DirectPipeline:
                 return 2
         return 2
 
-    def start_conversation(self, snapshot: Any) -> bool:
+    def start_conversation(self, snapshot: Any, window: int = 0) -> bool:
         if not self._has_brain():
             return False
         selected = getattr(snapshot, "text", None)
@@ -2189,7 +2192,7 @@ class DirectPipeline:
             return False
         try:
             conversation = replace(
-                AskConversation.start(snapshot), web=self._web_search_enabled()
+                AskConversation.start(snapshot, window), web=self._web_search_enabled()
             )
         except Exception:
             return False
@@ -2235,13 +2238,14 @@ class DirectPipeline:
         return True
 
     def start_companion_conversation(
-        self, window: int = 0, *, allow_without_asker: bool = False
+        self, window: int = 0, *, allow_without_asker: bool = False, too_long: bool = False
     ) -> bool:
         if not self._has_brain() and not allow_without_asker:
             return False
         try:
-            conversation = AskConversation.companion(
-                window, web=self._web_search_enabled()
+            conversation = replace(
+                AskConversation.companion(window, web=self._web_search_enabled()),
+                too_long=bool(too_long),
             )
         except Exception:
             return False
@@ -2251,6 +2255,86 @@ class DirectPipeline:
             self._conversation = conversation
             self._ask_epoch += 1
         return True
+
+    def _change_conversation(self, change: Callable[[AskConversation], AskConversation]) -> bool:
+        """Change what the open talk is about, unless a request is using it."""
+
+        with self._lock:
+            conversation = self._conversation
+            if self._closed or self._busy or conversation is None:
+                return False
+            self._conversation = change(conversation)
+        return True
+
+    def drop_context(self) -> bool:
+        """Go on without the selection, picture or window that the talk started from."""
+
+        return self._change_conversation(lambda talk: talk.without_context())
+
+    def add_image(self, image: AskImage) -> bool:
+        """Add a screen area to the open talk. Its text and turns stay."""
+
+        if not isinstance(image, AskImage):
+            return False
+        return self._change_conversation(lambda talk: replace(talk, image=image))
+
+    def look_at(self, window: int) -> bool:
+        """Follow the user to another window. A walkthrough stays with its own."""
+
+        def moved(talk: AskConversation) -> AskConversation:
+            if not talk.is_companion or guide_state(talk.turns) is not None:
+                return talk
+            return replace(talk, window=window)
+
+        return self._guide_window(window) and self._change_conversation(moved)
+
+    def _yield_focus(self, window: int) -> bool:
+        """Give the keyboard back to ``window`` when the Ask panel has it.
+
+        A paste goes to the window in front, and that is the panel after somebody
+        typed in it.
+        """
+
+        give = getattr(self._on_conversation, "yield_focus", None)
+        if not callable(give):
+            return True
+        try:
+            return bool(give(window))
+        except Exception:
+            return False
+
+    def insert_answer(self) -> bool:
+        """Type the last answer where the cursor was. False when that isn't possible."""
+
+        with self._lock:
+            if self._closed or self._busy or self._edit_active:
+                return False
+            conversation = self._conversation
+            if conversation is None or not conversation.turns:
+                return False
+            window, latest = conversation.window, conversation.turns[-1]
+            text = plain_answer(latest.answer) if latest.mode == "answer" else ""
+            if not self._guide_window(window) or not text or len(text) > MAX_TEXT_CHARS:
+                return False
+            self._busy = True
+            self._edit_active = True
+            self._refresh_idle_locked()
+        try:
+            from .copy_selection import is_terminal
+
+            # A terminal can run each line of what is pasted.
+            if is_terminal(window) or not self._yield_focus(window):
+                return False
+            with self._keystroke_lock:
+                if self._focus.current() != window:
+                    return False
+                self._paster.paste(text)
+            return True
+        except Exception:
+            return False
+        finally:
+            with self._lock:
+                self._request_ended_locked()
 
     def apply_answer(self) -> bool:
         with self._lock:
@@ -2284,6 +2368,7 @@ class DirectPipeline:
                 if self._closed or self._ask_epoch != epoch:
                     return False
             self._notify_edit_recovery(conversation.text, text)
+            self._yield_focus(conversation.window)
             try:
                 with self._keystroke_lock:
                     applied = bool(self._selection.replace(conversation.snapshot, text))
@@ -2348,7 +2433,10 @@ class DirectPipeline:
         expected_conversation: Optional[AskConversation] = None,
         voice: bool = False,
         desktop_target: Optional[str] = None,
+        reading: Any = None,
     ) -> bool:
+        """``reading`` is the future with the selected cells, when they are being read already."""
+
         if not isinstance(voice, bool):
             return False
         if desktop_target is not None and not isinstance(desktop_target, str):
@@ -2387,6 +2475,7 @@ class DirectPipeline:
             else:
                 rejected = False
                 snapshot = self._conversation.snapshot
+                window = self._conversation.window
                 if self._executor is None:
                     self._executor = ThreadPoolExecutor(
                         max_workers=1, thread_name_prefix="bridge-direct"
@@ -2404,9 +2493,11 @@ class DirectPipeline:
                         None,
                         text,
                         epoch,
+                        window=window,
                         expected_conversation=expected_conversation,
                         voice=voice,
                         desktop_target=desktop_target,
+                        reading=reading,
                     )
                 except Exception:
                     self._busy = False
@@ -2502,7 +2593,11 @@ class DirectPipeline:
 
         def about(selection: Any, rows: str = "") -> AskConversation:
             return replace(
-                AskConversation.start(selection), turns=conversation.turns, web=conversation.web, rows=rows
+                AskConversation.start(selection, window),
+                turns=conversation.turns,
+                web=conversation.web,
+                rows=rows,
+                image=conversation.image,
             )
 
         if picked is not None:
@@ -2731,6 +2826,7 @@ class DirectPipeline:
         desktop_target: Optional[str] = None,
         waited: Optional[int] = None,
         number: Optional[int] = None,
+        reading: Any = None,
     ) -> None:
         temp_path: Optional[str] = None
         if session is not None:
@@ -2796,9 +2892,9 @@ class DirectPipeline:
             unheard = reason == FAILED_NO_SPEECH
             # The panel first: what it shows needs no notification from the tray.
             if ask_live() and unheard:
-                from .ask_panel import UNHEARD_TEXT
+                from .controls import unheard as unheard_text
 
-                self._ask_state("failed", UNHEARD_TEXT)
+                self._ask_state("failed", unheard_text())
             elif ask_job and ask_live() and not hermes_offline["active"]:
                 self._ask_state("failed", None)
             emit("edit_failed", reason)
@@ -2940,6 +3036,8 @@ class DirectPipeline:
             if not guide_live():
                 emit("cancelled", 0)
                 return True
+            if typed:
+                self._yield_focus(conversation_obj.window)
             ready_controls(self._guide_front(conversation_obj.window) != 0)
             previous, previous_in = self._guide_picture, self._guide_seen_in
             if kind in ("pressed", "finish", "typed"):
@@ -3221,7 +3319,7 @@ class DirectPipeline:
                                 fail()
                                 return
                             conversation = replace(
-                                AskConversation.start(snapshot),
+                                AskConversation.start(snapshot, window),
                                 web=self._web_search_enabled(),
                             )
                     selected = conversation.text
@@ -3250,8 +3348,9 @@ class DirectPipeline:
                 self._notify_edit_recovery(selected, None)
             emit("editing", 0)
             # Excel says which cells are selected while the words are being transcribed.
-            reading = None
-            if use_asker and not voice_job and not getattr(snapshot, "text", None):
+            if not use_asker or voice_job or getattr(snapshot, "text", None):
+                reading = None
+            elif reading is None:
                 reading = cells.start_reading(window)
             instruction = None
             if typed_text is None and session is not None:
@@ -3481,7 +3580,8 @@ class DirectPipeline:
                     emit("cancelled", 0)
                     return
                 wants_guide = _wants_guide(instruction)
-                if getattr(snapshot, "too_long", False) is True and not wants_guide:
+                too_long = getattr(snapshot, "too_long", False) is True or conversation.too_long
+                if too_long and not wants_guide:
                     words = too_long_text(detect_language(instruction))
                     announce_instruction(instruction, conversation)
                     deliver_answer(
@@ -3817,6 +3917,7 @@ class DirectPipeline:
                     return
                 self._notify_edit_recovery(selected, text)
                 applied = False
+                self._yield_focus(conversation.window)
                 if self._selection is not None:
                     try:
                         with self._keystroke_lock:

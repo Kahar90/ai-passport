@@ -86,6 +86,54 @@ class AskBoxTests(unittest.TestCase):
         self.box.clear()
         self.assertEqual(self.box.cget("state"), "disabled")
 
+    def press(self, *names):
+        self.box.focus_force()
+        self.root.update()
+        for name in names:
+            self.box.event_generate("<KeyPress>", keysym=name)
+            self.box.event_generate("<KeyRelease>", keysym=name)
+        self.root.update()
+
+    def test_up_and_down_walk_through_recent_requests(self):
+        self.box.recent = lambda: ["newest", "older"]
+        self.box.insert("insert", "my draft")
+        seen = []
+        for key in ("Up", "Up", "Up", "Down", "Down"):
+            self.press(key)
+            seen.append(self.box.value)
+        self.assertEqual(seen, ["newest", "older", "older", "newest", "my draft"])
+
+    def test_an_edited_request_becomes_the_draft(self):
+        self.box.recent = lambda: ["newest", "older"]
+        self.press("Up")
+        self.box.insert("end", " again")
+        self.press("Up")
+        self.assertEqual(self.box.value, "newest")
+        self.press("Down")
+        self.assertEqual(self.box.value, "newest again")
+
+    def test_up_moves_the_cursor_first_in_several_lines(self):
+        self.box.recent = lambda: ["newest"]
+        self.box.insert("insert", "one\ntwo")
+        self.press("Up")
+        self.assertEqual(self.box.value, "one\ntwo")
+        self.press("Up")
+        self.assertEqual(self.box.value, "newest")
+
+    def test_backspace_in_an_empty_box_only_on_purpose(self):
+        dropped = []
+        self.box.on_backspace = lambda: dropped.append(1)
+        self.press("BackSpace")
+        self.assertEqual(dropped, [1])
+        self.box.insert("insert", "ab")
+        self.root.update()
+        self.press("BackSpace", "BackSpace", "BackSpace")  # one too many
+        self.assertEqual((self.box.value, dropped), ("", [1]))
+        self.box._emptied -= 5
+        self.box.event_generate("<KeyPress>", keysym="BackSpace")
+        self.box.event_generate("<KeyPress>", keysym="BackSpace")  # held down
+        self.assertEqual(dropped, [1, 1])
+
 
 if __name__ == "__main__":
     unittest.main()

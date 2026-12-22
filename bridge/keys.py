@@ -8,7 +8,9 @@ order, and aborting a held shortcut taps Escape before releasing the keys.
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
+import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Protocol, Tuple
 
@@ -176,12 +178,18 @@ else:  # pragma: no cover - non-Windows fallback
     _KEYEVENTF_KEYUP = 0x0002
 
 
+# Set while tests run, so none of them can press a key in the user's own windows.
+BLOCK_KEYS = "PASSPORT_BLOCK_KEYS"
+
+
 class WindowsKeySink:
     """Inject keyboard events through user32.SendInput."""
 
     def __init__(self) -> None:
         if sys.platform != "win32":
             raise KeySendError("Windows key injection requires Windows")
+        if os.environ.get(BLOCK_KEYS):
+            raise KeySendError("key injection is off in this process")
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.SendInput.argtypes = [
             ctypes.c_uint,
@@ -307,6 +315,41 @@ class HoldKeyController:
                 pass
 
 
+MODIFIER_WAIT_SECONDS = 2.0
+_ANY_MODIFIER_VKS = tuple(MODIFIER_VKS.values())
+
+
+def modifiers_held() -> Tuple[int, ...]:
+    """The Ctrl, Shift, Alt and Windows keys that are down right now."""
+
+    if sys.platform != "win32":
+        return ()
+    state = ctypes.windll.user32.GetAsyncKeyState
+    return tuple(vk for vk in _ANY_MODIFIER_VKS if state(vk) & 0x8000)
+
+
+def wait_for_modifiers(
+    seconds: float = MODIFIER_WAIT_SECONDS,
+    *,
+    held: Optional[Callable[[], Tuple[int, ...]]] = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Wait until the user lets go of every modifier key. False when they don't.
+
+    A key that Passport sends joins the ones the user still holds: Ctrl+C becomes
+    Ctrl+Alt+C, which types a copyright sign over the selection in Word.
+    """
+
+    held = held or modifiers_held
+    deadline = clock() + seconds
+    while held():
+        if clock() >= deadline:
+            return False
+        sleep(0.01)
+    return True
+
+
 def send_key_chord(spec_text: str, sink: KeySink) -> Callable[[], None]:
     spec = parse_key_spec(spec_text)
     controller = HoldKeyController(spec, sink)
@@ -321,5 +364,7 @@ __all__ = [
     "KeySpecError",
     "WindowsKeySink",
     "VK_ESCAPE",
+    "modifiers_held",
     "parse_key_spec",
+    "wait_for_modifiers",
 ]

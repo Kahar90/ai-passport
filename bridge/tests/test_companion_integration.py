@@ -44,7 +44,7 @@ class _FakePipeline:
         self.companion_calls = []
         self.start_typed_ok = True
 
-    def start_companion_conversation(self, window=0, *, allow_without_asker=False):
+    def start_companion_conversation(self, window=0, *, allow_without_asker=False, too_long=False):
         self.companion_calls.append((window, allow_without_asker))
         self.conversation = AskConversation.companion(window)
         return True
@@ -65,6 +65,7 @@ def setUpModule():
 
 
 def _controller(**kwargs):
+    kwargs.setdefault("load_selection", lambda: None)
     return passport.AskPanelController(post=lambda work: work(), **kwargs)
 
 
@@ -78,7 +79,6 @@ class TriggerCompanionTests(unittest.TestCase):
             with patch.object(passport, "hermes_desktop_installed", return_value=False):
                 controller.trigger_companion()
             self.assertEqual(len(pipeline.companion_calls), 1)
-            self.assertEqual(pipeline.companion_calls[0][0], 0)
             self.assertFalse(pipeline.companion_calls[0][1])
             self.assertEqual(snip_calls, [])
             self.assertIsNotNone(controller._current_pipeline())

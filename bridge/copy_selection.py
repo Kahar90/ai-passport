@@ -22,6 +22,8 @@ from . import selection as _uia
 
 _COPY_MARKER = "\u2063passport-copy-probe\u2063"
 _COPY_WAIT_SECONDS = 0.8
+# With somebody waiting for the Ask box to open, an app that copies nothing must not hold it up.
+QUICK_COPY_SECONDS = 0.35
 _COPY_POLL_SECONDS = 0.01
 # Time for the target to read the clipboard after Ctrl+V before it is restored.
 _PASTE_SETTLE_SECONDS = 0.5
@@ -105,6 +107,14 @@ def _focused_target() -> Optional[_Target]:
     return _Target(foreground, focus_hwnd, name.value, focus_class)
 
 
+def is_terminal(window: int) -> bool:
+    if sys.platform != "win32" or not window:
+        return False
+    name = ctypes.create_unicode_buffer(256)
+    ctypes.windll.user32.GetClassNameW(wintypes.HWND(window), name, 256)
+    return name.value in _TERMINAL_CLASSES
+
+
 def _line_copy_format_ids() -> frozenset:
     register = _uia._USER32.RegisterClipboardFormatW
     return frozenset(int(register(name)) for name in _LINE_COPY_FORMATS)
@@ -136,14 +146,17 @@ class CopySelection:
         self._line_copy_formats = line_copy_formats
         self._sleep = sleep
         self._monotonic = monotonic
+        self._wait = _COPY_WAIT_SECONDS
 
-    def capture(self) -> CopiedSelection:
+    def capture(self, wait: float = _COPY_WAIT_SECONDS) -> CopiedSelection:
+        self._wait = wait
         try:
             return self._capture()
         except Exception:
             return CopiedSelection()
 
     def replace(self, snapshot: Any, text: str) -> bool:
+        self._wait = _COPY_WAIT_SECONDS
         try:
             return self._replace(snapshot, text)
         except Exception:
@@ -235,7 +248,7 @@ class CopySelection:
         if seen is None:
             return None
         self._send_ctrl("c")
-        deadline = self._monotonic() + _COPY_WAIT_SECONDS
+        deadline = self._monotonic() + self._wait
         while self._monotonic() < deadline:
             self._sleep(_COPY_POLL_SECONDS)
             sequence = clipboard.sequence()
@@ -264,12 +277,26 @@ class AnySelection:
         self._copy = copy if copy is not None else CopySelection()
 
     def capture(self) -> Any:
-        snapshot = self._uia.capture()
-        if snapshot.text or getattr(snapshot, "_final", False):
-            return snapshot
-        if sys.platform != "win32":
-            return snapshot
-        return self._copy.capture()
+        snapshot = self.look()
+        return self.copy() if self.needs_copy(snapshot) else snapshot
+
+    def look(self) -> Any:
+        """What UI Automation sees. It sends no keys, so any key may be down."""
+
+        return self._uia.capture()
+
+    @staticmethod
+    def needs_copy(snapshot: Any) -> bool:
+        """True when only Ctrl+C can tell whether something is selected."""
+
+        return not (
+            snapshot.text or getattr(snapshot, "_final", False) or sys.platform != "win32"
+        )
+
+    def copy(self, wait: float = _COPY_WAIT_SECONDS) -> Any:
+        """Ask the app with Ctrl+C. Only once the user has let go of the shortcut's keys."""
+
+        return self._copy.capture() if wait == _COPY_WAIT_SECONDS else self._copy.capture(wait)
 
     def replace(self, snapshot: Any, text: str) -> bool:
         if isinstance(snapshot, CopiedSelection):

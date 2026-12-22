@@ -147,9 +147,11 @@ class AskConversation:
     window: int = 0
     # Every selected spreadsheet row, when ``text`` is cells. ``text`` can be a sample of them.
     rows: str = field(default="", repr=False)
+    # Text is selected, but more of it than one question can hold.
+    too_long: bool = False
 
     @classmethod
-    def start(cls, snapshot: Any) -> "AskConversation":
+    def start(cls, snapshot: Any, window: int = 0) -> "AskConversation":
         selected = getattr(snapshot, "text", None)
         text = selected if isinstance(selected, str) else ""
         editable = getattr(snapshot, "editable", None) is not False
@@ -159,6 +161,7 @@ class AskConversation:
             text=text,
             editable=editable,
             turns=(),
+            window=window,
         )
 
     @classmethod
@@ -245,14 +248,20 @@ class AskConversation:
             web=self.web,
             window=self.window,
             rows=self.rows,
+            too_long=self.too_long,
         )
+
+    def without_context(self) -> "AskConversation":
+        """The same talk about nothing in particular: no selection, picture or window."""
+
+        return replace(AskConversation.companion(0, web=self.web), turns=self.turns)
 
     def is_follow_up(self, snapshot: Any) -> bool:
         selected = getattr(snapshot, "text", None)
         if self.is_companion:
             # A walkthrough can start while text is selected, and that text stays selected.
             return not isinstance(selected, str) or not selected or selected == self.original_text
-        if self.image is not None:
+        if self.image is not None and not self.original_text:
             return not isinstance(selected, str) or not selected
         if not isinstance(selected, str) or not selected:
             return True

@@ -1876,6 +1876,11 @@ class WindowsSelectionSmokeTests(unittest.TestCase):
             first_expected = smoke_initial[:300] + "REPLACED" + smoke_initial[306:]
             second_expected = smoke_initial[:606] + "SECOND" + smoke_initial[612:]
 
+            # The keys go to this test's own window, which was just checked to be in front.
+            allowed = mock.patch.dict(os.environ)
+            allowed.start()
+            self.addCleanup(allowed.stop)
+            os.environ.pop("PASSPORT_BLOCK_KEYS", None)
             snapshot = run_in_thread(adapter.capture)
             self.assertEqual(snapshot.text, "target")
             self.assertEqual(snapshot._start_offset, 300)

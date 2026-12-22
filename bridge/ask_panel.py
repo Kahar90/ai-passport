@@ -29,6 +29,7 @@ from .ask import (
     answer_spans,
     plain_answer,
 )
+from . import controls
 from .ask_box import AskBox
 from .guide import classify_follow_up, guide_state
 from .overlay import (
@@ -60,10 +61,18 @@ ACTIVITY_TEXT = {
 REPLACE_ERROR_TEXT = "Couldn't replace the selection. Answer copied."
 REPLACE_NOT_COPIED_TEXT = "Couldn't replace the selection."
 STOPPED_TEXT = "This answer was stopped."
-UNHEARD_TEXT = "Passport heard no words. Hold \u25bc and say it again."
-REPLACE_ERRORS = frozenset((REPLACE_ERROR_TEXT, REPLACE_NOT_COPIED_TEXT))
-# Try again would send the last question once more, which is not what failed here.
-NO_RETRY_ERRORS = REPLACE_ERRORS | {UNHEARD_TEXT}
+INSERT_ERROR_TEXT = "Couldn't type it there. Answer copied."
+INSERT_NOT_COPIED_TEXT = "Couldn't type it there."
+REPLACE_ERRORS = frozenset(
+    (REPLACE_ERROR_TEXT, REPLACE_NOT_COPIED_TEXT, INSERT_ERROR_TEXT, INSERT_NOT_COPIED_TEXT)
+)
+
+
+def may_retry(error: Optional[str]) -> bool:
+    """Try again sends the last question once more, which doesn't help after these."""
+    return error is not None and error not in REPLACE_ERRORS and not error.startswith("Passport heard no words")
+
+
 MODES = frozenset(("closed", "compact", "expanded"))
 NOTICE_TEXT = "Select some text first, then press Ctrl+Alt+/."
 STARTING_TEXT = "Passport is still starting."
@@ -79,12 +88,14 @@ ICON_GLYPHS = {
     "collapse": "\ue73f",
     "close": "\ue8bb",
     "typed": "\ue765",
+    "area": "\ue7a8",
 }
 SYMBOL_GLYPHS = {
     "expand": "\u2922",
     "collapse": "\u2921",
     "close": "\u00d7",
     "typed": "\u2328",
+    "area": "\u2702",
 }
 
 CARD_BG = "#142036"
@@ -149,7 +160,8 @@ CODE_CHARS = 20000
 TABLE_CELLS = 400
 TABLE_CHARS = 10000
 CELL_CHARS = 1000
-HINT_TEXT = "Press \u25bc to ask by voice \u00b7 Esc to close"
+DROP_TIP = "Ask about nothing in particular \u00b7 Backspace"
+AREA_TIP = "Add a part of the screen \u00b7 Ctrl+Shift+S"
 WAITING_TEXT = "Enter sends your next question after this answer"
 QUEUED_TEXT = "Sends after this answer \u00b7 Esc to close"
 
@@ -175,6 +187,8 @@ class PanelView:
     partial: str = ""
     activity: Optional[str] = None  # "working" with a tool, or "waiting" for the user
     step: str = ""  # what it is working on: "Searching the web: ..."
+    context: str = ""  # what a typed question will use: "Excel \u00b7 B4:F28"
+    kept: bool = False  # the talk changed what it is about, so the typed words stay
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -195,6 +209,17 @@ class PanelView:
             and turn is not None
             and turn.mode == "answer"
         )
+
+    @property
+    def can_use(self) -> str:
+        """What Ctrl+Enter does with the answer: "replace", "insert", "copy" or nothing."""
+        turn, conversation = self.latest_turn, self.conversation
+        if turn is None or turn.mode != "answer" or self.busy or turn.guide is not None:
+            return ""
+        if self.can_replace and conversation.text:
+            return "replace"
+        # Pasted into Excel, an answer about cells would land on those cells.
+        return "insert" if conversation.window and not conversation.original_text else "copy"
 
     @property
     def placeholder(self) -> str:
@@ -406,6 +431,8 @@ def reduce(view: PanelView, event: Any) -> PanelView:
         return replace(
             view,
             conversation=conversation,
+            context=view.context if not _other_text(conversation, old) else "",
+            kept=False,
             earlier=earlier,
             about=None,
             pending=None,
@@ -417,6 +444,16 @@ def reduce(view: PanelView, event: Any) -> PanelView:
             error=None,
             copied=False,
             hands_free_hint=None,
+        )
+    if kind == "context":
+        return replace(view, context=payload if isinstance(payload, str) else "")
+    if kind == "changed":
+        if not isinstance(payload, AskConversation):
+            return view
+        return replace(view, conversation=payload, kept=True)
+    if kind == "insert_failed":
+        return replace(
+            view, error=INSERT_NOT_COPIED_TEXT if payload is False else INSERT_ERROR_TEXT, copied=False
         )
     if kind == "replace_failed":
         return replace(
@@ -1135,6 +1172,9 @@ class AskPanel:
         # Rect and edge the open compact panel resizes around; None follows the pointer.
         self._anchor: Optional[Tuple[Tuple[int, int, int, int], bool]] = None
         self._entry: Optional[AskBox] = None
+        self.recent: Callable[[], Any] = tuple  # earlier requests, the newest first
+        self._drop_button: Optional[tk.Label] = None
+        self._tip: Optional[str] = None  # what the icon under the pointer does
         self._hint: Optional[tk.Label] = None
         self._height_id: Optional[str] = None
         self._entry_conversation: Any = None
@@ -1205,6 +1245,9 @@ class AskPanel:
         self._guard.attach(top)
         self._apply_dwm(top)
         top.bind("<Escape>", self._on_escape)
+        top.bind("<Control-Return>", self._on_use)
+        top.bind("<Control-Shift-KeyPress-S>", self._on_area)
+        top.bind("<Control-Shift-KeyPress-s>", self._on_area)
 
     def _apply_dwm(self, top: tk.Toplevel) -> None:
         if not _IS_WINDOWS:
@@ -1276,6 +1319,7 @@ class AskPanel:
             "input": ("Segoe UI", 14, "normal", "roman"),
             "glyph": (icon_family, 13, "normal", "roman"),
             "icon": (icon_family, 11, "normal", "roman"),
+            "tiny": (icon_family, 8, "normal", "roman"),
         }
         fonts = {}
         for name, (family, size, weight, slant) in families_map.items():
@@ -1460,6 +1504,8 @@ class AskPanel:
         self._footer_key = None
         self._entry = None
         self._hint = None
+        self._drop_button = None
+        self._tip = None
         self._entry_conversation = None
         self._input_frame = None
         self._turn_canvas = None
@@ -2099,12 +2145,19 @@ class AskPanel:
         parent: tk.Misc,
         glyph: str,
         command: Callable[[], None],
+        tip: str = "",
     ) -> tk.Label:
+        def point(on: bool) -> None:
+            label.configure(fg=ICON_HOVER if on else ICON_TEXT)
+            if tip:
+                self._tip = tip if on else None
+                self._render_footer(self._view)
+
         label = tk.Label(
             parent,
             text=glyph,
             font=self._fonts["icon"],
-            bg=CARD_BG,
+            bg=parent.cget("bg"),
             fg=ICON_TEXT,
             cursor="hand2",
             padx=self.px(6),
@@ -2112,8 +2165,8 @@ class AskPanel:
             bd=0,
         )
         label.bind("<Button-1>", lambda _event: command())
-        label.bind("<Enter>", lambda _event: label.configure(fg=ICON_HOVER))
-        label.bind("<Leave>", lambda _event: label.configure(fg=ICON_TEXT))
+        label.bind("<Enter>", lambda _event: point(True))
+        label.bind("<Leave>", lambda _event: point(False))
         return label
 
     def _button(
@@ -2905,6 +2958,10 @@ class AskPanel:
             bd=0,
         )
         self._source_label.pack(side="left", padx=(self.px(8), 0))
+        self._drop_button = self._icon_button(
+            header, self._glyphs["close"], self._on_drop, DROP_TIP
+        )
+        self._drop_button.configure(font=self._fonts["tiny"], padx=self.px(4))
         self._scope_label = tk.Label(
             header,
             text="",
@@ -2965,6 +3022,9 @@ class AskPanel:
         wrap = tk.Frame(self._panel_content, bg=INPUT_BORDER, padx=1, pady=1)
         inner = tk.Frame(wrap, bg=INPUT_BG, padx=self.px(12))
         inner.pack(fill="x")
+        self._icon_button(
+            inner, self._glyphs["area"], lambda: self._on_area(), AREA_TIP
+        ).pack(side="right", anchor="n", padx=(self.px(6), 0), pady=self.px(8))
         entry = AskBox(
             inner,
             self._entry_changed,
@@ -2986,7 +3046,9 @@ class AskPanel:
             inactiveselectbackground=SELECT_BG,
             exportselection=False,
         )
-        entry.pack(fill="x", pady=self.px(8))
+        entry.pack(side="left", fill="x", expand=True, pady=self.px(8))
+        entry.recent = lambda: self.recent()
+        entry.on_backspace = self._on_drop
         hint = tk.Label(
             inner,
             font=self._fonts["input"],
@@ -3010,6 +3072,8 @@ class AskPanel:
         entry.bind("<FocusOut>", self._on_entry_focus_out)
         entry.bind("<Button-1>", self._on_entry_click, add="+")
         entry.bind("<Return>", self._on_entry_return)
+        entry.bind("<Control-Return>", self._on_use)
+        entry.bind("<Control-c>", self._on_copy_key)
 
     def _render_turns(self, view: PanelView, inner_w: int, gap: int) -> None:
         host = self._turns_host
@@ -3103,7 +3167,7 @@ class AskPanel:
         if actions is None:
             return
         latest = view.latest_turn if not view.busy or view.replacing else None
-        allow_retry = view.error is not None and view.error not in NO_RETRY_ERRORS
+        allow_retry = may_retry(view.error)
         latest_guide = getattr(latest, "guide", None)
         key = (
             view.error,
@@ -3289,6 +3353,7 @@ class AskPanel:
             show_hands_free,
             view.busy,
             queued,
+            words := self._footer_words(view, queued),
         )
         if self._footer_key == key:
             return
@@ -3333,8 +3398,7 @@ class AskPanel:
         hint = view.hands_free_hint
         tk.Label(
             footer,
-            text=hint
-            or (QUEUED_TEXT if queued else WAITING_TEXT if view.busy else HINT_TEXT),
+            text=hint or words,
             font=self._fonts["muted"],
             bg=CARD_BG,
             fg=ERROR if hint else MUTED_TEXT,
@@ -3350,6 +3414,26 @@ class AskPanel:
                 lambda: self._on_action("hands_free", None),
             )
             button.pack(side="right")
+
+    def _footer_words(self, view: PanelView, queued: bool) -> str:
+        if self._tip:
+            return self._tip
+        if queued:
+            return QUEUED_TEXT
+        if view.busy:
+            return WAITING_TEXT
+        if self._typing():
+            use = {"replace": "Ctrl+Enter replaces the selection", "insert": "Ctrl+Enter types it at the cursor"}
+            if view.can_use in use:
+                return f"{use[view.can_use]} \u00b7 Esc to close"
+        return controls.ask_hint()
+
+    def _typing(self) -> bool:
+        """True while the box has the keyboard, so its shortcuts work."""
+        try:
+            return self._entry is not None and self._entry.focus_get() is self._entry
+        except (tk.TclError, KeyError):
+            return False
 
     def _build(self, view: PanelView) -> None:
         if self._top is None or self._body is None:
@@ -3391,6 +3475,8 @@ class AskPanel:
                 step = getattr(getattr(turns[-1], "guide", None), "number", 0) if turns else 0
                 if isinstance(step, int) and not isinstance(step, bool) and step > 0:
                     source_text = f"\u00b7 Guide \u00b7 Step {step}"
+                elif view.context:
+                    source_text = f"\u00b7 {view.context}"
                 elif getattr(conversation, "image", None) is not None:
                     source_text = "\u00b7 Screen area"
                 elif conversation.rows:
@@ -3402,6 +3488,7 @@ class AskPanel:
                 else:
                     source_text = "\u00b7 Read-only page"
                 self._source_label.configure(text=source_text)
+                self._show_drop(bool(source_text) and view.context != "" and not step)
         if self._scope_label is not None:
             scope_text = view.scope_label
             if isinstance(scope_text, str):
@@ -3473,7 +3560,7 @@ class AskPanel:
             self._thumb_key = None
         quote_text = ""
         in_list = view.mode == "expanded" and view.earlier  # each talk has its own there
-        if image is None and conversation is not None and conversation.original_text and not in_list:
+        if conversation is not None and conversation.original_text and not in_list:
             quote_text = selection_quote(
                 conversation.original_text,
                 measure=self._fonts["quote"].measure,
@@ -3549,6 +3636,7 @@ class AskPanel:
                 same_talk = last is not None and bool(conversation.turns) and (
                     not last.turns or last.turns[-1] in conversation.turns
                 )
+                same_talk = same_talk or (last is not None and view.kept)
                 if not same_talk:
                     try:
                         self._entry.clear()
@@ -3687,7 +3775,53 @@ class AskPanel:
         for label, photo in zip(self._input_labels, self._input_corners[color]):
             label.configure(image=photo)
 
+    def _show_drop(self, on: bool) -> None:
+        button = self._drop_button
+        if button is None or on == bool(button.winfo_manager()):
+            return
+        if on:
+            button.pack(side="left", after=self._source_label)
+        else:
+            button.pack_forget()
+
+    def _on_drop(self) -> None:
+        self._tip = None
+        if self._view.context and not self._view.busy:
+            self._on_action("drop_context", None)
+
+    def _on_area(self, _event: Any = None) -> str:
+        self._tip = None
+        if not self._view.busy and self._view.conversation is not None:
+            self._on_action("add_area", None)
+        return "break"
+
+    def _on_use(self, _event: Any = None) -> str:
+        """Ctrl+Enter: send what is typed, or put the answer to use."""
+        if self._entry is not None and self._entry.shown.strip():
+            return self._on_entry_return()
+        if self._view.can_use:
+            self._on_action("use", None)
+        return "break"
+
+    def _on_copy_key(self, _event: Any = None) -> Optional[str]:
+        entry, turn = self._entry, self._view.latest_turn
+        if entry is None or entry.tag_ranges("sel"):
+            return None
+        if turn is not None and not self._view.busy:
+            self._on_action("copy", plain_answer(turn.answer))
+        return "break"
+
+    @property
+    def draft(self) -> str:
+        """What is typed and not sent yet."""
+        try:
+            return self._entry.value.strip() if self._entry is not None and self._visible else ""
+        except tk.TclError:
+            return ""
+
     def _on_entry_focus_in(self, _event: Any = None) -> None:
+        self._on_action("box_focus", None)
+        self._render_footer(self._view)
         if self._input_frame is not None:
             try:
                 self._color_input(INPUT_FOCUS)
@@ -3695,6 +3829,7 @@ class AskPanel:
                 pass
 
     def _on_entry_focus_out(self, _event: Any = None) -> None:
+        self._root.after(1, self.refresh_footer)
         if self._input_frame is not None:
             try:
                 self._color_input(INPUT_BORDER)
@@ -3969,7 +4104,7 @@ __all__ = [
     "NOTICE_TEXT",
     "PANEL_MARGIN",
     "PanelView",
-    "NO_RETRY_ERRORS",
+    "may_retry",
     "REPLACE_ERROR_TEXT",
     "REPLACE_NOT_COPIED_TEXT",
     "STARTING_TEXT",

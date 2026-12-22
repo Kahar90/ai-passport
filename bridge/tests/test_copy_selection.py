@@ -275,6 +275,11 @@ class CopySelectionWindowsSmokeTests(unittest.TestCase):
                 return cs._backup_text(clipboard.snapshot())
 
             adapter = cs.AnySelection()
+            # The keys go to this test's own window, which was just checked to be in front.
+            allowed = mock.patch.dict(os.environ)
+            allowed.start()
+            self.addCleanup(allowed.stop)
+            os.environ.pop("PASSPORT_BLOCK_KEYS", None)
             snapshot = adapter.capture()
             self.assertIsInstance(snapshot, cs.CopiedSelection)
             self.assertEqual(snapshot.text, "target")
