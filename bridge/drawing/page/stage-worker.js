@@ -2002,7 +2002,13 @@ function engine(x, y, w, h, o) {
     pairs: together.length ? together.map(list => list.join(' and ')).join(', ') : 'none',
     parts: [...groups.keys()],
     label: (name, words, o2) => part(name).label(String(words), o2),
-    only: (...names) => { f.only(...names.flat().map(name => (typeof name === 'string' ? named(name) : name)).filter(Boolean).flat()); return f; },
+    only: (...names) => {
+      names = names.flat();
+      const has = name => names.some(one => typeof one === 'string' && named(one) === groups.get(name));
+      if (has('pistons') && has('crankshaft')) names.push('rods'); // what joins them
+      f.only(...names.map(name => (typeof name === 'string' ? named(name) : name)).filter(Boolean).flat());
+      return f;
+    },
     view: o2 => f.view(o2),
   };
 }

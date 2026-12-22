@@ -214,11 +214,14 @@ test('everything in an engine keeps time', () => {
   const marks = marksOf('const e = engine(0, 0, 800, 500, {cylinders: 3})', 'e.only("crank", "pistons")', 'e.part("piston 2").change({color: "red"})', 'e.part("turbo").hide()');
   assert.ok(marks.filter(m => m.do === 'change3d' && m.params.hidden).flatMap(m => m.part).length > 10);
   assert.equal(marks.filter(m => m.do === 'change3d' && m.params.color === 'red').length, 1);
+  // Pistons over a crankshaft with nothing between them would float.
+  const hidden = new Set(marks.filter(m => m.do === 'change3d' && m.params.hidden).flatMap(m => m.part));
+  assert.equal(marks.filter(m => m.do === 'part3d' && m.kind === 'box' && m.params.h === 1.7 && !hidden.has(m.id)).length, 3);
 });
 
 test('a name that was never made costs only itself', () => {
   // Written by Hermes: the quiz never came, and a loop over ten parts stopped at the first.
-  const marks = marksOf('const f = figure(100, 100, 400, 300); const p1 = f.box({w: 1}); const p2 = f.box({w: 1})', 'for (const p of [pin1, p1, p2]) p.hide()',
+  const marks = marksOf('const f = figure(100, 100, 400, 300)', 'const p1 = f.box({w: 1})', 'const p2 = f.box({w: 1})', 'for (const p of [pin1, p1, p2]) p.hide()',
     'say("Ready?").quiz([{q: "Which?", choices: ["a", "b"], answer: 1, part: pin9}])', 'circle(nowhere + 5, 100, 20)', 'line([[0, 0], [9, 9]])');
   assert.equal(marks.filter(m => m.do === 'change3d').length, 2);
   assert.equal(marks.filter(m => m.do === 'quiz').length, 1);
