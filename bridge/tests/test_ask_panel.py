@@ -896,6 +896,76 @@ class NextQuestionTests(unittest.TestCase):
         self.step(("expand", None))
         self.assertGreater(len(self.panel._texts[-1][0].get("1.0", "end")), 20000)
 
+    LONG = (
+        "Here is **one** thing.\n\n- a point\n- " + "words " * 150 + "\n\n```\npip install\nrun\n```\n\n"
+        "| Name | Cost |\n|---|---|\n| Rent | 1,200 |\n| Food | some |\n\nMore **bold\nwords** here.\n\n"
+        "| Region | " + " | ".join(f"Quarter{n}" for n in range(9)) + " |\n" + "|---" * 10 + "|\n"
+        + "| Riyadh |" + " 1,200,000 |" * 9 + "\n| Jeddah |" + " 800,000 |" * 9 + "\n\nThe end."
+    )
+
+    @staticmethod
+    def drawn(box):
+        """The words, looks and blocks of an answer, and how tall it is."""
+        def looks(widget):
+            keys = ("text", "font", "wraplength", "anchor") if widget.winfo_class() == "Label" else ("bg",)
+            place = widget.grid_info() if widget.winfo_manager() == "grid" else {}
+            return [
+                [str(widget.cget(key)) for key in keys], [str(place.get(key)) for key in ("row", "column")],
+                sorted(looks(child) for child in widget.winfo_children()),
+            ]
+
+        parts = [(box.get("1.0", "end"), [(tag, *map(str, box.tag_ranges(tag))) for tag in ("strong", "wrap")])]
+        return parts, [looks(box.nametowidget(name)) for name in box.window_names()], box.master.winfo_height()
+
+    def test_words_that_come_bit_by_bit_look_like_an_answer_drawn_at_once(self):
+        self.answered()
+        for mode in ("compact", "expand"):
+            with self.subTest(mode=mode):
+                self.step((mode, None))
+                self.step(("typed_submit", "Next?"))
+                self.step(("stream", self.LONG[:10]))
+                box = self.panel._texts[-1][0]
+                for end in range(40, len(self.LONG) + 40, 40):
+                    self.step(("stream", self.LONG[:end]))
+                self.assertIs(self.panel._texts[-1][0], box)
+                talk = self.view.conversation.after("Next?", AskResult("answer", self.LONG), typed=True)
+                self.step(("answered", talk))
+                self.assertIs(self.panel._latest_answer_widget, box)
+                kept = self.drawn(box)
+                other = "expand" if mode == "compact" else "compact"
+                self.step((other, None))
+                self.step((mode, None))
+                self.assertIsNot(self.panel._latest_answer_widget, box)
+                self.assertEqual(self.drawn(self.panel._latest_answer_widget), kept)
+
+    def test_an_answer_that_ends_differently_is_corrected(self):
+        self.answered()
+        self.step(("expand", None))
+        for before, after in (
+            ("One\n\nTwo\n\nThree", "One"), ("Wrong", "Right\n\nand more"), ("One\n\nTwo", "One\n\n2"),
+            ("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |", "| a | b |\n|---|---|\n| 1 | 2 |"),
+        ):
+            with self.subTest(after=after):
+                self.step(("typed_submit", "Next?"))
+                self.step(("stream", before))
+                self.step(("answered", self.view.conversation.after("Next?", AskResult("answer", after), typed=True)))
+                kept = self.drawn(self.panel._latest_answer_widget)
+                self.step(("compact", None))
+                self.step(("expand", None))
+                self.assertEqual(self.drawn(self.panel._latest_answer_widget), kept)
+
+    def test_the_new_question_stays_in_view_while_its_answer_comes(self):
+        self.step(("expand", None))
+        talk = self.view.conversation.after("First?", AskResult("answer", self.LONG * 4), typed=True)
+        self.step(("answered", talk))
+        self.step(("typed_submit", "Next?"))
+        canvas = self.panel._turn_canvas
+        self.step(("stream", self.LONG * 2))
+        top = canvas.canvasy(0)
+        self.assertGreater(top, 1000)
+        self.step(("answered", talk.after("Next?", AskResult("answer", self.LONG * 2), typed=True)))
+        self.assertAlmostEqual(self.panel._turn_canvas.canvasy(0), top, delta=2)
+
     def test_it_goes_after_a_spoken_question(self):
         in_line = [True]
         self.panel.may_ask = lambda: not in_line[0]

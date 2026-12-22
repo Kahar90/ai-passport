@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
@@ -494,6 +495,7 @@ def _inline_spans(text: str) -> Tuple[Tuple[str, bool], ...]:
     return tuple(spans)
 
 
+@lru_cache(maxsize=32)  # while an answer comes in, all but its last part stay the same
 def answer_spans(text: str) -> Tuple[Tuple[str, bool], ...]:
     """Split the words of a model answer into (text, bold) runs, dropping Markdown markers.
 
