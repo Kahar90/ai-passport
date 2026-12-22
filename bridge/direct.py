@@ -4813,6 +4813,11 @@ class DirectSink:
                 self._session = None
                 self._cancel_session(session)
 
+    def ending(self) -> None:
+        """The key is up. The last sound still comes in, and flush() after it."""
+        if self._session is not None:
+            self._session.ending = True
+
     def flush(self) -> None:
         if not self._capturing:
             return

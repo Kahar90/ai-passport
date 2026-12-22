@@ -523,6 +523,41 @@ class FastDictationTests(unittest.TestCase):
         self.assertEqual(len(runs), 2)
         self.assertAlmostEqual(runs[1], 62 * 0.06 - (runs[0] - 1.6), delta=0.03)
 
+    def test_nothing_new_is_heard_ahead_once_the_key_is_up(self):
+        session = self.build_engine().begin_session()
+        session.ending = True
+        for frame in speech(60):
+            session.append(frame)
+        session.finalize()
+        self.assertEqual(session.wait_result(5), "s1")
+        self.assertEqual(len(self.factory.instances[0].runs), 1)
+
+    def test_the_graphics_card_gets_no_silence_once_the_key_is_up(self):
+        session = self.build_engine(keep_awake_seconds=0.05).begin_session()
+        self.assertTrue(wait_until(lambda: self.factory.instances and self.factory.instances[0].runs))
+        session.ending = True
+        time.sleep(0.05)
+        runs = len(self.factory.instances[0].runs)
+        time.sleep(0.2)
+        self.assertEqual(len(self.factory.instances[0].runs), runs)
+        session.cancel()
+
+    def test_a_pause_after_a_long_sentence_hears_only_its_end(self):
+        engine = self.build_engine(factory=WorkerFactory(responses=[
+            "Please ask the team to send their no", "the team to send their notes today."]))
+        session = engine.begin_session()
+        for frame in speech(50):
+            session.append(frame)
+        self.assertTrue(wait_until(lambda: self.factory.instances and self.factory.instances[0].runs))
+        worker = self.factory.instances[0]
+        for frame in speech(12) + quiet(3):
+            session.append(frame)
+        self.assertTrue(wait_until(lambda: len(worker.runs) == 2))
+        session.finalize()
+        self.assertEqual(session.wait_result(5), "Please ask the team to send their notes today.")
+        self.assertEqual(len(worker.runs), 2)
+        self.assertLess(worker.runs[1]["audio_seconds"], worker.runs[0]["audio_seconds"])
+
     def test_texts_that_do_not_fit_are_heard_as_a_whole(self):
         for tail in ("something else was said here", "", "the team the team to send"):
             with self.subTest(tail=tail):

@@ -216,8 +216,10 @@ class FastSession:
         # It counts only while everything after it is surely the quiet room.
         self._early: Optional[Tuple[int, str]] = None
         self._room = Room()
-        # The same for the newest text of the open segment, whatever was said after it.
+        # The newest text of the open segment that was heard as a whole, whatever was said
+        # after it. Later texts are joined to it and never to each other.
         self._ahead: Optional[Tuple[int, str]] = None
+        self.ending = False  # the key is up and only the last sound is still on its way
         self._decoded_bytes = 0
         self._carry = b""
         self._last_audio = b""
@@ -270,7 +272,7 @@ class FastSession:
         with self._lock:
             if self._finalized:
                 return
-            self._finalized = True
+            self._finalized = self.ending = True
         self._engine._enqueue(("finalize", self))
 
     def take_pending(self) -> List[bytes]:
@@ -561,7 +563,7 @@ class FastDictation:
         if not warm:
             return None
         deadlines = [self._next_power_check - now]
-        if active and self._worker_loaded:
+        if active and self._worker_loaded and not self._ending():
             deadlines.append(self._last_run + self._keep_awake_seconds - now)
         if not active:
             deadlines.append(last_used + self._idle_seconds - now)
@@ -614,10 +616,16 @@ class FastDictation:
             if self._power_status() is not True:
                 self._lose_power()
                 return
-        if active and now - self._last_run >= self._keep_awake_seconds:
+        if active and now - self._last_run >= self._keep_awake_seconds and not self._ending():
             self._keep_awake()
         if not active and now - last_used >= self._idle_seconds:
             self._close_worker()
+
+    def _ending(self) -> bool:
+        """The last run comes any moment, so nothing else may be in its way."""
+
+        with self._lock:
+            return any(session.ending for session in self._active_sessions)
 
     def _keep_awake(self) -> None:
         with self._lock:
@@ -849,9 +857,14 @@ class FastDictation:
             split = _quietest_boundary(session._levels, minimum)
             return self._send_prefix(session, split)
         if session._room.still == EARLY_BLOCKS and max(session._levels) > self._quiet_rms:
-            if not self._hear_ahead(session):
-                return False
-            session._early = session._ahead
+            pcm = session._carry + bytes(session._segment_pcm)
+            ahead = None if session._carry else session._ahead
+            text = self._hear_tail(session, ahead, pcm)
+            if text is None:
+                if not self._hear_ahead(session):
+                    return False
+                text = session._ahead[1]
+            session._early = (len(session._levels), text)
         elif self._talks_on(session):
             return self._hear_ahead(session)
         return True
@@ -871,7 +884,7 @@ class FastDictation:
             blocks * ENERGY_BLOCK_SAMPLES >= AHEAD_FROM_SECONDS * SAMPLE_RATE
             and (blocks - known) * ENERGY_BLOCK_SAMPLES >= AHEAD_EVERY_SECONDS * SAMPLE_RATE
             and not session._room.still
-            and not session._finalized  # the last run is next, so nothing may hold it up
+            and not session.ending
             and not session._pending
         )
 

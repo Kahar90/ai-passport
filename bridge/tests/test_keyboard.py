@@ -397,6 +397,9 @@ class FakeSink:
     def write(self, packet):
         self.packets.append(packet)
 
+    def ending(self):
+        self.ended_after = len(self.packets)
+
     def flush(self):
         self.flushed += 1
 
@@ -486,6 +489,7 @@ class PcVoiceTests(unittest.TestCase):
         FakeMic.made[-1].say(b"tail")
         self.settle()
         self.assertIn(b"tail", self.sink.packets)
+        self.assertEqual(self.sink.ended_after, 2)  # said as soon as the key was up
 
     def test_nobody_waits_for_a_last_word_after_a_pause(self):
         self.record(self.voice.dictate, b"one", b"two")

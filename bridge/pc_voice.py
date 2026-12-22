@@ -255,6 +255,9 @@ class PcVoice:
         if not self._recording or mic is None:
             self._close_mic()
             return
+        ending = getattr(self._sink, "ending", None)
+        if callable(ending):
+            ending()
         released = self._clock()
         if mic.quiet_blocks >= QUIET_BLOCKS:
             self._listen_on(min(mic.delay, TAIL_SECONDS))
