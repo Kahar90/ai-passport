@@ -465,6 +465,9 @@ class StandInHermes:
                     if stop.is_set() and not (fail and fail[0] == "deaf"):
                         event("message.complete", text="", status="interrupted")
                         continue
+                    if fail and fail[0] == "stopped":  # someone pressed Stop in Hermes
+                        event("message.complete", text="", status="interrupted")
+                        continue
                     if fail and fail[0] == "error":
                         event("error", message="stand-in failure")
                         continue
@@ -570,6 +573,7 @@ ICON_NAMES = {glyph: f"icon:{name}" for glyphs in (ask_panel.SYMBOL_GLYPHS, ask_
 
 def describe(widget):
     """(kind, text, note) for a widget a user can read or use, else None."""
+    from bridge.ask_box import AskBox
     from bridge.kit import Button, Switch
 
     if isinstance(widget, Button):
@@ -583,8 +587,11 @@ def describe(widget):
             "focused" if widget.focus_get() is widget else "")
         return "textbox", widget.get(), note
     if isinstance(widget, tk.Text):
-        kind = "textbox" if widget.cget("state") == "normal" else "text"
-        return kind, widget.get("1.0", "end-1c"), ""
+        text, normal = widget.get("1.0", "end-1c"), widget.cget("state") == "normal"
+        if isinstance(widget, AskBox):
+            return "textbox", text, "disabled" if not normal else (
+                "focused" if widget.focus_get() is widget else "")
+        return "textbox" if normal else "text", text, ""
     if isinstance(widget, tk.Label):
         text = str(widget.cget("text")).strip()
         text = ICON_NAMES.get(text, text)
@@ -664,7 +671,7 @@ def type_text(text: str, window: str, clear: bool, paste: bool = False) -> str:
     if clear:
         box.delete(0 if isinstance(box, tk.Entry) else "1.0", "end")
     if paste:  # as Ctrl+V does, without the user's clipboard
-        box.insert("insert", text)
+        getattr(box, "paste_text", lambda words: box.insert("insert", words))(text)
         return f"pasted {len(text)} characters"
     for char in text:
         if ord(char) > 0xFF:  # no key on this keyboard; insert it as an input method does

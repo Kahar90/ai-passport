@@ -36,6 +36,9 @@ Preconditions:
 - **Ask about a selection.** Run `v document "Ask me" --select --run NAME`, `v hotkey ask --run NAME` and `v wait "Selected text" --run NAME`. Ask `Shorten it`. The prompt in `v sent hermes` has the question and `Selected text:` with `Ask me`.
 - **Replace.** Run `v click "Replace selection" --run NAME` and `v wait "Replaced the selection" --run NAME`. `v document` holds the answer.
 - **Offline.** Run `v hermes offline --run NAME` and ask. `v wait "Hermes is offline. Start Hermes Desktop, then try again." --run NAME` succeeds. Run `v hermes online --run NAME` and `v click Retry --run NAME`. The answer arrives.
+- **Long questions.** Shift+Enter adds a line, and the box grows to six lines. Paste a big text with `v type "..." --paste --window "Ask panel" --run NAME`. The box shows a marker such as `[Pasted text, 401 lines]`, and `v sent hermes` has the whole text.
+- **Dictate meanwhile.** Run `v hermes delay 0.4 --run NAME`, ask, and run `v speak "Typed meanwhile." --run NAME`. The words are typed and the answer still arrives.
+- **Stopped in Hermes.** Run `v hermes fail stopped --after 2 --run NAME` and ask. The panel says `This answer was stopped.` and `Retry` works.
 - **Hermes needs permission.** Run `v hermes fail approval --run NAME` and ask. `v wait "Hermes needs your OK. Open Hermes Desktop to answer." --run NAME` succeeds. Run `v hermes approve --run NAME`. The answer arrives.
 - **Not installed.** In a run started with `--hermes absent`, ask. The panel says `Hermes is offline. Install Hermes Desktop, then try again.`
 - **Proof.** Run `v shot asked --run NAME` before Return and `v shot answered --run NAME` after.

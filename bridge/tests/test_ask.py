@@ -798,6 +798,20 @@ class PipelineAskWireTests(unittest.TestCase):
         finally:
             pipeline.close()
 
+    def test_an_answer_stopped_in_hermes_frees_the_panel(self):
+        from bridge.ask_panel import STOPPED_TEXT
+        from bridge.hermes_gateway import GatewayCancelled
+
+        selection = FakeSelection(text="hello", editable=True)
+        pipeline = self.make(FakeHermesAsker(error=GatewayCancelled("stopped")), selection)
+        try:
+            self.assertTrue(pipeline.start_conversation(selection.snapshot))
+            self.assertTrue(pipeline.submit_typed("say ok"))
+            self.assertTrue(pipeline.wait_idle(5.0))
+            self.assertEqual(self.states, [("thinking", "say ok"), ("failed", STOPPED_TEXT)])
+        finally:
+            pipeline.close()
+
     def test_end_conversation_cancels_in_flight_ask_and_drops_callbacks(self):
         selection = FakeSelection(text="hello", editable=True)
         entered = threading.Event()

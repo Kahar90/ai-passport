@@ -421,7 +421,7 @@ def parser() -> argparse.ArgumentParser:
     one = add("hermes", cmd_hermes, "script the stand-in Hermes")
     one.add_argument("set", choices=("offline", "online", "reply", "replace_selection", "do_on_computer", "show_me_how",
                                     "fail", "delay", "restart", "approve"))
-    one.add_argument("text", nargs="?", help="fail: error, drop, hang, deaf, busy, gone or approval; delay: seconds per word")
+    one.add_argument("text", nargs="?", help="fail: error, drop, hang, deaf, busy, gone, stopped or approval; delay: seconds per word")
     one.add_argument("--after", type=int, default=0, help="fail after this many words")
     one = add("sent", cmd_sent, "what left the app: passport, hermes, paste, replace, clipboard, opened, notifications")
     one.add_argument("what", choices=("passport", "hermes", "paste", "replace", "clipboard", "opened", "notifications"))

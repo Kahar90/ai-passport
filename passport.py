@@ -75,7 +75,7 @@ DETAILS = {
     "ready": "Hold \u25b2 on the Passport and talk. Your words are typed where the cursor is.",
     "transcribing": "Turning your speech into text\u2026",
     "failed": "Your recording was kept. Choose Recover last dictation to try it again.",
-    "edit_failed": "Nothing was changed. If Passport made an edit, you can copy it from the tray menu.",
+    "edit_failed": "Nothing was changed.",
     "select_text": "Select the text you want to edit before speaking your instruction.",
     "elsewhere": "Press OK on the Passport and choose this computer in the list.",
     "pairing": "The Passport is waiting for a new computer. Press \u25bc on it to cancel.",
@@ -99,6 +99,9 @@ STARTING_TEXT = "Passport is still starting."
 RECOVERING_TEXT = "Recovering your last dictation"
 NOT_RECOVERED_TEXT = (
     "The recording could not be turned into text. It is still kept, so you can try again."
+)
+TYPING_STOPPED_TEXT = (
+    "Passport stopped before your words were typed. Choose Recover last dictation."
 )
 INTERRUPTED_TEXT = "Passport had to stop this answer. Try again."
 BUSY_TEXT = "Passport is still working on your last request. Try again in a moment."
@@ -392,7 +395,14 @@ class TrayLauncher:
     @property
     def detail(self) -> str:
         with self._state_lock:
-            return DETAILS.get(self._state, "")
+            state = self._state
+        if state == "failed" and not self.has_saved_wav():
+            return "Nothing was typed. Hold \u25b2 and say it again."
+        if state == "edit_failed":
+            with self._edit_lock:
+                if self._edit_ready:
+                    return "The text could not be replaced. Choose Copy last edit in the tray menu."
+        return DETAILS.get(state, "")
 
     @property
     def needs_retry(self) -> bool:
@@ -556,6 +566,8 @@ class TrayLauncher:
                 self._interrupt_ask_voice()
             if event == "recording_lost":
                 self._recording_lost(bool(number), generation)
+            if event == "typing_stopped" and self.has_saved_wav():
+                self._notify(TYPING_STOPPED_TEXT)
             if event == "press_refused":
                 self._notify(BUSY_TEXT)
             if event == "hermes_waiting":
@@ -823,7 +835,9 @@ class TrayLauncher:
                 self._status = text
             self._notify_change()
             self._notify(
-                "Passport heard no words. If you did talk, choose Recover last dictation."
+                f"{text}. Your audio could not be kept. Say it again."
+                if not self.has_saved_wav()
+                else "Passport heard no words. If you did talk, choose Recover last dictation."
                 if reason == protocol.FAILED_NO_SPEECH
                 else f"{text}. Your audio was kept. Choose Recover last dictation to try again."
             )
@@ -1062,12 +1076,10 @@ class TrayLauncher:
         controller = self._ask_controller
         if controller is None:
             return
-        interrupt = getattr(controller, "interrupt", None)
-        if not callable(interrupt):
-            interrupt = getattr(controller, "stop_voice", None)
-        if callable(interrupt):
+        hush = getattr(controller, "hush", None)
+        if callable(hush):
             try:
-                interrupt()
+                hush()
             except Exception:
                 pass
 
@@ -1591,7 +1603,8 @@ class AskPanelController:
             return
         live.stop(reason, hint)
 
-    def interrupt(self, stop_live: bool = True) -> None:
+    def hush(self, stop_live: bool = True) -> None:
+        """Stop talking and pointing. An answer that Hermes still works on goes on."""
         live = self._live
         if stop_live and live is not None and live.active:
             self._stop_hands_free("interrupted")
@@ -1604,6 +1617,10 @@ class AskPanelController:
                 cancel()
             except Exception:
                 pass
+
+    def interrupt(self, stop_live: bool = True) -> None:
+        """Stop everything of the last request, the answer too."""
+        self.hush(stop_live)
         gateway = self._desktop_gateway
         if gateway is not None:
             try:
@@ -3593,8 +3610,7 @@ def run_tray(
             item(
                 "None",
                 lambda *_: set_default_skill(app, ""),
-                checked=lambda _, a=app: default_skills_state.get(a, "") not in names
-                or default_skills_state.get(a, "") == "",
+                checked=lambda _, a=app: default_skills_state.get(a, "") == "",
                 radio=True,
             )
         ]
@@ -3611,7 +3627,7 @@ def run_tray(
         if configured and configured not in names:
             items.append(
                 item(
-                    configured,
+                    f"{configured} (not installed)",
                     lambda *_, a=app, n=configured: set_default_skill(a, n),
                     checked=lambda _, a=app, n=configured: default_skills_state.get(a, "") == n,
                     radio=True,

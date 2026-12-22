@@ -119,6 +119,29 @@ class RecoveryBase(unittest.TestCase):
 
 
 class FailedWavRecoveryTests(RecoveryBase):
+    def test_dictations_in_line_are_kept_when_passport_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            started, release = threading.Event(), threading.Event()
+            transcriber = FakeTranscriber(text="hello")
+
+            def transcribe(path):
+                started.set()
+                release.wait(5.0)
+                return "hello"
+
+            transcriber.transcribe = transcribe
+            pipeline, statuses, _temp, failed = self.make(tmp, transcriber=transcriber)
+            control = DirectControl(DirectSink(pipeline), FakeFocus(), _NullOutbound(), pipeline=pipeline)
+            for token in (1, 2):
+                control._epoch = token
+                self.assertTrue(pipeline.submit([b"\x01"], token, 7, control.is_valid))
+            self.assertTrue(started.wait(5.0))
+            control.shutdown()
+            release.set()
+            self.assertTrue(pipeline.wait_idle(5.0))
+            self.assertEqual(len(list(failed.glob("*.wav"))), 2)
+            self.assertEqual([name for name, _ in statuses].count("typing_stopped"), 1)
+
     def test_fast_path_paste_error_saves_one_wav(self):
         with tempfile.TemporaryDirectory() as tmp:
             pipeline, statuses, temp_dir, failed = self.make(

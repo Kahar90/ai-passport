@@ -29,6 +29,7 @@ from .ask import (
     answer_spans,
     plain_answer,
 )
+from .ask_box import AskBox
 from .guide import classify_follow_up, guide_state
 from .overlay import (
     SUPERSAMPLE,
@@ -56,6 +57,7 @@ ACTIVITY_TEXT = {
 }
 REPLACE_ERROR_TEXT = "Couldn't replace the selection. Answer copied."
 REPLACE_NOT_COPIED_TEXT = "Couldn't replace the selection."
+STOPPED_TEXT = "This answer was stopped."
 UNHEARD_TEXT = "Passport heard no words. Hold \u25bc and say it again."
 REPLACE_ERRORS = frozenset((REPLACE_ERROR_TEXT, REPLACE_NOT_COPIED_TEXT))
 # Try again would send the last question once more, which is not what failed here.
@@ -1038,9 +1040,9 @@ class AskPanel:
         self._avoid_target: Optional[Tuple[int, int, int, int]] = None
         # Rect and edge the open compact panel resizes around; None follows the pointer.
         self._anchor: Optional[Tuple[Tuple[int, int, int, int], bool]] = None
-        self._entry: Optional[tk.Entry] = None
-        self._entry_var: Optional[tk.StringVar] = None
+        self._entry: Optional[AskBox] = None
         self._hint: Optional[tk.Label] = None
+        self._height_id: Optional[str] = None
         self._entry_conversation: Any = None
         self._newest_row: Any = None
         self._scroll_held: Optional[int] = None  # where the user scrolled the talk to
@@ -1341,7 +1343,6 @@ class AskPanel:
         self._footer = None
         self._footer_key = None
         self._entry = None
-        self._entry_var = None
         self._hint = None
         self._entry_conversation = None
         self._input_frame = None
@@ -2742,25 +2743,28 @@ class AskPanel:
         wrap = tk.Frame(self._panel_content, bg=INPUT_BORDER, padx=1, pady=1)
         inner = tk.Frame(wrap, bg=INPUT_BG, padx=self.px(12))
         inner.pack(fill="x")
-        entry = tk.Entry(
+        entry = AskBox(
             inner,
+            self._sync_hint,
+            self._input_height_changed,
+            INPUT_PLACEHOLDER,
+            width=1,
             font=self._fonts["input"],
             bg=INPUT_BG,
             fg=INPUT_TEXT,
             relief="flat",
             bd=0,
+            padx=0,
+            pady=0,
             highlightthickness=0,
             insertbackground=INPUT_TEXT,
             insertwidth=self.px(1),
-            disabledbackground=INPUT_BG,
-            disabledforeground=INPUT_PLACEHOLDER,
             selectbackground=SELECT_BG,
             selectforeground=INPUT_TEXT,
+            inactiveselectbackground=SELECT_BG,
             exportselection=False,
         )
-        entry.pack(fill="x", ipady=self.px(8))
-        var = tk.StringVar(master=self._root, value="")
-        entry.configure(textvariable=var)
+        entry.pack(fill="x", pady=self.px(8))
         hint = tk.Label(
             inner,
             font=self._fonts["input"],
@@ -2773,7 +2777,6 @@ class AskPanel:
         )
         hint.bind("<Button-1>", self._on_entry_click)
         self._entry = entry
-        self._entry_var = var
         self._hint = hint
         self._input_frame = wrap
         radius = self.px(8)
@@ -2781,7 +2784,6 @@ class AskPanel:
             color: self._corner_photos(radius, CARD_BG, INPUT_BG, color) for color in (INPUT_BORDER, INPUT_FOCUS)
         }
         self._input_labels = self._round_corners(wrap, self._input_corners[INPUT_BORDER])
-        var.trace_add("write", lambda *_args: self._sync_hint())
         entry.bind("<FocusIn>", self._on_entry_focus_in)
         entry.bind("<FocusOut>", self._on_entry_focus_out)
         entry.bind("<Button-1>", self._on_entry_click, add="+")
@@ -3294,8 +3296,7 @@ class AskPanel:
                 )
                 if not same_talk:
                     try:
-                        self._entry.configure(state="normal")
-                        self._entry.delete(0, "end")
+                        self._entry.clear()
                     except tk.TclError:
                         pass
             self._apply_entry_state()
@@ -3391,24 +3392,33 @@ class AskPanel:
         if entry is None:
             return
         try:
-            waiting = self._view.listening or self._view.replacing
-            entry.configure(state="disabled" if waiting else "normal")
+            entry.set_waiting(self._view.listening or self._view.replacing)
         except tk.TclError:
             pass
         self._sync_hint()
 
     def _sync_hint(self) -> None:
-        entry, hint, var = self._entry, self._hint, self._entry_var
-        if entry is None or hint is None or var is None:
+        entry, hint = self._entry, self._hint
+        if entry is None or hint is None:
             return
         try:
-            if var.get():
+            if entry.shown:
                 hint.place_forget()
             else:
                 hint.configure(text=self._view.placeholder)
-                hint.place(in_=entry, x=self.px(3), rely=0.5, anchor="w")
+                hint.place(in_=entry, x=self.px(2), y=0, anchor="nw")
         except tk.TclError:
             pass
+
+    def _input_height_changed(self) -> None:
+        if self._height_id is None:
+            self._height_id = self._root.after_idle(self._show_again)
+
+    def _show_again(self) -> None:
+        """Lay the panel out for a box that grew or shrank."""
+        self._height_id = None
+        if self._visible and self._view.mode != "closed":
+            self.show(self._view)
 
     def _color_input(self, color: str) -> None:
         self._input_frame.configure(bg=color)
@@ -3444,13 +3454,13 @@ class AskPanel:
         if entry is None or self._view.busy:
             return "break"
         try:
-            text = entry.get().strip()
+            text = entry.value.strip()
         except tk.TclError:
             return "break"
         if not text:
             return "break"
         try:
-            entry.delete(0, "end")
+            entry.clear()
         except tk.TclError:
             pass
         self._on_action("typed_submit", text)
@@ -3673,6 +3683,7 @@ __all__ = [
     "CHECK_STEP_TEXT",
     "ERROR",
     "ERROR_TEXT",
+    "STOPPED_TEXT",
     "HANDS_FREE_STOP_TEXT",
     "HANDS_FREE_TEXT",
     "MODES",

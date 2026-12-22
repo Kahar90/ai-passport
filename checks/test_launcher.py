@@ -884,9 +884,15 @@ class TrayStatusTests(unittest.TestCase):
 
     def test_failure_red_persists_until_next_dictation_and_notifies(self):
         fake = FakeBridge()
-        launcher, notifications = self.start_ready(fake)
+        saved = {"exists": True}
+        launcher, notifications = self.start_ready(
+            fake, failed_wav_exists=lambda: saved["exists"]
+        )
         status_cb = fake.on_dictation_status
         status_cb(protocol.DictationStatus.FAILED(protocol.FAILED_TIMEOUT))
+        self.assertIn("recording was kept", launcher.detail)
+        saved["exists"] = False
+        self.assertIn("say it again", launcher.detail)
         self.assertEqual(launcher.status, "Failed: Minutes took too long")
         self.assertEqual(launcher.state, "failed")
         self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["failed"])
@@ -2404,6 +2410,33 @@ def ask_controller(
 
 
 class AskTrayTests(unittest.TestCase):
+    def test_talking_during_an_answer_stops_the_voice_and_not_the_answer(self):
+        controller, _state = ask_controller(FakeSelectionSource(None), post=lambda work: work())
+        cancels = []
+        controller._desktop_gateway = SimpleNamespace(
+            cancel=lambda: cancels.append(True), close=lambda: None
+        )
+        launcher = passport.TrayLauncher(bridge_cli=FakeBridge())
+        launcher.set_ask_controller(controller)
+        for event in ("recording", "recording_edit"):
+            launcher._make_dictation_event_handler(0)(event, 0)
+        launcher.set_ask(False)
+        self.assertEqual(cancels, [])
+        controller.interrupt()
+        self.assertEqual(cancels, [True])
+
+    def test_stopped_and_refused_presses_say_so(self):
+        notes = []
+        launcher = passport.TrayLauncher(
+            bridge_cli=FakeBridge(),
+            on_notify=lambda message, title: notes.append(message),
+            failed_wav_exists=lambda: True,
+        )
+        handler = launcher._make_dictation_event_handler(0)
+        handler("typing_stopped", 0)
+        handler("press_refused", 0)
+        self.assertEqual(notes, [passport.TYPING_STOPPED_TEXT, passport.BUSY_TEXT])
+
     def test_escape_closes_the_answer_while_it_shows(self):
         escapes = []
 

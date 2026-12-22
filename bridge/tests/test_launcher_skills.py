@@ -394,6 +394,27 @@ class TraySkillsMenuTests(unittest.TestCase):
                 self.assertIn("my-deck", observed["powerpoint_labels"])
                 self.assertTrue((Path(skills_dir) / "my-deck" / "SKILL.md").is_file())
 
+    def test_a_missing_default_skill_is_the_only_one_ticked(self):
+        fake, launcher = self._launcher()
+        with _ConfigSandbox(), tempfile.TemporaryDirectory() as skills_dir:
+            observed = {}
+
+            def play(icon, ui):
+                self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+                menu = icon.menu.find("Skills").action.find("PowerPoint default").action
+                observed.update((it.label(), it.checked()) for it in menu.items)
+
+            run_fake_tray(
+                passport.parse_tray_args(cli, []),
+                play,
+                bridge_cli=fake,
+                launcher=launcher,
+                skills_root=Path(skills_dir),
+            )
+            self.assertEqual(
+                observed, {"None": False, "huawei-customer-deck (not installed)": True}
+            )
+
     def test_add_skill_error_notifies(self):
         fake, launcher = self._launcher()
         with _ConfigSandbox():

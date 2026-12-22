@@ -84,7 +84,7 @@ Read the matching file in [features/](features/README.md) first. The main comman
 | `v document "text" --select` | Fills the app in front. Without text, reads it |
 | `v menu`, `v menu Advanced "Speak Ask answers"` | Prints the tray menu, or chooses an item |
 | `v hermes reply "text"`, `v hermes offline` | Scripts the next answer, or breaks the connection |
-| `v hermes fail error`, `v hermes delay 0.5`, `v hermes restart` | Makes the next answer fail (`error`, `drop`, `hang`, `deaf`, `busy`, `gone`), slows answers, or restarts Hermes |
+| `v hermes fail error`, `v hermes delay 0.5`, `v hermes restart` | Makes the next answer fail (`error`, `drop`, `hang`, `deaf`, `busy`, `gone`, `stopped`), slows answers, or restarts Hermes |
 | `v hermes fail approval`, `v hermes approve` | Hermes stops to ask for permission, then gets it |
 | `v passport off` | Turns the handset off or on |
 | `v wait "text"`, `v wait --log "event pasted"` | Waits up to 10 s (`--timeout`) |

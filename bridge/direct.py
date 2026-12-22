@@ -1364,6 +1364,7 @@ class DirectPipeline:
         self._active_dictation_session: Any = None
         self._reporting = threading.local()
         self._recordings = 0  # handed over so far
+        self.stopping = False  # Passport quits or changes how it types
         self._transcript_last = 0.0
         self._last_typed: Optional[tuple] = None
         # Last, so nobody can use a half-built pipeline.
@@ -3691,9 +3692,11 @@ class DirectPipeline:
                     reason = "failed"
                 if reason is not None:
                     self._companion_event("ended", {"reason": reason})
-                if voice_job and reason == "cancelled" and ask_live():
+                if reason == "cancelled" and ask_live() and not task_note:
                     # The conversation is still open, so its panel must stop waiting.
-                    self._ask_state("failed", None)
+                    from .ask_panel import STOPPED_TEXT
+
+                    self._ask_state("failed", None if voice_job else STOPPED_TEXT)
             if progress_job is not None:
                 if hermes_offline["active"] and last_event == "edit_failed":
                     self._progress_finish(
@@ -3806,6 +3809,10 @@ class DirectPipeline:
                 mapped = None
             if mapped is not None and mapped.code == STATUS_FAILED:
                 save_failed_audio()
+            elif event == "cancelled" and self.stopping and not saved_failed:
+                save_failed_audio()  # nobody asked to drop these words
+                if self._dictations == 1:
+                    self._status("typing_stopped", 0)
             with self._lock:
                 self._reporting.outdated = number < self._recordings
             self._status(event, value)
@@ -4707,6 +4714,8 @@ class DirectControl:
 
     def shutdown(self) -> None:
         self._closed = True
+        if self._pipeline is not None:
+            self._pipeline.stopping = True
         self.link_lost()
         self._cancel_fast()
 
