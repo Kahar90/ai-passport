@@ -565,6 +565,20 @@ class FastDictationTests(unittest.TestCase):
         self.assertEqual(session.wait_result(5), "s1")
         self.assertEqual(len(self.factory.instances[0].runs), 1)
 
+    def test_no_cut_when_the_key_goes_up_or_a_pause_begins_just_then(self):
+        for last, key_up in ((speech(8), True), (quiet(6), False)):
+            with self.subTest(key_up=key_up):
+                session = self.build_engine().begin_session()
+                for frame in speech(131):  # 7.9 of the 8 seconds after which a cut comes
+                    session.append(frame)
+                self.assertTrue(wait_until(lambda: len(session._levels) == 131 * 3))
+                session.ending = key_up
+                for frame in last:
+                    session.append(frame)
+                session.finalize()
+                self.assertTrue(session.wait_result(5))
+                self.assertEqual(session.segment_count, 1)
+
     def test_the_graphics_card_gets_no_silence_once_the_key_is_up(self):
         session = self.build_engine(keep_awake_seconds=0.05).begin_session()
         self.assertTrue(wait_until(lambda: self.factory.instances and self.factory.instances[0].runs))
@@ -728,7 +742,7 @@ class FastDictationTests(unittest.TestCase):
         self.assertTrue(text)
         lengths = [r["audio_seconds"] for r in worker.runs]
         self.assertGreater(len(lengths), 7)
-        self.assertLessEqual(max(lengths), 8.0)
+        self.assertLessEqual(max(lengths), 9.0)
         self.assertAlmostEqual(sum(lengths), 60.0)
         self.assertFalse(worker.closed)
 

@@ -860,7 +860,9 @@ class FastDictation:
         samples = len(session._levels) * ENERGY_BLOCK_SAMPLES
         if samples >= self._min_samples and session._quiet_samples >= self._pause_samples:
             return self._send_prefix(session, len(session._levels))
-        if samples >= self._max_samples:
+        # Not when the key is up or a pause may have begun: all of it is heard then anyway.
+        waits = session.ending or level * 10 < session.loudest
+        if samples >= self._max_samples + (SAMPLE_RATE if waits else 0):
             minimum = math.ceil(self._min_samples / ENERGY_BLOCK_SAMPLES)
             split = _quietest_boundary(session._levels, minimum)
             return self._send_prefix(session, split)
