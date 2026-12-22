@@ -156,6 +156,13 @@ _NOT_A_PICTURE = re.compile(
     r"|paint|onenote|visio|figma|canva|photoshop|autocad|excalidraw|draw\.io|spreadsheet|sheet"
     r"|workbook|slides?|deck|presentation|document|doc|notes?|file|folder|desktop)\b"
 )
+# Said while a drawing is up: "zoom in on the valve", "make the piston red", "quiz me".
+_CHANGE = re.compile(
+    r"\b(?:zoom|close[- ]?up|closer|quiz me|label (?:the|each|every|all|it)|step by step|point (?:at|to|out))\b"
+    r"|^\W*(?:(?:and|now|then|ok(?:ay)?|please|can you|could you)[ ,]+)*"
+    r"(?:show(?: me)?|make|add|hide|remove|take away|bring back|highlight|mark|colou?r|rotate|turn|spin|flip|move"
+    r"|slow|speed|play|enlarge|shrink|explode|open|cut|circle|continue|go on|next)\b"
+)
 _STEPS = re.compile(r"\b(?:how (?:to|do i|can i|would i|do you)|where)\b")
 
 
@@ -169,6 +176,14 @@ def wants_drawing(text: str) -> bool:
     found = _DRAW.search(words)
     # "Show me how to draw a circle" is about an app.
     return found is not None and _STEPS.search(words[: found.start()]) is None
+
+
+def wants_change(text: str) -> bool:
+    """True when the words ask to change or go on with the drawing that is up."""
+    if not isinstance(text, str):
+        return False
+    words = text.lower()
+    return _NOT_A_PICTURE.search(words) is None and _CHANGE.search(words) is not None
 
 
 _FENCE = re.compile(r"^[ \t]*```[ \t]*(\w*)[^\n]*(\n|$)", re.MULTILINE)

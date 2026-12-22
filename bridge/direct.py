@@ -54,7 +54,7 @@ from .audio import (
 from . import install
 from . import screen as _screen
 from .config import app_dir
-from .explain import wants_drawing
+from .explain import wants_change, wants_drawing
 from .guide import (
     GuideStep,
     augment_instruction,
@@ -3666,7 +3666,8 @@ class DirectPipeline:
                         {
                             "drawing_guide": drawing.guide,
                             "drawing_up": drawing.up,
-                            "draw": wants_drawing(words),
+                            "draw": wants_drawing(words)
+                            or (drawing.up and wants_change(words)),
                         }
                         if drawing is not None
                         else {}

@@ -107,6 +107,29 @@ class WantsDrawingTests(unittest.TestCase):
             self.assertFalse(explain.wants_drawing(text), text)
 
 
+    def test_changes_to_the_drawing_that_is_up(self):
+        for text in (
+            "Zoom in on the escapement and show me, step by step, why it ticks.",
+            "Now make the piston red",
+            "ok, hide the casing",
+            "Can you label the parts?",
+            "What happens in there? Take a closer look",
+            "quiz me on this",
+            "Next",
+        ):
+            self.assertTrue(explain.wants_change(text), text)
+        for text in (
+            "Why does it need oil?",
+            "How much does a watch like this cost?",
+            "What did you make?",
+            "Add this to my notes",
+            "Make a slide of this in PowerPoint",
+            "thanks",
+            None,
+        ):
+            self.assertFalse(explain.wants_change(text), text)
+
+
 class ReadReplyTests(unittest.TestCase):
     def test_a_fenced_program(self):
         reply = read_reply(f"Here it is.\n```js\n{PROGRAM}```\nAnything else?", done=True)

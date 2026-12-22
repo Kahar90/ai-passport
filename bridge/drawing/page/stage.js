@@ -516,7 +516,19 @@
     const startsIn = b => m.at[0] >= b.x + CARD_EDGE && m.at[0] <= b.x + b.w - CARD_EDGE && areaOn(b) >= from.w * from.h / 4;
     const box = boxes.filter(b => (distanceTo(centre, b) === 0 || startsIn(b)) && from.y >= b.y && from.y + from.h <= b.y + b.h)
       .sort((a, b) => a.w * a.h - b.w * b.h)[0];
-    if (box) frame = box;
+    if (box) {
+      frame = box;
+      // A line that runs a little over the side is written a little smaller and stays where it is, in line with its
+      // number or its bullet. Moving it would push it into the next line.
+      const over = Math.max(from.x + from.w + LABEL_PAD - (box.x + box.w), box.x + LABEL_PAD - from.x);
+      const side = labelAttributes(m)['text-anchor'] === 'middle' ? 2 : 1;
+      const k = 1 - over * side / from.w;
+      if (over > 0 && k >= 0.7) {
+        m.size = Math.floor(labelAttributes(m)['font-size'] * k * 10) / 10;
+        from = measure(labelAttributes(m), m.text);
+        centre = [from.x + from.w / 2, from.y + from.h / 2];
+      }
+    }
     // Words wider than their card are written smaller until they fit across it, down to six tenths of their size.
     const room = frame.w - 2 * CARD_EDGE;
     if (from.w > room && room > 0) {

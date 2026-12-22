@@ -1074,7 +1074,7 @@ function addMotion(m) {
   // A new path takes the part over from where the old one left it: the old one goes.
   if (m.kind === 'path') part.motions = part.motions.filter(motion => motion.kind !== 'path');
   part.motions.push({ kind: m.kind, axis: ['x', 'y', 'z'].includes(o.axis) ? o.axis : 'y', period: Math.max(0.2, num(o.period, m.kind === 'spin' ? 3 : 2)),
-    amount: num(o.amount, m.kind === 'pulse' ? 0.08 : 0.3), center: vec3(o.center, new THREE.Vector3()), start: o.sync ? 0 : part.figure.clock,
+    amount: m.kind === 'swing' ? num(o.angle, num(o.amount, 20)) : num(o.amount, m.kind === 'pulse' ? 0.08 : 0.3), center: vec3(o.center, new THREE.Vector3()), start: o.sync ? 0 : part.figure.clock,
     reverse: !!o.reverse, frames, once: !!o.once });
 }
 
@@ -1167,6 +1167,7 @@ function updatePart(part, t, clock = t) {
     switch (motion.kind) {
       case 'spin': object.rotation[motion.axis] += (motion.reverse ? -1 : 1) * phase; break;
       case 'bob': position[motion.axis] += Math.sin(phase) * motion.amount; break;
+      case 'swing': object.rotation[motion.axis] += Math.sin(phase) * THREE.MathUtils.degToRad(motion.amount); break;
       case 'stroke': position[motion.axis] += (0.5 - 0.5 * Math.cos(phase)) * motion.amount; break;
       case 'pulse': scale *= 1 + Math.sin(phase) * motion.amount; break;
       case 'orbit': {

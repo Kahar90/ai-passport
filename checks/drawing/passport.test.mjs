@@ -62,6 +62,29 @@ test('words written in a column of a comparison stay in it', () => {
   assert.equal(Number(find(other, 'or').attributes.x), 390);
 });
 
+test('a numbered list in a box stays in line', () => {
+  const page = run('rect(300, 140, 285, 330);'
+    + [1, 2, 3].map(n => `circle(338, ${160 + 60 * n}, 16); text(338, ${160 + 60 * n}, "${n}", {size: 24}); text(368, ${160 + 60 * n}, "${n} tooth pushes the pallet wheel", {size: 19, align: "start"});`).join(''));
+  for (const n of [1, 2, 3]) {
+    const line = find(page, n + ' tooth pushes the pallet wheel'), box = line.getBBox();
+    assert.deepEqual([Number(line.attributes.x), Number(line.attributes.y), Number(find(page, String(n)).attributes.y)], [368, 160 + 60 * n, 160 + 60 * n]);
+    assert.ok(box.x + box.width <= 585, JSON.stringify(box));
+  }
+});
+
+test('a bob far bigger than the part is a swing in degrees', () => {
+  const motions = marksOf('chart(100, 100, 200, 200, {})', 'const f = figure(200, 120, 400, 300)', "const wheel = f.torus({r: 0.5}).bob({axis: 'z', amount: 18, period: 1})",
+    "f.box({w: 1}).bob({axis: 'y', amount: 0.3})", "f.box({w: 0.1, h: 2}).swing({axis: 'z', angle: 12})").filter(m => m.do === 'motion3d');
+  assert.deepEqual(motions.map(m => [m.kind, m.params.axis, m.params.angle]), [['swing', 'y', 18], ['bob', 'y', undefined], ['swing', 'z', 12]]);
+});
+
+test('a part of another part may be placed by the whole figure', () => {
+  const places = marksOf('chart(100, 100, 200, 200, {})', 'const f = figure(200, 120, 400, 300)', 'const wheel = f.torus({r: 0.55, at: [0, 0.26, -2.3]})',
+    'f.box({w: 1, at: [0, 0.26, -2.3], parent: wheel})', 'f.cyl({r: 0.05, at: [0, 0.26, -1.8], parent: wheel})', 'f.cyl({r: 0.05, at: [0.5, 0, 0], parent: wheel})',
+    'const post = f.cyl({r: 0.2, at: [0.1, 0.4, 0]})', 'f.box({w: 0.7, at: [0.4, 0.7, 0], parent: post})').filter(m => m.do === 'part3d').map(m => m.params.at.map(v => Math.round(v * 100) / 100 + 0));
+  assert.deepEqual(places, [[0, 0.26, -2.3], [0, 0, 0], [0, 0, 0.5], [0.5, 0, 0], [0.1, 0.4, 0], [0.4, 0.7, 0]]);
+});
+
 test('takeaway without a card still shows', () => {
   const page = openStage();
   page.draw('step(1); say("a"); takeaway("just this");');
@@ -142,4 +165,15 @@ test('moved and recoloured bars play on the page', () => {
     + "g.bars([10, 30], {colors: ['blue', 'red']}); g.bars([20, 5], {color: 'teal', values: true});");
   assert.deepEqual(page.sent.filter(m => m.type === 'log' && /no mark/.test(m.text)), []);
   assert.ok(page.animations.some(a => /scale\(0\.\d+, 1\)/.test(a.keyframes.at(-1)?.transform || '')));
+});
+
+test('a comment after a statement never costs a name', () => {
+  // Written by Hermes: without `f` the whole 3D watch was missing.
+  const marks = marksOf('chart(100, 100, 200, 200, {})',
+    "const f = figure(200, 120, 400, 300, {tilt: 56})\n// Case: round steel body, dial removed. It's flat: y is up.",
+    "const rim = f.torus({r: 1}) // the rim, on top\n/* and more, here */", "const a = 1, // one, two\n  b = 'x, // y'", "f.box({w: a, name: b})",
+    "rim.hide // away, for now");
+  assert.equal(marks.filter(m => m.do === 'part3d').length, 2);
+  assert.equal(marks.filter(m => m.do === 'part3d')[1].params.name, 'x, // y');
+  assert.deepEqual(marks.filter(m => m.do === 'change3d').map(m => m.params.hidden), [true]);
 });

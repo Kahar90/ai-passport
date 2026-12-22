@@ -519,20 +519,46 @@ function timeline(x, y, w, o) {
 
 // 3D parts of a figure (figure3d.js builds them). Options are plain data: functions and the like are dropped.
 const PART_KINDS = ['box', 'cyl', 'cone', 'sphere', 'torus', 'capsule', 'tube', 'pipe', 'lathe', 'extrude', 'spring', 'gear', 'blob', 'arrow', 'piece'];
-const MOTIONS = ['spin', 'bob', 'stroke', 'pulse', 'orbit', 'move', 'path'];
+const MOTIONS = ['spin', 'swing', 'bob', 'stroke', 'pulse', 'orbit', 'move', 'path'];
 let figureCount = 0, partCount = 0;
 const figureParts = new Map(); // figure id -> [{id, parent}]
 const plain = o => { try { return JSON.parse(JSON.stringify(options(o))); } catch (_) { return {}; } };
 
+// bob({amount: 18}) on a small wheel is a swing of 18 degrees: 18 lengths would throw the wheel far out of the model,
+// and the view would back away until nothing can be seen. A round part swings about its own axis.
+const ROUND_PARTS = ['cyl', 'cone', 'torus', 'spring', 'gear', 'lathe'];
+function motionOf(motion, o, kind, part) {
+  if (motion === 'bob' && o.amount >= 5 && o.amount > sizeOf(part) * 6) {
+    warn(`bob() by ${o.amount} is far more than the part's size; it swings by ${o.amount} degrees`);
+    return { kind: 'swing', params: Object.assign(o, { angle: o.amount, axis: ROUND_PARTS.includes(kind) ? part.axis || 'y' : o.axis }) };
+  }
+  return { kind: motion, params: o };
+}
+
+const partParams = new Map(); // part id -> what it was made with
+const sizeOf = part => Math.max(0.1, ...['r', 'w', 'h', 'd', 'depth'].map(k => (finite(part[k]) ? part[k] : 0)));
+
+// A part's place counts from its parent, but models often write where it is in the whole figure: spokes at the wheel's
+// own place would then float as far away again. A place that is near the parent's and far from the parent's middle by
+// its own count is taken as one in the figure.
+function besideParent(params) {
+  const parent = partParams.get(params.parent), at = params.at;
+  if (!parent || !point3(at) || !point3(parent.at) || parent.rot) return;
+  const from = at.map((v, i) => v - parent.at[i]), far = Math.hypot(...at);
+  if (Math.hypot(...from) < far / 2 && far > sizeOf(parent) * 1.5) params.at = from;
+}
+const point3 = p => Array.isArray(p) && p.length === 3 && p.every(finite);
+
 function part3d(fig, kind, o) {
   const params = plain(o);
-  if (o && o.parent && o.parent.id) params.parent = o.parent.id;
+  if (o && o.parent && o.parent.id) { params.parent = o.parent.id; besideParent(params); }
   const id = 'part' + (++partCount);
+  partParams.set(id, o && point3(o.at) && params.parent ? Object.assign({}, params, { at: undefined }) : params);
   push({ do: 'part3d', fig, id, kind, params });
   if (!figureParts.has(fig)) figureParts.set(fig, []);
   figureParts.get(fig).push({ id, parent: params.parent });
   const handle = { id };
-  for (const motion of MOTIONS) handle[motion] = opts => { push({ do: 'motion3d', fig, part: id, kind: motion, params: plain(opts) }); return handle; };
+  for (const motion of MOTIONS) handle[motion] = opts => { push({ do: 'motion3d', fig, part: id, ...motionOf(motion, plain(opts), kind, params) }); return handle; };
   handle.label = (words, opts) => { push({ do: 'label3d', fig, part: id, text: String(words) }, opts); return handle; };
   // Changed in place: size (times as big as it is now), color, opacity, hidden; secs (0.8) for the change to take.
   handle.change = opts => { push({ do: 'change3d', fig, part: id, params: plain(opts) }); return handle; };
@@ -2184,12 +2210,40 @@ function mitosis(x, y, w, h, o) {
 const noMitosis = () => new Proxy({}, { get: (_, key) => key === 'figure' ? nothing() : key === 'part' || key === 'atom' ? () => nothing() : () => null });
 api.mitosis = withFigure(mitosis);
 
+// A statement without its comments. The page sends the comment that follows a statement along with it, and a comma in
+// "const f = figure(…) // the case, seen from above" must not look like a second name: `f` would be lost, and with it
+// everything drawn on it.
+function withoutComments(text) {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"' || c === "'" || c === '`') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j;
+    } else if (c === '/' && text[i + 1] === '/') {
+      const end = text.indexOf('\n', i);
+      if (end < 0) break;
+      i = end - 1;
+    } else if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      if (end < 0) break;
+      out += ' ';
+      i = end + 1;
+    } else out += c;
+  }
+  return out;
+}
+
 // const x = ..., let x = ..., var x = ... (each name of `const a = 1, b = 2`) and function f() {...} at the start of a
 // statement are kept in `scope`, so later statements see them; everything else runs as written.
-// `f.cyl({…}).hide` and `lid.show;` without their brackets do nothing in JavaScript (and leave a lid over the works):
-// they are called.
 function rewrite(statement) {
-  statement = statement.replace(/([\w$)\]]\s*\.\s*(?:hide|show))(\s*;?\s*)$/, (all, call, end) => (/\/\/[^\n]*$/.test(all) ? all : call + '()' + end));
+  const bare = withoutComments(statement);
+  if (/^\s*(?:const|let|var)\s/.test(bare)) statement = bare;
+  // `f.cyl({…}).hide` and `lid.show;` without their brackets do nothing in JavaScript (and leave a lid over the works):
+  // they are called.
+  if (/[\w$)\]]\s*\.\s*(?:hide|show)\s*;?\s*$/.test(bare)) statement = bare.replace(/\s*;?\s*$/, '()');
   const declaration = /^\s*(?:const|let|var)\s+(?=[A-Za-z_$])/.exec(statement);
   if (declaration) {
     const declarators = splitTopLevelCommas(statement.slice(declaration[0].length).trim().replace(/;$/, ''));
