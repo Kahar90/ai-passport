@@ -236,6 +236,14 @@ test('a diagram forgives short rows, plain names, odd ids and boxes that are not
   assert.ok(words.some(m => m.text === 'then'));
 });
 
+test('no other words stay in the takeaway strip', () => {
+  const page = run('text(180, 516, "clean blood back", {size: 20}); step(2); say("b"); takeaway("filter, waste out");');
+  assert.ok(gone(page, 'clean blood back') && !gone(page, 'filter, waste out'));
+  // Words that were pushed down there on their way, too.
+  const pushed = run('text(180, 480, "clean blood"); text(180, 482, "clean blood back"); step(2); say("b"); takeaway("filter, waste out");');
+  for (const words of ['clean blood', 'clean blood back']) assert.ok(gone(pushed, words) || find(pushed, words).getBBox().y + 20 < 500, words);
+});
+
 test('a column of a diagram that nobody is in takes no room', () => {
   const wide = diagramOf("{rows: [['a: One', 'b: Two'], [null, 'c: Three']]}").boxes, other = diagramOf("{rows: [['a: One', 'b: Two', null], [null, 'c: Three', null]]}").boxes;
   assert.deepEqual(other, wide);

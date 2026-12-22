@@ -135,6 +135,7 @@ def guide(canvas: Canvas, picture: Optional[Tuple[Rect, Tuple[int, int]]] = None
 DRAW_TEXT = "Draw it on my screen."  # what the chat shows for the prompt with the rules
 DRAW_NOW = (
     "The drawing is open. Reply to my question now with the ```js program and nothing else."
+    " Boxes with arrows between them always go through diagram(), never rect() and arrow()."
     " If a drawing can't answer it, reply in words instead, with no program."
     " Never make up numbers. If the question is about figures that you were not given, find"
     " them first with your tools, or ask me for them in words with no program."

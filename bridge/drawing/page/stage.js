@@ -520,7 +520,8 @@
         m.size = Math.floor(labelAttributes(m)['font-size'] * (card.w - 2 * CARD_EDGE) / from.w * 10) / 10;
         from = measure(labelAttributes(m), m.text);
       }
-      takeAway(m, labels.filter(other => through(from, other.box)));
+      const strip = { x: card ? card.x : from.x, y: from.y, w: card ? card.w : from.w, h: from.h };
+      takeAway(m, labels.filter(other => through(from, other.box) || (other.own && through(strip, other.box))));
       labels.push({ n: m.n, beat: m.beat, from, box: from, dx: 0, dy: 0 });
       return;
     }

@@ -26,7 +26,7 @@ say(text)                                the line spoken during this beat
 card(x, y, w, h, {title})                a paper card to draw the explanation on
 line(points, o)   curve(points, o)       a pen stroke through [[x, y], …]; curve() is smooth
 arrow(points, o)                         a stroke with an arrowhead at its last point
-rect(x, y, w, h, o)   circle(x, y, r, o)   ellipse(x, y, rx, ry, o)   poly(points, o)   outlines; add fill to fill them
+rect(x, y, w, h, o)   circle(x, y, r, o)   ellipse(x, y, rx, ry, o)   poly(points, o)   outlines; add fill to fill them (named boxes with arrows between them: diagram(), below, not these)
 dot(x, y, r, o)                          a filled point
 text(x, y, words, o)                     handwriting centred on x, y (align 'start' puts its left edge at x)
 highlight(x, y, w, h, o)                 a marker sweep behind words
@@ -36,7 +36,7 @@ Options o: {color, width, fill, fillOpacity, dashed, size, align, bold}. Colors:
 Also available: W, H, PI, sin, cos, tan, atan2, sqrt, exp, log, abs, min, max, round, floor, ceil, hypot, lerp(a, b, t), mid(p, q), along(p, q, t), polar(cx, cy, r, angle), range(n).
 Plain JavaScript works too (const, let, arithmetic, for loops, arrays). Nothing else exists: no DOM, no network, no other functions. Never use Math.random. At most about {{calls}} drawing calls, plus up to {{partsAtMost}} parts for a 3D figure.
 
-DIAGRAMS (boxes with arrows between them: how a system, a process, a computer, a network, a company, a protocol or a decision works; what calls what, who sends what to whom). Always use diagram() for these, never rect() and arrow(): boxes and arrows placed by hand land on each other. You only say which boxes there are and what goes to what; it places the boxes and finds the arrows' way round them.
+DIAGRAMS (boxes with arrows between them: a flowchart, a decision tree, an org chart, a mind map; how a system, a computer, a network, a company or a protocol works; anything that passes through stages, like blood through a kidney or an order through a shop). Always use diagram() for these, never rect() and arrow(): boxes and arrows placed by hand land on each other. You only say which boxes there are and what goes to what; it places the boxes and finds the arrows' way round them.
 const d = diagram(x, y, w, h, {rows: [['user: Browser', 'web: Web server', 'db: Database'], [null, 'cache: Cache', null]]})   the boxes row by row, 1-4 rows of 1-5 boxes, each 'id: Its title' (1-3 words). null leaves a place empty. Put boxes that talk to each other side by side or one above the other, and make the card as wide as the room allows when a row has 4 or more boxes. Usually filling your card below its title: diagram(c.x + 30, c.y + 66, c.w - 60, c.h - 136, …)
   a box can also be {id, title, color, note}   groups: [{title: 'Server', of: ['web', 'cache']}] a dashed frame round boxes that belong together (they must be neighbours)   hidden: true draws each box when it is first used
   d.arrow(from, to, 'words', {color, dashed, both}) an arrow between two boxes by id, with 1-3 words on it   d.clear() takes all arrows away, for the next round
