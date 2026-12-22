@@ -1,11 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 import re
+import sys
 import time
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent
+sys.path.insert(0, SPECPATH)
+from app_archive import pack  # noqa: E402
 
 BASE_HIDDEN_IMPORTS = [
     "av",
@@ -99,8 +102,8 @@ SLOW_HOOKS = ("pyi_rth_multiprocessing", "pyi_rth_pkgutil", "pyi_rth_inspect")
 a.scripts = [script for script in a.scripts if script[0] not in SLOW_HOOKS]
 pyz = PYZ(a.pure)
 
-# The download carries a second, small exe. It is the one that setup installs: it runs from
-# the folder beside it, which bridge/install.py fills once, so that it unpacks nothing.
+# The download is a small program that carries this app and unpacks it where it belongs, once.
+# See bridge/download.py and bridge/install.py.
 version = re.search(r'__version__ = "(.+?)"', (ROOT / "bridge" / "__init__.py").read_text("utf-8"))[1]
 build = f"app-{version}-{int(time.time()):x}"
 options = dict(
@@ -115,19 +118,27 @@ options = dict(
     codesign_identity=None,
     entitlements_file=None,
 )
-installed = EXE(
+app = EXE(
     pyz, a.scripts, [],
     name="PassportInstalled",
     exclude_binaries=True,
     contents_directory=build,
     **options,
 )
+PACKED = Path(workpath) / "app.zip"
+pack(Path(app.name), [(name, source) for name, source, _kind in a.binaries + a.datas], build, PACKED)
+
+d = Analysis(
+    [str(ROOT / "packaging" / "download.py")],
+    pathex=[str(ROOT)],
+    excludes=["_ssl", "_hashlib", "_decimal", "_socket", "multiprocessing", "unicodedata"],
+)
 exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas + [(f"installed/{build}/Passport.exe", installed.name, "DATA")],
-    [],
+    PYZ(d.pure),
+    [script for script in d.scripts if script[0] not in SLOW_HOOKS],
+    d.binaries,
+    d.datas,
+    [("app", str(PACKED), "PKG")],
     name="Passport",
     runtime_tmpdir=None,
     **options,
