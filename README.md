@@ -71,7 +71,7 @@ you sign in. You can turn that off in the app window.
 | Button | What it does |
 |---|---|
 | ▲ | Talk. Hold it while you speak and let go to send. In **press on / off** mode, press once to start and once to send. |
-| ▼ | Hold while idle to edit selected text when voice editing is enabled. During dictation or pairing, cancel it. |
+| ▼ | Hold while idle to ask a question or change selected text. During dictation or pairing, cancel it. |
 | OK | Open the menu. |
 | Any button while the screen is off | Wake the Passport. This press does nothing else. |
 

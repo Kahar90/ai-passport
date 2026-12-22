@@ -703,8 +703,15 @@ def press_key(name: str, window: str) -> str:
     return f"pressed {name} in {where}"
 
 
-def screenshot(folder: str, name: str) -> list:
+def screenshot(folder: str, name: str) -> tuple:
+    """The saved files, and whether a window was caught while it redrew.
+
+    A hidden desktop isn't composed, so each window draws itself for the picture.
+    Parts it hasn't drawn yet are pure black, which Passport never uses.
+    """
     from PIL import Image
+
+    half_drawn = False
 
     user32, gdi32 = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
     handle = ctypes.c_void_p
@@ -729,6 +736,8 @@ def screenshot(folder: str, name: str) -> list:
             blank = len(image.getcolors(width * height)) < 3
             if not blank:
                 break
+        black = sum(n for n, color in image.getcolors(width * height) if color == (0, 0, 0))
+        half_drawn |= bool(top.overrideredirect()) and black > width * height / 100
         gdi32.DeleteDC(memory)
         gdi32.DeleteObject(bitmap)
         user32.ReleaseDC(hwnd, window_dc)
@@ -736,7 +745,7 @@ def screenshot(folder: str, name: str) -> list:
         path = Path(folder) / f"{name}-{slug}.png"
         image.save(path)
         saved.append(str(path) + ("  BLANK: not proof, use the tree" if blank else ""))
-    return saved
+    return saved, half_drawn
 
 
 # -- tray menu -----------------------------------------------------------------
@@ -803,7 +812,12 @@ def command(request: dict):
     if name == "key":
         return on_tk(lambda: press_key(request["key"], window))
     if name == "shot":
-        return on_tk(lambda: screenshot(request["folder"], request["name"]))
+        for _ in range(6):
+            saved, half_drawn = on_tk(lambda: screenshot(request["folder"], request["name"]))
+            if not half_drawn:
+                break
+            time.sleep(0.15)
+        return saved
     if name == "document":
         if request.get("text") is not None:
             on_tk(lambda: document().set(request["text"], request.get("select", False)))
@@ -837,7 +851,7 @@ def command(request: dict):
         if request.get("approve"):
             HERMES.approved.set()
         if request.get("fail"):
-            HERMES.fail = (request["fail"], int(request.get("after") or 0))
+            HERMES.fail = None if request["fail"] == "none" else (request["fail"], int(request.get("after") or 0))
         if request.get("delay") is not None:
             HERMES.delay = float(request["delay"])
         return "ok"
@@ -887,7 +901,20 @@ def die_together() -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+def use_scale(percent: int) -> None:
+    """Make every window as large as on a display with this scale."""
+    create = tk.Tk.__init__
+
+    def scaled(self, *args, **kwargs) -> None:
+        create(self, *args, **kwargs)
+        self.tk.call("tk", "scaling", percent / 100 * 96 / 72)
+
+    tk.Tk.__init__ = scaled
+
+
 def install_stand_ins() -> None:
+    if RUN.get("scale"):
+        use_scale(RUN["scale"])
     import webbrowser
 
     import pystray

@@ -486,7 +486,8 @@ BREAKDOWN_GLYPHS = {
 }
 PASSPORT_KEYS = (
     ("up", "Talk. Hold it while you speak, or press once to start and once to send."),
-    ("down", "Cancel. Nothing is typed."),
+    ("down", "Ask a question or change selected text. Use it like \u25b2. "
+             "While you talk with \u25b2, it cancels."),
     ("OK", "Menu. Switch computer, pair another one, or choose hold or press for \u25b2."),
 )
 

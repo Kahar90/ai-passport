@@ -12,8 +12,8 @@ import tkinter as tk
 from typing import Any, Callable, Dict, Optional
 
 MAX_LINES = 6
-PASTE_CHARS = 1500
-PASTE_LINES = 25
+PASTE_CHARS = 3000
+PASTE_LINES = 40
 # What a question can't hold. Line breaks and tabs are fine.
 _CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]")
 

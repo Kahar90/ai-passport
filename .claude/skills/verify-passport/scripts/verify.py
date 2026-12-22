@@ -187,7 +187,7 @@ def cmd_start(run: Run, args) -> str:
     mode = args.passport or ("off" if args.first_run else "on")
     (run.state / "run-config.json").write_text(json.dumps({
         "repo": str(REPO), "token": secrets.token_hex(16), "hermes": args.hermes,
-        "passport": mode, "instance": "Local\\PassportVerify-" + run.name,
+        "passport": mode, "scale": args.scale, "instance": "Local\\PassportVerify-" + run.name,
         "head": git("rev-parse", "--short", "HEAD"),
         "dirty": bool(git("status", "--porcelain", "--", "bridge", "passport.py")),
         "source_time": newest_source()}), "utf-8")
@@ -386,6 +386,7 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--first-run", action="store_true", help="no saved settings: opens Set up Passport")
     one.add_argument("--passport", choices=("on", "off", "pairing"), help="default on; off with --first-run")
     one.add_argument("--hermes", choices=("stub", "absent"), default="stub")
+    one.add_argument("--scale", type=int, metavar="PERCENT", help="Windows display scale, such as 100, 150 or 200")
     add("doctor", cmd_doctor, "read-only: is this run worth driving?")
     add("tree", simple("tree"), "every visible window and its texts, buttons and boxes")
     one = add("click", simple("click", "text", "window"), "click a button or switch by its text")

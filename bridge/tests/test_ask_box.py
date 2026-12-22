@@ -70,7 +70,7 @@ class AskBoxTests(unittest.TestCase):
     def test_an_edited_marker_is_plain_text(self):
         self.box.paste_text("x" * (PASTE_CHARS + 1))
         self.box.delete("end-2c")
-        self.assertEqual(self.box.value, "[Pasted text, 1,501 characters")
+        self.assertEqual(self.box.value, "[Pasted text, 3,001 characters")
 
     def test_paste_replaces_the_selection(self):
         self.box.insert("insert", "one two")
