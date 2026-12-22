@@ -3,6 +3,7 @@
 import threading
 import time
 import unittest
+from unittest import mock
 
 from bridge import controls, pc_mic
 from bridge.arrays import np
@@ -261,6 +262,13 @@ class DictationKey(unittest.TestCase):
         self.keys.wait(1)
         self.assertEqual(self.keys.did, [])
 
+    def test_settings_that_say_the_same_do_not_end_a_dictation(self):
+        self.keys.down(VK_RCONTROL)
+        self.keys.wait(400)
+        self.keys.configure(dictation="ctrl_right", ask=True)
+        self.keys.up(VK_RCONTROL)
+        self.assertEqual(self.keys.did, ["arm", "dictate", "finish"])
+
     def test_no_key_at_all(self):
         self.keys.configure(dictation=None)
         self.keys.tap()
@@ -449,10 +457,11 @@ class PcVoiceTests(unittest.TestCase):
         self.sink, self.control = FakeSink(), FakeControl()
         self.notices, self.boxes, self.found, self.waits = [], [], [], []
         self.look = Look()
+        self.coming = False
         self.voice = PcVoice(
             look=lambda: self.look, open_box=self.boxes.append, notify=self.notices.append,
             starting=lambda: self.waits.append(1), mic_found=self.found.append,
-            mic=FakeMic, encoder=Frames, log=lambda *_: None)
+            coming=lambda: self.coming, mic=FakeMic, encoder=Frames, log=lambda *_: None)
         self.voice.attach(self.sink, self.control)
         self.addCleanup(self.voice.close)
 
@@ -574,6 +583,58 @@ class PcVoiceTests(unittest.TestCase):
         self.voice.dictate()
         self.settle()
         self.assertEqual(self.waits, [1])
+
+    def while_passport_loads(self):
+        self.coming = True
+        self.voice.attach(None, None)
+        self.record(self.voice.dictate, b"one", b"two")
+        self.settle()
+        self.assertEqual((self.waits, self.control.did), ([], []))
+
+    def test_a_dictation_goes_on_once_passport_is_loaded(self):
+        self.while_passport_loads()
+        self.voice.attach(self.sink, self.control)
+        self.settle()
+        FakeMic.made[-1].say(b"three")
+        self.voice.finish()
+        self.settle()
+        self.assertEqual(self.sink.packets, [b"before", b"one", b"two", b"three", b"end"])
+        self.assertEqual(self.control.did, ["press", "release"])
+
+    def test_words_that_ended_before_passport_was_loaded_are_kept(self):
+        self.while_passport_loads()
+        self.voice.finish()
+        self.settle()
+        self.assertTrue(FakeMic.made[-1].stopped)
+        self.voice.arm()  # Right Ctrl in a shortcut must not cost them
+        self.voice.cancel()
+        self.voice.disarm()
+        self.voice.attach(self.sink, self.control)
+        self.settle()
+        self.assertEqual(self.sink.packets, [b"before", b"one", b"two", b"end"])
+        self.assertEqual((self.control.did, self.sink.flushed), (["press", "release"], 1))
+        self.record(self.voice.dictate, b"next")
+        self.settle()
+        self.assertEqual(self.sink.packets[-2:], [b"before", b"next"])
+
+    def test_words_that_nobody_comes_for_are_dropped_and_said(self):
+        with mock.patch("bridge.pc_voice.WAIT_SECONDS", 0.05):
+            self.while_passport_loads()
+            self.voice.finish()
+            self.settle()
+            time.sleep(0.2)
+            self.settle()
+        self.assertEqual(self.waits, [1])
+        self.voice.attach(self.sink, self.control)
+        self.settle()
+        self.assertEqual(self.control.did, [])
+
+    def test_a_dictation_that_was_dropped_before_passport_was_loaded_stays_dropped(self):
+        self.while_passport_loads()
+        self.voice.cancel()
+        self.voice.attach(self.sink, self.control)
+        self.settle()
+        self.assertEqual((self.control.did, self.sink.packets), ([], []))
 
     def test_a_spoken_request_is_about_what_was_in_front(self):
         self.voice.look()

@@ -11,7 +11,13 @@ must leave no trace: another key or a mouse button drops the recording.
 from __future__ import annotations
 
 from enum import Enum
-from typing import Protocol
+
+# Importing typing takes longer than all of this module, and the keys wait for it at every start.
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Protocol
+else:
+    Protocol = object
 
 ESCAPE = 0x1B
 SPACE = 0x20

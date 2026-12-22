@@ -409,9 +409,6 @@ class MainCleanExitTests(unittest.TestCase):
         claim = passport.single_instance.claim
         passport.single_instance.claim = lambda: None
         self.addCleanup(setattr, passport.single_instance, "claim", claim)
-        update = passport.install.update_install
-        passport.install.update_install = lambda *a, **k: False
-        self.addCleanup(setattr, passport.install, "update_install", update)
         stdout, stderr = sys.stdout, sys.stderr
         self.addCleanup(setattr, sys, "stdout", stdout)
         self.addCleanup(setattr, sys, "stderr", stderr)

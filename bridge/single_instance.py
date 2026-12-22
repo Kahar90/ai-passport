@@ -6,7 +6,10 @@ import ctypes
 import os
 import threading
 from ctypes import wintypes
-from typing import Any, Callable, Optional
+
+TYPE_CHECKING = False  # typing would take longer to import than this module
+if TYPE_CHECKING:
+    from typing import Any, Callable, Optional
 
 NAME = r"Local\PassportTray"
 QUIT_NAME = r"Local\PassportTrayQuit"

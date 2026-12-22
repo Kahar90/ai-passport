@@ -1282,11 +1282,13 @@ def install_stand_ins() -> None:
 if __name__ == "__main__":
     extra = sys.argv[2:]
     install_stand_ins()
+    from bridge import early  # after the stand-ins, because it takes the keyboard's class
+
     if "--second" in extra:  # a second start of the app, or --quit
         extra.remove("--second")
-        sys.exit(passport.main(extra))
+        sys.exit(passport.main(extra, early=early.begin(extra)))
     die_together()
     if RUN["hermes"] == "stub":
         HERMES.start()
     start_control()
-    sys.exit(passport.main(extra))
+    sys.exit(passport.main(extra, early=early.begin(extra)))

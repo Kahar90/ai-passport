@@ -6,7 +6,10 @@ tells the user what to press asks this module.
 
 from __future__ import annotations
 
-from typing import Any, Tuple
+
+TYPE_CHECKING = False  # typing would take longer to import than this module
+if TYPE_CHECKING:
+    from typing import Any, Tuple
 
 ASK_KEYS = "Ctrl+Alt+Space"
 AREA_KEYS = "Ctrl+Alt+/"

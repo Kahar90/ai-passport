@@ -1,30 +1,41 @@
 """Idempotent per-user installation of Passport without administrator rights.
 
-The download is one file, which unpacks about 180 MB into a temporary folder at every
-start. So the installed copy is that folder, unpacked once: a small Passport.exe and
-the ``app-<build>`` folder whose name is written inside it. A new build brings a new
-folder, and replacing the small exe switches to it in one step.
+The installed app is a small Passport.exe and the ``app-<build>`` folder whose name is
+written inside it. The download carries both, packed (see bridge/download.py). A new build
+brings a new folder, and replacing the small exe switches to it in one step. The app that is
+there keeps working until that step, whatever goes wrong before it.
+
+Each folder has a list of its files, with a checksum for each. The list says which files are
+damaged or lost, and which files are Passport's to remove. Everything else is the user's.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 EXE_NAME = "Passport.exe"
 SHORTCUT_NAME = "Passport.lnk"
 RUN_VALUE_NAME = "Passport"
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_FOLDERS = "app-*"
-OUR_FOLDER = re.compile(r"app-\d+(\.\d+)*-[0-9a-f]+(\.new|\.old)*")
-BUNDLED_APP = "installed"
+OUR_FOLDER = re.compile(r"app-\d+(\.\d+)*-[0-9a-f]+(\.old)*")
+LIST_NAME = "passport.files"
 COPY_CHUNK_BYTES = 1024 * 1024
+AT_ONCE = min(12, (os.cpu_count() or 4) + 2)
+# A virus scanner can hold a file that was just written, and an app that ends holds its own.
+BUSY_SECONDS = 4.0
+BUSY_PAUSE = 0.1
 SHORTCUT_TIMEOUT = 30.0
 CREATE_NO_WINDOW = 0x08000000
 
@@ -183,77 +194,216 @@ def copy_exe(source: Path, target: Path) -> bool:
             pass
 
 
-def bundled_app() -> Optional[Path]:
-    """The small Passport.exe that the download carries, in a folder named as its build."""
+class Check(NamedTuple):
+    size: int
+    crc: int
+
+
+def check_of(data: bytes) -> Check:
+    return Check(len(data), zlib.crc32(data))
+
+
+def _is_undamaged(path: Path, check: Check) -> bool:
+    try:
+        return path.stat().st_size == check.size and check_of(path.read_bytes()) == check
+    except OSError:
+        return False
+
+
+class Build:
+    """One build of the app: its folder's name, a check for each file, and a way to read them."""
+
+    def __init__(self, listing: str, read: Callable[[str], bytes]) -> None:
+        """``read`` gets a name inside the app folder, or EXE_NAME for the small exe."""
+
+        self.listing = listing
+        self.folder, self.exe, self.files = _parse(listing)
+        self._read = read
+
+    def read(self, name: str) -> bytes:
+        check = self.exe if name == EXE_NAME else self.files[name]
+        try:
+            data = self._read(name)
+        except Exception as exc:  # a zip has errors of its own
+            raise InstallError("cannot read the Passport files") from exc
+        if check_of(data) != check:
+            raise InstallError("the Passport files are damaged")
+        return data
+
+
+def write_listing(folder: str, exe: Check, files: Mapping[str, Check]) -> str:
+    return json.dumps({"folder": folder, "exe": exe, "files": files})
+
+
+def _parse(listing: str) -> Tuple[str, Check, Dict[str, Check]]:
+    try:
+        data = json.loads(listing)
+        folder, files = data["folder"], {str(name): Check(*data["files"][name]) for name in data["files"]}
+        exe = Check(*data["exe"])
+        if not OUR_FOLDER.fullmatch(folder):
+            raise ValueError(folder)
+        for name in files:  # each has to stay inside the folder
+            if re.search(r"[:\\]|(^|/)(\.\.?)?(/|$)", name):
+                raise ValueError(name)
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise InstallError("the list of Passport files is damaged") from exc
+    return folder, exe, files
+
+
+def running_build() -> Optional[Build]:
+    """The build that runs now, from the folder that it runs in."""
 
     root = getattr(sys, "_MEIPASS", None)
-    found = sorted(Path(root, BUNDLED_APP).glob(f"{APP_FOLDERS}/{EXE_NAME}")) if root else []
-    return found[0] if found else None
+    exe = running_exe()
+    if not root or exe is None:
+        return None
+    folder = Path(root)
+    try:
+        listing = (folder / LIST_NAME).read_text("utf-8")
+    except OSError:
+        return None
+    return Build(listing, lambda name: (exe if name == EXE_NAME else folder / name).read_bytes())
 
 
-def _remove_folder(folder: Path) -> None:
-    """Remove all of a folder or nothing: one that is in use can't be renamed."""
+def _patiently(work: Callable[[], Any]) -> None:
+    """Do it, and try again for a while when another program has the file open."""
+
+    end = time.monotonic() + BUSY_SECONDS
+    while True:
+        try:
+            work()
+            return
+        except PermissionError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(BUSY_PAUSE)
+
+
+def _write_whole(path: Path, data: bytes) -> None:
+    """Write a file. One that is there already stays as it is until the new one is complete."""
+
+    temp = path.with_name(path.name + ".tmp") if path.exists() else path
+    try:
+        with open(temp, "wb") as writer:
+            writer.write(data)
+            writer.flush()
+            os.fsync(writer.fileno())  # the exe must not reach the disk before these files
+        if temp is not path:
+            _patiently(lambda: os.replace(temp, path))
+    finally:
+        if temp is not path:
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+
+
+def put_in_place(build: Build, target: Path) -> bool:
+    """Make the app at ``target`` this build; False when it is that already, down to the last byte.
+
+    Only files that are lost or damaged are written, each in one step, and the small exe comes
+    last. So a stop at any moment leaves an app that is no worse than before.
+    """
+
+    folder = target.with_name(build.folder)
+    is_new = not folder.exists()
+    exe_is_right = _is_undamaged(target, build.exe)
+    names = sorted(build.files, key=lambda name: -build.files[name].size)
+    with ThreadPoolExecutor(AT_ONCE) as pool:
+        if folder.is_dir():
+            right = pool.map(lambda name: _is_undamaged(folder / name, build.files[name]), names)
+            names = [name for name, is_right in zip(names, right) if not is_right]
+        if exe_is_right and not names and _listing_in(folder) == build.listing:
+            return False
+        try:
+            for place in {folder} | {(folder / name).parent for name in names}:
+                place.mkdir(parents=True, exist_ok=True)
+            if _listing_in(folder) != build.listing:
+                _write_whole(folder / LIST_NAME, build.listing.encode("utf-8"))
+            work = [pool.submit(lambda name=name: _write_whole(folder / name, build.read(name)))
+                    for name in names]
+            for one in work:  # all are tried, also after one that fails
+                one.exception()
+            for one in work:
+                one.result()
+            if not exe_is_right:
+                _write_whole(target, build.read(EXE_NAME))
+        except (OSError, InstallError) as exc:
+            if is_new:  # no app uses it, and the disk may be full
+                _remove_folder(folder, list(build.files))
+            if isinstance(exc, InstallError):
+                raise
+            raise InstallError("cannot write the Passport files") from exc
+    return True
+
+
+def _listing_in(folder: Path) -> Optional[str]:
+    try:
+        return (folder / LIST_NAME).read_text("utf-8")
+    except (OSError, ValueError):
+        return None
+
+
+def _app_folders(target: Path) -> Dict[Path, List[str]]:
+    """The folders beside ``target`` that a build of Passport put there, with their files."""
+
+    found = {}
+    for path in target.parent.glob(APP_FOLDERS):
+        listing = _listing_in(path) if OUR_FOLDER.fullmatch(path.name) else None
+        try:
+            name, _exe, files = _parse(listing or "")
+        except InstallError:
+            continue
+        if path.name.replace(".old", "") == name:
+            found[path] = list(files)
+    return found
+
+
+def _remove_folder(folder: Path, files: List[str]) -> None:
+    """Remove Passport's files from a folder, or nothing: one that is in use can't be renamed."""
 
     doomed = folder.with_name(folder.name + ".old")
     try:
         os.replace(folder, doomed)
     except OSError:
         return
-    shutil.rmtree(doomed, ignore_errors=True)
-
-
-def _app_folders(target: Path) -> list[Path]:
-    return [path for path in target.parent.glob(APP_FOLDERS)
-            if OUR_FOLDER.fullmatch(path.name) and path.is_dir()]
-
-
-def _is_whole(folder: Path, root: Path) -> bool:
-    """Whether the folder still has every file of the download. A virus scanner may take some."""
-
-    for path in root.rglob("*"):
-        part = path.relative_to(root)
-        if part.parts[0] == BUNDLED_APP or path.is_dir():
-            continue
+    places = {doomed}
+    for name in files:
         try:
-            if (folder / part).stat().st_size != path.stat().st_size:
-                return False
+            (doomed / name).unlink(missing_ok=True)
         except OSError:
-            return False
-    return True
+            pass
+        places.update((doomed / name).parents[: name.count("/") + 1])
+    if not any((doomed / name).exists() for name in files):
+        try:
+            (doomed / LIST_NAME).unlink(missing_ok=True)
+        except OSError:
+            pass
+    for place in sorted(places, key=lambda path: -len(path.parts)):
+        try:
+            place.rmdir()
+        except OSError:
+            pass  # something of the user's is in it
+    if doomed.exists():
+        try:
+            os.replace(doomed, folder)
+        except OSError:
+            pass
 
 
-def copy_app(app: Path, target: Path) -> bool:
-    """Install the unpacked files of this run as the app; False when it is there already."""
-
-    folder = target.with_name(app.parent.name)
-    root = app.parents[2]
-    whole = _is_whole(folder, root)
-    if whole and _files_identical(app, target):
-        return False
-    fresh = folder.with_name(folder.name + ".new")
-    try:
-        shutil.rmtree(fresh, ignore_errors=True)
-        if not whole:
-            shutil.copytree(
-                root, fresh,
-                ignore=lambda where, _names: [BUNDLED_APP] if Path(where) == root else [],
-            )
-            if folder.is_dir():
-                _remove_folder(folder)
-            os.replace(fresh, folder)
-    except (OSError, shutil.Error) as exc:
-        shutil.rmtree(fresh, ignore_errors=True)
-        raise InstallError("cannot copy the Passport files") from exc
-    copy_exe(app, target)
-    for other in _app_folders(target):
-        if other != folder:
-            _remove_folder(other)
-    return True
+def remove_other_builds(target: Path, folder: str) -> None:
+    for path, files in _app_folders(target).items():
+        if path.name != folder:
+            _remove_folder(path, files)
 
 
-def _copy(source: Path, target: Path) -> bool:
-    app = bundled_app()
-    return copy_exe(source, target) if app is None else copy_app(app, target)
+def _copy(source: Path, target: Path) -> None:
+    build = None if _same_file(source, target) else running_build()
+    if build is None:
+        copy_exe(source, target)
+        return
+    put_in_place(build, target)
+    remove_other_builds(target, build.folder)
 
 
 class Registry:
@@ -497,32 +647,6 @@ def install(
     return target
 
 
-def update_install(
-    source_exe: Optional[Path] = None,
-    *,
-    env: Optional[Mapping[str, str]] = None,
-) -> bool:
-    """Replace the installed copy with the one running now, when they differ.
-
-    A downloaded release started after quitting Passport updates the installed
-    app this way. Only the program files change: the shortcut points at the same
-    path, and the start-at-sign-in choice stays as the user left it. Returns
-    True when the installed file changed. Before the first setup there is no
-    installed copy, and nothing happens.
-    """
-
-    source = Path(source_exe) if source_exe is not None else running_exe()
-    if source is None:
-        return False
-    target = installed_exe(env)
-    try:
-        if not target.is_file() or source.resolve() == target.resolve():
-            return False
-    except OSError:
-        return False
-    return _copy(source, target)
-
-
 def is_installed(
     *,
     env: Optional[Mapping[str, str]] = None,
@@ -574,8 +698,8 @@ def uninstall(
             errors.append(InstallError("cannot remove installed file"))
 
     if not target.exists():  # an exe that is left needs its files
-        for folder in _app_folders(target):
-            _remove_folder(folder)
+        for folder, files in _app_folders(target).items():
+            _remove_folder(folder, files)
 
     try:
         target.parent.rmdir()
@@ -587,23 +711,24 @@ def uninstall(
 
 
 __all__ = [
+    "Build",
     "EXE_NAME",
     "InstallError",
     "Registry",
     "RUN_KEY_PATH",
     "RUN_VALUE_NAME",
     "SHORTCUT_NAME",
-    "bundled_app",
     "clear_start_at_signin",
-    "copy_app",
     "copy_exe",
     "create_shortcut",
     "install",
     "install_dir",
     "installed_exe",
     "is_installed",
-    "update_install",
+    "put_in_place",
+    "remove_other_builds",
     "run_command",
+    "running_build",
     "running_exe",
     "set_start_at_signin",
     "start_menu_shortcut",

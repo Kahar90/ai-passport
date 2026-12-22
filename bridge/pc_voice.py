@@ -29,6 +29,8 @@ QUIET_BLOCKS = 8
 # A silent press this short was a shortcut that never came, so it ends quietly.
 SHORT_SECONDS = 1.2
 LOOK_SECONDS = 1.5
+# How long words that are already spoken wait for the rest of Passport to load.
+WAIT_SECONDS = 20.0
 MIC_TEXT = (
     "Passport can't use this PC's microphone. Check Windows Settings, Privacy & security, Microphone."
 )
@@ -44,6 +46,7 @@ class PcVoice:
         notify: Callable[[str], None] = lambda message: None,
         starting: Callable[[], None] = lambda: None,
         mic_found: Callable[[bool], None] = lambda found: None,
+        coming: Callable[[], bool] = lambda: False,
         mic: Callable[[Callable[[bytes], None]], Any] = PcMic,
         encoder: Callable[[], Any] = OpusFrames,
         clock: Callable[[], float] = time.monotonic,
@@ -54,6 +57,8 @@ class PcVoice:
         self._notify = notify
         self._starting = starting
         self._mic_found = mic_found
+        self._coming = coming  # whether a pipeline is on its way while there is none
+        self.look_seconds = LOOK_SECONDS
         self._new_mic = mic
         self._new_encoder = encoder
         self._clock = clock
@@ -74,6 +79,10 @@ class PcVoice:
         self._seen: "Future[Any]" = Future()
         self._request: Any = None  # the look of the spoken request that is being recorded
         self._opened = 0.0
+        # A recording that began before there was a pipeline: how to start it there, and its
+        # microphone once the user has let go.
+        self._held: Optional[Callable[[], Any]] = None
+        self._held_mic: Any = None
 
     # -- the pipeline comes and goes with each session ---------------------------
 
@@ -84,6 +93,12 @@ class PcVoice:
         if self._recording:
             self._drop()
         self._sink, self._control = sink, control
+        if control is None or self._held is None:
+            return
+        press, mic = self._held, self._held_mic
+        self._held = self._held_mic = None
+        if self._begin(press) and mic is not None:
+            self._hand_over(mic)
 
     @property
     def recording(self) -> bool:
@@ -142,7 +157,7 @@ class PcVoice:
 
         def work() -> None:
             try:
-                self._open_box(seen.result(LOOK_SECONDS))
+                self._open_box(seen.result(self.look_seconds))
             except Exception as exc:
                 self._log(f"box_error_{type(exc).__name__}", 0)
 
@@ -156,7 +171,7 @@ class PcVoice:
         self._put(self._finish)
 
     def cancel(self) -> None:
-        self._put(self._drop)
+        self._put(self._cancel)
 
     def heard(self) -> bool:
         mic = self._mic
@@ -165,10 +180,9 @@ class PcVoice:
     # -- the work, all on one thread ---------------------------------------------
 
     def _arm(self) -> None:
-        if self._mic is not None or self._recording:
+        if self._mic is not None or self._recording or self._held is not None:
             return
-        self._before.clear()
-        self._before_bytes = 0
+        self._forget_sound()
         self._mic_error = False
         started = self._clock()
         # The callback runs on the sound driver's thread and only passes the sound on.
@@ -182,9 +196,16 @@ class PcVoice:
         self._opened = self._clock() - started
 
     def _close_mic(self) -> None:
+        self._stop_mic()
+        if self._held_mic is None:
+            self._forget_sound()
+
+    def _stop_mic(self) -> None:
         mic, self._mic = self._mic, None
         if mic is not None:
             mic.stop()
+
+    def _forget_sound(self) -> None:
         self._before.clear()
         self._before_bytes = 0
 
@@ -196,6 +217,8 @@ class PcVoice:
             return
         self._before.append(sound)
         self._before_bytes += len(sound)
+        if self._held is not None:
+            return
         while self._before_bytes > KEEP_BEFORE_MS * 32:  # 16 samples a millisecond, 2 bytes each
             self._before_bytes -= len(self._before.popleft())
 
@@ -205,6 +228,9 @@ class PcVoice:
             self._packets += 1
 
     def _start(self, press: Callable[[], Any]) -> None:
+        if self._held is not None:  # the words before these still wait
+            self._starting()
+            return
         self._arm()
         if self._mic is None:
             if self._mic_error:
@@ -213,9 +239,18 @@ class PcVoice:
                 self._notify(MIC_TEXT)
             return
         if self._control is None:
+            if self._coming():
+                self._held = press
+                self._began = self._clock()
+                return
             self._close_mic()
             self._starting()
             return
+        if self._begin(press):
+            self._began = self._clock()
+
+    def _begin(self, press: Callable[[], Any]) -> bool:
+        """Start the recording in the pipeline, with the sound that is here already."""
         self._request = None
         self._encoder = self._new_encoder()
         self._packets = 0
@@ -223,27 +258,27 @@ class PcVoice:
             if press() is False:  # requests can't be taken yet
                 self._close_mic()
                 self._starting()
-                return
+                return False
         except Exception as exc:
             self._close_mic()
             if getattr(exc, "overlap", False) is True:
-                return  # the control has said so
+                return False  # the control has said so
             raise
         self._mic_found(True)
         self._recording = True
-        self._began = self._clock()
         self._log("mic_ms", int(self._opened * 1000))
-        before, self._before = list(self._before), deque()
-        self._before_bytes = 0
+        before = list(self._before)
+        self._forget_sound()
         for sound in before:
             self._send(self._encoder.feed(sound))
+        return True
 
     def _press_dictation(self) -> None:
         self._control.press(stops_task=False)
 
     def _press_request(self, seen: "Future[Any]") -> bool:
         try:
-            look = seen.result(LOOK_SECONDS)
+            look = seen.result(self.look_seconds)
         except Exception:
             look = None
         self._request = look
@@ -251,7 +286,7 @@ class PcVoice:
 
     def _finish(self) -> None:
         mic = self._mic
-        if not self._recording or mic is None:
+        if mic is None or not (self._recording or self._held is not None):
             self._close_mic()
             return
         released = self._clock()
@@ -263,6 +298,22 @@ class PcVoice:
         if silent and self._clock() - self._began < SHORT_SECONDS:
             self._drop()
             return
+        if self._held is not None:
+            self._stop_mic()
+            self._held_mic = mic
+            timer = threading.Timer(WAIT_SECONDS, lambda: self._put(lambda: self._give_up(mic)))
+            timer.daemon = True
+            timer.start()
+            return
+        self._hand_over(mic)
+
+    def _give_up(self, mic: Any) -> None:
+        if self._held_mic is mic:
+            self._drop()
+            self._starting()
+
+    def _hand_over(self, mic: Any) -> None:
+        """The recording is complete: let the pipeline turn it into text."""
         self._send(self._encoder.finish())
         self._recording = False
         self._close_mic()
@@ -297,8 +348,13 @@ class PcVoice:
         for work in later:
             self._work.put(work)
 
+    def _cancel(self) -> None:
+        if self._held_mic is None:  # else the words are spoken, and only the next press ends
+            self._drop()
+
     def _drop(self) -> None:
         recording, self._recording = self._recording, False
+        self._held = self._held_mic = None
         self._close_mic()
         self._request = None
         if recording and self._control is not None:
