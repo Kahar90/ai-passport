@@ -112,8 +112,11 @@ def compose_prompt(
 _ACTION_HINTS = (
     ("replace", "When the user asks to change the selected text (fix, rewrite, shorten, "
                 "translate, reorder, remove a part), call Passport's replace_selection tool "
-                "and do not write the new text in the answer. If most of the text stays as it "
-                "is, give only the changes. Otherwise answer in words."),
+                "and do not write the new text in the answer. Its arguments are {text: the whole "
+                "new text}, or when most of the text stays as it is {changes: [{find, replace, "
+                "all}]}. The changes are made at the same time, so two names can swap. all: true "
+                "changes every place where find is a whole word. Without it find must be there "
+                "once. Any other question about the text gets an answer in words."),
     ("task", "To do something on this computer, call Passport's do_on_computer tool "
              "instead of using your own terminal or computer tools."),
     ("walkthrough", "To show the user how to do something on their screen, call "
