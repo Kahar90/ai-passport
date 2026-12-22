@@ -172,6 +172,7 @@ if sys.platform == "win32":
 
     _INPUT_KEYBOARD = 1
     _KEYEVENTF_KEYUP = 0x0002
+    _KEYEVENTF_UNICODE = 0x0004
 else:  # pragma: no cover - non-Windows fallback
     _KEYBDINPUT = _MOUSEINPUT = _INPUTUNION = _INPUT = None
     _INPUT_KEYBOARD = 1
@@ -214,6 +215,15 @@ class WindowsKeySink:
         if sent != 1:
             error_code = ctypes.get_last_error()
             raise KeySendError(f"SendInput failed with error {int(error_code)}")
+
+    def character(self, char: str) -> None:
+        """Type one character, whatever the layout is and whichever keys are down."""
+        for flags in (_KEYEVENTF_UNICODE, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP):
+            event = _INPUT()
+            event.type = _INPUT_KEYBOARD
+            event.u.ki.wScan = ord(char)
+            event.u.ki.dwFlags = flags
+            self._user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(_INPUT))
 
     def down(self, vk: int) -> None:
         self._send(vk, key_up=False)

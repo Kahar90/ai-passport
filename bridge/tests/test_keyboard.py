@@ -39,6 +39,7 @@ class FakeKeyboard(Keyboard):
         self.held = set()
         self.claimed = {}
         self.locked = False
+        self.altgr = False
         self.timer = False
         super().__init__(self.actions, clock=lambda: self.now, **settings)
 
@@ -54,6 +55,12 @@ class FakeKeyboard(Keyboard):
 
     def _pc_locked(self):
         return self.locked
+
+    def _layout_has_altgr(self):
+        return self.altgr
+
+    def _type_space(self):
+        self.actions.did.append("space")
 
     def _press_nothing(self):
         self.actions.did.append("no start menu")
@@ -147,6 +154,14 @@ class DictationKey(unittest.TestCase):
         self.keys.up(VK_RCONTROL)
         self.assertEqual(self.keys.did, [])
 
+    def test_a_shortcut_after_a_pause_with_talk_nearby_types_nothing(self):
+        self.keys.down(VK_RCONTROL)
+        self.keys.actions.speech = True
+        self.keys.wait(1.5)
+        self.keys.tap(LETTER_C)
+        self.keys.up(VK_RCONTROL)
+        self.assertEqual(self.keys.did, ["arm", "dictate", "cancel"])
+
     def test_a_key_touched_while_talking_does_not_lose_the_words(self):
         self.keys.down(VK_RCONTROL)
         self.keys.wait(3)
@@ -181,6 +196,42 @@ class DictationKey(unittest.TestCase):
         self.keys.held.clear()
         self.keys.wait(0.2)
         self.assertEqual(self.keys.did, ["arm", "dictate", "finish"])
+
+    def test_one_lost_key_of_two_ends_the_recording(self):
+        keys = FakeKeyboard(dictation="ctrl_win")
+        keys.down(VK_LCONTROL)
+        keys.down(0x5B)
+        keys.wait(2)
+        keys.held.discard(0x5B)  # Ctrl is still down
+        keys.wait(0.2)
+        self.assertEqual(keys.did[-2:], ["dictate", "finish"])
+
+    def test_altgr_and_space_types_a_space(self):
+        self.keys.altgr = True
+        self.keys.held |= {VK_LCONTROL, 0xA5}
+        self.keys.on_hotkey(ASK_ID)
+        self.assertEqual(self.keys.did, ["space"])
+        self.keys.altgr = False  # Right Alt is a plain Alt on this layout
+        self.keys.on_hotkey(ASK_ID)
+        self.assertEqual(self.keys.did, ["look"])
+
+    def test_escape_right_after_the_request_keys_opens_nothing(self):
+        for seconds in (0.05, 0.2):
+            keys = FakeKeyboard()
+            keys.chord()
+            keys.wait(seconds)
+            keys.tap(ESCAPE)
+            keys.wait(1)
+            keys.up(SPACE)
+            self.assertNotIn("open_box", keys.did)
+            self.assertFalse(keys.timer)
+
+    def test_locking_the_pc_drops_half_a_request(self):
+        self.keys.chord()
+        self.keys.wait(0.5)
+        self.keys.locked = True
+        self.keys.wait(1.5)
+        self.assertEqual(self.keys.did, ["look", "arm", "speak", "cancel"])
 
     def test_escape_drops_it_and_reaches_no_other_app(self):
         self.keys.down(VK_RCONTROL)

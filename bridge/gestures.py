@@ -21,7 +21,7 @@ HOLD_SECONDS = 0.18
 TAP_SECONDS = 0.30
 DOUBLE_TAP_SECONDS = 0.35
 # Another key this soon after the start means a shortcut, whatever was heard.
-SHORTCUT_SECONDS = 1.0
+SHORTCUT_SECONDS = 2.0
 REQUEST_TAP_SECONDS = 0.25
 # The microphone needs a moment, and a tap that only opens the box shouldn't use it.
 REQUEST_ARM_SECONDS = 0.12
@@ -162,12 +162,17 @@ class Gestures:
             key_is_down = self.state in (State.HOLDING, State.DOUBLE, State.ENDING)
             self._do.cancel()
             self.state = State.IGNORED if key_is_down else State.IDLE
+        elif self.state is State.ASK_ARMED:
+            self.reset()
         else:
             self.other_key(now)
 
     def away(self) -> None:
-        """The PC was locked, or the keyboard belongs to somebody else for a while."""
-        if self.recording:
+        """The PC was locked, or the keyboard belongs to somebody else for a while.
+
+        A dictation keeps its words. Half a request is dropped, because it would be acted on.
+        """
+        if self.recording and self.state is not State.ASKING:
             self._end(self._do.finish)
         else:
             self.reset()

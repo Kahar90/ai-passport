@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, Optional, Set
 from .gestures import ESCAPE, SPACE, Actions, Gestures
 
 VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN = 0xA2, 0xA3, 0x5B, 0x5C
+VK_LALT, VK_RALT = 0xA4, 0xA5
 MOUSE_BUTTONS = (0x01, 0x02, 0x04, 0x05, 0x06)
 # A key without a meaning. After it, Windows doesn't open Start when the Windows key goes up.
 VK_NOTHING = 0xE8
@@ -26,6 +27,9 @@ ASK_ID, ESCAPE_ID, SPACE_ID = 10, 11, 12  # SPACE_ID to SPACE_ID + 2
 ASK_CHORD = (MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, SPACE)
 # If Ctrl or Alt goes up first, a Space that is still down would type over the selection.
 SPACE_CHORDS = ((0, SPACE), (MOD_CONTROL, SPACE), (MOD_ALT, SPACE))
+
+# Every character that some layout has on AltGr, as far as Latin alphabets go.
+ALTGR_CHARS = "@#[]{}|\\~\u20ac" + "".join(map(chr, range(0xA1, 0x180)))
 
 TICK_MS = 15
 LOCK_CHECK_SECONDS = 1.0
@@ -51,7 +55,7 @@ class Keyboard:
         self._ask = ask
         self.ask_failed = False  # another program has Ctrl+Alt+Space
         self._down: Set[int] = set()
-        self._gone = 0  # ticks in a row that Windows said the dictation key is up
+        self._gone: Dict[int, int] = {}  # key: ticks in a row that Windows said it is up
         self._hotkeys: Dict[int, bool] = {}
         self._mouse_was_down = False
         self._lock_checked = 0.0
@@ -135,6 +139,27 @@ class Keyboard:
         user32.CloseDesktop(desktop)
         return False
 
+    def _layout_has_altgr(self) -> bool:
+        """Whether Right Alt is AltGr in the app in front, which Windows reports as Ctrl+Alt."""
+        user32 = ctypes.WinDLL("user32")
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.c_void_p]
+        user32.GetKeyboardLayout.restype = ctypes.c_void_p
+        user32.VkKeyScanExW.argtypes = [wintypes.WCHAR, ctypes.c_void_p]
+        user32.VkKeyScanExW.restype = ctypes.c_short
+        thread = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+        layout = user32.GetKeyboardLayout(thread)
+        found = (user32.VkKeyScanExW(char, layout) for char in ALTGR_CHARS)
+        return any(code != -1 and (code >> 8) & 6 == 6 for code in found)
+
+    def _type_space(self) -> None:
+        from .keys import WindowsKeySink
+
+        try:
+            WindowsKeySink().character(" ")
+        except Exception:
+            pass
+
     def _press_nothing(self) -> None:
         from .keys import WindowsKeySink
 
@@ -192,6 +217,9 @@ class Keyboard:
     def on_hotkey(self, key_id: int) -> None:
         now = self._clock()
         if key_id == ASK_ID:
+            if self._is_down(VK_RALT) and not self._is_down(VK_LALT) and self._layout_has_altgr():
+                self._type_space()  # a space right after a character like @ or \u0105
+                return
             self._down.add(SPACE)
             self.gestures.ask_down(now)
         elif key_id == ESCAPE_ID:
@@ -216,14 +244,9 @@ class Keyboard:
     def _notice_lost_keys(self, now: float) -> None:
         """End what a key holds when Windows says it is up but no key-up came."""
         watched = {vk for vk in self._down if vk == SPACE or vk in self._dictation_keys()}
-        if watched and not any(self._is_down(vk) for vk in watched):
-            self._gone += 1
-        else:
-            self._gone = 0
-        if self._gone >= 3:
-            self._gone = 0
-            for vk in watched:
-                self.on_key(vk, False)
+        self._gone = {vk: self._gone.get(vk, 0) + 1 for vk in watched if not self._is_down(vk)}
+        for vk in [vk for vk, ticks in self._gone.items() if ticks >= 3]:
+            self.on_key(vk, False)
 
     def _settle(self) -> None:
         """Ask Windows only for the hotkeys and the timer that this moment needs."""

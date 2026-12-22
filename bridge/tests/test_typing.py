@@ -59,6 +59,12 @@ class World:
         return True
 
     # paster
+    before_paste = staticmethod(lambda: None)
+
+    def ready(self):
+        self.before_paste()  # Ctrl goes up
+        return True
+
     def paste(self, text):
         self.typed.append((self.front, text))
 
@@ -285,6 +291,13 @@ class AnswersReachTheDocument(Typing):
         self.assertEqual(self.world.typed, [])
         self.assertEqual(self.clipboard[-1:], ["Hello Sam"])
         self.assertIn("Answer copied", self.view.error)
+
+    def test_switching_windows_with_ctrl_still_down_types_nothing_there(self):
+        self.tap()
+        self.ask("write a greeting", AskResult("answer", "Hello Sam"))
+        self.world.before_paste = lambda: setattr(self.world, "front", CHROME)
+        self.use()
+        self.assertEqual((self.world.typed, self.clipboard[-1:]), ([], ["Hello Sam"]))
 
     def test_a_terminal_never_gets_it_typed(self):
         self.tap()

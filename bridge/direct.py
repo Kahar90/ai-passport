@@ -518,6 +518,10 @@ class WindowsClipboardPaster:
     def _set_text(self, text: str) -> None:
         _clipboard_set_text(self._user32, self._kernel32, text)
 
+    def ready(self) -> bool:
+        """Wait until no modifier key is held, so that a paste goes out at once."""
+        return bool(self._wait_for_modifiers())
+
     def paste(self, text: str) -> None:
         if not isinstance(text, str) or not text:
             return
@@ -2326,6 +2330,9 @@ class DirectPipeline:
             if is_terminal(window) or not self._yield_focus(window):
                 return False
             with self._keystroke_lock:
+                # Ctrl+Enter is still down, and the user can switch windows before it is up.
+                if not getattr(self._paster, "ready", lambda: True)():
+                    return False
                 if self._focus.current() != window:
                     return False
                 self._paster.paste(text)
