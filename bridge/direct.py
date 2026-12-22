@@ -2773,10 +2773,13 @@ class DirectPipeline:
                 log["window"] = None
                 emit("guide_done", log["number"])
 
-        def announce_instruction(instruction_text: str) -> None:
+        def announce_instruction(instruction_text: str, about: Any = None) -> None:
             self._companion_event(
                 "transcript", {"text": instruction_text, "live": False}
             )
+            tell = getattr(self._on_conversation, "on_ask_about", None)
+            if about is not None and callable(tell):
+                tell(about)
             self._ask_state("thinking", instruction_text)
 
         def deliver_answer(
@@ -3417,7 +3420,7 @@ class DirectPipeline:
                 wants_guide = is_guide_request(instruction)
                 if getattr(snapshot, "too_long", False) is True and not wants_guide:
                     words = too_long_text(detect_language(instruction))
-                    announce_instruction(instruction)
+                    announce_instruction(instruction, conversation)
                     deliver_answer(
                         conversation, instruction, AskResult("answer", words),
                         answer_text=words, used_screen=False, typed=turn_typed,
@@ -3535,7 +3538,7 @@ class DirectPipeline:
                         emit("cancelled", 0)
                         return
                 else:
-                    announce_instruction(instruction)
+                    announce_instruction(instruction, conversation)
                     self._progress_enter_polishing(
                         progress_job, "_enter_thinking"
                     )

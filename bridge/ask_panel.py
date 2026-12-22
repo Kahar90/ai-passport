@@ -139,6 +139,7 @@ ANIM_FPS = 60
 WAVE_FPS = 30
 WAVE_BARS = 5
 SEND_RETRY_MS = 200
+EARLIER_TALKS = 3
 CLICK_POLL_MS = 30
 LONG_LINE = 600  # letters
 CODE_LINES = 500
@@ -157,6 +158,9 @@ class PanelView:
     conversation: Optional[AskConversation] = None
     pending: Optional[str] = None
     pending_typed: bool = False
+    # The other text or screen area that the pending question is about.
+    about: Optional[AskConversation] = None
+    earlier: Tuple[AskConversation, ...] = ()  # talks about other texts, oldest first
     busy: bool = False
     error: Optional[str] = None
     copied: bool = False
@@ -269,6 +273,13 @@ def _unpack(event: Any) -> Tuple[Optional[str], Any]:
     return None, None
 
 
+def _other_text(new: Optional[AskConversation], old: Optional[AskConversation]) -> bool:
+    """True when the two talks are about a different selection or screen area."""
+    return new is not None and old is not None and (
+        new.original_text != old.original_text or new.image is not old.image
+    )
+
+
 def reduce(view: PanelView, event: Any) -> PanelView:
     kind, payload = _unpack(event)
     if kind == "open":
@@ -310,6 +321,7 @@ def reduce(view: PanelView, event: Any) -> PanelView:
             view,
             pending=question,
             pending_typed=True,
+            about=view.about if view.error and view.pending == question else None,
             partial="",
             activity=None,
             busy=True,
@@ -352,6 +364,7 @@ def reduce(view: PanelView, event: Any) -> PanelView:
             view,
             pending=question,
             pending_typed=view.busy and view.pending_typed and view.pending == question,
+            about=view.about if view.busy and view.pending == question else None,
             partial="",
             activity=None,
             busy=True,
@@ -374,13 +387,21 @@ def reduce(view: PanelView, event: Any) -> PanelView:
             hands_free=None,
             hands_free_hint=None,
         )
+    if kind == "about":
+        other = isinstance(payload, AskConversation) and _other_text(payload, view.conversation)
+        return replace(view, about=payload if other else None)
     if kind == "answered":
         conversation = (
             payload if isinstance(payload, AskConversation) else view.conversation
         )
+        earlier, old = view.earlier, view.conversation
+        if old is not None and old.turns and _other_text(conversation, old):
+            earlier = (*earlier, old)[-EARLIER_TALKS:]
         return replace(
             view,
             conversation=conversation,
+            earlier=earlier,
+            about=None,
             pending=None,
             partial="",
             activity=None,
@@ -911,12 +932,9 @@ def _repaint_now(top: tk.Misc) -> None:
 
 def _new_thread(previous: PanelView, view: PanelView) -> bool:
     """True when the panel now shows a different selection or screen area."""
-    new, old = view.conversation, previous.conversation
-    if new is None:
-        return False
-    if old is None:
+    if view.conversation is not None and previous.conversation is None:
         return True
-    return new.original_text != old.original_text or new.image is not old.image
+    return _other_text(view.conversation, previous.conversation)
 
 
 def _keep_pixels(top: tk.Toplevel) -> None:
@@ -2709,7 +2727,20 @@ class AskPanel:
             highlightcolor=SCREEN_CHIP_BORDER,
         ).pack(side="left")
 
+    def _add_subject(self, parent: tk.Misc, talk: AskConversation, width: int) -> None:
+        """The text or screen area that the questions below it are about."""
+        words = "Screen area" if talk.image is not None else selection_quote(
+            talk.original_text, measure=self._fonts["quote"].measure, width=width
+        )
+        if words:
+            tk.Label(
+                parent, text=words, font=self._fonts["quote"], bg=CARD_BG, fg=QUOTE_TEXT,
+                anchor="w", justify="left", padx=0, pady=0, bd=0,
+            ).pack(fill="x", pady=(0, self.px(4)))
+
     def _add_pending(self, parent: tk.Misc, view: PanelView, width: int) -> None:
+        if view.about is not None:
+            self._add_subject(parent, view.about, width)
         if view.partial:
             limit = self._compact_max_lines() if view.mode == "compact" else None
             # The small panel shows the first lines only, so leave the rest for the end.
@@ -2964,6 +2995,13 @@ class AskPanel:
             self._turn_canvas = canvas
             if self._top is not None:
                 self._top.bind("<MouseWheel>", self._on_wheel)
+            for talk in view.earlier:
+                self._add_subject(inner, talk, inner_w)
+                for turn in talk.turns:
+                    self._add_turn(inner, turn, inner_w, None)
+                    self._divider(inner)
+            if view.earlier:
+                self._add_subject(inner, conversation, inner_w)
             for index, turn in enumerate(turns):
                 if index:
                     self._divider(inner)
@@ -3366,7 +3404,8 @@ class AskPanel:
             self._thumb_label.pack_forget()
             self._thumb_key = None
         quote_text = ""
-        if image is None and conversation is not None and conversation.original_text:
+        in_list = view.mode == "expanded" and view.earlier  # each talk has its own there
+        if image is None and conversation is not None and conversation.original_text and not in_list:
             quote_text = selection_quote(
                 conversation.original_text,
                 measure=self._fonts["quote"].measure,
@@ -3405,6 +3444,7 @@ class AskPanel:
             view.busy,
             view.listening,
             view.pending,
+            view.about,
             view.partial,
             view.activity,
             bool(view.error),

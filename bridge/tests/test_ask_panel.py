@@ -886,6 +886,35 @@ class NextQuestionTests(unittest.TestCase):
             found += self.words(child)
         return found
 
+    def test_each_question_stays_with_the_text_it_is_about(self):
+        def talk(text):
+            return AskConversation.start(SimpleNamespace(text=text, editable=True))
+
+        tides = talk("Tides").after("Explain.", AskResult("answer", "The moon."))
+        rent = talk("Rent")
+        self.step(("open", tides))
+        self.step(("thinking", "And this?"))
+        self.step(("about", rent))
+        shown = self.words(self.panel._content)
+        self.assertEqual(self.panel._quote_label.cget("text"), "Tides")
+        self.assertLess(shown.index("Rent"), shown.index("And this?"))
+        self.step(("failed", "Hermes is offline."))
+        self.step(("typed_submit", "And this?"))  # Retry
+        self.assertIs(self.view.about, rent)
+
+        self.step(("answered", rent.after("And this?", AskResult("answer", "Money."))))
+        self.assertIsNone(self.view.about)
+        self.assertEqual(self.panel._quote_label.cget("text"), "Rent")
+        self.step(("expand", None))
+        self.assertFalse(self.panel._quote_label.winfo_manager())
+        shown = self.words(self.panel._turns_host)
+        self.assertEqual([w for w in shown if w in ("Tides", "Rent")], ["Tides", "Rent"])
+        self.assertEqual(
+            [t[0].get("1.0", "end-1c") for t in self.panel._texts], ["The moon.", "Money."]
+        )
+        self.step(("open", rent))
+        self.assertEqual(self.view.earlier, ())
+
     def test_a_spoken_question_in_line_shows(self):
         import tkinter as tk
 

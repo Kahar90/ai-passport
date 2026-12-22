@@ -178,7 +178,8 @@ offline** and leaves your text unchanged. ▲ dictation works without Hermes.
 
 While Hermes is still answering, you can already hold ▼ for the next request.
 It waits until the first one is done. Only one request can wait. Esc in the
-Ask panel stops both.
+Ask panel stops both. Each question shows the text it is about, and the large
+panel keeps the answers about the texts before it.
 
 Spoken ▼ edits go to Hermes Desktop, which decides whether to replace the
 selected text or do something else with it. Passport carries out the

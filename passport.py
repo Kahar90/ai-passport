@@ -1511,6 +1511,7 @@ class AskPanelController:
         self._escape: Any = None
         self._scale = scale
         self._panel_factory = panel_factory
+        self._about: Any = None
         self.failure_shown = False  # the panel shows why the last request failed
         self._load_selection = load_selection
         self._clipboard_factory = clipboard_factory
@@ -2514,6 +2515,10 @@ class AskPanelController:
 
         self._schedule(work)
 
+    def on_ask_about(self, conversation: Any) -> None:
+        """What the question that comes next is about."""
+        self._about = conversation
+
     def on_ask_state(self, state: str, question: Optional[str] = None) -> None:
         if state in ("working", "waiting"):
             # Status-only updates from the Hermes gateway. They must never
@@ -2555,13 +2560,19 @@ class AskPanelController:
         else:
             return
         epoch = self._epoch
+        about, self._about = self._about, None
 
         def work() -> None:
+            from bridge.ask_panel import reduce
+
             if self._epoch != epoch:
                 return
             if state == "thinking" and isinstance(question, str) and question.strip():
                 self._last_question = question.strip()
-            self._apply(event, False)
+            view = reduce(self._view_state(), event)
+            if about is not None:
+                view = reduce(view, ("about", about))
+            self._show(view, False)
 
         self._schedule(work)
 
