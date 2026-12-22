@@ -431,6 +431,8 @@ numbers, never the user's words. It's safe to read and quote.
   Hermes writes where the time went as `Turn timing` in its `agent.log`.
 - When polishing fails, the engine gives back the original text and exit code 0. A very quick
   `polished` in the log can be a request that failed.
+- Polishing 30 letters takes DeepSeek 0.8 seconds. The connection is 0.05 of that and the way there
+  and back 0.11, so nearly all of it is time inside DeepSeek. The length of the text hardly matters.
 - To time polishing without paying for it, start `minutes.exe --post-process --json` with
   `HTTPS_PROXY` set to a local server that refuses. Without text on stdin it sends nothing.
 - Screens refresh at up to 165 Hz, so a page or window that animates needs its own limit.
