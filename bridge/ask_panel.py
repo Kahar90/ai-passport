@@ -1319,7 +1319,7 @@ class AskPanel:
         if self._send_next is not None and not view.busy:
             # After an error or when a walkthrough starts, the user decides.
             if view.error is None and view.notice is None and not self._guide_view(view):
-                self._root.after_idle(self._send_waiting)
+                self._root.after(1, self._send_waiting)  # not idle: drawing runs idle work
             else:
                 self._send_next = None
         if frozen:
@@ -3602,7 +3602,7 @@ class AskPanel:
 
     def _input_height_changed(self) -> None:
         if self._height_id is None:
-            self._height_id = self._root.after_idle(self._show_again)
+            self._height_id = self._root.after(1, self._show_again)
 
     def _show_again(self) -> None:
         """Lay the panel out for a box that grew or shrank."""

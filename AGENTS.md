@@ -327,6 +327,9 @@ numbers, never the user's words. It's safe to read and quote.
 - One spoken request can wait while Hermes answers. In `AskPanelController`,
   `interrupt()` stops the answer and drops the one that waits. Use `_settle()`
   to make room for a new request without that.
+- Don't redraw the Ask panel from `after_idle`. Drawing a table calls
+  `update_idletasks`, which would run that redraw in the middle. Use `after(1, …)`.
+- `ui_error` in `bridge.log` names the file and line of the failed drawing work.
 - Give every PyAV `AudioResampler` `threads=1`. FFmpeg otherwise starts one
   thread for each processor core, for every recording.
 - Test with Latin alphabets only. Don't spend time on Arabic, Chinese or

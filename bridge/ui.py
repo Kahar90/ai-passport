@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import ctypes
 import faulthandler
 import queue
@@ -144,7 +145,13 @@ class Ui:
             try:
                 work()
             except Exception as exc:
-                print(f"ui_error {type(exc).__name__}", flush=True)
+                places = []
+                step = exc.__traceback__
+                while step is not None:
+                    name = os.path.basename(step.tb_frame.f_code.co_filename)
+                    places.append(f"{name}:{step.tb_lineno}")
+                    step = step.tb_next
+                print(f"ui_error {type(exc).__name__} {'<'.join(places[:-7:-1])}", flush=True)
 
     def _watch_for_hang(self) -> None:
         # Re-armed from the UI thread. If the thread stalls for UI_HANG_SECONDS,

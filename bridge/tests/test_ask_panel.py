@@ -930,6 +930,24 @@ class NextQuestionTests(unittest.TestCase):
         self.step(("thinking", "Second?"))
         self.assertEqual(hint(), WAITING_TEXT)
 
+    def test_it_waits_until_a_table_is_drawn(self):
+        # Drawing a table lets idle work run, which must not redraw the panel under it.
+        def send(name, payload):
+            self.actions.append((name, payload))
+            if name == "typed_submit":
+                self.view = reduce(self.view, (name, payload))
+                self.panel.show(self.view)
+
+        self.panel._on_action = send
+        self.enter("Second?")
+        self.step(("expand", None))
+        table = "| a | b |\n|---|---|\n| 1 | 2 |"
+        talk = self.view.conversation.after("First?", AskResult("answer", table), typed=True)
+        self.step(("answered", talk))
+        self.root.after(50, self.root.quit)
+        self.root.mainloop()
+        self.assertEqual(self.sent(), ["Second?"])
+
     def test_closing_forgets_it(self):
         self.enter("Second?")
         self.step(("close", None))
