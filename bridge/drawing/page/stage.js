@@ -278,7 +278,11 @@
 
   function addItem(mark) {
     markCount++;
-    if (mark.do === 'change2d' && mark.hidden) labels = labels.filter(label => label.n !== mark.target); // its place is free
+    if (mark.do === 'change2d' && mark.hidden) labels = labels.filter(label => !targetsOf(mark).includes(label.n)); // its place is free
+    if (mark.do === 'change2d') for (const move of mark.moves || []) {
+      const label = labels.find(one => one.n === move.target);
+      if (label) label.box = Object.assign({}, label.box, { x: label.from.x + label.dx + move.dx });
+    }
     if (mark.do === 'text') placeLabel(mark);
     else if (mark.do === 'card') addCard(mark);
     else { followLabels(mark); addStroke(mark); }
@@ -849,10 +853,25 @@
 
   // A follow-up's change to a 2D mark already drawn: hidden (true fades it out, false brings it back), color (its pen
   // strokes, text and fill).
+  const targetsOf = m => m.targets || [m.target];
   function change2d(m, seconds) {
-    const group = drawn.get(m.target);
-    if (!group) { log('change: no mark ' + m.target + ' on the stage'); return; }
     const ms = Math.max(150, seconds * 1000);
+    if (m.moves) { for (const move of m.moves) shift(move, ms); return; }
+    for (const target of targetsOf(m)) changeOne(target, m, ms);
+  }
+
+  // Moves a bar and its number to the side and makes the bar narrower, for another series beside it (chart bars()).
+  function shift(move, ms) {
+    const group = drawn.get(move.target);
+    if (!group) { log('change: no mark ' + move.target + ' on the stage'); return; }
+    const k = move.narrower > 0 ? move.narrower : 1, to = `translate(${move.dx + (move.home || 0) * (1 - k)}px, 0px) scale(${k}, 1)`;
+    group.animate([{ transform: group.shifted || 'translate(0px, 0px) scale(1, 1)' }, { transform: to }], { duration: still ? 1 : ms, easing: 'ease-in-out', fill: 'forwards' });
+    group.shifted = to;
+  }
+
+  function changeOne(target, m, ms) {
+    const group = drawn.get(target);
+    if (!group) { log('change: no mark ' + target + ' on the stage'); return; }
     if (m.hidden === true) group.animate([{ opacity: 1 }, { opacity: 0 }], { duration: ms, fill: 'forwards' });
     if (m.hidden === false) group.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms, fill: 'forwards' });
     const color = m.color ? tone(m.color, null) : null;

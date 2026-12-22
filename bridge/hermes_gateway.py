@@ -369,6 +369,8 @@ class DesktopGateway:
         self._closed = False
         self._active_session: Optional[str] = None
         self._active_generation: Optional[Any] = None
+        self._stop_id: Optional[int] = None
+        self._active_admission: Optional[str] = None  # Hermes's name for our running question
         self._warm_thread: Optional[threading.Thread] = None
         # Set when Hermes could not reload its tools as Passport started; the
         # next turn asks again.
@@ -601,6 +603,7 @@ class DesktopGateway:
                 self._inflight = False
                 self._active_session = None
                 self._active_generation = None
+                self._active_admission = None
 
     def reload_tools(self) -> bool:
         """Ask a running Hermes to connect to its tool servers again.
@@ -830,6 +833,8 @@ class DesktopGateway:
         if self._cancelled_turn == self._turn:
             # Cancelled while the connection was still coming up.
             raise GatewayCancelled("gateway cancelled")
+        with self._lock:
+            self._active_admission = None
         submit_id = conn.next_id()
         whole = "\n\n".join(part for part in (text, note, hidden) if part)
         extras: Dict[str, Any] = {}
@@ -978,13 +983,9 @@ class DesktopGateway:
             if admission_id is not None and event_admission and event_admission != admission_id:
                 return None
             event_generation = params.get("execution_generation")
-            if (
-                event_generation is not None
-                and self._active_generation is None
-            ):
+            if event_generation is not None:  # the one at resume was of the turn before
                 with self._lock:
-                    if self._active_generation is None:
-                        self._active_generation = event_generation
+                    self._active_generation = event_generation
             return handle_event(params)
 
         try:
@@ -996,6 +997,9 @@ class DesktopGateway:
                 )
                 method = message.get("method")
                 if method != "event":
+                    if message.get("id") == self._stop_id and "error" in message:
+                        self._interrupt(conn, session_id)
+                        continue
                     if message.get("id") == submit_id and (
                         "result" in message or "error" in message
                     ):
@@ -1023,6 +1027,11 @@ class DesktopGateway:
                             conn.generation = receipt_generation
                             with self._lock:
                                 self._active_generation = receipt_generation
+                        with self._lock:
+                            self._active_admission = admission
+                            late = self._cancelled_turn == self._turn
+                        if late:  # Stop was pressed before Hermes had named the question
+                            self._stop_turn(conn, session_id)
                         submit_received = True
                         for early_params in early:
                             final = process_event(early_params)
@@ -1050,17 +1059,7 @@ class DesktopGateway:
             if submit_received and not isinstance(exc, GatewayCancelled):
                 # Stop the turn we gave up on, so the chat is not left busy
                 # (for example waiting on an approval nobody can see).
-                try:
-                    conn.send(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": conn.next_id(),
-                            "method": "session.interrupt",
-                            "params": {"session_id": session_id, "hold_queue": True},
-                        }
-                    )
-                except Exception:
-                    pass
+                self._stop_turn(conn, session_id)
             self._drop_connection(conn)
             if submit_received and str(exc) == "gateway timeout":
                 # Hermes took the question and went quiet; it is not offline.
@@ -1078,41 +1077,59 @@ class DesktopGateway:
 
     # -- cancel ------------------------------------------------------------
 
+    def _stop_turn(self, conn: _Connection, session_id: str) -> None:
+        """Ask Hermes to stop our question, by its name: it can't touch another
+        one, and it works while the question still waits in line."""
+
+        with self._lock:
+            admission = self._active_admission
+        if admission is None:
+            return
+        self._stop_id = conn.next_id()
+        self._send_quietly(
+            conn, self._stop_id, "prompt.cancel",
+            {"session_id": session_id, "admission_id": admission},
+        )
+
+    def _interrupt(self, conn: _Connection, session_id: str) -> None:
+        """For a Hermes without ``prompt.cancel``. It refuses a generation that
+        is not the running turn's."""
+
+        with self._lock:
+            generation = self._active_generation
+        params: Dict[str, Any] = {"session_id": session_id, "hold_queue": True}
+        if generation is not None:
+            params["execution_generation"] = generation
+        self._send_quietly(conn, conn.next_id(), "session.interrupt", params)
+
+    @staticmethod
+    def _send_quietly(conn: _Connection, ident: int, method: str, params: Dict[str, Any]) -> None:
+        try:
+            conn.send({"jsonrpc": "2.0", "id": ident, "method": method, "params": params})
+        except Exception:
+            pass
+
     def cancel(self) -> None:
         """Non-blocking interrupt of our own active turn, if any.
 
-        Sends ``session.interrupt`` with ``hold_queue=true`` guarded by the
-        generation captured at resume, so a stale cancel can never touch a
-        different turn. Never approves anything. If Hermes doesn't end the turn
-        within ``CANCEL_GRACE``, the socket is dropped so the caller is free again.
+        Never approves anything. If Hermes doesn't end the turn within
+        ``CANCEL_GRACE``, the socket is dropped so the caller is free again.
         """
 
         with self._lock:
             conn = self._conn
             session_id = self._active_session
-            generation = self._active_generation
+            admission = self._active_admission
             turn = self._turn
             if not self._inflight or self._cancelled_turn == turn:
                 return
             self._cancelled_turn = turn
         if conn is None or session_id is None:
             return
-        params: Dict[str, Any] = {"session_id": session_id, "hold_queue": True}
-        if generation is not None:
-            params["execution_generation"] = generation
 
         def _send() -> None:
-            try:
-                conn.send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": conn.next_id(),
-                        "method": "session.interrupt",
-                        "params": params,
-                    }
-                )
-            except Exception:
-                pass
+            if admission is not None:  # else it is stopped as soon as Hermes has named it
+                self._stop_turn(conn, session_id)
             end = time.monotonic() + CANCEL_GRACE
             while time.monotonic() < end:
                 with self._lock:

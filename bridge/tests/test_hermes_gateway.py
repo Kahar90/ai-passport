@@ -576,9 +576,8 @@ class DesktopGatewayTests(unittest.TestCase):
         with mock.patch.object(hg, "TURN_IDLE_TIMEOUT", 0.2):
             with self.assertRaises(hg.GatewayError):
                 self._run_ask(ws)
-        interrupt = [m for m in ws.sent if m.get("method") == "session.interrupt"]
-        self.assertEqual(len(interrupt), 1)
-        self.assertEqual(interrupt[0]["params"]["session_id"], "sess-1")
+        stop = [m for m in ws.sent if m.get("method") == "prompt.cancel"]
+        self.assertEqual([m["params"] for m in stop], [{"session_id": "sess-1", "admission_id": "adm-1"}])
 
     def test_events_keep_a_long_turn_alive(self):
         ws = FakeWS([_resume_ok("sess-1"), _submit_ok()])
@@ -834,44 +833,73 @@ class DesktopGatewayTests(unittest.TestCase):
         self.assertEqual(reason_code(hg.GatewayError("session busy")), 5)
         self.assertTrue(is_offline(reason_code(hg.GatewayError("gateway unavailable"))))
 
-    def test_cancel_sends_interrupt_with_generation_guard(self):
-        ws = FakeWS([
-            _resume_ok("sess-1", generation="gen-42"),
-            _submit_ok(),
-        ])
-        fake = FakeConnect(ws)
-        with self._patch_discovery(), mock.patch("websockets.sync.client.connect", fake):
+    def _cancel_once_sent(self, ws, method, wait_for="prompt.submit"):
+        """Ask, cancel when ``wait_for`` was sent, and return what was sent as ``method``."""
+        def until(name):
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                found = [m for m in list(ws.sent) if m.get("method") == name]
+                if found:
+                    return found
+                time.sleep(0.01)
+            return []
+
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", FakeConnect(ws)
+        ):
             client = hg.DesktopGateway()
-            result = {}
+            self.addCleanup(client.close)
+            raised = []
 
             def run():
                 try:
                     client.ask("sess-1", "block")
-                except hg.GatewayError:
-                    result["raised"] = True
+                except hg.GatewayError as exc:
+                    raised.append(type(exc))
 
             thread = threading.Thread(target=run)
             thread.start()
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and not any(
-                m.get("method") == "prompt.submit" for m in ws.sent
-            ):
-                time.sleep(0.01)
+            until(wait_for)
+            time.sleep(0.05)
             client.cancel()
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and not any(
-                m.get("method") == "session.interrupt" for m in ws.sent
-            ):
-                time.sleep(0.01)
-            interrupt = [m for m in ws.sent if m.get("method") == "session.interrupt"]
-            self.assertEqual(len(interrupt), 1)
-            self.assertEqual(interrupt[0]["params"]["session_id"], "sess-1")
-            self.assertTrue(interrupt[0]["params"]["hold_queue"])
-            self.assertEqual(interrupt[0]["params"]["execution_generation"], "gen-1")
+            yield
+            self.sent = until(method)
             ws.push(_event("sess-1", "adm-1", "turn.cancelled", {}))
             thread.join(timeout=5.0)
-            client.close()
-        self.assertTrue(result.get("raised"))
+        self.assertEqual(raised, [hg.GatewayCancelled])
+
+    def test_cancel_stops_the_question_by_its_name(self):
+        ws = FakeWS([_resume_ok("sess-1", generation=41), _submit_ok()])
+        for _ in self._cancel_once_sent(ws, "prompt.cancel"):
+            pass
+        self.assertEqual(
+            [m["params"] for m in self.sent], [{"session_id": "sess-1", "admission_id": "adm-1"}]
+        )
+        self.assertFalse([m for m in ws.sent if m.get("method") == "session.interrupt"])
+
+    def test_cancel_before_hermes_named_the_question_waits_for_the_name(self):
+        ws = FakeWS([_resume_ok("sess-1")])
+        for _ in self._cancel_once_sent(ws, "prompt.cancel"):
+            self.assertFalse([m for m in ws.sent if m.get("method") == "prompt.cancel"])
+            ws.push(_submit_ok())
+        self.assertEqual(self.sent[0]["params"]["admission_id"], "adm-1")
+
+    def test_an_older_hermes_is_interrupted_with_the_running_generation(self):
+        receipt = _submit_ok()
+        del receipt["result"]["execution_generation"]
+        started = _event("sess-1", "adm-1", "tool.start", {"name": "web_search"})
+        started["params"]["execution_generation"] = 42
+        ws = FakeWS([_resume_ok("sess-1", generation=41), receipt, started])
+        for _ in self._cancel_once_sent(ws, "session.interrupt"):
+            deadline = time.monotonic() + 5.0
+            stop = []
+            while not stop and time.monotonic() < deadline:
+                stop = [m for m in list(ws.sent) if m.get("method") == "prompt.cancel"]
+            ws.push({"jsonrpc": "2.0", "id": stop[0]["id"], "error": {"code": -32601}})
+        self.assertEqual(
+            self.sent[0]["params"],
+            {"session_id": "sess-1", "hold_queue": True, "execution_generation": 42},
+        )
 
     def test_cancel_without_inflight_is_noop(self):
         ws = FakeWS([])
@@ -999,7 +1027,7 @@ class DesktopGatewayTests(unittest.TestCase):
             saved = json.loads(chat_path.read_text(encoding="utf-8"))
             self.assertEqual(saved, {"version": 1, "session": "stored-1"})
 
-    def test_passport_chat_cancel_interrupts_created_session(self):
+    def test_passport_chat_cancel_stops_created_session(self):
 
         with tempfile.TemporaryDirectory() as root:
             chat_path = Path(root) / "hermes_chat.json"
@@ -1030,14 +1058,14 @@ class DesktopGatewayTests(unittest.TestCase):
                 client.cancel()
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline and not any(
-                    m.get("method") == "session.interrupt" for m in ws.sent
+                    m.get("method") == "prompt.cancel" for m in ws.sent
                 ):
                     time.sleep(0.01)
-                interrupt = [
-                    m for m in ws.sent if m.get("method") == "session.interrupt"
+                stop = [
+                    m for m in ws.sent if m.get("method") == "prompt.cancel"
                 ]
-                self.assertEqual(len(interrupt), 1)
-                self.assertEqual(interrupt[0]["params"]["session_id"], "new-sess")
+                self.assertEqual(len(stop), 1)
+                self.assertEqual(stop[0]["params"]["session_id"], "new-sess")
                 ws.push(_event("new-sess", "adm-1", "turn.cancelled", {}))
                 thread.join(timeout=5.0)
                 client.close()

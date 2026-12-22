@@ -388,9 +388,10 @@ class StandInHermes:
         try:
             for raw in socket:
                 message = json.loads(raw)
-                if message.get("method") == "session.interrupt":
-                    record("hermes", method="session.interrupt")
+                if message.get("method") == "prompt.cancel":
+                    record("hermes", method="prompt.cancel")
                     stop.set()
+                    socket.send(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"status": "terminal"}}))
                     continue
                 inbox.put(message)
         except Exception as exc:

@@ -71,7 +71,7 @@ test('takeaway without a card still shows', () => {
 
 // The marks a program sends the page, from the real worker with no page.
 const source = readFileSync(new URL('../../bridge/drawing/page/stage-worker.js', import.meta.url), 'utf8');
-function changes(...statements) {
+function marksOf(...statements) {
   let sent = null;
   const self = { console: { log() {}, warn() {}, error() {} }, postMessage: data => { sent = JSON.parse(JSON.stringify(data)); } };
   self.self = self;
@@ -79,14 +79,15 @@ function changes(...statements) {
   vm.runInContext(source, self);
   self.onmessage({ data: { type: 'begin', w: 1280, h: 720 } });
   const marks = [];
-  const START = ['const f = figure(200, 120, 400, 300)', 'const a = f.box({w: 1})', 'const b = f.sphere({r: 1})', 'const s = f.box({w: 0.1, parent: a})'];
+  const START = statements[0].includes('chart(') ? [] : ['const f = figure(200, 120, 400, 300)', 'const a = f.box({w: 1})', 'const b = f.sphere({r: 1})', 'const s = f.box({w: 0.1, parent: a})'];
   [...START, ...statements].forEach((code, seq) => {
     self.onmessage({ data: { type: 'run', seq, code } });
     assert.equal(sent.error, null);
     marks.push(...sent.marks);
   });
-  return marks.filter(m => m.do === 'change3d').map(m => [[].concat(m.part).join(' '), m.params.hidden]);
+  return marks;
 }
+const changes = (...statements) => marksOf(...statements).filter(m => m.do === 'change3d').map(m => [[].concat(m.part).join(' '), m.params.hidden]);
 
 test('only() takes the other parts of a figure away and brings them back', () => {
   assert.deepEqual(changes('f.only(b);'), [['part1 part3', true], ['part2', false]]);
@@ -100,4 +101,45 @@ test('only() takes the other parts of a figure away and brings them back', () =>
 test('hide and show written without their brackets still work', () => {
   assert.deepEqual(changes("const lid = f.cyl({r: 1, mat: 'ceramic:'}).hide", 'lid.show;'), [['part4', true], ['part4', false]]);
   assert.deepEqual(changes('b.hide();'), [['part2', true]]);
+});
+
+const CHART = "const g = chart(100, 100, 600, 300, {x: {labels: ['a', 'b', 'c']}, y: {from: 0, to: 40}})";
+const barsOf = marks => marks.filter(m => m.do === 'rect');
+const wordsIn = marks => marks.filter(m => m.do === 'text' && m.size === 20).map(m => m.text);
+
+test('the same bars in other colours are the bars that are up, recoloured', () => {
+  const marks = marksOf(CHART, "g.bars([10, 30, 20], {values: true})", "g.bars([10, 30, 20], {values: true, colors: ['blue', 'red', 'blue']})");
+  assert.equal(barsOf(marks).length, 3);
+  assert.deepEqual(wordsIn(marks), ['10', '30', '20']);
+  const change = marks.filter(m => m.do === 'change2d');
+  assert.equal(change.length, 1);
+  assert.equal(change[0].color, 'red');
+  assert.deepEqual(change[0].targets, [barsOf(marks)[1].n, barsOf(marks)[1].n + 1]);
+  // Numbers asked for later are written then, once.
+  assert.deepEqual(wordsIn(marksOf(CHART, 'g.bars([10, 30, 20])', 'g.bars([10, 30, 20], {values: true})', 'g.bars([10, 30, 20], {values: true})')), ['10', '30', '20']);
+});
+
+test('other values over the same columns stand beside the first', () => {
+  const marks = marksOf(CHART, "g.bars([10, 30, 20], {values: true, label: 'sales'})", "g.bars([5, 15, 10], {color: 'red', label: 'costs'})", "g.bars([1, 2, 3], {color: 'teal'})");
+  const now = new Map(barsOf(marks).map(m => [m.n, { x: m.at[0], w: m.w }]));
+  const drawnAt = new Map(barsOf(marks).map(m => [m.n, m]));
+  for (const change of marks.filter(m => m.moves)) for (const move of change.moves) {
+    const bar = drawnAt.get(move.target);
+    if (!bar) continue;
+    const w = bar.w * move.narrower;
+    now.set(move.target, { x: move.home + move.dx - w / 2, w });
+  }
+  const spans = [...now.values()].sort((a, b) => a.x - b.x);
+  assert.equal(spans.length, 9);
+  for (let i = 1; i < spans.length; i++) assert.ok(spans[i].x >= spans[i - 1].x + spans[i - 1].w - 0.01, JSON.stringify(spans));
+  const names = marks.filter(m => m.text === 'sales' || m.text === 'costs');
+  assert.deepEqual(names.map(m => m.color), ['blue', 'red']);
+  assert.ok(names[1].at[0] < names[0].at[0] - 40);
+});
+
+test('moved and recoloured bars play on the page', () => {
+  const page = run("const g = chart(120, 120, 560, 340, {x: {labels: ['a', 'b']}, y: {from: 0, to: 40}}); g.bars([10, 30], {values: true}); step(2); say('b');"
+    + "g.bars([10, 30], {colors: ['blue', 'red']}); g.bars([20, 5], {color: 'teal', values: true});");
+  assert.deepEqual(page.sent.filter(m => m.type === 'log' && /no mark/.test(m.text)), []);
+  assert.ok(page.animations.some(a => /scale\(0\.\d+, 1\)/.test(a.keyframes.at(-1)?.transform || '')));
 });

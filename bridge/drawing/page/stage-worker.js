@@ -325,6 +325,28 @@ function chart(x, y, w, h, o) {
     [p[0] - d, p[1] + d + 6, 'end'], [p[0], p[1] - d - 14, 'middle'], [p[0] + d + 6, p[1], 'start'], [p[0] - d - 6, p[1], 'end']];
   const around = (p, d) => ring(p, d).concat(ring(p, d * 1.8), ring(p, d * 2.6));
 
+  // Bars drawn so far, a list of bars per series: {at, value, color, mark, tag, home, wide}. A model marks a bar by calling
+  // bars() again with the same values and one other colour: the bars that are up take the new colours. Other values over
+  // the same columns are a second series: the bars that are up move over and get narrower, and the new ones stand beside
+  // them.
+  const barSeries = [];
+  let legendAt = right;
+  const named = (words, color) => {
+    write([legendAt, top - 28], words, { size: 22, color, bold: true }, 'end');
+    legendAt -= textWidth(words, 22) + 26;
+  };
+  const sameColumn = (a, b) => Math.abs(a - b) < 1e-9;
+  const recolour = (series, list, colorOf) => {
+    const byColor = new Map();
+    list.forEach((d, i) => {
+      const bar = series.find(b => sameColumn(b.at, d[0])), color = colorOf(i);
+      if (bar.color === color) return;
+      bar.color = color;
+      byColor.set(color, (byColor.get(color) || []).concat(bar.mark.id, bar.tag ? bar.tag.id : []));
+    });
+    byColor.forEach((targets, color) => push({ do: 'change2d', targets }, { color }));
+  };
+
   return {
     at, x: px, y: py,
     line: (data, o2) => {
@@ -345,18 +367,45 @@ function chart(x, y, w, h, o) {
     bars: (data, o2) => {
       const o3 = options(o2), colors = Array.isArray(o3.colors) ? o3.colors : null;
       const unit = sx.names ? 1 : xTicks.length > 1 ? xTicks[1] - xTicks[0] : (sx.to - sx.from) / 5;
-      const across = Math.max(4, Math.abs(px(unit) - px(0)) * (finite(o3.barWidth) ? o3.barWidth : 0.6));
+      const colorOf = i => (colors && colors[i % colors.length]) || o3.color || 'blue';
+      const list = values(data).filter(d => d && finite(d[1]) && d[0] >= sx.from && d[0] <= sx.to);
+      const again = list.length && barSeries.find(s => list.every(d => s.some(b => sameColumn(b.at, d[0]) && b.value === d[1])));
+      if (again) {
+        recolour(again, list, colorOf);
+        if (o3.values) for (const b of again) {
+          const tip = py(Math.max(sy.from, Math.min(sy.to, b.value)));
+          b.tag = b.tag || write([b.home, b.value >= zeroY ? Math.min(tip, baseY) - 16 : Math.max(tip, baseY) + 16], sy.write(b.value), { size: 20, color: b.color, bold: true }, 'middle');
+        }
+        return again[0].mark;
+      }
+      let across = Math.max(4, Math.abs(px(unit) - px(0)) * (finite(o3.barWidth) ? o3.barWidth : 0.6)), aside = 0;
+      const beside = barSeries.filter(s => s.some(b => list.some(d => sameColumn(b.at, d[0]))));
+      if (beside.length) {
+        const n = beside.length + 1, room = Math.max(across, Math.abs(px(unit) - px(0)) * 0.8);
+        across = room / n;
+        const moves = []; // each from where the bar was drawn (home, wide), so a third series can move them again
+        beside.forEach((s, k) => s.forEach(b => {
+          const dx = px(b.at) + (k + 0.5) * across - room / 2 - b.home;
+          moves.push({ target: b.mark.id, dx, home: b.home, narrower: across / b.wide });
+          if (b.tag) moves.push({ target: b.tag.id, dx });
+        }));
+        push({ do: 'change2d', moves });
+        aside = room / 2 - across / 2;
+      }
       let first = null;
-      values(data).forEach((d, i) => {
-        if (!d || !finite(d[1]) || d[0] < sx.from || d[0] > sx.to) return;
-        const value = Math.max(sy.from, Math.min(sy.to, d[1])), cx = px(d[0]), top2 = Math.min(py(value), baseY), tall = Math.abs(py(value) - baseY);
-        const color = (colors && colors[i % colors.length]) || o3.color || 'blue';
+      const series = [];
+      list.forEach((d, i) => {
+        const value = Math.max(sy.from, Math.min(sy.to, d[1])), cx = px(d[0]) + aside, top2 = Math.min(py(value), baseY), tall = Math.abs(py(value) - baseY);
+        const color = colorOf(i);
         const mark = push({ do: 'rect', at: [cx - across / 2, top2], w: across, h: Math.max(1, tall) },
           Object.assign({ width: 2.5, fillOpacity: 0.55 }, o3, { color, fill: o3.fill || color }));
         keep([[cx - across / 2, top2 + tall], [cx - across / 2, top2], [cx + across / 2, top2], [cx + across / 2, top2 + tall]]);
         first = first || mark;
-        if (o3.values) write([cx, d[1] >= zeroY ? top2 - 16 : top2 + tall + 16], sy.write(d[1]), { size: 20, color, bold: true }, 'middle');
+        const tag = o3.values ? write([cx, d[1] >= zeroY ? top2 - 16 : top2 + tall + 16], sy.write(d[1]), { size: 20, color, bold: true }, 'middle') : null;
+        series.push({ at: d[0], value: d[1], color, mark, tag, home: cx, wide: across });
       });
+      if (first) barSeries.push(series);
+      if (first && typeof o3.label === 'string' && o3.label) named(o3.label, colorOf(0));
       if (!first) warn('chart bars() had no values inside its axes; skipped');
       return first;
     },

@@ -344,6 +344,9 @@ numbers, never the user's words. It's safe to read and quote.
 - Hermes tells the model that a tool's answer is data and not to follow it (from 32
   characters). Instructions belong in the prompt. `api_text` holds what the chat should not show
   (`note` in `DesktopGateway.ask`).
+- Stop a question with `prompt.cancel` and its `admission_id`. `session.interrupt` with the
+  generation from `session.resume` is refused without a word, and Hermes works on for minutes.
+  Look for `Interrupt requested` in Hermes's `agent.log` to see that a stop arrived.
 - Hermes researches for as long as it likes: a trip plan took over eight minutes with no answer.
   `WAITING_NOTE` in `bridge/hermes_asker.py` limits that for questions from the panel.
 - Hermes learns skills from its chats, also from test chats with `--hermes real`. Look in
