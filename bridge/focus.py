@@ -14,6 +14,8 @@ import time
 from ctypes import wintypes
 from typing import Callable, Iterable
 
+from .keyboard import foreground
+
 _IS_WINDOWS = sys.platform == "win32"
 FOCUS_WAIT_SECONDS = 0.8
 # An app gets its cursor back a moment after its window comes to the front.
@@ -38,14 +40,6 @@ _NAMES = {
 }
 # Windows Store apps all run inside this one, so its name says nothing.
 _HOSTS = frozenset({"applicationframehost"})
-
-
-def foreground() -> int:
-    if not _IS_WINDOWS:
-        return 0
-    user32 = ctypes.WinDLL("user32")
-    user32.GetForegroundWindow.restype = ctypes.c_void_p
-    return int(user32.GetForegroundWindow() or 0)
 
 
 def _has_keyboard(hwnd: int) -> bool:

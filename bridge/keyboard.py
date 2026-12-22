@@ -148,12 +148,11 @@ class Keyboard:
     def _layout_has_altgr(self) -> bool:
         """Whether Right Alt is AltGr in the app in front, which Windows reports as Ctrl+Alt."""
         user32 = ctypes.WinDLL("user32")
-        user32.GetForegroundWindow.restype = wintypes.HWND
         user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.c_void_p]
         user32.GetKeyboardLayout.restype = ctypes.c_void_p
         user32.VkKeyScanExW.argtypes = [wintypes.WCHAR, ctypes.c_void_p]
         user32.VkKeyScanExW.restype = ctypes.c_short
-        thread = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+        thread = user32.GetWindowThreadProcessId(foreground(), None)
         layout = user32.GetKeyboardLayout(thread)
         found = (user32.VkKeyScanExW(char, layout) for char in ALTGR_CHARS)
         return any(code != -1 and (code >> 8) & 6 == 6 for code in found)
@@ -366,6 +365,15 @@ class _RawKeyboard(ctypes.Structure):
 class _RawInput(ctypes.Structure):
     # The spare room makes it as large as Windows's own RAWINPUT, which also fits a mouse.
     _fields_ = [("header", _RawHeader), ("key", _RawKeyboard), ("spare", ctypes.c_byte * 32)]
+
+
+def foreground() -> int:
+    """The window in front, or 0."""
+    if sys.platform != "win32":
+        return 0
+    user32 = ctypes.WinDLL("user32")
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    return int(user32.GetForegroundWindow() or 0)
 
 
 def _open_raw_keyboard() -> int:

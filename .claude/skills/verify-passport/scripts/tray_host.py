@@ -1200,7 +1200,8 @@ def install_stand_ins() -> None:
     cli._load_selection_adapter = StandInSelection
 
     real_give = focus.give_focus
-    focus.foreground = StandInFocus().current
+    # bridge.early and bridge.pc_voice take the second one when they are loaded, after this.
+    focus.foreground = bridge_keyboard.foreground = StandInFocus().current
     focus.bring_forward = to_document
     focus.give_focus = lambda window, own: real_give(
         window, own, front=StandInFocus().current, bring_forward=to_document, has_keyboard=lambda _w: True)

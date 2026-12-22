@@ -26,7 +26,7 @@ class Doer:
         self.did = []
 
     def __getattr__(self, name):
-        return lambda: self.did.append(name)
+        return lambda *args: self.did.append((name, *args) if args else name)
 
     def heard(self):
         return True
@@ -36,11 +36,13 @@ class LineTests(unittest.TestCase):
     def test_what_waited_is_done_first_and_in_order(self):
         line, doer = early.Line(), Doer()
         line.arm()
-        line.dictate()
+        with mock.patch.object(early, "foreground", lambda: 7):
+            line.dictate()
         self.assertFalse(line.heard())
-        line.give_to(doer)
+        with mock.patch.object(early, "foreground", lambda: 9):  # the user went on to another app
+            line.give_to(doer)
         line.finish()
-        self.assertEqual(doer.did, ["arm", "dictate", "finish"])
+        self.assertEqual(doer.did, ["arm", ("dictate", 7), "finish"])
         self.assertTrue(line.heard())
 
 

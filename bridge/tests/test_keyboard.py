@@ -421,9 +421,10 @@ class FakeControl:
         self.did = []
         self.busy = False
 
-    def press(self, stops_task=True):
+    def press(self, stops_task=True, window=None):
         if self.busy:
             raise Overlap()
+        self.window = window
         self.did.append("press")
 
     def press_edit(self, look=None):
@@ -629,6 +630,15 @@ class PcVoiceTests(unittest.TestCase):
         self.settle()
         self.assertEqual(self.sink.packets, [b"before", b"one", b"two", b"three", b"end"])
         self.assertEqual(self.control.did, ["press", "release"])
+
+    def test_the_words_belong_to_the_window_where_the_key_was_pressed(self):
+        with mock.patch("bridge.pc_voice.foreground", lambda: 7):
+            self.while_passport_loads()
+        with mock.patch("bridge.pc_voice.foreground", lambda: 9):
+            self.voice.finish()
+            self.voice.attach(self.sink, self.control)
+            self.settle()
+        self.assertEqual((self.control.did, self.control.window), (["press", "release"], 7))
 
     def test_words_that_ended_before_passport_was_loaded_are_kept(self):
         self.while_passport_loads()

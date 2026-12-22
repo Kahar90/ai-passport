@@ -2896,13 +2896,12 @@ class DirectPipeline:
 
         pieces = []
         next_frame = 0.0
-        later: Optional[threading.Timer] = None
+        self._last_words = None  # any that still wait are of the answer before
 
         def show_last() -> None:
             """Hermes went quiet: show the words that came too soon after the ones before."""
-            nonlocal later
-            if self._last_words is later:
-                later = None
+            if self._last_words is threading.current_thread():
+                self._last_words = None
                 show(late=True)
 
         def show(late: bool = False) -> None:
@@ -2920,14 +2919,14 @@ class DirectPipeline:
             self._companion_event("stream", {"text": preview})
 
         def on_chunk(delta: str) -> None:
-            nonlocal next_frame, later
+            nonlocal next_frame
             if not isinstance(delta, str) or not delta:
                 return
             pieces.append(delta)
             now = time.monotonic()
             if now < next_frame:
-                if later is None or self._last_words is not later:
-                    later = self._last_words = threading.Timer(STREAM_SECONDS, show_last)
+                if self._last_words is None:
+                    self._last_words = later = threading.Timer(STREAM_SECONDS, show_last)
                     later.daemon = True
                     later.start()
                 return
@@ -5041,8 +5040,9 @@ class DirectControl:
             with self.other._session_lock:
                 self.other._session = None
 
-    def press(self, stops_task: bool = True) -> None:
-        """``stops_task`` is false for a key that people also press for other reasons."""
+    def press(self, stops_task: bool = True, window: Optional[int] = None) -> None:
+        """``stops_task`` is false for a key that people also press for other reasons.
+        ``window`` gets the words when it isn't the one that is in front by now."""
         if self._closed:
             raise DirectError("direct control is closed")
         stop = getattr(self._sink, "stop_task_press", None)
@@ -5053,7 +5053,7 @@ class DirectControl:
         self._take_over()
         self._epoch += 1
         self._recording_edit = False
-        hwnd = self._focus.current()
+        hwnd = self._focus.current() if window is None else window
         if not isinstance(hwnd, int):
             hwnd = 0
         self._sink.begin(self._epoch, hwnd, self.is_valid)

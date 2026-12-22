@@ -14,7 +14,7 @@ import time
 
 from . import raw_config, single_instance
 from .controls import NO_DICTATION_KEY
-from .keyboard import Keyboard
+from .keyboard import Keyboard, foreground
 
 # Loaded at once beside the rest, because most of its time goes to Windows and not to Python.
 # Only whole packages of others belong here: two threads that enter modules which import each
@@ -31,17 +31,17 @@ class Line:
         self._waiting: list = []
         self._lock = threading.Lock()
 
-    def _do(self, name: str) -> None:
+    def _do(self, name: str, *args) -> None:
         with self._lock:
             if self._real is None:
-                self._waiting.append(name)
+                self._waiting.append((name, args))
                 return
-        getattr(self._real, name)()
+        getattr(self._real, name)(*args)
 
     def give_to(self, real) -> None:
         with self._lock:
-            for name in self._waiting:
-                getattr(real, name)()
+            for name, args in self._waiting:
+                getattr(real, name)(*args)
             self._waiting.clear()
             self._real = real
 
@@ -55,7 +55,8 @@ class Line:
         self._do("disarm")
 
     def dictate(self) -> None:
-        self._do("dictate")
+        # The words belong to the window that is in front now, however long loading takes.
+        self._do("dictate", foreground())
 
     def look(self) -> None:
         self._do("look")

@@ -17,6 +17,7 @@ from collections import deque
 from concurrent.futures import Future
 from typing import Any, Callable, Deque, Optional
 
+from .keyboard import foreground
 from .pc_mic import SILENT_PEAK, MicError, OpusFrames, PcMic
 
 # Sound from before the recording started: the microphone opens on the key press.
@@ -137,8 +138,11 @@ class PcVoice:
     def disarm(self) -> None:
         self._put(self._close_mic)
 
-    def dictate(self) -> None:
-        self._put(lambda: self._start(self._press_dictation))
+    def dictate(self, window: Optional[int] = None) -> None:
+        """``window`` was in front when the user pressed the key."""
+        if window is None:
+            window = foreground()
+        self._put(lambda: self._start(lambda: self._press_dictation(window)))
 
     def look(self) -> None:
         """Look at once: a moment later the user may be somewhere else."""
@@ -274,8 +278,8 @@ class PcVoice:
             self._send(self._encoder.feed(sound))
         return True
 
-    def _press_dictation(self) -> None:
-        self._control.press(stops_task=False)
+    def _press_dictation(self, window: int) -> None:
+        self._control.press(stops_task=False, window=window)
 
     def _press_request(self, seen: "Future[Any]") -> bool:
         try:
