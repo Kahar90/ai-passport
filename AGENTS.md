@@ -328,6 +328,13 @@ numbers, never the user's words. It's safe to read and quote.
   tables are cut in `shown_block`, and their Copy keeps everything.
 - While an answer streams, draw only the newest text and only the part that
   changed. Queued redraws hold back Esc and clicks.
+- A tall read-only Tk text box takes 40 ms to become writable and back. Change its words through
+  a hidden second view (`_Editor` in `bridge/ask_panel.py`), and give it its full height once:
+  each new height lays all of it out again. Repaint only what shows.
+- Use `AskPanel._next_frame` for what moves. It turns on the 1 ms timer of Windows, which costs
+  battery, and the click watch turns it off.
+- The Ask panel is built before its first use. A test that changes how it is built does so before
+  the app starts, or changes the panel itself.
 - One spoken request can wait while Hermes answers. In `AskPanelController`,
   `interrupt()` stops the answer and drops the one that waits. Use `_settle()`
   to make room for a new request without that.

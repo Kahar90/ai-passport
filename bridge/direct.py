@@ -1117,6 +1117,7 @@ EDIT_CHARS_PER_SECOND = 200.0
 # capped at 30 s inside Minutes, so a short question must not time out at 8 s.
 ASK_ONLINE_TIMEOUT = 65.0
 # How long a press in guidance gets to show its effect before the next picture.
+STREAM_SECONDS = 0.06  # between two times that the words of an answer are shown
 PRESS_POLL_SECONDS = 0.25
 PRESS_QUIET_SECONDS = 1.5
 PRESS_LIMIT_SECONDS = 4.0
@@ -1457,6 +1458,7 @@ class DirectPipeline:
         self._follows = False  # the running request waited for another one
         self.stopping = False  # Passport quits or changes how it types
         self._transcript_last = 0.0
+        self._last_words: Optional[threading.Timer] = None  # will show words of the answer that wait
         self._last_typed: Optional[tuple] = None
         # Last, so nobody can use a half-built pipeline.
         attach = getattr(on_conversation, "attach_pipeline", None)
@@ -2754,6 +2756,7 @@ class DirectPipeline:
                 pass
 
     def _companion_event(self, name: str, data: Dict[str, Any]) -> None:
+        self._last_words = None  # this has them, or they are of an answer that is over
         callback = getattr(self._on_conversation, "on_companion_event", None)
         if callable(callback):
             try:
@@ -2861,12 +2864,22 @@ class DirectPipeline:
 
         pieces = []
         next_frame = 0.0
+        later: Optional[threading.Timer] = None
 
-        def show() -> None:
+        def show_last() -> None:
+            """Hermes went quiet: show the words that came too soon after the ones before."""
+            nonlocal later
+            if self._last_words is later:
+                later = None
+                show(late=True)
+
+        def show(late: bool = False) -> None:
             preview = "".join(pieces)
             if drawing is not None:
                 reply = read_reply(preview)
                 if reply.program:
+                    if late:  # a drawing takes its lines from one thread only
+                        return
                     drawing.feed(reply.program, False)
                     if not reply.words:
                         self._ask_state("drawing", instruction)
@@ -2875,14 +2888,18 @@ class DirectPipeline:
             self._companion_event("stream", {"text": preview})
 
         def on_chunk(delta: str) -> None:
-            nonlocal next_frame
+            nonlocal next_frame, later
             if not isinstance(delta, str) or not delta:
                 return
             pieces.append(delta)
             now = time.monotonic()
             if now < next_frame:
+                if later is None or self._last_words is not later:
+                    later = self._last_words = threading.Timer(STREAM_SECONDS, show_last)
+                    later.daemon = True
+                    later.start()
                 return
-            next_frame = now + 0.06
+            next_frame = now + STREAM_SECONDS
             show()
 
         asked_user = False
