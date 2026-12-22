@@ -3427,7 +3427,6 @@ def run_tray(
             from bridge.passport_mcp import (
                 Hands,
                 PassportMcpServer,
-                is_registered,
                 register_with_hermes,
             )
 
@@ -3446,22 +3445,16 @@ def run_tray(
                     print(f"mcp_error {type(exc).__name__}", flush=True)
                     return
                 port = mcp_server.port
-                fresh = not is_registered(port)
-                if not register_with_hermes(port) or not fresh:
+                if not register_with_hermes(port):
                     return
-                # A gateway that already runs learns of the new server only
-                # when it reloads its tools.
+                # A Hermes that already runs has not seen a changed tool, and
+                # gives up on Passport when it started first. It connects again
+                # only when asked.
                 controller = ask_holder.get("controller")
                 opener = getattr(controller, "desktop_gateway", None)
                 gateway = opener() if callable(opener) else None
-                if gateway is not None:
+                if gateway is not None and not gateway.reload_tools():
                     gateway.reload_tools_on_next_turn()
-
-            threading.Thread(
-                target=start_mcp,
-                name="passport-mcp-start",
-                daemon=True,
-            ).start()
     except Exception:
         hands = None
         mcp_server = None
@@ -3484,6 +3477,12 @@ def run_tray(
             hands=hands,
         )
     ask_holder["controller"] = ask_controller
+    if mcp_server is not None:
+        threading.Thread(
+            target=start_mcp,
+            name="passport-mcp-start",
+            daemon=True,
+        ).start()
     try:
         if hermes_desktop_installed():
             from bridge.hermes_target import ensure_plugin_installed

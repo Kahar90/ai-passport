@@ -438,6 +438,16 @@ class PassportMcpServer:
         return self._httpd.server_address[1]
 
 
+def _tools_url(port: int) -> str:
+    """The address Hermes gets.
+
+    It names the tools version: Hermes only connects again, and only then lists
+    the tools again, when the address in its settings has changed.
+    """
+
+    return f"http://127.0.0.1:{port}/mcp?tools={TOOLS_VERSION}"
+
+
 def _marker_matches(marker: Path, url: str) -> bool:
     try:
         raw = json.loads(marker.read_text(encoding="utf-8"))
@@ -453,16 +463,8 @@ def _write_marker(marker: Path, url: str) -> None:
     os.replace(temp, marker)
 
 
-def is_registered(port: int, *, marker: Optional[os.PathLike | str] = None) -> bool:
-    """True when the marker says Hermes already points at this port."""
-
-    url = f"http://127.0.0.1:{port}/mcp"
-    marker_path = Path(marker) if marker is not None else app_dir() / "hermes_mcp.json"
-    return _marker_matches(marker_path, url)
-
-
 def register_with_hermes(port: int, *, run=subprocess.run, marker: Optional[os.PathLike | str] = None) -> bool:
-    url = f"http://127.0.0.1:{port}/mcp"
+    url = _tools_url(port)
     marker_path = Path(marker) if marker is not None else app_dir() / "hermes_mcp.json"
     if _marker_matches(marker_path, url):
         return True

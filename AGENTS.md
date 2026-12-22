@@ -51,7 +51,7 @@ Passport and chooses **Pair a computer**.
 ```powershell
 $dir = Join-Path "$env:USERPROFILE\Downloads" ("ai-passport-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
-$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.15.2"
+$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.16.0"
 $files = "Passport.exe", "ai-passport-firmware.bin"
 foreach ($file in ($files + "SHA256SUMS.txt")) {
 	Invoke-WebRequest "$base/$file" -OutFile "$dir\$file"
@@ -341,5 +341,10 @@ numbers, never the user's words. It's safe to read and quote.
   doesn't help, only `none` does (about 9 seconds). `stop_thinking` switches it off for the
   rest of the turn, in Passport's own Hermes chat, and the level comes back afterwards.
 - Raise `TOOLS_VERSION` in `bridge/passport_mcp.py` when Passport's Hermes tools change.
-  Otherwise Hermes keeps its old list after an update.
+  It is part of the address that Hermes gets. A running Hermes lists the tools again only
+  when that address changes, and gives up on Passport when Hermes started first, so
+  Passport also asks for `reload.mcp` at every start.
+- Never send keys or clicks to the user's own desktop to test Passport: another window, even
+  a Windows Security prompt, can be in front. Use the `verify-passport` skill, which works on
+  a hidden desktop. Its `--hermes real` option also reaches the user's own Hermes.
 - Screens refresh at up to 165 Hz, so a page or window that animates needs its own limit.

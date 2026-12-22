@@ -290,24 +290,20 @@ class RegisterTest(unittest.TestCase):
         argv, kwargs = calls[0]
         self.assertEqual(
             argv,
-            ["/x/hermes", "config", "set", "mcp_servers.passport.url", "http://127.0.0.1:47821/mcp"],
+            ["/x/hermes", "config", "set", "mcp_servers.passport.url", pm._tools_url(47821)],
         )
         self.assertEqual(kwargs["timeout"], 60)
         self.assertFalse(kwargs["shell"])
         self.assertTrue(self.marker.exists())
 
-    def test_is_registered_follows_the_marker(self):
-        self.assertFalse(pm.is_registered(47821, marker=self.marker))
-        with mock.patch.object(pm, "find_hermes_command", return_value=["/x/hermes", "acp"]):
-            pm.register_with_hermes(
-                47821, run=lambda argv, **kw: mock.Mock(returncode=0), marker=self.marker
-            )
-        self.assertTrue(pm.is_registered(47821, marker=self.marker))
-        self.assertFalse(pm.is_registered(47822, marker=self.marker))
+    def test_changed_tools_get_a_new_address(self):
+        before = pm._tools_url(47821)
+        with mock.patch.object(pm, "TOOLS_VERSION", pm.TOOLS_VERSION + 1):
+            self.assertNotEqual(pm._tools_url(47821), before)
 
     def test_marker_skip(self):
         self.marker.write_text(
-            json.dumps({"version": pm.TOOLS_VERSION, "url": "http://127.0.0.1:47821/mcp"}), encoding="utf-8"
+            json.dumps({"version": pm.TOOLS_VERSION, "url": pm._tools_url(47821)}), encoding="utf-8"
         )
         calls = []
 

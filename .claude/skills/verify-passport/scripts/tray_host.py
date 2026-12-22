@@ -1006,7 +1006,12 @@ def install_stand_ins() -> None:
     cli._load_selection_adapter = StandInSelection
 
     passport.AskHotkey = SpareHotkey
-    passport_mcp.PassportMcpServer.__init__.__defaults__ = (0, "127.0.0.1")
+    if RUN["hermes"] == "real":
+        from bridge import hermes_gateway
+
+        hermes_gateway._default_profile_id = lambda: RUN["profile"]
+    else:
+        passport_mcp.PassportMcpServer.__init__.__defaults__ = (0, "127.0.0.1")
     # Files the app makes stay with the evidence, out of the user's Documents.
     office_com.results_dir = lambda: STATE.parent / "evidence" / "Passport"
     webbrowser.open = lambda url, *_a, **_k: record("opened", what=url) or True

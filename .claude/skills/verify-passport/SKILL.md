@@ -51,7 +51,7 @@ v start --run myfix --first-run   # nothing saved: opens Set up Passport
 `start` takes 1 to 3 seconds. It returns when the app is usable: the handset is connected
 and has been greeted, the shortcuts are registered and Hermes knows Passport's tools. With
 `--first-run`, it returns when the setup window is visible. It starts from an empty settings folder
-each time. Other options: `--passport off|pairing`, `--hermes absent`,
+each time. Other options: `--passport off|pairing`, `--hermes absent|real`,
 `--scale 100|150|200` for the size of everything on such a display.
 `--settings TEXT` writes that text into `config.json`, broken or not.
 
@@ -136,7 +136,7 @@ Say so when a change touches one of these. Don't count a run of this skill as pr
 | Ctrl+V into other apps, reading a selection from other apps | The user dictates into Notepad with their Passport |
 | Screen snips, questions about the screen, walkthroughs | Screen capture is blocked. Unit tests in `checks/test_guide_*.py` |
 | Computer tasks | DeepSeek Harness is hidden from the run. `python checks/render_motion.py out` films the card |
-| Real Hermes answers | `hermes -z "Reply with the single word OK."`, only if the user agrees |
+| Real Hermes answers | `v start --hermes real`, only if the user agrees: it costs money, leaves its chats in the user's Hermes, and Hermes can run commands on the PC. Quit the installed Passport first and start it again afterwards, because Hermes calls Passport's tools at one fixed address |
 | Packaged `Passport.exe`, install, start at sign-in | `packaging\build.ps1`, then `dist\Passport.exe --version` |
 | Polishing with AI, VB-Cable mode | Polish uses the user's paid key, so `speak` refuses while it is on |
 

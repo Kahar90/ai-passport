@@ -181,12 +181,23 @@ def cmd_start(run: Run, args) -> str:
     if args.hermes == "stub":
         (run.state / "bin" / "hermes.cmd").write_text(
             f'@"{sys.executable}" "{HERE / "hermes_stub.py"}" "{run.state}" %*\r\n', "utf-8")
+    if args.hermes == "real":
+        real = Path(os.environ["LOCALAPPDATA"]) / "hermes/bin/hermes.exe"
+        if not real.is_file():
+            raise Problem("Hermes is not installed for this user")
+        with socket.socket() as probe:  # Hermes calls Passport's tools at one fixed address
+            if probe.connect_ex(("127.0.0.1", 47821)) == 0:
+                raise Problem("the installed Passport is running; quit it first and start it again afterwards")
+        (run.state / "bin" / "hermes.cmd").write_text(
+            f'@set "LOCALAPPDATA={os.environ["LOCALAPPDATA"]}"\r\n@set "TEMP={os.environ["TEMP"]}"\r\n'
+            f'@set "TMP={os.environ["TEMP"]}"\r\n@"{real}" %*\r\n', "utf-8")
     if args.settings or not args.first_run:
         (run.state / "Local/Passport/config.json").write_text(args.settings or json.dumps(
             {"name": "Verify PC", "mode": "direct", "polish": False, "edit": False}), "utf-8")
     mode = args.passport or ("off" if args.first_run else "on")
     (run.state / "run-config.json").write_text(json.dumps({
         "repo": str(REPO), "token": secrets.token_hex(16), "hermes": args.hermes,
+        "profile": str(Path(os.environ["LOCALAPPDATA"]) / "hermes"),
         "passport": mode, "scale": args.scale, "instance": "Local\\PassportVerify-" + run.name,
         "head": git("rev-parse", "--short", "HEAD"),
         "dirty": bool(git("status", "--porcelain", "--", "bridge", "passport.py")),
@@ -394,7 +405,8 @@ def parser() -> argparse.ArgumentParser:
     one = add("start", cmd_start, "start a private Passport and wait until it is usable")
     one.add_argument("--first-run", action="store_true", help="no saved settings: opens Set up Passport")
     one.add_argument("--passport", choices=("on", "off", "pairing"), help="default on; off with --first-run")
-    one.add_argument("--hermes", choices=("stub", "absent"), default="stub")
+    one.add_argument("--hermes", choices=("stub", "absent", "real"), default="stub",
+                     help="real: the user's own Hermes, which costs money and keeps the chats")
     one.add_argument("--settings", metavar="TEXT", help="write this into config.json instead, broken or not")
     one.add_argument("--scale", type=int, metavar="PERCENT", help="Windows display scale, such as 100, 150 or 200")
     add("doctor", cmd_doctor, "read-only: is this run worth driving?")

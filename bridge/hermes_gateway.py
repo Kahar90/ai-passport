@@ -385,8 +385,8 @@ class DesktopGateway:
         self._active_session: Optional[str] = None
         self._active_generation: Optional[Any] = None
         self._warm_thread: Optional[threading.Thread] = None
-        # Set after Passport registers its tools server in Hermes's config
-        # while the gateway already runs; the next turn reloads Hermes's tools.
+        # Set when Hermes could not reload its tools as Passport started; the
+        # next turn asks again.
         self._tools_reload_pending = False
         # (chat, level): how much Hermes thinks there once this turn has ended.
         self._thinking_before: Optional[Tuple[str, str]] = None
@@ -637,34 +637,23 @@ class DesktopGateway:
                 if conn is not None:
                     self._drop_connection(conn)
 
-    def reload_tools(self, session_id: str) -> bool:
-        """Best effort: ask the gateway to reload MCP tools for a session.
+    def reload_tools(self) -> bool:
+        """Ask a running Hermes to connect to its tool servers again.
 
-        Returns True only after a successful ``reload.mcp``. Returns False on
-        any exception, when no connection is held, or when a turn is in flight.
-        Never raises and never starts a connection.
+        Uses a connection of its own, so a question asked meanwhile is not held
+        up. Blocks for some seconds and never raises.
         """
 
-        with self._lock:
-            if self._closed or self._inflight or self._conn is None:
-                return False
-            conn = self._conn
-            # Hold the inflight flag, not the lock, over the request: an ask
-            # sharing the socket would steal its reply, and holding the lock
-            # would stall cancel() and ready() for the whole timeout.
-            self._inflight = True
+        conn = None
         try:
-            conn.request(
-                "reload.mcp",
-                {"session_id": session_id, "confirm": True},
-                timeout=RESUME_TIMEOUT,
-            )
+            conn = self._open()
+            conn.request("reload.mcp", {"confirm": True}, timeout=RESUME_TIMEOUT)
+            return True
         except Exception:
             return False
         finally:
-            with self._lock:
-                self._inflight = False
-        return True
+            if conn is not None:
+                conn.close()
 
     def reload_tools_on_next_turn(self) -> None:
         """Ask Hermes to reload its tools before the next prompt is sent."""

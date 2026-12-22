@@ -1256,37 +1256,31 @@ class DesktopGatewayTests(unittest.TestCase):
             saved = json.loads(chat_path.read_text(encoding="utf-8"))
             self.assertEqual(saved, {"version": 1, "session": "stored-1"})
 
-    def test_reload_tools_false_without_connection(self):
-        with mock.patch.object(
-            hg.subprocess, "run", side_effect=AssertionError("no discovery")
-        ):
+    def test_reload_tools_is_false_when_hermes_is_away(self):
+        with mock.patch.object(hg.subprocess, "run", side_effect=OSError):
             client = hg.DesktopGateway()
             try:
-                self.assertFalse(client.reload_tools("sess-1"))
+                self.assertFalse(client.reload_tools())
             finally:
                 client.close()
 
-    def test_reload_tools_sends_reload_when_connected(self):
-        ws = FakeWS([
-            _resume_ok("sess-1"),
-            _submit_ok(),
-            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
-            {"jsonrpc": "2.0", "id": 99, "result": {"ok": True}},
-        ])
+    def test_reload_tools_uses_its_own_connection(self):
+        ws = FakeWS([{"jsonrpc": "2.0", "id": 99, "result": {"ok": True}}])
         fake = FakeConnect(ws)
         with self._patch_discovery(), mock.patch(
             "websockets.sync.client.connect", fake
         ):
             client = hg.DesktopGateway()
             try:
-                client.ask("sess-1", "hi")
-                self.assertTrue(client.reload_tools("sess-1"))
+                client._inflight = True  # a question is being answered
+                self.assertTrue(client.reload_tools())
+                self.assertFalse(client.ready())
             finally:
                 client.close()
-        methods = [m.get("method") for m in ws.sent]
-        self.assertIn("reload.mcp", methods)
-        reload_msg = [m for m in ws.sent if m.get("method") == "reload.mcp"][0]
-        self.assertEqual(reload_msg["params"], {"session_id": "sess-1", "confirm": True})
+        self.assertEqual(
+            [(m["method"], m["params"]) for m in ws.sent],
+            [("reload.mcp", {"confirm": True})],
+        )
 
 
 if __name__ == "__main__":
