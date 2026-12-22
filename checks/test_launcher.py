@@ -1424,6 +1424,8 @@ class RunTrayTests(unittest.TestCase):
                     and launcher.status == "Ready"
                 )
             )
+            # The tray icon has a thread of its own, so it follows a moment later.
+            wait_until(lambda: icon.title == "Ready" and icon.icon.ellipse_fill == passport.ICON_COLOURS["ready"])
             observed["title_ready"] = icon.title
             observed["menu_ready"] = icon.menu.items[0].label()
             observed["image_ready"] = icon.icon.ellipse_fill
@@ -1435,11 +1437,14 @@ class RunTrayTests(unittest.TestCase):
 
             status_cb = fake.on_dictation_status
             status_cb(protocol.DictationStatus.TRANSCRIBING)
+            wait_until(lambda: icon.icon.ellipse_fill != observed["image_ready"])
             observed["title_transcribing"] = icon.title
             observed["image_transcribing"] = icon.icon.ellipse_fill
             status_cb(protocol.DictationStatus.TYPED(1196))
+            wait_until(lambda: icon.title != observed["title_transcribing"])
             observed["title_typed"] = icon.title
             status_cb(protocol.DictationStatus.FAILED(protocol.FAILED_TIMEOUT))
+            wait_until(lambda: icon.icon.ellipse_fill == passport.ICON_COLOURS["failed"])
             observed["title_failed"] = icon.title
             observed["menu_failed"] = icon.menu.items[0].label()
             observed["image_failed"] = icon.icon.ellipse_fill
@@ -1538,6 +1543,27 @@ class RunTrayTests(unittest.TestCase):
         )
         self.assertEqual(len(ui.homes), 1)
 
+    def test_the_window_does_not_wait_for_a_slow_explorer(self):
+        fake = FakeBridge()
+        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
+        self.addCleanup(launcher.stop)
+        explorer, observed = threading.Event(), {}
+
+        def play(icon, ui):
+            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
+            icon.update_menu = lambda: explorer.wait(3.0)
+            began = time.monotonic()
+            fake.on_dictation_status(protocol.DictationStatus.TRANSCRIBING)
+            fake.on_dictation_status(protocol.DictationStatus.TYPED(3))
+            fake.on_dictation_status(protocol.DictationStatus.TRANSCRIBING)
+            observed["seconds"] = time.monotonic() - began
+            observed["state"] = ui.views[-1].state
+            explorer.set()
+
+        run_fake_tray(passport.parse_tray_args(cli, []), play, bridge_cli=fake, launcher=launcher)
+        self.assertEqual(observed["state"], "transcribing")
+        self.assertLess(observed["seconds"], 1.0)
+
     def test_tray_tooltip_matches_menu_for_elsewhere_and_not_paired(self):
         fake = FakeBridge()
         launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
@@ -1549,9 +1575,11 @@ class RunTrayTests(unittest.TestCase):
                 wait_until(lambda: fake.on_event is not None and launcher.status == "Ready")
             )
             fake.on_event("elsewhere", 1)
+            wait_until(lambda: icon.icon.ellipse_fill == passport.ICON_COLOURS["elsewhere"])
             observed["elsewhere"] = (icon.title, icon.menu.items[0].label())
             observed["elsewhere_image"] = icon.icon.ellipse_fill
             fake.on_event("not_paired", 1)
+            wait_until(lambda: icon.title != observed["elsewhere"][0])
             observed["not_paired"] = (icon.title, icon.menu.items[0].label())
 
         run_fake_tray(

@@ -10,6 +10,7 @@ import errno
 import json
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -527,10 +528,15 @@ class PassportMcpServer:
             self._thread = None
         if httpd is None:
             return
-        try:
-            httpd.shutdown()
-        except Exception:
-            pass
+        # The server looks for a stop twice a second, or as soon as somebody calls.
+        stopping = threading.Thread(target=httpd.shutdown, daemon=True)
+        stopping.start()
+        while stopping.is_alive():
+            try:
+                socket.create_connection(httpd.server_address[:2], timeout=0.05).close()
+            except OSError:
+                pass
+            stopping.join(0.005)
         try:
             httpd.server_close()
         except Exception:

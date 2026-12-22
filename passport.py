@@ -3921,17 +3921,34 @@ def run_tray(
             keys=controls.help_rows(),
         )
 
-    def refresh() -> None:
-        sync_controls()
-        icon = icon_ref.get("icon")
-        if icon is not None:
+    tray_changed = threading.Event()
+
+    def draw_tray(icon: Any) -> None:
+        """Keep the tray icon up to date.
+
+        It has a thread of its own, because a new icon goes through a file and through
+        Explorer. That can take long, and the recording pill must not wait for it.
+        """
+        shown = None
+        while True:
+            tray_changed.wait()
+            tray_changed.clear()
+            if icon_ref.get("icon") is not icon:
+                return
             try:
                 icon.title = launcher.status
-                icon.icon = create_icon_image(pil_module, launcher.icon_colour)
+                colour = launcher.icon_colour
+                if colour != shown:
+                    icon.icon = create_icon_image(pil_module, colour)
+                    shown = colour
                 icon.update_menu()
             except Exception:
                 pass
+
+    def refresh() -> None:
+        sync_controls()
         ui.post(lambda: ui.status_changed(home_view()))
+        tray_changed.set()
 
     def notify(message: str, title: str = "Passport") -> None:
         icon = icon_ref.get("icon")
@@ -4357,6 +4374,8 @@ def run_tray(
 
             instance.on_quit_request(quit_requested)
     icon.run_detached()
+    tray_thread = threading.Thread(target=draw_tray, args=(icon,), name="passport-tray", daemon=True)
+    tray_thread.start()
     if pending_notice is not None:
         notify(pending_notice)
     if first_run:
@@ -4402,6 +4421,9 @@ def run_tray(
         slow = _close_with_deadline(steps, deadline)
         if slow is not None:
             print(f"shutdown_slow {slow}", flush=True)
+        icon_ref.clear()
+        tray_changed.set()
+        tray_thread.join(0.5)
         icon.stop()
         tracker.stop()
     return 0

@@ -6,6 +6,7 @@ import ctypes
 import math
 import re
 import sys
+import threading
 import time
 import unittest
 from dataclasses import dataclass, replace
@@ -59,6 +60,27 @@ class FakeProgress:
 
 def snap(**fields):
     return Snap(**fields)
+
+
+class PostTests(unittest.TestCase):
+    def test_posted_work_does_not_wait_for_the_next_look(self):
+        ui, waits = Ui(), []
+
+        def post():
+            time.sleep(0.1)
+            for _ in range(9):
+                began, done = time.perf_counter(), threading.Event()
+                ui.post(done.set)
+                done.wait(3)
+                waits.append(time.perf_counter() - began)
+                time.sleep(0.02)
+            ui.post(ui.quit)
+
+        worker = threading.Thread(target=post)
+        worker.start()
+        ui.run()
+        worker.join(3)
+        self.assertLess(sorted(waits)[4], ui_module.POLL_MS / 1000 / 4)
 
 
 class PresenterTests(unittest.TestCase):
@@ -547,7 +569,6 @@ class UiOverlayTests(unittest.TestCase):
         self.assertNotEqual(
             home._breakdown_time["polishing"].cget("text"), "Pending"
         )
-        self.assertEqual(home._breakdown_icon["transcription"].cget("text"), "\u25cf")
         self.assertEqual(
             str(home._breakdown_icon["transcription"].cget("foreground")),
             ui_module.DOT["recording"],

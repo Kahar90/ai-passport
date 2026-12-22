@@ -7,6 +7,7 @@ import ctypes
 import faulthandler
 import queue
 import sys
+import threading
 import time
 import tkinter as tk
 import webbrowser
@@ -39,7 +40,9 @@ from .onboarding import (
     UseKeyboard,
 )
 
-POLL_MS = 30
+# post() wakes the window thread at once. This looks for work that a wake-up missed.
+POLL_MS = 250
+WAKE = "<<PassportWork>>"
 UI_HANG_SECONDS = 30
 UI_HANG_REARM_SECONDS = 5
 DOT = {
@@ -129,17 +132,40 @@ class Ui:
         self._hang_rearm_at = 0.0
         self._screens: Dict[str, Any] = {}
         self.kit = Kit(self.root, self.px)
-        self._poll_after = self.root.after(POLL_MS, self._poll)
+        self._poll_after = self.root.after(1, self._poll)
+        self.root.bind(WAKE, lambda _event: self._work())
+        self._posted = threading.Event()
 
     def px(self, value: float) -> int:
         return round(value * self.scale)
 
     def post(self, work: Callable[[], None]) -> None:
         self._queue.put(work)
+        self._posted.set()
+
+    def _wake(self) -> None:
+        """Tell the window thread about new work.
+
+        A Tk call from another thread waits until the window thread has time, so one
+        thread does the waiting for all who post.
+        """
+
+        while True:
+            self._posted.wait()
+            self._posted.clear()
+            if self._poll_after is None:
+                return
+            try:
+                self.root.event_generate(WAKE)
+            except Exception:  # the window loop has not started, or has ended
+                time.sleep(POLL_MS / 1000)
 
     def _poll(self) -> None:
         self._poll_after = self.root.after(POLL_MS, self._poll)
         self._watch_for_hang()
+        self._work()
+
+    def _work(self) -> None:
         while True:
             try:
                 work = self._queue.get_nowait()
@@ -169,10 +195,14 @@ class Ui:
             pass
 
     def run(self) -> None:
+        waker = threading.Thread(target=self._wake, name="passport-wake", daemon=True)
+        waker.start()
         try:
             self.root.mainloop()
         finally:
             self._cleanup()
+            self._posted.set()
+            waker.join(1.0)
             faulthandler.cancel_dump_traceback_later()
 
     def quit(self) -> None:
@@ -486,14 +516,6 @@ BREAKDOWN_ICONS = {
     "warning": ("warning", k.WARN),
 }
 # The text a screen reader or test sees for each mark.
-BREAKDOWN_GLYPHS = {
-    "check": "\u2713",
-    "spinner": "\u25d0",
-    "recording": "\u25cf",
-    "pending": "\u25cb",
-    "off": "\u25cb",
-    "warning": "!",
-}
 PASSPORT_KEYS = (
     (("up",), "Talk. Hold it while you speak, or press once to start and once to send."),
     (("down",), "Ask a question or change selected text. Use it like \u25b2. "
@@ -669,7 +691,6 @@ class HomeWindow:
             if icon == "spinner" and name == "polishing":
                 color = k.POLISH
             self._breakdown_icon[name].configure(
-                text=BREAKDOWN_GLYPHS.get(icon, ""),
                 foreground=color,
                 image=self._ui.kit.icon(mark, size, color),
             )

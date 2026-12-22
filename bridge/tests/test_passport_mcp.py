@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -120,6 +121,12 @@ class ServerTest(unittest.TestCase):
 
     def tearDown(self):
         self.server.close()
+
+    def test_close_is_quick(self):
+        began = time.monotonic()
+        self.server.close()
+        self.assertLess(time.monotonic() - began, 0.25)  # http.server alone takes up to 0.5
+        self.assertRaises(OSError, self._conn().request, "GET", "/")
 
     def _conn(self):
         return http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
