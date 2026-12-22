@@ -277,7 +277,10 @@ class _ActiveSession:
                 task.cancel()
             code = self.loop.run_until_complete(task)
         except BaseException as exc:
-            error = exc
+            if self._stop_requested.is_set() and isinstance(exc, asyncio.CancelledError):
+                code = 0  # stop() asked for this
+            else:
+                error = exc
         finally:
             self.result = code
             self.error = error
@@ -1621,7 +1624,10 @@ class AskPanelController:
                 pass
 
     def interrupt(self, stop_live: bool = True) -> None:
-        """Stop everything of the last request, the answer too."""
+        """Stop everything of the last request, the answer and the one in line too."""
+        drop = getattr(self._current_pipeline(), "drop_next_request", None)
+        if callable(drop):
+            drop()  # first, or it starts as soon as the answer stops
         self.hush(stop_live)
         gateway = self._desktop_gateway
         if gateway is not None:
@@ -1631,6 +1637,13 @@ class AskPanelController:
                     gateway_cancel()
             except Exception:
                 pass
+
+    def _settle(self, stop_live: bool = True) -> None:
+        """Make room for a request, but never stop the answer it waits for."""
+        if getattr(self._current_pipeline(), "ask_busy", False) is True:
+            self.hush(stop_live)
+        else:
+            self.interrupt(stop_live)
 
     def _ensure_guide(self) -> Any:
         if self._guide is not None:
@@ -2156,6 +2169,12 @@ class AskPanelController:
             from bridge.ask_panel import AskPanel
 
             self._panel = AskPanel(self._root, self._on_action, scale=self._scale)
+            self._panel.may_ask = lambda: (
+                getattr(self._current_pipeline(), "request_in_line", False) is not True
+            )
+            self._panel.voice_waits = lambda: (
+                getattr(self._current_pipeline(), "ask_full", False) is True
+            )
         return self._panel
 
     def _ensure_visuals(self) -> Any:
@@ -2279,7 +2298,7 @@ class AskPanelController:
                 and self._live is not None
                 and self._live.expecting
             )
-            self.interrupt(stop_live=not keep_live)
+            self._settle(stop_live=not keep_live)
         if name == "stream":
             payload = data if isinstance(data, dict) else {}
             text = payload.get("text")
@@ -2501,17 +2520,22 @@ class AskPanelController:
 
             self._schedule(note)
             return
+        if state == "in_line":
+            refresh = getattr(self._panel, "refresh_footer", None)
+            if callable(refresh):
+                self._schedule(refresh)
+            return
         if state == "thinking":
             live = self._live
             keep_live = bool(
                 live is not None and live.on_thinking(question)
             )
-            self.interrupt(stop_live=not keep_live)
+            self._settle(stop_live=not keep_live)
         elif state in ("listening", "failed", "task", "guide_end"):
-            self.interrupt()
+            self._settle()
             self._forget_muted()
         if state in ("task", "guide_end"):
-            self._schedule(self._close_conversation)
+            self._schedule(self._close_handed_off)
             return
         if state == "listening":
             event: Any = ("voice_started", None)
@@ -2878,6 +2902,11 @@ class AskPanelController:
         self._last_question = question
         self._apply(("typed_submit", question), False)
         self._submit(question)
+
+    def _close_handed_off(self) -> None:
+        """The task card took over. A request in line still needs the panel."""
+        if getattr(self._current_pipeline(), "request_in_line", False) is not True:
+            self._close_conversation()
 
     def _close_conversation(self) -> None:
         self.interrupt()

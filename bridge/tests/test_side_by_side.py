@@ -83,14 +83,17 @@ class SideBySideTests(unittest.TestCase):
         self.assertTrue(alive())
         self.assertEqual(pipeline.cancels, 0)
 
-    def test_a_new_request_replaces_an_older_one(self):
+    def test_a_new_request_leaves_the_older_one_alone(self):
         control, sink = make_control(Pipeline())
         first = self.ask(control, sink)
         second = self.ask(control, sink)
-        self.assertFalse(first())
+        self.assertTrue(first())
         self.assertTrue(second())
+        control.press_edit()
+        control.abort()  # only the one that is being recorded
+        self.assertTrue(first() and second())
         control.shutdown()
-        self.assertFalse(second())
+        self.assertFalse(first() or second())
 
 
 class LostRecordingTests(unittest.TestCase):

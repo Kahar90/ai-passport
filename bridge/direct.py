@@ -1364,6 +1364,9 @@ class DirectPipeline:
         self._active_dictation_session: Any = None
         self._reporting = threading.local()
         self._recordings = 0  # handed over so far
+        # The ▼ request that waits for the current one to end.
+        self._next_request: Optional[Dict[str, bool]] = None
+        self._follows = False  # the running request waited for another one
         self.stopping = False  # Passport quits or changes how it types
         self._transcript_last = 0.0
         self._last_typed: Optional[tuple] = None
@@ -1441,6 +1444,32 @@ class DirectPipeline:
             return self._busy
 
     @property
+    def ask_full(self) -> bool:
+        """One request runs and one waits."""
+        with self._lock:
+            return self._busy and self._next_request is not None
+
+    @property
+    def request_in_line(self) -> bool:
+        """A spoken request waits, or has waited and is being answered now."""
+        with self._lock:
+            return self._next_request is not None or self._follows
+
+    def drop_next_request(self) -> None:
+        """The user closed the panel: the request that waits goes too."""
+        with self._lock:
+            if self._next_request is not None:
+                self._next_request["dropped"] = True
+
+    def _request_ended_locked(self) -> None:
+        self._follows = self._next_request is not None
+        self._next_request = None
+        if not self._follows:
+            self._busy = False
+            self._edit_active = False
+        self._refresh_idle_locked()
+
+    @property
     def any_busy(self) -> bool:
         with self._lock:
             return self._busy or self._dictations > 0
@@ -1504,10 +1533,8 @@ class DirectPipeline:
         if not callable(start):
             return None
         try:
-            if edit:
-                job_id = start(edit=True)
-            else:
-                job_id = start() if waited is None else start(job_id=waited)
+            kind = {"edit": True} if edit else {}
+            job_id = start(**kind) if waited is None else start(job_id=waited, **kind)
         except Exception:
             return None
         if isinstance(job_id, bool) or not isinstance(job_id, int):
@@ -1890,7 +1917,7 @@ class DirectPipeline:
             self._cancel_session(session)
             return False
         with self._lock:
-            if self._closed or self._busy:
+            if self._closed or (self._busy and self._next_request is not None):
                 self._status("overlap_skipped", 0)
                 self._cancel_session(session)
                 return False
@@ -1898,11 +1925,22 @@ class DirectPipeline:
                 self._executor = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="bridge-direct"
                 )
+            waited = None
+            if self._busy:
+                request = self._next_request = {"dropped": False}
+                waited = self._progress_handed_off()
+                wanted = validator
+
+                def validator(job: int) -> bool:
+                    return not request["dropped"] and (wanted is None or wanted(job))
+
+            else:
+                self._active_fast_session = session
             self._busy = True
             self._recordings += 1
+            number = self._recordings
             self._edit_active = True
             self._refresh_idle_locked()
-            self._active_fast_session = session
             try:
                 self._executor.submit(
                     self._run_edit_job,
@@ -1915,14 +1953,17 @@ class DirectPipeline:
                     task_note=task_note,
                     typed_text=typed_text,
                     desktop_target=desktop_target,
+                    waited=waited,
+                    number=number,
                 )
             except Exception:
-                self._active_fast_session = None
-                self._busy = False
-                self._edit_active = False
-                self._refresh_idle_locked()
+                if self._active_fast_session is session:
+                    self._active_fast_session = None
+                self._request_ended_locked()
                 self._cancel_session(session)
                 return False
+        if self.ask_full:
+            self._ask_state("in_line")
         return True
 
     def end_conversation(self) -> None:
@@ -2244,9 +2285,7 @@ class DirectPipeline:
             return True
         finally:
             with self._lock:
-                self._busy = False
-                self._edit_active = False
-                self._refresh_idle_locked()
+                self._request_ended_locked()
 
     def transcribe_guide(self, wav_path: str) -> str:
         """Transcribe a guide voice utterance locally only."""
@@ -2624,16 +2663,25 @@ class DirectPipeline:
         expected_conversation: Optional[AskConversation] = None,
         voice: bool = False,
         desktop_target: Optional[str] = None,
+        waited: Optional[int] = None,
+        number: Optional[int] = None,
     ) -> None:
         temp_path: Optional[str] = None
-        progress_job = self._progress_begin(edit=True)
+        if session is not None:
+            with self._lock:
+                self._active_fast_session = session
+        progress_job = self._progress_begin(edit=True, waited=waited)
         last_event = ""
+        recording = number
         answer_started = time.monotonic()
 
         def emit(event: str, number: int = 0) -> None:
             nonlocal last_event
             last_event = event
             # Edit failures are never saved to the normal dictation recovery folder.
+            with self._lock:
+                newest = self._recordings
+            self._reporting.outdated = recording is not None and recording < newest
             self._status(event, number)
 
         def emit_answer(number: int) -> None:
@@ -3743,9 +3791,7 @@ class DirectPipeline:
             with self._lock:
                 if self._active_fast_session is session:
                     self._active_fast_session = None
-                self._busy = False
-                self._edit_active = False
-                self._refresh_idle_locked()
+                self._request_ended_locked()
 
     def _fast_instruction(self, session: Any) -> Optional[str]:
         """The instruction transcribed while the user spoke, or None to fall back."""
@@ -4401,7 +4447,9 @@ class DirectSink:
                 emit_press(snapshot, self._window)
             except Exception:
                 pass
-        if getattr(pipeline, "conversation", None) is not None:
+        # While Hermes is answering, the panel goes on showing that answer.
+        answering = getattr(pipeline, "ask_busy", False) is True
+        if getattr(pipeline, "conversation", None) is not None and not answering:
             notify = getattr(pipeline, "_ask_state", None)
             if callable(notify):
                 notify("listening", None)
@@ -4565,6 +4613,7 @@ class DirectControl:
         self._edit_epoch = 0
         # Dictations wait in line, so a new one leaves the earlier ones valid.
         self._cancelled: set = set()
+        self._cancelled_edits: set = set()
         self._recording_edit = False
         self._closed = False
         self._session_lock = threading.Lock()
@@ -4580,7 +4629,10 @@ class DirectControl:
 
     def is_edit_valid(self, token: int) -> bool:
         return (
-            not self._closed and token == self._edit_epoch and self.edit_available()
+            not self._closed
+            and 0 < token <= self._edit_epoch
+            and token not in self._cancelled_edits
+            and self.edit_available()
         )
 
     @property
@@ -4628,7 +4680,7 @@ class DirectControl:
             return False
         if not self.edit_available():
             return False
-        if self._pipeline_is("ask_busy", "busy"):
+        if self._pipeline_is("ask_full", "ask_busy", "busy"):
             self._refuse()
         self._edit_epoch += 1
         self._recording_edit = True
@@ -4679,7 +4731,7 @@ class DirectControl:
     def abort(self) -> None:
         """Cancel the current dictation or request, never the other kind's job."""
         if self._recording_edit:
-            self._edit_epoch += 1
+            self._cancelled_edits.add(self._edit_epoch)
         else:
             self._cancelled.add(self._epoch)
         with self._session_lock:

@@ -12,6 +12,8 @@ from bridge.ask_panel import (
     ACTIVITY_TEXT,
     ERROR_TEXT,
     NOTICE_TEXT,
+    QUEUED_TEXT,
+    WAITING_TEXT,
     REPLACE_ERROR_TEXT,
     REPLACE_NOT_COPIED_TEXT,
     STARTING_TEXT,
@@ -852,6 +854,35 @@ class NextQuestionTests(unittest.TestCase):
         self.assertGreater(self.panel._display_lines(drawn, ""), self.panel._compact_max_lines())
         self.step(("expand", None))
         self.assertGreater(len(self.panel._texts[-1][0].get("1.0", "end")), 20000)
+
+    def test_it_goes_after_a_spoken_question(self):
+        in_line = [True]
+        self.panel.may_ask = lambda: not in_line[0]
+        self.enter("Third?")
+        self.answered()
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.panel._entry.shown, "Third?")
+        self.step(("thinking", "Second?"))
+        self.answered()
+        self.assertEqual(self.sent(), [])
+        in_line[0] = False
+        self.panel._send_waiting()
+        self.assertEqual(self.sent(), ["Third?"])
+
+    def test_a_spoken_question_in_line_shows(self):
+        import tkinter as tk
+
+        def hint():
+            return [w.cget("text") for w in self.panel._footer.winfo_children()
+                    if isinstance(w, tk.Label) and w.cget("text")][-1]
+
+        self.assertEqual(hint(), WAITING_TEXT)
+        self.panel.voice_waits = lambda: True
+        self.panel.refresh_footer()
+        self.assertEqual(hint(), QUEUED_TEXT)
+        self.panel.voice_waits = lambda: False
+        self.step(("thinking", "Second?"))
+        self.assertEqual(hint(), WAITING_TEXT)
 
     def test_closing_forgets_it(self):
         self.enter("Second?")

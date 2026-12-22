@@ -9,6 +9,7 @@ panel. With text selected, a request to change it replaces the text.
 - `voice-edit` replaces the selected text and shows `Updated`.
 - `voice-status` tells the handset how it went.
 - `voice-offline` says that Hermes is offline.
+- `voice-next` lets one more request wait while Hermes is still answering.
 
 ## How to get to it (user POV)
 
@@ -28,6 +29,7 @@ Preconditions:
 - **Text changed.** `v document --run NAME` reads `hello world`. `v sent passport` ends with `UPDATED`. In `v sent hermes`, the prompt contains `helo wrld`, and the `tool` line has `"isError": false`.
 - **Nothing said.** Run `v speak --silence --button down --run NAME`. The panel or the pill says `No words heard`, `v sent hermes` has no new prompt and there is no `Retry`.
 - **Offline.** Run `v hermes offline --run NAME`, ask aloud, and run `v wait --log "hermes_unavailable" --timeout 40 --run NAME`. The document is unchanged. The Ask panel opens with the question, `Hermes is offline…` and `Retry`. Run `v hermes online --run NAME` and `v click Retry --run NAME`: the answer arrives.
+- **Ask ahead.** Run `v hotkey companion --run NAME` and `v hermes delay 2 --run NAME` (seconds between words), ask aloud, and ask aloud again before the first answer ends. The panel keeps writing the first answer and its last line says `Sends after this answer`. `v sent hermes` gets the second prompt after the first answer. A third ▼ in that time logs `press_refused`. `v key Escape --window "Ask panel"` stops both.
 - **Proof.** Run `v shot asked --run NAME` or `v shot updated --run NAME` right after the wait.
 
 ## Gotchas

@@ -176,6 +176,10 @@ offline** and leaves your text unchanged. ▲ dictation works without Hermes.
    Press ▲ or OK while recording to cancel. With **Talk** set to press mode,
    ▼ works like ▲: press ▼ once to start and again to apply.
 
+While Hermes is still answering, you can already hold ▼ for the next request.
+It waits until the first one is done. Only one request can wait. Esc in the
+Ask panel stops both.
+
 Spoken ▼ edits go to Hermes Desktop, which decides whether to replace the
 selected text or do something else with it. Passport carries out the
 replacement with its existing code. If Hermes Desktop is not running, the Ask

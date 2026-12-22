@@ -280,8 +280,11 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
             self.speak(20)
             await self.wait_for(editor.started.is_set)
 
-            # Second press while the first edit is still running: the firmware
-            # sends EDIT_START twice for the new session.
+            # One request may wait. The firmware sends EDIT_START twice for each.
+            self.send(Packet(TYPE_EDIT_START, 19, 0))
+            self.speak(19)
+            await self.wait_for(lambda: self.pipeline.ask_full)
+            self.pipeline.drop_next_request()  # as Esc does
             self.send(Packet(TYPE_EDIT_START, 21, 0))
             self.send(Packet(TYPE_EDIT_START, 21, 0))
             await asyncio.sleep(0.05)
@@ -293,13 +296,14 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
                 if p.type == TYPE_CANCEL and p.session == 21
             ]
             self.assertEqual(len(cancels), 1)
-            self.assertEqual(self.selection.captures, 1)
+            self.assertEqual(self.selection.captures, 2)
 
             editor.release.set()
             await self.wait_for(
                 lambda: DictationStatus.EDIT_FAILED(0) in self.statuses
             )
             self.assertTrue(self.pipeline.wait_idle(2.0))
+            self.assertEqual(len(editor.calls), 1)
             self.assertEqual(self.selection.replaces, [])
             self.assertEqual(self.paster.texts, [])
             self.assertIsNone(self.pipeline.last_edit_result)
@@ -308,13 +312,10 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
                 [DictationStatus.EDITING, DictationStatus.EDIT_FAILED(0)],
             )
             status_packets = [p for p in self.sender.packets if p.type == TYPE_STATUS]
-            self.assertTrue(all(p.session == 20 for p in status_packets))
+            # The Passport shows the newest request, so it hears no more of this one.
             self.assertEqual(
-                [p.sequence for p in status_packets],
-                [
-                    DictationStatus.EDITING.sequence,
-                    DictationStatus.EDIT_FAILED(0).sequence,
-                ],
+                [(p.session, p.sequence) for p in status_packets],
+                [(20, DictationStatus.EDITING.sequence)],
             )
 
             # Retry edit with a fresh session after the failure.
@@ -351,9 +352,12 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
             self.speak(25)
             await self.wait_for(editor.started.is_set)
 
+            # The next one is cancelled while it is recorded.
             self.send(Packet(TYPE_EDIT_START, 26, 0))
             self.send(Packet(TYPE_EDIT_START, 26, 0))
-            await asyncio.sleep(0.05)
+            self.send(Packet(TYPE_AUDIO, 26, 0, b"\x01"))
+            self.send(Packet(TYPE_CANCEL, 26, 0))
+            await self.wait_for(lambda: self.control.aborts == 1)
 
             self.assertNotIn("receive_error", [name for name, _ in self.events])
             cancels = [
@@ -361,7 +365,7 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
                 for p in self.sender.packets
                 if p.type == TYPE_CANCEL and p.session == 26
             ]
-            self.assertEqual(len(cancels), 1)
+            self.assertEqual(cancels, [])
 
             editor.release.set()
             await self.wait_for(
@@ -373,15 +377,39 @@ class OverlapEditTests(unittest.IsolatedAsyncioTestCase):
                 [(self.selection.snapshot, "Edited.")],
             )
             status_packets = [p for p in self.sender.packets if p.type == TYPE_STATUS]
-            self.assertTrue(all(p.session == 25 for p in status_packets))
             self.assertEqual(
-                [p.sequence for p in status_packets],
-                [
-                    DictationStatus.EDITING.sequence,
-                    DictationStatus.UPDATED(len("Edited.")).sequence,
-                ],
+                [(p.session, p.sequence) for p in status_packets],
+                [(25, DictationStatus.EDITING.sequence)],
             )
             self.assertEqual(self.paster.texts, [])
+        finally:
+            await self.finish_runner()
+
+    async def test_a_request_spoken_ahead_runs_after_the_first(self):
+        editor = FakeEditAsker(result="Edited.")
+        editor.block_first = editor.started
+        runner = self.build(editor=editor)
+        await self.start_runner(runner)
+        try:
+            self.send(Packet(TYPE_EDIT_START, 27, 0))
+            self.speak(27)
+            await self.wait_for(editor.started.is_set)
+            self.assertFalse(self.pipeline.request_in_line)
+            self.send(Packet(TYPE_EDIT_START, 28, 0))
+            self.speak(28)
+            await self.wait_for(lambda: self.pipeline.ask_full)
+            self.assertTrue(self.pipeline.request_in_line)
+            self.assertEqual(len(editor.calls), 1)
+
+            editor.release.set()
+            await self.wait_for(lambda: len(self.selection.replaces) == 2)
+            self.assertTrue(self.pipeline.wait_idle(2.0))
+            self.assertFalse(self.pipeline.ask_busy or self.pipeline.request_in_line)
+            self.assertEqual(len(editor.calls), 2)
+            # The Passport hears about the newest request only.
+            done = DictationStatus.UPDATED(len("Edited.")).sequence
+            sent = [p for p in self.sender.packets if p.type == TYPE_STATUS]
+            self.assertEqual([p.session for p in sent if p.sequence == done], [28])
         finally:
             await self.finish_runner()
 

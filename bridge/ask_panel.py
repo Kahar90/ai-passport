@@ -138,6 +138,7 @@ QUOTE_CHARS = 90
 ANIM_FPS = 60
 WAVE_FPS = 30
 WAVE_BARS = 5
+SEND_RETRY_MS = 200
 CLICK_POLL_MS = 30
 LONG_LINE = 600  # letters
 CODE_LINES = 500
@@ -1133,6 +1134,9 @@ class AskPanel:
         self._footer_key: Any = None
         # The text in the box when Enter was pressed while Hermes was answering.
         self._send_next: Optional[str] = None
+        # Says no while a spoken request is in line before a typed one.
+        self.may_ask: Callable[[], bool] = lambda: True
+        self.voice_waits: Callable[[], bool] = lambda: False  # behind this answer
         self._latest_answer_widget: Optional[tk.Text] = None
         self._texts: List[Tuple[tk.Text, tk.Frame, str, Optional[int]]] = []
         self._photos: Dict[Any, Any] = {}
@@ -1292,10 +1296,11 @@ class AskPanel:
                 client = 0
         frozen = bool(client)
         if self._send_next is not None and not view.busy:
-            self._send_next = None
             # After an error or when a walkthrough starts, the user decides.
             if view.error is None and view.notice is None and not self._guide_view(view):
-                self._root.after_idle(self._on_entry_return)
+                self._root.after_idle(self._send_waiting)
+            else:
+                self._send_next = None
         if frozen:
             _set_redraw(client, False)
         try:
@@ -3155,6 +3160,10 @@ class AskPanel:
             return False
         return getattr(latest, "guide", None) is not None
 
+    def refresh_footer(self) -> None:
+        if self._visible:
+            self._render_footer(self._view)
+
     def _render_footer(self, view: PanelView) -> None:
         footer = self._footer
         if footer is None:
@@ -3163,13 +3172,14 @@ class AskPanel:
         show_hands_free = bool(
             not listening and not view.busy and self._footer_guide(view)
         )
+        queued = self._send_next is not None or (view.busy and self.voice_waits())
         key = (
             listening,
             view.hands_free,
             view.hands_free_hint,
             show_hands_free,
             view.busy,
-            self._send_next is not None,
+            queued,
         )
         if self._footer_key == key:
             return
@@ -3215,7 +3225,7 @@ class AskPanel:
         tk.Label(
             footer,
             text=hint
-            or (QUEUED_TEXT if self._send_next is not None else WAITING_TEXT if view.busy else HINT_TEXT),
+            or (QUEUED_TEXT if queued else WAITING_TEXT if view.busy else HINT_TEXT),
             font=self._fonts["muted"],
             bg=CARD_BG,
             fg=ERROR if hint else MUTED_TEXT,
@@ -3607,6 +3617,16 @@ class AskPanel:
             pass
         self._on_action("typed_submit", text)
         return "break"
+
+    def _send_waiting(self) -> None:
+        """Send the question typed ahead, after any spoken one before it."""
+        if self._send_next is None or self._view.busy:
+            return
+        if not self.may_ask():
+            self._root.after(SEND_RETRY_MS, self._send_waiting)
+            return
+        self._send_next = None
+        self._on_entry_return()
 
     def _on_escape(self, _event: Any = None) -> None:
         self._on_action("close", None)

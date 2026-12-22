@@ -377,11 +377,15 @@ class LaneTests(unittest.TestCase):
             self.assertTrue(control.press_edit())
             with pipeline._lock:
                 pipeline._busy = True
+            self.assertTrue(control.press_edit())  # one request may wait
+            with pipeline._lock:
+                pipeline._next_request = {"dropped": False}
             with self.assertRaises(OverlapError):
                 control.press_edit()
             self.assertIn(("press_refused", 0), statuses)
             with pipeline._lock:
                 pipeline._busy = False
+                pipeline._next_request = None
             release.set()
             self.assertTrue(pipeline.wait_idle(5.0))
 
