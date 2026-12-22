@@ -106,7 +106,7 @@ def s16le_to_f32le(pcm: bytes) -> bytes:
         raise ValueError("PCM must be 16-bit aligned")
     if not data:
         return b""
-    import numpy as np
+    from .arrays import np
 
     samples = np.frombuffer(data, dtype="<i2").astype(np.float32)
     samples /= np.float32(32768.0)

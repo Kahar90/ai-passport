@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Callable, Dict, Hashable, Iterable, List, Mapping, Optional, Tuple, Union
 
-import numpy as np
+from .arrays import np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from .motion import ACTIVE_FPS, FADE, IDLE_FPS, MOVE, QUICK, Spring

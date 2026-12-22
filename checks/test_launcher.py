@@ -2512,10 +2512,8 @@ class AskTrayTests(unittest.TestCase):
         self.assertEqual(view.conversation.editable, False)
         self.assertEqual(pipeline.started, [])
 
-    def test_snip_done_without_pipeline_shows_starting_notice(self):
+    def test_snip_done_without_the_bridge_still_opens_ask(self):
         from bridge.ask import AskImage
-        from bridge.ask_panel import STARTING_TEXT
-
         selection = FakeSelectionSource(None)
         snips = []
         controller, state = ask_controller(
@@ -2529,13 +2527,13 @@ class AskTrayTests(unittest.TestCase):
         snips[0].finish(image)
         panel = state["panels"][0]
         view, activate = panel.shows[-1]
-        self.assertEqual(view.notice, STARTING_TEXT)
-        self.assertFalse(activate)
+        self.assertIsNone(view.notice)
+        self.assertIsNotNone(view.conversation)
+        self.assertTrue(activate)
 
-    def test_snip_after_the_session_closed_shows_starting_notice(self):
+    def test_snip_after_the_session_closed_still_opens_ask(self):
         # A closed session must not leave Ask silently dead.
         from bridge.ask import AskImage
-        from bridge.ask_panel import STARTING_TEXT
         from bridge.direct import DirectPipeline
 
         snips = []
@@ -2558,8 +2556,9 @@ class AskTrayTests(unittest.TestCase):
         controller.trigger()
         snips[0].finish(AskImage("image/png", b"\x89PNG\r\n\x1a\n" + b"0" * 8))
         view, activate = state["panels"][0].shows[-1]
-        self.assertEqual(view.notice, STARTING_TEXT)
-        self.assertFalse(activate)
+        self.assertIsNone(view.notice)
+        self.assertIsNotNone(view.conversation)
+        self.assertTrue(activate)
 
     def test_snip_start_failure_and_repeated_hotkey_do_nothing(self):
         attempts = []
@@ -2685,16 +2684,15 @@ class AskTrayTests(unittest.TestCase):
         self.assertEqual(panel.view.latest_turn.answer, "because")
         self.assertFalse(panel.view.busy)
 
-    def test_starting_notice_without_pipeline(self):
-        from bridge.ask_panel import STARTING_TEXT
-
+    def test_a_selection_without_the_bridge_still_opens_ask(self):
         selection = FakeSelectionSource(SimpleNamespace(text="hello", editable=True))
         controller, state = ask_controller(selection)
         controller.trigger()
         panel = state["panels"][0]
         view, activate = panel.shows[-1]
-        self.assertEqual(view.notice, STARTING_TEXT)
-        self.assertFalse(activate)
+        self.assertIsNone(view.notice)
+        self.assertIsNotNone(view.conversation)
+        self.assertTrue(activate)
         self.assertFalse(view.busy)
 
     def test_callbacks_are_posted_through_ui_post(self):

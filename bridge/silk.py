@@ -17,7 +17,7 @@ from typing import Callable, Dict, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
-import numpy as np
+from .arrays import np
 
 from .motion import IDLE_FPS, Spring
 

@@ -79,9 +79,13 @@ Read the matching file in [features/](features/README.md) first. The main comman
 | `v type "words"`, `v key Return` | Sends real key events to the text box |
 | `v hotkey companion` | Ctrl+Alt+Space. `ask` is Ctrl+Alt+/, `escape` is Esc while Ask is open |
 | `v speak "words"` | Holds ▲, says the words in real time, lets go. `--button down` for ▼ |
+| `v speak "words" --cut 20` | The Bluetooth link drops after 20 packets. `v passport on` brings the handset back. `--lose 5` loses every fifth packet once |
+| `v type "a long text" --paste` | Puts text in the box at once, as Ctrl+V does. Without it, line breaks press Return |
 | `v document "text" --select` | Fills the app in front. Without text, reads it |
 | `v menu`, `v menu Advanced "Speak Ask answers"` | Prints the tray menu, or chooses an item |
 | `v hermes reply "text"`, `v hermes offline` | Scripts the next answer, or breaks the connection |
+| `v hermes fail error`, `v hermes delay 0.5`, `v hermes restart` | Makes the next answer fail (`error`, `drop`, `hang`, `deaf`, `busy`, `gone`), slows answers, or restarts Hermes |
+| `v hermes fail approval`, `v hermes approve` | Hermes stops to ask for permission, then gets it |
 | `v passport off` | Turns the handset off or on |
 | `v wait "text"`, `v wait --log "event pasted"` | Waits up to 10 s (`--timeout`) |
 | `v open` | Starts Passport again, which shows its main window |

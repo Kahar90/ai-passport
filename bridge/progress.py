@@ -28,7 +28,7 @@ _TERMINAL_PHASES = ("typed", "failed", "edited", "edit_failed")
 OUTCOMES = frozenset((
     "empty", "polished", "skipped", "timeout", "fallback", "off",
     "updated", "answered", "copied", "select_text", "error",
-    "hermes_offline", "hermes_failed",
+    "hermes_offline", "hermes_failed", "no_speech",
 ))
 
 

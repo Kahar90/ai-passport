@@ -26,6 +26,7 @@ Preconditions:
 - **Hermes got it.** `v sent hermes --run NAME` has a `prompt.submit` that starts with the spoken words.
 - **Change selected text.** Run `v document "helo wrld" --select --run NAME`. Script what Hermes will do: `v hermes replace_selection "hello world" --run NAME`. Then run `v speak "Fix the spelling." --button down --run NAME` and `v wait --log "event updated" --timeout 40 --run NAME`.
 - **Text changed.** `v document --run NAME` reads `hello world`. `v sent passport` ends with `UPDATED`. In `v sent hermes`, the prompt contains `helo wrld`, and the `tool` line has `"isError": false`.
+- **Nothing said.** Run `v speak --silence --button down --run NAME`. The panel or the pill says `No words heard`, `v sent hermes` has no new prompt and there is no `Retry`.
 - **Offline.** Run `v hermes offline --run NAME`, ask aloud, and run `v wait --log "hermes_unavailable" --timeout 40 --run NAME`. The document is unchanged.
 - **Proof.** Run `v shot asked --run NAME` or `v shot updated --run NAME` right after the wait.
 

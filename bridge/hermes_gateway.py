@@ -821,15 +821,24 @@ class DesktopGateway:
         deadline = started + TURN_IDLE_TIMEOUT
         admission_id: Optional[str] = None
         submit_received = False
+        waiting = False  # for the user to approve something in Hermes Desktop
         chunks: List[str] = []
         early: List[Dict[str, Any]] = []
 
+        def wait_for_user() -> None:
+            nonlocal waiting
+            waiting = True
+            if on_state is not None:
+                on_state("waiting")
+
         def handle_event(params: Dict[str, Any]) -> Optional[str]:
+            nonlocal waiting
             event_type = params.get("type")
             payload = params.get("payload")
             if not isinstance(payload, dict):
                 payload = {}
             if event_type == "message.delta":
+                waiting = False
                 delta = payload.get("text")
                 if isinstance(delta, str) and delta:
                     chunks.append(delta)
@@ -843,8 +852,7 @@ class DesktopGateway:
                 "tool.approval_required",
                 "approval.needed",
             ):
-                if on_state is not None:
-                    on_state("waiting")
+                wait_for_user()
                 return None
             if event_type in (
                 "tool.generating",
@@ -857,6 +865,7 @@ class DesktopGateway:
                 "tool.use",
                 "agent.step",
             ):
+                waiting = False
                 if on_state is not None:
                     on_state("working")
                 return None
@@ -900,7 +909,8 @@ class DesktopGateway:
 
         try:
             while True:
-                message = conn.recv(deadline)
+                # A person may take minutes to answer, so only the overall limit counts then.
+                message = conn.recv(started + TURN_MAX_TIMEOUT if waiting else deadline)
                 deadline = min(
                     time.monotonic() + TURN_IDLE_TIMEOUT, started + TURN_MAX_TIMEOUT
                 )
@@ -938,8 +948,7 @@ class DesktopGateway:
                     if method and message.get("id") is not None:
                         # A server-initiated request needs the desktop user's
                         # approval or answer; never approve it here.
-                        if on_state is not None:
-                            on_state("waiting")
+                        wait_for_user()
                     continue
                 params = message.get("params")
                 if not isinstance(params, dict):

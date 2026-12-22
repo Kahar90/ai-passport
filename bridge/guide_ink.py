@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Callable, List, Optional, Tuple
 
-import numpy as np
+from .arrays import np
 from PIL import Image, ImageDraw, ImageFilter
 
 from .layered import SceneWindow

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from . import sums
@@ -325,9 +325,18 @@ def reads_cells(instruction: str, tasks: bool) -> bool:
     return not (tasks and _CHANGES.search(words) and not _WORDS_WANTED.search(words))
 
 
-_MARKED = re.compile(r"`([^`\n]+)`|\*\*(?=\S)(.+?)(?<=\S)\*\*", re.S)
+_MARKED = re.compile(
+    r"`([^`\n]+)`"
+    r"|(?<!\d)\*\*(?=\S)(.+?)(?<=\S)\*\*"
+    r"|(?<![\w*])\*(?=[^\s*])([^*\n]+?)(?<=\S)\*(?![\w*])"
+    r"|(?<!!)\[([^\]\n]+)\]\((https?://[^\s)]+)\)"
+    r"|\\\((.+?)\\\)|\\\[(.+?)\\\]|\$\$(.+?)\$\$|\$(?=[^\s$])([^$\n]*[\\^_][^$\n]*?)(?<=\S)\$(?!\d)",
+    re.S,
+)
 _HEADING = re.compile(r"#{1,6}\s+")
-_FENCE = re.compile(r"^\s*```")
+_FENCE = re.compile(r"^\s*(```|~~~)")
+_RULE_LINE = re.compile(r"\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$")
+_CHECKBOX = {"[ ] ": "\u2610 ", "[x] ": "\u2611 ", "[X] ": "\u2611 "}
 _RULE_ROW = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$")
 
 
@@ -353,7 +362,7 @@ def _cells(line: str) -> Tuple[str, ...]:
     inner = inner[1:] if inner.startswith("|") else inner
     inner = inner[:-1] if inner.endswith("|") and not inner.endswith("\\|") else inner
     return tuple(
-        "".join(run for run, _bold in answer_spans(cell.replace("\\|", "|").replace("<br>", " ").strip()))
+        "".join(run for run, _bold in _inline_spans(cell.replace("\\|", "|").replace("<br>", " ").strip()))
         for cell in re.split(r"(?<!\\)\|", inner)
     )
 
@@ -374,9 +383,10 @@ def answer_blocks(text: str) -> Tuple[AnswerBlock, ...]:
     index = 0
     while index < len(lines):
         line = lines[index]
-        if _FENCE.match(line) and line.count("```") == 1:
+        fence = _FENCE.match(line)
+        if fence and line.count(fence.group(1)) == 1:
             end = index + 1
-            while end < len(lines) and not _FENCE.match(lines[end]):
+            while end < len(lines) and not lines[end].lstrip().startswith(fence.group(1)):
                 end += 1
             code = "\n".join(lines[index + 1:end]).strip("\n")
             if code.strip():
@@ -401,38 +411,106 @@ def answer_blocks(text: str) -> Tuple[AnswerBlock, ...]:
     return tuple(blocks)
 
 
+_MATH_WORDS = {
+    "times": "\u00d7", "cdot": "\u00b7", "div": "\u00f7", "pm": "\u00b1", "approx": "\u2248",
+    "neq": "\u2260", "ne": "\u2260", "leq": "\u2264", "le": "\u2264", "geq": "\u2265", "ge": "\u2265",
+    "infty": "\u221e", "int": "\u222b", "sum": "\u2211", "prod": "\u220f", "partial": "\u2202",
+    "to": "\u2192", "rightarrow": "\u2192", "Rightarrow": "\u21d2", "in": "\u2208", "degree": "\u00b0",
+    "circ": "\u00b0", "cdots": "\u2026", "ldots": "\u2026", "dots": "\u2026", "quad": "  ", "left": "", "right": "",
+    "alpha": "\u03b1", "beta": "\u03b2", "gamma": "\u03b3", "delta": "\u03b4", "epsilon": "\u03b5",
+    "theta": "\u03b8", "lambda": "\u03bb", "mu": "\u03bc", "pi": "\u03c0", "rho": "\u03c1", "sigma": "\u03c3",
+    "tau": "\u03c4", "phi": "\u03c6", "omega": "\u03c9", "Delta": "\u0394", "Sigma": "\u03a3", "Omega": "\u03a9",
+}
+_RAISED = str.maketrans("0123456789+-=()ni", "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079\u207a\u207b\u207c\u207d\u207e\u207f\u2071")
+_LOWERED = str.maketrans("0123456789+-=()", "\u2080\u2081\u2082\u2083\u2084\u2085\u2086\u2087\u2088\u2089\u208a\u208b\u208c\u208d\u208e")
+
+
+def _plain_math(formula: str) -> str:
+    """A formula as a person would type it: \\frac{1}{2} becomes 1/2."""
+
+    def part(text: str) -> str:
+        return text if re.fullmatch(r"[\w.,%\u03b1-\u03c9]+", text) else f"({text})"
+
+    def script(table: Any, mark: str) -> Callable[[Any], str]:
+        def change(match: Any) -> str:
+            text = match.group(1) or match.group(2)
+            small = text.translate(table)
+            if all(old != new for old, new in zip(text, small)):
+                return small
+            return mark + (text if len(text) == 1 else f"({text})")
+
+        return change
+
+    text = re.sub(r"\\(?:text|mathrm|mathbf|operatorname)\{([^{}]*)\}", r"\1", formula)
+    for _ in range(4):  # fractions inside fractions
+        text, count = re.subn(
+            r"\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}",
+            lambda match: f"{part(match.group(1))}/{part(match.group(2))}",
+            text,
+        )
+        text, roots = re.subn(r"\\sqrt\{([^{}]*)\}", lambda match: "\u221a" + part(match.group(1)), text)
+        if not count and not roots:
+            break
+    text = re.sub(r"\\([A-Za-z]+)", lambda match: _MATH_WORDS.get(match.group(1), match.group(1)), text)
+    text = re.sub(r"\\[,;:! ]", " ", text)
+    text = re.sub(r"\\([%$&#_{}])", r"\1", text)
+    text = re.sub(r"\^(?:\{([^{}]*)\}|(\w))", script(_RAISED, "^"), text)
+    text = re.sub(r"_(?:\{([^{}]*)\}|(\w))", script(_LOWERED, "_"), text)
+    return " ".join(text.split())
+
+
+def _inline_spans(text: str) -> Tuple[Tuple[str, bool], ...]:
+    """Drop the markers inside a line and keep which words were bold."""
+
+    spans: List[Tuple[str, bool]] = []
+    pos = 0
+    for match in _MARKED.finditer(text):
+        if match.start() > pos:
+            spans.append((text[pos:match.start()], False))
+        code, bold, italic, label, link, *formulas = match.groups()
+        if code is not None:
+            spans.append((code, False))
+        elif bold is not None:
+            spans.append(("".join(run for run, _bold in _inline_spans(bold)), True))
+        elif italic is not None:
+            spans.extend(_inline_spans(italic))
+        elif label is not None:
+            spans.append((label if label == link else f"{label} ({link})", False))
+        else:
+            spans.append((_plain_math(next(one for one in formulas if one is not None)), False))
+        pos = match.end()
+    if pos < len(text):
+        spans.append((text[pos:], False))
+    return tuple(spans)
+
+
 def answer_spans(text: str) -> Tuple[Tuple[str, bool], ...]:
     """Split the words of a model answer into (text, bold) runs, dropping Markdown markers.
 
-    DeepSeek sometimes answers with **bold**, "* " bullets, "# " headings or `code` even
+    Models answer with **bold**, "* " bullets, "# " headings, "> " quotes or `code` even
     when asked for plain text. The panel shows the bold runs; copy and Replace
     use the joined text so no marker reaches the user's document.
     """
-    lines = []
-    for line in text.split("\n"):
+    lines: List[str] = []
+    for line in re.sub(r"<br\s*/?>", "\n", text).split("\n"):
+        line = line.rstrip()
+        if _RULE_LINE.match(line):
+            line = ""
+        while line.startswith(("> ", ">")) and not line[1:2].isalnum():
+            line = line[1:].removeprefix(" ")
         body = line.lstrip()
         indent = line[: len(line) - len(body)]
-        if body.startswith(("* ", "- ")):
-            line = indent + "\u2022 " + body[2:]
+        if body.startswith(("* ", "- ", "+ ")):
+            item = body[2:].lstrip()
+            box = _CHECKBOX.get(item[:4])
+            line = indent + (box + item[4:] if box else "\u2022 " + body[2:])
         else:
             heading = _HEADING.match(body)
             if heading and body[heading.end():].strip():
                 line = indent + "**" + body[heading.end():].strip().replace("**", "") + "**"
-        lines.append(line)
-    joined = "\n".join(lines)
-    spans: List[Tuple[str, bool]] = []
-    pos = 0
-    for match in _MARKED.finditer(joined):
-        if match.start() > pos:
-            spans.append((joined[pos:match.start()], False))
-        if match.group(1) is not None:
-            spans.append((match.group(1), False))
-        else:
-            spans.append((match.group(2).replace("`", ""), True))
-        pos = match.end()
-    if pos < len(joined):
-        spans.append((joined[pos:], False))
-    return tuple(spans)
+        if line or not lines or lines[-1]:
+            lines.append(line)
+    return _inline_spans("\n".join(lines))
 
 
 def plain_answer(text: str) -> str:

@@ -526,6 +526,16 @@ class ElicitationServer:
                     pass
 
             def do_POST(self) -> None:
+                # Read the body before any refusal: with unread bytes left in the
+                # socket, Windows resets the connection and the answer is lost.
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    length = 0
+                try:
+                    raw = self.rfile.read(max(0, min(length, MAX_HTTP_BODY + 1)))
+                except OSError:
+                    return
                 if self.path.rstrip("/") != "/elicit":
                     self._reply(404, {"action": "decline"})
                     return
@@ -545,15 +555,10 @@ class ElicitationServer:
                 if owner._closed:
                     self._reply(503, {"action": "decline"})
                     return
-                try:
-                    length = int(self.headers.get("Content-Length") or "0")
-                except ValueError:
-                    length = 0
                 if length <= 0 or length > MAX_HTTP_BODY:
                     self._reply(400, {"action": "decline"})
                     return
                 try:
-                    raw = self.rfile.read(length)
                     payload = json.loads(raw.decode("utf-8"))
                 except (UnicodeDecodeError, ValueError, OSError):
                     self._reply(400, {"action": "decline"})

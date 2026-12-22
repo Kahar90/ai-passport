@@ -6,7 +6,7 @@ import math
 import time
 from typing import Any, Callable, Optional
 
-import numpy as np
+from .arrays import np
 
 from .audio import create_opus_decoder
 

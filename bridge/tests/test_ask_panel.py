@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from bridge.ask import AskConversation, AskImage, AskResult, AskSource, AskTurn
 from bridge.ask_panel import (
+    ACTIVITY_TEXT,
     ERROR_TEXT,
     NOTICE_TEXT,
     REPLACE_ERROR_TEXT,
@@ -40,6 +41,12 @@ def make_conversation(text="hello", editable=True, turns=()):
     for turn in turns:
         conversation = conversation.after(turn.question, AskResult(turn.mode, turn.answer))
     return conversation
+
+
+def labels(widget):
+    """Every text under a window."""
+    own = [str(widget.cget("text"))] if "text" in widget.keys() else []
+    return own + [text for child in widget.winfo_children() for text in labels(child)]
 
 
 class AskTurnFieldTests(unittest.TestCase):
@@ -898,6 +905,21 @@ class ScopeRenderTests(unittest.TestCase):
         panel = self._render(view)
         self.assertIsNotNone(panel._scope_label)
         self.assertEqual(panel._scope_label.cget("text"), "")
+
+    def test_corner_pictures_are_drawn_once(self):
+        panel = self._render(PanelView(mode="compact", conversation=make_conversation()))
+        first = panel._rounded_photo(20, 20, 4, "#ffffff")
+        count = len(panel._photos)
+        self.assertIs(panel._rounded_photo(20, 20, 4, "#ffffff"), first)
+        self.assertEqual(len(panel._photos), count)
+
+    def test_says_when_hermes_waits_for_an_ok(self):
+        view = reduce(PanelView(mode="compact", conversation=make_conversation()), ("thinking", "go"))
+        self.assertEqual(reduce(view, ("activity", "waiting")).activity, "waiting")
+        for state, text in ACTIVITY_TEXT.items():
+            with self.subTest(state):
+                panel = self._render(reduce(view, ("activity", state)))
+                self.assertIn(text, labels(panel._top))
 
     def test_long_scope_label_is_truncated(self):
         conversation = make_conversation()

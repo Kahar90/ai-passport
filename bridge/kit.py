@@ -67,7 +67,8 @@ _ROLES: Dict[str, Tuple[Tuple[str, ...], float, str]] = {
     "small_strong": (("Segoe UI Variable Small Semibol", "Segoe UI Semibold"), 12.5, "normal"),
     "button": (("Segoe UI Variable Text Semibold", "Segoe UI Semibold"), 13, "normal"),
     "key": (("Segoe UI Variable Small Semibol", "Segoe UI Semibold"), 10.5, "normal"),
-    "input": (("Segoe UI Variable Text", "Segoe UI"), 14, "normal"),
+    # Plain Segoe UI: without Arabic letters, Variable puts Arabic words in the wrong order.
+    "input": (("Segoe UI",), 14, "normal"),
     "code": (("Segoe UI Variable Display Semib", "Segoe UI Semibold"), 30, "normal"),
 }
 

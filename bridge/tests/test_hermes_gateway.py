@@ -479,6 +479,37 @@ class DesktopGatewayTests(unittest.TestCase):
             finally:
                 feeder.join(timeout=5.0)
 
+    def test_an_approval_may_take_longer_than_the_idle_limit(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "tool.needs_approval", {}),
+            _event("sess-1", "adm-1", "session.info", {}),  # says nothing about the wait
+        ])
+
+        def feed():
+            time.sleep(0.6)
+            ws.push(_event("sess-1", "adm-1", "message.complete", {"text": "done"}))
+
+        feeder = threading.Thread(target=feed)
+        with mock.patch.object(hg, "TURN_IDLE_TIMEOUT", 0.2):
+            feeder.start()
+            try:
+                self.assertEqual(self._run_ask(ws), "done")
+            finally:
+                feeder.join(timeout=5.0)
+
+    def test_quiet_after_the_approval_still_times_out(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "tool.needs_approval", {}),
+            _event("sess-1", "adm-1", "tool.progress", {}),
+        ])
+        with mock.patch.object(hg, "TURN_IDLE_TIMEOUT", 0.2):
+            with self.assertRaises(hg.GatewayError):
+                self._run_ask(ws)
+
     # -- concurrency / no duplicates ---------------------------------------
 
     def test_tools_reload_is_sent_before_the_prompt(self):

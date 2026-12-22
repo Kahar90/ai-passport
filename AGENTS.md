@@ -301,3 +301,20 @@ word changes. If the screen shows **Hermes is offline**, go through
 
 The log at `%LOCALAPPDATA%\Passport\bridge.log` holds event names and
 numbers, never the user's words. It's safe to read and quote.
+
+## Lessons for changing the code
+
+- After a cleanup, run the real app too, with the
+  [verify-passport](.claude/skills/verify-passport/SKILL.md) skill. All 1,947
+  tests once passed while **Set up Passport** couldn't open.
+- Read and write `config.json` only through `bridge/config.py` (`read_raw`,
+  `set_key`, `save`). It keeps a backup and the settings it doesn't know.
+- Import numpy with `from .arrays import np`. A plain `import numpy` reserves
+  600 MB of memory.
+- **Segoe UI Variable** has no Arabic letters, and Windows then shows the words
+  in the wrong order. Use plain **Segoe UI** for text that the user or Hermes
+  writes.
+- Tk calls from another thread wait about a second each once the window loop
+  has ended. Send them to the Tk thread, and stop them when Passport quits.
+- Read the body of an HTTP request before you refuse it. With unread bytes
+  left, Windows resets the connection and the caller never sees the answer.

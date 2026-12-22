@@ -182,6 +182,9 @@ class FastSession:
         self._carry = b""
         self._last_audio = b""
         self.failure = FAIL_UNKNOWN
+        self.loudest = 0.0
+        # Nothing louder than a quiet room, so a second pass won't find words.
+        self.silent = False
 
     @property
     def cancel_event(self) -> threading.Event:
@@ -726,6 +729,7 @@ class FastDictation:
         level = _rms(block)
         session._segment_pcm.extend(block)
         session._levels.append(level)
+        session.loudest = max(session.loudest, level)
         session._quiet_samples = (
             session._quiet_samples + ENERGY_BLOCK_SAMPLES if level <= self._quiet_rms else 0
         )
@@ -880,6 +884,7 @@ class FastDictation:
                 return
             session._segment_pcm.extend(leftover)
             session._levels.append(_rms(leftover))
+            session.loudest = max(session.loudest, session._levels[-1])
         if session._levels and not self._send_prefix(session, len(session._levels)):
             session.discard_audio()
             return
@@ -898,6 +903,7 @@ class FastDictation:
             or len(text) > MAX_FAST_RESULT_CHARS
             or not _is_supported_text(text)
         ):
+            session.silent = not text and session.loudest <= self._quiet_rms
             self._fail_session(session, FAIL_EMPTY_RESULT)
             session.discard_audio()
             return

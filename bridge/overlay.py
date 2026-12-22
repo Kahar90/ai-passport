@@ -106,6 +106,13 @@ EDIT_RESULTS = {
         "Hermes is offline. Start Hermes Desktop, then try again.",
         "Hermes offline",
     ),
+    "no_speech": (
+        "No words heard",
+        "Hold \u25bc and try again",
+        True,
+        "Nothing was sent. Hold \u25bc and say it again.",
+        "No words",
+    ),
     "hermes_failed": (
         "No answer",
         "Hermes couldn't finish. Try again",

@@ -554,6 +554,13 @@ class FastDictationTests(unittest.TestCase):
         session, result = self.run_session(engine, speech(2))
         self.assertIsNone(result)
         self.assertEqual(session.failure, FAIL_EMPTY_RESULT)
+        self.assertFalse(session.silent)  # it was loud, so a second pass is worth it
+
+    def test_a_quiet_room_counts_as_silent(self):
+        engine = self.build_engine(factory=WorkerFactory(responses=["", "", ""]))
+        session, result = self.run_session(engine, silence(10))
+        self.assertIsNone(result)
+        self.assertTrue(session.silent)
 
     def test_failures_and_bad_results_fail_back(self):
         factory = WorkerFactory(load_error=WorkerError("load"))

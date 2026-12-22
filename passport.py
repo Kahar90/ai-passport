@@ -556,6 +556,8 @@ class TrayLauncher:
                 self._interrupt_ask_voice()
             if event == "recording_lost":
                 self._recording_lost(bool(number), generation)
+            if event == "hermes_waiting":
+                self._needs_ok(generation)
             if event == "hermes_unavailable":
                 with self._state_lock:
                     if generation == self._generation:
@@ -658,8 +660,21 @@ class TrayLauncher:
             )
         )
 
-    def _edit_failure(self) -> Tuple[str, str]:
+    def _needs_ok(self, generation: int) -> None:
+        """Hermes stopped to ask for permission, which only its own window can give."""
+        with self._state_lock:
+            if generation != self._generation:
+                return
+            self._status = "Hermes needs your OK"
+        self._notify_change()
+        self._notify("Hermes needs your OK. Open Hermes Desktop to answer.")
+
+    def _edit_failure(self, reason: Any = 0) -> Tuple[str, str]:
         """The status and the notice for a request that failed."""
+        if reason == protocol.FAILED_NO_SPEECH:
+            from bridge.ask_panel import UNHEARD_TEXT
+
+            return "No words heard", UNHEARD_TEXT
         from bridge.hermes_asker import failure_text, is_offline
 
         code = self._hermes_code
@@ -749,7 +764,7 @@ class TrayLauncher:
                 "Select the text to edit before speaking your instruction."
             )
         elif code == protocol.STATUS_EDIT_FAILED:
-            text, notice = self._edit_failure()
+            text, notice = self._edit_failure(value)
             with self._state_lock:
                 if generation is not None and generation != self._generation:
                     return
@@ -806,7 +821,9 @@ class TrayLauncher:
                 self._status = text
             self._notify_change()
             self._notify(
-                f"{text}. Your audio was kept. Choose Recover last dictation to try again."
+                "Passport heard no words. If you did talk, choose Recover last dictation."
+                if reason == protocol.FAILED_NO_SPEECH
+                else f"{text}. Your audio was kept. Choose Recover last dictation to try again."
             )
 
     def on_dictation_status(self, status: Any) -> None:
@@ -2431,6 +2448,14 @@ class AskPanelController:
         if state in ("working", "waiting"):
             # Status-only updates from the Hermes gateway. They must never
             # call interrupt(): that would cancel the turn they describe.
+            turn_epoch = self._epoch
+
+            def note() -> None:
+                view = self._view_state()
+                if self._epoch == turn_epoch and view.busy and view.activity != state:
+                    self._apply(("activity", state), False)
+
+            self._schedule(note)
             return
         if state == "thinking":
             live = self._live
@@ -2591,7 +2616,7 @@ class AskPanelController:
 
     def _open_image(self, image: Any, tries: int = OPEN_TRIES) -> None:
         self.interrupt()
-        pipeline = self._current_pipeline()
+        pipeline = self._current_pipeline() or self._ensure_local_pipeline()
         if pipeline is None:
             self._apply(("notice", STARTING_TEXT), False)
             return
@@ -2613,7 +2638,7 @@ class AskPanelController:
 
     def _open_snapshot(self, snapshot: Any, tries: int = OPEN_TRIES) -> None:
         self.interrupt()
-        pipeline = self._current_pipeline()
+        pipeline = self._current_pipeline() or self._ensure_local_pipeline()
         if pipeline is None:
             self._apply(("notice", STARTING_TEXT), False)
             return
@@ -2830,9 +2855,9 @@ class AskPanelController:
                 return
             self._ask_again(payload.strip())
         elif action == "retry":
-            from bridge.ask_panel import REPLACE_ERRORS
+            from bridge.ask_panel import NO_RETRY_ERRORS
 
-            if self._view_state().error in REPLACE_ERRORS:
+            if self._view_state().error in NO_RETRY_ERRORS:
                 return
             question = self._last_question
             if question:

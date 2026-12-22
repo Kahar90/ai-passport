@@ -134,6 +134,13 @@ class StandInFocus:
         doc = HOLDER.get("document")
         return doc.hwnd if doc is not None else 0
 
+    def clock(self) -> int:
+        return int(time.monotonic() * 1000)
+
+    def untouched_since(self, moment: int) -> bool:
+        """Only what the run does to the document counts, not the real keyboard."""
+        return HOLDER.get("touched", 0) <= moment
+
 
 class StandInSelection:
     def capture(self):
@@ -319,6 +326,7 @@ class StandInHermes:
         self.tool = None
         self.delay = 0.05
         self.fail = None  # (how, after this many words), for the next answer only
+        self.approved = threading.Event()
         self.sockets: set = set()
 
     def start(self) -> None:
@@ -443,6 +451,15 @@ class StandInHermes:
                         event("message.delta", text=word)
                         if stop.wait(self.delay):
                             break
+                    if fail and fail[0] == "approval":
+                        event("approval.request", name="terminal")
+                        while not (self.approved.wait(0.05) or stop.is_set()):
+                            pass
+                        self.approved.clear()
+                        for word in words[fail[1]:]:
+                            event("message.delta", text=word)
+                            if stop.wait(self.delay):
+                                break
                     if fail and fail[0] == "hang":  # deaf never ends, not even when stopped
                         stop.wait()
                     if stop.is_set() and not (fail and fail[0] == "deaf"):
@@ -639,13 +656,16 @@ def text_target(window: str):
     return boxes[0][0]
 
 
-def type_text(text: str, window: str, clear: bool) -> str:
+def type_text(text: str, window: str, clear: bool, paste: bool = False) -> str:
     box = text_target(window)
     if str(box.cget("state")) != "normal":
         raise RuntimeError("the text box is disabled right now, so a user could not type")
     box.focus_force()
     if clear:
         box.delete(0 if isinstance(box, tk.Entry) else "1.0", "end")
+    if paste:  # as Ctrl+V does, without the user's clipboard
+        box.insert("insert", text)
+        return f"pasted {len(text)} characters"
     for char in text:
         if ord(char) > 0xFF:  # no key on this keyboard; insert it as an input method does
             box.insert("insert", char)
@@ -772,7 +792,7 @@ def command(request: dict):
     if name == "click":
         return on_tk(lambda: click(request["text"], window))
     if name == "type":
-        return on_tk(lambda: type_text(request["text"], window, request.get("clear", False)))
+        return on_tk(lambda: type_text(request["text"], window, request.get("clear", False), request.get("paste", False)))
     if name == "key":
         return on_tk(lambda: press_key(request["key"], window))
     if name == "shot":
@@ -780,6 +800,7 @@ def command(request: dict):
     if name == "document":
         if request.get("text") is not None:
             on_tk(lambda: document().set(request["text"], request.get("select", False)))
+            HOLDER["touched"] = int(time.monotonic() * 1000)
         return on_tk(lambda: {"text": document().content(), "selected": document().selected()})
     if name == "menu":
         return menu(request.get("path") or [])
@@ -806,6 +827,8 @@ def command(request: dict):
             HERMES.tool = tuple(request["tool"])
         if request.get("restart"):
             HERMES.restart()
+        if request.get("approve"):
+            HERMES.approved.set()
         if request.get("fail"):
             HERMES.fail = (request["fail"], int(request.get("after") or 0))
         if request.get("delay") is not None:

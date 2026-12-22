@@ -12,6 +12,7 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+import unicodedata
 import webbrowser
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -49,9 +50,16 @@ _GCL_STYLE, _CS_VREDRAW, _CS_HREDRAW = -26, 1, 2
 PANEL_MARGIN = 12
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 ERROR_TEXT = "Couldn't get an answer. Try again."
+ACTIVITY_TEXT = {
+    "working": "Working on it\u2026",
+    "waiting": "Hermes needs your OK. Open Hermes Desktop to answer.",
+}
 REPLACE_ERROR_TEXT = "Couldn't replace the selection. Answer copied."
 REPLACE_NOT_COPIED_TEXT = "Couldn't replace the selection."
+UNHEARD_TEXT = "Passport heard no words. Hold \u25bc and say it again."
 REPLACE_ERRORS = frozenset((REPLACE_ERROR_TEXT, REPLACE_NOT_COPIED_TEXT))
+# Try again would send the last question once more, which is not what failed here.
+NO_RETRY_ERRORS = REPLACE_ERRORS | {UNHEARD_TEXT}
 MODES = frozenset(("closed", "compact", "expanded"))
 NOTICE_TEXT = "Select some text first, then press Ctrl+Alt+/."
 STARTING_TEXT = "Passport is still starting."
@@ -146,6 +154,7 @@ class PanelView:
     hands_free_hint: Optional[str] = None
     scope_label: Optional[str] = None
     partial: str = ""
+    activity: Optional[str] = None  # "working" with a tool, or "waiting" for the user
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -288,6 +297,7 @@ def reduce(view: PanelView, event: Any) -> PanelView:
             view,
             pending=question,
             partial="",
+            activity=None,
             busy=True,
             replacing=False,
             listening=False,
@@ -312,8 +322,12 @@ def reduce(view: PanelView, event: Any) -> PanelView:
         )
     if kind == "stream":
         if view.busy and view.pending and isinstance(payload, str):
-            return replace(view, partial=payload)
+            return replace(view, partial=payload, activity=None)
         return view
+    if kind == "activity":
+        if not view.busy or view.activity == payload:
+            return view
+        return replace(view, activity=payload)
     if kind == "thinking":
         if not isinstance(payload, str):
             return view
@@ -324,6 +338,7 @@ def reduce(view: PanelView, event: Any) -> PanelView:
             view,
             pending=question,
             partial="",
+            activity=None,
             busy=True,
             replacing=False,
             listening=False,
@@ -353,6 +368,7 @@ def reduce(view: PanelView, event: Any) -> PanelView:
             conversation=conversation,
             pending=None,
             partial="",
+            activity=None,
             busy=False,
             replacing=False,
             listening=False,
@@ -374,6 +390,7 @@ def reduce(view: PanelView, event: Any) -> PanelView:
         message = payload.strip() if isinstance(payload, str) else ""
         return replace(
             view,
+            activity=None,
             busy=False,
             replacing=False,
             listening=False,
@@ -401,18 +418,76 @@ def reduce(view: PanelView, event: Any) -> PanelView:
 _AMOUNT = re.compile(r"^[^A-Za-z0-9]{0,3}(?:USD|IDR|EUR|SGD|Rp)?\s?-?[\d.,]+\s?(?:%|[A-Za-z]{1,4})?$")
 
 
-def table_widths(cells: List[List[int]], room: int, least: int) -> List[int]:
-    """Give short columns what they need and share the rest between the long ones."""
+def right_to_left(text: str) -> str:
+    """Tell Windows that this line starts at the right, whatever its first and last words are."""
+
+    return f"\u202b{text}\u202c"
+
+
+def shown_question(question: str, whole: bool = False) -> str:
+    """The start of a long question, so a pasted page never pushes the answer off the screen."""
+
+    lines, letters = (12, 1200) if whole else (4, 280)
+    kept = "\n".join(question.split("\n")[:lines])
+    if len(kept) > letters:
+        kept = kept[:letters].rsplit(None, 1)[0]
+    return question if len(kept) >= len(question.rstrip()) else kept.rstrip() + "\u2026"
+
+
+def has_right_to_left(text: str) -> bool:
+    return any("\u0590" <= letter <= "\u08ff" or "\ufb1d" <= letter <= "\ufefc" for letter in text)
+
+
+def reads_right_to_left(text: str) -> bool:
+    """Whether the first letter belongs to a right-to-left script."""
+
+    for letter in text:
+        kind = unicodedata.bidirectional(letter)
+        if kind in ("R", "AL"):
+            return True
+        if kind == "L":
+            return False
+    return False
+
+
+def wrap_words(text: str, measure: Callable[[str], int], room: int) -> List[str]:
+    """Break a line where a text box would. A word longer than a row keeps its own row."""
+
+    rows: List[str] = []
+    row = ""
+    for word in text.split(" "):
+        longer = f"{row} {word}" if row else word
+        if row.strip() and measure(longer) > room:
+            rows.append(row)
+            longer = word
+        row = longer
+    rows.append(row)
+    return rows
+
+
+def table_widths(
+    cells: List[List[int]], room: int, least: int, words: Optional[List[int]] = None
+) -> Optional[List[int]]:
+    """Give short columns what they need and share the rest between the long ones.
+
+    ``words`` holds the longest word of each column. Without room for those,
+    words and amounts would break in the middle, so there is no answer.
+    """
 
     wanted = [max(column) + 1 for column in zip(*cells)]
+    longest = [min(word + 1, room * 2 // 5) for word in words or [0] * len(wanted)]
     least = min(least, max(1, room // max(1, len(wanted))))
-    widths: List[int] = [0] * len(wanted)
-    waiting = sorted(range(len(wanted)), key=lambda column: wanted[column])
-    while waiting:
-        share = max(least, room // len(waiting))
+    widths = [min(want, max(least, word)) for want, word in zip(wanted, longest)]
+    room -= sum(widths)
+    if room < 0 and words is not None:
+        return None
+    waiting = sorted(range(len(wanted)), key=lambda column: wanted[column] - widths[column])
+    while waiting and room > 0:
+        share = room // len(waiting)
         column = waiting.pop(0)
-        widths[column] = min(wanted[column], share)
-        room -= widths[column]
+        more = min(wanted[column] - widths[column], share)
+        widths[column] += more
+        room -= more
     widths[wanted.index(max(wanted))] += max(0, room)
     return widths
 
@@ -992,7 +1067,7 @@ class AskPanel:
         self._footer_key: Any = None
         self._latest_answer_widget: Optional[tk.Text] = None
         self._texts: List[Tuple[tk.Text, tk.Frame, str, Optional[int]]] = []
-        self._photos: List[Any] = []
+        self._photos: Dict[Any, Any] = {}
         self._fonts: Dict[str, tkfont.Font] = {}
 
     def px(self, value: float) -> int:
@@ -1085,6 +1160,11 @@ class AskPanel:
             "answer_strong": (answer_family, 15, "bold", "roman"),
             "code": ("Cascadia Mono" if "Cascadia Mono" in families else "Consolas", 13, "normal", "roman"),
             "cell": (answer_family, 13, "normal", "roman"),
+            # Segoe UI Variable has no Arabic or Hebrew. Windows then borrows another
+            # font word by word, which puts the words in the wrong order.
+            "answer_rtl": ("Segoe UI", 15, "normal", "roman"),
+            "answer_strong_rtl": ("Segoe UI", 15, "bold", "roman"),
+            "cell_rtl": ("Segoe UI", 13, "normal", "roman"),
             "cell_head": (strong_family, 12, strong_weight, "roman"),
             "muted": ("Segoe UI", 12, "normal", "roman"),
             "quote": ("Segoe UI", 12, "normal", "italic"),
@@ -1268,7 +1348,7 @@ class AskPanel:
         self._turn_canvas = None
         self._latest_answer_widget = None
         self._texts = []
-        self._photos = []
+        self._photos = {}
         self._guard.restore()
 
     def activate(self) -> None:
@@ -1792,6 +1872,9 @@ class AskPanel:
 
         width = max(1, int(width))
         height = max(1, int(height))
+        key = (width, height, int(radius), color)
+        if key in self._photos:
+            return self._photos[key]
         ss = SUPERSAMPLE
         big = Image.new("RGBA", (width * ss, height * ss), (0, 0, 0, 0))
         draw = ImageDraw.Draw(big)
@@ -1801,7 +1884,7 @@ class AskPanel:
         )
         small = big.resize((width, height), Image.LANCZOS)
         photo = ImageTk.PhotoImage(small, master=self._root)
-        self._photos.append(photo)
+        self._photos[key] = photo
         return photo
 
     def _thumbnail_photo(self, image: Any, inner_width: int) -> Any:
@@ -1842,7 +1925,7 @@ class AskPanel:
             )
             small = out.resize((width, height), Image.LANCZOS)
             photo = ImageTk.PhotoImage(small, master=self._root)
-            self._photos.append(photo)
+            self._photos["thumbnail"] = photo
             return photo
         except Exception:
             return None
@@ -2196,9 +2279,12 @@ class AskPanel:
             line = self._fonts["question"].metrics("linespace")
             middle = max(0, (line - int(glyph.cget("height"))) // 2 + self.px(1))
             glyph.pack(side="left", anchor="n", padx=(0, self.px(8)), pady=(middle, 0))
+        asked = shown_question(
+            question_override if question_override is not None else turn.question, max_lines is None
+        )
         question = tk.Label(
             question_row,
-            text=question_override if question_override is not None else turn.question,
+            text=right_to_left(asked) if reads_right_to_left(asked) else asked,
             font=self._fonts["question"],
             bg=CARD_BG,
             fg=QUESTION_TEXT,
@@ -2234,6 +2320,8 @@ class AskPanel:
             selectforeground="#ffffff",
         )
         answer.tag_configure("strong", font=self._fonts["answer_strong"])
+        answer.tag_configure("strong_rtl", font=self._fonts["answer_strong_rtl"])
+        answer.tag_configure("words_rtl", font=self._fonts["answer_rtl"])
         typing = getattr(getattr(turn, "guide", None), "typing", "")
         blocks = answer_blocks(turn.answer)
         if typing:
@@ -2242,8 +2330,7 @@ class AskPanel:
             if index:
                 answer.insert("end", "\n")
             if block.kind == "text":
-                for run, bold in answer_spans(block.text):
-                    answer.insert("end", run, ("strong",) if bold else ())
+                self._insert_words(answer, block.text, width)
             else:
                 make = self._table_block if block.kind == "table" else self._code_block
                 answer.window_create("end", window=make(answer, block, width), pady=self.px(4))
@@ -2258,6 +2345,43 @@ class AskPanel:
             if getattr(turn, "used_screen", False):
                 self._add_screen_chip(row, guide=getattr(turn, "guide", None) is not None)
         return answer
+
+    def _font_for(self, role: str, text: str) -> tkfont.Font:
+        rtl = self._fonts.get(role + "_rtl")
+        return rtl if rtl is not None and has_right_to_left(text) else self._fonts[role]
+
+    def _insert_words(self, answer: tk.Text, text: str, width: int) -> None:
+        spans = answer_spans(text)
+        lines: List[List[Tuple[str, bool]]] = [[]]
+        for run, bold in spans:
+            for number, piece in enumerate(run.split("\n")):
+                if number:
+                    lines.append([])
+                lines[-1].append((piece, bold))
+        for number, line in enumerate(lines):
+            if number:
+                answer.insert("end", "\n")
+            words = "".join(piece for piece, _bold in line)
+            if reads_right_to_left(words):
+                strong = all(bold for piece, bold in line if piece.strip())
+                answer.window_create("end", window=self._right_to_left_line(answer, words, strong, width))
+                continue
+            tag = "_rtl" if has_right_to_left(words) else ""
+            for piece, bold in line:
+                answer.insert("end", piece, ("strong" + tag,) if bold else ("words" + tag,) if tag else ())
+
+    def _right_to_left_line(self, parent: tk.Text, words: str, strong: bool, width: int) -> tk.Frame:
+        """Arabic or Hebrew, wrapped here: a text box would put the words in the wrong order."""
+        font = self._fonts["answer_strong_rtl" if strong else "answer_rtl"]
+        frame = tk.Frame(parent, bg=CARD_BG, width=width)
+        for row in wrap_words(words, font.measure, width - self.px(4)):
+            tk.Label(
+                frame, text=right_to_left(row), font=font, bg=CARD_BG, fg=ANSWER_TEXT,
+                anchor="e", justify="right", bd=0, padx=0, pady=0,
+            ).pack(fill="x", pady=(0, self._answer_spacing()))
+        tk.Frame(frame, bg=CARD_BG, width=width, height=0).pack()
+        self._forward_wheel(frame)
+        return frame
 
     def _block_frame(self, parent: tk.Text, block: AnswerBlock, width: int) -> Tuple[tk.Frame, tk.Frame]:
         """A card inside the answer with its own Copy, for code and tables."""
@@ -2364,21 +2488,34 @@ class AskPanel:
 
     def _table_block(self, parent: tk.Text, block: AnswerBlock, width: int) -> tk.Frame:
         frame, body = self._block_frame(parent, block, width)
+        mirrored = reads_right_to_left(" ".join(block.rows[0]))
+        if mirrored:
+            block = replace(block, rows=tuple(row[::-1] for row in block.rows))
         gap = self.px(12)
+        everything = " ".join(" ".join(row) for row in block.rows)
+        fonts = [self._font_for("cell" if index else "cell_head", everything) for index in range(len(block.rows))]
+        words = [
+            max(font.measure(word) for font, cell in zip(fonts, column) for word in cell.split() or [""])
+            for column in zip(*block.rows)
+        ]
         widths = table_widths(
-            [[self._fonts["cell"].measure(cell) for cell in row] for row in block.rows],
+            [[font.measure(cell) for cell in row] for font, row in zip(fonts, block.rows)],
             width - self.px(26) - gap * (len(block.rows[0]) - 1),
             self.px(48),
+            words,
         )
+        if widths is None:
+            self._table_as_cards(body, block, width - self.px(26), mirrored)
+            return self._finish_block(frame, body)
         amounts = {
             column for column, cells in enumerate(zip(*block.rows[1:]))
             if any(cells) and all(not cell or _AMOUNT.match(cell) for cell in cells)
         }
         for index, row in enumerate(block.rows):
             for column, cell in enumerate(row):
-                number = column in amounts
+                number = mirrored or column in amounts
                 tk.Label(
-                    body, text=cell, font=self._fonts["cell" if index else "cell_head"], bg=BLOCK_BG,
+                    body, text=cell, font=fonts[index], bg=BLOCK_BG,
                     fg=ANSWER_TEXT if index else BLOCK_HEAD, justify="right" if number else "left",
                     anchor="ne" if number else "nw", wraplength=widths[column], bd=0, padx=0, pady=self.px(4),
                 ).grid(
@@ -2392,6 +2529,40 @@ class AskPanel:
         for column, size in enumerate(widths):
             body.grid_columnconfigure(column, minsize=size + (gap if column < len(widths) - 1 else 0))
         return self._finish_block(frame, body)
+
+    def _table_as_cards(self, body: tk.Frame, block: AnswerBlock, room: int, mirrored: bool) -> None:
+        """A table too wide for the panel, one row under the other."""
+        gap = self.px(12)
+        head, *rows = (row[::-1] for row in block.rows) if mirrored else block.rows
+        names = min(max(self._font_for("cell", name).measure(name) for name in head[1:]) + 1, room * 2 // 5)
+        line = 0
+
+        def put(text: str, font: str, color: str, column: int, span: int, wrap: int, top: int) -> None:
+            tk.Label(
+                body, text=text, font=self._font_for(font, text), bg=BLOCK_BG, fg=color,
+                justify="right" if mirrored else "left", anchor="ne" if mirrored else "nw",
+                wraplength=wrap, bd=0, padx=0, pady=self.px(1),
+            ).grid(
+                row=line, column=1 - column if mirrored and span == 1 else column, columnspan=span,
+                sticky="new", padx=(gap if mirrored else 0, 0 if mirrored else gap) if span == 1 and not column else 0,
+                pady=(top, 0),
+            )
+
+        for index, row in enumerate(rows):
+            if index:
+                tk.Frame(body, bg=BLOCK_LINE, height=1).grid(
+                    row=line, column=0, columnspan=2, sticky="ew", pady=(self.px(8), 0)
+                )
+                line += 1
+            put(row[0] or head[0], "cell_head", ANSWER_TEXT, 0, 2, room, self.px(6) if index else 0)
+            line += 1
+            for name, cell in zip(head[1:], row[1:]):
+                if cell:
+                    put(name, "cell", BLOCK_HEAD, 0, 1, names, 0)
+                    put(cell, "cell", ANSWER_TEXT, 1, 1, room - names - gap, 0)
+                    line += 1
+        body.grid_columnconfigure(int(mirrored), minsize=names + gap)
+        body.grid_columnconfigure(int(not mirrored), weight=1)
 
     def _add_screen_chip(self, parent: tk.Misc, guide: bool = False) -> None:
         row = tk.Frame(parent, bg=CARD_BG)
@@ -2421,14 +2592,16 @@ class AskPanel:
             limit = self._compact_max_lines() if view.mode == "compact" else None
             turn = AskTurn(view.pending or "", view.partial, typed=True)
             self._add_turn(parent, turn, width, limit)
-            return
+            if not view.activity:
+                return
         frame = tk.Frame(parent, bg=CARD_BG)
         frame.pack(fill="x")
-        self._newest_row = frame
-        if view.pending:
+        if not view.partial:
+            self._newest_row = frame
+        if view.pending and not view.partial:
             question = tk.Label(
                 frame,
-                text=view.pending,
+                text=shown_question(view.pending, view.mode == "expanded"),
                 font=self._fonts["question"],
                 bg=CARD_BG,
                 fg=QUESTION_TEXT,
@@ -2448,10 +2621,12 @@ class AskPanel:
         wave.pack(side="left")
         label = tk.Label(
             status,
-            text="Thinking\u2026",
+            text=ACTIVITY_TEXT.get(view.activity, "Thinking\u2026"),
             font=self._fonts["muted"],
             bg=CARD_BG,
-            fg=MUTED_TEXT,
+            fg=ANSWER_TEXT if view.activity == "waiting" else MUTED_TEXT,
+            wraplength=max(1, width - self.px(60)),
+            justify="left",
             padx=0,
             pady=0,
             bd=0,
@@ -2683,7 +2858,7 @@ class AskPanel:
         if actions is None:
             return
         latest = view.latest_turn if not view.busy or view.replacing else None
-        allow_retry = view.error is not None and view.error not in REPLACE_ERRORS
+        allow_retry = view.error is not None and view.error not in NO_RETRY_ERRORS
         latest_guide = getattr(latest, "guide", None)
         key = (
             view.error,
@@ -2969,6 +3144,8 @@ class AskPanel:
                     source_text = "\u00b7 Screen area"
                 elif conversation.rows:
                     source_text = "\u00b7 Selected cells"
+                elif getattr(conversation, "is_companion", False):
+                    source_text = ""
                 elif conversation.editable:
                     source_text = "\u00b7 Selected text"
                 else:
@@ -3084,6 +3261,7 @@ class AskPanel:
             view.listening,
             view.pending,
             view.partial,
+            view.activity,
             bool(view.error),
             inner_w,
         )
@@ -3503,7 +3681,7 @@ __all__ = [
     "NOTICE_TEXT",
     "PANEL_MARGIN",
     "PanelView",
-    "REPLACE_ERRORS",
+    "NO_RETRY_ERRORS",
     "REPLACE_ERROR_TEXT",
     "REPLACE_NOT_COPIED_TEXT",
     "STARTING_TEXT",

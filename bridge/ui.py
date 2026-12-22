@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from . import kit as k
+from . import config, kit as k
 from .kit import Button, Card, Device, Keycap, Kit, Spinner, Switch
 from .overlay import (
     EDIT_ACTIVE_PHASES,
@@ -169,6 +169,9 @@ class Ui:
         self.post(self._quit)
 
     def _quit(self) -> None:
+        if self._setup is not None:
+            # A pairing that waits for its code would keep the process alive.
+            self._setup.stop()
         self._cleanup()
         self.root.quit()
 
@@ -788,6 +791,10 @@ class SetupWindow:
         self._busy = kit.label(foot, role="body", color=k.MUTED)
         self.button = Button(foot, kit, "Continue", self._submit, "primary")
         self.top.bind("<Return>", self._on_return)
+        typed = tk.StringVar(self.top)
+        typed.trace_add("write", lambda *_: self.top.after_idle(self._keep_name_short))
+        self.entry.configure(textvariable=typed)
+        self._typed = typed
 
         self._step: Optional[Step] = None
         self._view: Optional[HomeView] = None
@@ -878,6 +885,15 @@ class SetupWindow:
             image=self._ui.kit.icon("dot", self._ui.px(8), color),
         )
 
+    def _keep_name_short(self) -> None:
+        """The Passport has room for a short name, so stop at what it can show."""
+        if self._controller.state.step is not Step.NAME:
+            return
+        typed = self.entry.get()
+        name = config.clean_name(typed)
+        if len(name) < len(typed.strip()):
+            self.entry.delete(len(name), "end")
+
     def _on_return(self, event: Any) -> Optional[str]:
         if event.widget is self.box:
             return None
@@ -900,9 +916,12 @@ class SetupWindow:
         elif step is Step.FAILED:
             self._controller.dispatch(TryAgain())
 
-    def close(self) -> None:
-        paired = self._controller.state.step is Step.DONE
+    def stop(self) -> None:
         self._bar.stop()
         self._controller.close()
+
+    def close(self) -> None:
+        paired = self._controller.state.step is Step.DONE
+        self.stop()
         self.top.destroy()
         self._on_closed(paired)

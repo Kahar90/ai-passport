@@ -221,7 +221,7 @@ class AudioProcessor:
             raise AudioError("PCM too large")
         if not pcm:
             return b""
-        import numpy as np
+        from .arrays import np
 
         raw = np.frombuffer(pcm, dtype="<i2")
         if self._gain == 1.0:

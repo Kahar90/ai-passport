@@ -29,7 +29,9 @@ Preconditions:
 - **Handset hears back.** Run `v sent passport --run NAME`. The last lines are `DONE`, `TRANSCRIBING` and `TYPED`, and the `TYPED` value is the number of characters.
 - **Window shows it.** Run `v open --run NAME` and `v wait "Last dictation" --run NAME`. The heading is `Typed N characters`.
 - **Cancel.** In a new run, run `v speak "Do not type this." --cancel --run NAME`. `v document` stays empty, and `v log` ends with `recording_stopped` and has no `transcribing` line.
-- **No speech.** Run `v speak --silence --run NAME`, then `v wait --log "event empty_text" --timeout 30 --run NAME`. `v sent passport` ends with `FAILED` and value 4. `v sent notifications` says `Failed: No speech`. The main window and `v menu` both offer `Recover last dictation`.
+- **No speech.** Run `v speak --silence --run NAME`, then `v wait --log "event empty_text" --timeout 30 --run NAME`. `v sent passport` ends with `FAILED` and value 4. `v sent notifications` says `Passport heard no words. If you did talk, choose Recover last dictation.` The main window and `v menu` both offer `Recover last dictation`.
+- **Two in a row.** Dictate twice without touching anything. `v document` has a space between the two. After `v document "Typed: "` or a click, the next one gets no extra space.
+- **Link lost while talking.** Run `v speak "Some words" --cut 20 --run NAME`, then `v passport on --run NAME`. `v log` shows `recording_lost`, and a second `event connected`.
 - **Proof.** Run `v shot typed --run NAME` and `v sent paste --run NAME`. The document picture shows the sentence.
 
 ## Gotchas

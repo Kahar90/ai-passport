@@ -20,6 +20,7 @@ from bridge.direct import (
     MinutesNotFoundError,
     OverlapError,
     TranscriptionError,
+    needs_space,
 )
 from bridge.protocol import (
     DictationStatus,
@@ -94,6 +95,19 @@ class FakeFocus:
 
     def current(self):
         return self.hwnd
+
+
+class TouchedFocus(FakeFocus):
+    def __init__(self, touched):
+        super().__init__()
+        self.touched = touched
+
+    def clock(self):
+        return 1000
+
+    def untouched_since(self, moment):
+        assert moment == 1000
+        return not self.touched
 
 
 class PipelineTests(unittest.TestCase):
@@ -201,6 +215,71 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(len(transcriber.paths), 1)
             self.assertIn(("fast_fallback", 2), statuses)
             pipeline.close()
+
+    def test_silent_fast_session_is_not_heard_a_second_time(self):
+        class FakeSession:
+            failure = 2
+            segment_count = 0
+            silent = True
+
+            def is_cancelled(self):
+                return False
+
+            def cancel(self):
+                pass
+
+            def wait_result(self, timeout=None):
+                return None
+
+        transcriber = FakeTranscriber(text="file text")
+        paster = FakePaster()
+        pipeline, statuses = self.make(transcriber=transcriber, paster=paster)
+        self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: True, session=FakeSession()))
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual((transcriber.paths, paster.texts), ([], []))
+        self.assertIn("empty_text", [name for name, _ in statuses])
+        pipeline.close()
+
+    def dictate_twice(self, focus, texts=("One.", "Two."), window=7):
+        paster = FakePaster()
+        transcriber = FakeTranscriber(text=texts[0])
+        pipeline, _ = self.make(transcriber=transcriber, paster=paster, focus=focus)
+        self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: True))
+        self.assertTrue(pipeline.wait_idle(5.0))
+        focus.hwnd, transcriber.text = window, texts[1]
+        self.assertTrue(pipeline.submit([b"\x01"], 2, window, lambda t: True))
+        self.assertTrue(pipeline.wait_idle(5.0))
+        pipeline.close()
+        return paster.texts
+
+    def test_a_dictation_right_behind_another_starts_with_a_space(self):
+        self.assertEqual(self.dictate_twice(TouchedFocus(False)), ["One.", " Two."])
+
+    def test_no_space_once_the_user_typed_or_clicked(self):
+        self.assertEqual(self.dictate_twice(TouchedFocus(True)), ["One.", "Two."])
+
+    def test_no_space_in_another_window(self):
+        self.assertEqual(self.dictate_twice(TouchedFocus(False), window=9), ["One.", "Two."])
+
+    def test_no_space_when_the_focus_cannot_tell(self):
+        self.assertEqual(self.dictate_twice(FakeFocus()), ["One.", "Two."])
+
+    def test_which_texts_need_a_space(self):
+        for before, text, expected in (
+            (".", "Next", True),
+            ("d", "and", True),
+            (".", "\"Quoted", True),
+            ("\u0629", "\u0648", True),  # Arabic
+            ("", "First", False),
+            ("\n", "Next", False),
+            ("d", ", and", False),
+            ("d", ".", False),
+            ("(", "inside", False),
+            ("\u3002", "\u4f60", False),  # Chinese
+            ("\u0e01", "\u0e02", False),  # Thai
+        ):
+            with self.subTest(before=before, text=text):
+                self.assertEqual(needs_space(before, text), expected)
 
     def test_focus_change_skips_paste(self):
         transcriber = FakeTranscriber()

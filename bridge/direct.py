@@ -75,7 +75,13 @@ from .guide import (
     wrong_controls,
 )
 from .hermes_asker import failure_text, is_offline
-from .protocol import STATUS_FAILED, TYPE_DONE, DictationStatus, status_packet
+from .protocol import (
+    FAILED_NO_SPEECH,
+    STATUS_FAILED,
+    TYPE_DONE,
+    DictationStatus,
+    status_packet,
+)
 from .status import status_from_direct_event
 from .voice_level import VoiceMeter
 
@@ -95,6 +101,8 @@ CREATE_NO_WINDOW = 0x08000000
 FAILED_DIR_NAME = "failed"
 FAILED_WAV_KEEP = 5
 SILENT_SUFFIX = "_silent"
+# Our own Ctrl+V reaches Windows a moment after it is sent. Nobody reacts this fast.
+OWN_PASTE_MS = 250
 MAX_FAILED_WAV_BYTES = MAX_PCM_BYTES + 4096
 FAILED_COPY_CHUNK_BYTES = 65_536
 MAX_TASK_CONTEXT_CHARS = 400
@@ -367,6 +375,43 @@ class WindowsForegroundTracker:
             return int(handle or 0)
         except Exception:
             return 0
+
+    def clock(self) -> int:
+        """Milliseconds on the clock that Windows uses for keys and clicks."""
+
+        return int(ctypes.windll.kernel32.GetTickCount()) & 0xFFFFFFFF
+
+    def untouched_since(self, moment: int) -> bool:
+        """Whether no key or mouse was used since ``moment``, apart from our own paste."""
+
+        try:
+            last = _LastInput(ctypes.sizeof(_LastInput), 0)
+            if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(last)):
+                return False
+        except Exception:
+            return False
+        later = (last.tick - moment) & 0xFFFFFFFF
+        return later <= OWN_PASTE_MS or later > 0x7FFFFFFF
+
+
+class _LastInput(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("tick", ctypes.c_uint32)]
+
+
+def _uses_spaces(letter: str) -> bool:
+    """False for Chinese, Japanese and Thai, which are written without them."""
+
+    return not (
+        "\u0e00" <= letter <= "\u0eff" or "\u3000" <= letter <= "\u9fff" or "\uff00" <= letter <= "\uffef"
+    )
+
+
+def needs_space(before: str, text: str) -> bool:
+    """Whether a dictation that lands right behind another one starts with a space."""
+
+    if not before or not text or before[-1].isspace() or not text[0].isalnum() and text[0] not in "\"'(\u201c\u2018":
+        return False
+    return before[-1] not in "([{/\u201c\u2018" and _uses_spaces(before[-1]) and _uses_spaces(text[0])
 
 
 CF_UNICODETEXT = 13
@@ -1316,6 +1361,7 @@ class DirectPipeline:
         self._active_fast_session: Any = None
         self._active_dictation_session: Any = None
         self._transcript_last = 0.0
+        self._last_typed: Optional[tuple] = None
         # Last, so nobody can use a half-built pipeline.
         attach = getattr(on_conversation, "attach_pipeline", None)
         if callable(attach):
@@ -1610,6 +1656,25 @@ class DirectPipeline:
         if skip_event is not None and skip_event.is_set():
             return text, "skipped"
         return holder["text"], holder["outcome"]
+
+    def _follows_on(self, window: int, text: str) -> bool:
+        """Whether the cursor still sits right behind the words typed last."""
+
+        if self._last_typed is None:
+            return False
+        last_window, before, moment = self._last_typed
+        try:
+            return (
+                last_window == window
+                and needs_space(before, text)
+                and self._focus.untouched_since(moment) is True
+            )
+        except Exception:
+            return False
+
+    def _remember_paste(self, window: int, text: str) -> None:
+        clock = getattr(self._focus, "clock", None)
+        self._last_typed = (window, text[-1:], clock()) if callable(clock) else None
 
     def _keep_failed_wav(self, wav_path: Optional[str], silent: bool = False) -> None:
         if self._failed_dir is None or wav_path is None:
@@ -2480,9 +2545,17 @@ class DirectPipeline:
             preview = "".join(pieces)
             self._companion_event("stream", {"text": preview})
 
+        asked_user = False
+
         def on_state(state: str) -> None:
+            nonlocal asked_user
+            if pieces:  # nothing may follow for a while, so show the last words too
+                self._companion_event("stream", {"text": "".join(pieces)})
             if state in ("working", "waiting"):
                 self._ask_state(state, instruction)
+            if state == "waiting" and not asked_user:
+                asked_user = True
+                self._status("hermes_waiting", 0)
 
         return on_chunk, on_state
 
@@ -2543,7 +2616,10 @@ class DirectPipeline:
 
         hermes_offline = {"active": False, "code": 0}
 
-        def fail() -> None:
+        unheard = False
+
+        def fail(reason: int = 0) -> None:
+            nonlocal unheard
             try:
                 cancelled = not valid()
             except Exception:
@@ -2551,8 +2627,13 @@ class DirectPipeline:
             if cancelled:
                 emit("cancelled", 0)
                 return
-            emit("edit_failed", 0)
-            if ask_job and ask_live() and not hermes_offline["active"]:
+            unheard = reason == FAILED_NO_SPEECH
+            emit("edit_failed", reason)
+            if ask_live() and unheard:
+                from .ask_panel import UNHEARD_TEXT
+
+                self._ask_state("failed", UNHEARD_TEXT)
+            elif ask_job and ask_live() and not hermes_offline["active"]:
                 self._ask_state("failed", None)
 
         def hermes_unavailable(exc: Optional[BaseException] = None, code: int = 0) -> None:
@@ -3060,9 +3141,11 @@ class DirectPipeline:
                 if not valid():
                     emit("cancelled", 0)
                     return
+            if isinstance(instruction, str) and not instruction.strip():
+                fail(FAILED_NO_SPEECH)
+                return
             if (
                 not isinstance(instruction, str)
-                or not instruction
                 or len(instruction) > MAX_TEXT_CHARS
                 or not _is_supported_text(instruction)
             ):
@@ -3587,6 +3670,8 @@ class DirectPipeline:
                     )
                 else:
                     terminal = _EDIT_PROGRESS_OUTCOMES.get(last_event)
+                    if unheard:
+                        terminal = ("edit_failed", "no_speech")
                     if terminal is None:
                         self._progress_cancel(progress_job)
                     else:
@@ -3616,6 +3701,8 @@ class DirectPipeline:
             or len(text) > MAX_TEXT_CHARS
             or not _is_supported_text(text)
         ):
+            if getattr(session, "silent", False) is True:
+                return ""
             self._status("fast_fallback", getattr(session, "failure", 0))
             return None
         self._status("fast_segments", getattr(session, "segment_count", 0))
@@ -3746,7 +3833,9 @@ class DirectPipeline:
                     or not _is_supported_text(text)
                 ):
                     text = None
-                if text is None:
+                if text is None and getattr(session, "silent", False) is True:
+                    text = ""
+                elif text is None:
                     emit("fast_fallback", getattr(session, "failure", 0))
                 else:
                     emit("fast_segments", session.segment_count)
@@ -3873,7 +3962,8 @@ class DirectPipeline:
             try:
                 marks["paste_start"] = time.monotonic()
                 with self._keystroke_lock:
-                    self._paster.paste(text)
+                    self._paster.paste(" " * self._follows_on(expected_hwnd, text) + text)
+                    self._remember_paste(expected_hwnd, text)
                 marks["paste_end"] = time.monotonic()
             except Exception:
                 marks["paste_end"] = time.monotonic()
