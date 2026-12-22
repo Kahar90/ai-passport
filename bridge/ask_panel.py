@@ -156,6 +156,7 @@ class PanelView:
     mode: str = "closed"
     conversation: Optional[AskConversation] = None
     pending: Optional[str] = None
+    pending_typed: bool = False
     busy: bool = False
     error: Optional[str] = None
     copied: bool = False
@@ -308,6 +309,7 @@ def reduce(view: PanelView, event: Any) -> PanelView:
         return replace(
             view,
             pending=question,
+            pending_typed=True,
             partial="",
             activity=None,
             busy=True,
@@ -349,6 +351,7 @@ def reduce(view: PanelView, event: Any) -> PanelView:
         return replace(
             view,
             pending=question,
+            pending_typed=view.busy and view.pending_typed and view.pending == question,
             partial="",
             activity=None,
             busy=True,
@@ -2711,7 +2714,7 @@ class AskPanel:
             limit = self._compact_max_lines() if view.mode == "compact" else None
             # The small panel shows the first lines only, so leave the rest for the end.
             words = view.partial if limit is None else view.partial[: limit * 200]
-            turn = AskTurn(view.pending or "", words, typed=True)
+            turn = AskTurn(view.pending or "", words, typed=view.pending_typed)
             self._add_turn(parent, turn, width, limit)
             if not view.activity:
                 return

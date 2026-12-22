@@ -26,6 +26,7 @@ _SECOND_STAGES = ("polishing", "applying", "thinking")
 _ACTIVE_PHASES = _RECORDING_PHASES + _FIRST_STAGES + _SECOND_STAGES
 _TERMINAL_PHASES = ("typed", "failed", "edited", "edit_failed")
 OUTCOMES = frozenset((
+    "waiting",
     "empty", "polished", "skipped", "timeout", "fallback", "off",
     "updated", "answered", "copied", "select_text", "error",
     "hermes_offline", "hermes_failed", "no_speech",
@@ -78,6 +79,7 @@ class DictationProgress:
         self._next_job_id = 0
         self._job_id = 0
         self._phase = "idle"
+        self._waits_for = 0  # the job in line behind another one
         self._outcome = ""
         self._transcription_s = 0.0
         self._polishing_s = 0.0
@@ -132,7 +134,13 @@ class DictationProgress:
                 transcription_s=float(transcription_s),
                 polishing_s=float(polishing_s),
                 total_s=float(total_s),
-                outcome=self._outcome if phase in _TERMINAL_PHASES or phase == "idle" else "",
+                outcome=(
+                    self._outcome
+                    if phase in _TERMINAL_PHASES or phase == "idle"
+                    else "waiting"
+                    if phase in _FIRST_STAGES and self._waits_for == self._job_id
+                    else ""
+                ),
                 can_skip=bool(can_skip),
             )
 
@@ -230,6 +238,10 @@ class DictationProgress:
             waiting = self._phase in _FIRST_STAGES and self._transcription_started is None
             return self._job_id if waiting else None
 
+    def _wait_in_line(self, job_id: int) -> None:
+        with self._lock:
+            self._waits_for = job_id
+
     def _superseded(self, job_id: int) -> bool:
         """Whether a newer job took over the display."""
 
@@ -259,6 +271,7 @@ class DictationProgress:
 
     def _start_first_stage_locked(self, phase: str) -> None:
         self._phase = phase
+        self._waits_for = 0
         self._outcome = ""
         self._transcription_s = 0.0
         self._polishing_s = 0.0

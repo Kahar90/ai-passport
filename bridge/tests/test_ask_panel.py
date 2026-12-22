@@ -869,6 +869,23 @@ class NextQuestionTests(unittest.TestCase):
         self.panel._send_waiting()
         self.assertEqual(self.sent(), ["Third?"])
 
+    def test_only_a_typed_question_has_the_keyboard_sign_while_it_is_answered(self):
+        self.step(("thinking", "First?"))  # the same question, now under way
+        self.assertTrue(self.view.pending_typed)
+        self.answered()
+        self.step(("voice_started", None))
+        self.step(("thinking", "First?"))
+        self.assertFalse(self.view.pending_typed)
+        self.step(("stream", "Some words"))
+        signs = self.words(self.panel._turns_host).count(self.panel._glyphs["typed"])
+        self.assertEqual(signs, 1)  # the first question's
+
+    def words(self, widget):
+        found = [widget.cget("text")] if widget.winfo_class() == "Label" else []
+        for child in widget.winfo_children():
+            found += self.words(child)
+        return found
+
     def test_a_spoken_question_in_line_shows(self):
         import tkinter as tk
 

@@ -324,5 +324,8 @@ numbers, never the user's words. It's safe to read and quote.
   tables are cut in `shown_block`, and their Copy keeps everything.
 - While an answer streams, draw only the newest text and only the part that
   changed. Queued redraws hold back Esc and clicks.
+- One spoken request can wait while Hermes answers. In `AskController`,
+  `interrupt()` stops the answer and drops the one that waits. Use `_settle()`
+  to make room for a new request without that.
 - Test with Latin alphabets only. Don't spend time on Arabic, Chinese or
   Japanese text.

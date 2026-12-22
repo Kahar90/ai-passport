@@ -751,6 +751,8 @@ class TrayLauncher:
                 self._state = "transcribing"
                 self._status = "Editing\u2026"
                 self._hermes_code = 0
+            if self._ask_controller is not None:
+                self._ask_controller.failure_shown = False
             with self._edit_lock:
                 self._edit_ready = False
             self._notify_change()
@@ -790,7 +792,10 @@ class TrayLauncher:
                 self._state = "edit_failed"
                 self._status = text
             self._notify_change()
-            self._notify(notice)
+            # The pill already says that it heard nothing. The panel shows the rest.
+            shown = getattr(self._ask_controller, "failure_shown", False) is True
+            if not shown and value != protocol.FAILED_NO_SPEECH:
+                self._notify(notice)
         elif code == protocol.STATUS_READY_TO_COPY:
             with self._state_lock:
                 if generation is not None and generation != self._generation:
@@ -1506,6 +1511,7 @@ class AskPanelController:
         self._escape: Any = None
         self._scale = scale
         self._panel_factory = panel_factory
+        self.failure_shown = False  # the panel shows why the last request failed
         self._load_selection = load_selection
         self._clipboard_factory = clipboard_factory
         self._post = post
@@ -2492,6 +2498,7 @@ class AskPanelController:
 
     def on_ask_failed(self, conversation: Any, question: str, reason: str) -> None:
         """Open the panel on a spoken question that Hermes couldn't answer, with Retry."""
+        self.failure_shown = True
         epoch = self._epoch
 
         def work() -> None:
@@ -2534,6 +2541,8 @@ class AskPanelController:
         elif state in ("listening", "failed", "task", "guide_end"):
             self._settle()
             self._forget_muted()
+        if state == "failed" and self._view_state().mode != "closed":
+            self.failure_shown = True
         if state in ("task", "guide_end"):
             self._schedule(self._close_handed_off)
             return

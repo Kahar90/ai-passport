@@ -1929,6 +1929,9 @@ class DirectPipeline:
             if self._busy:
                 request = self._next_request = {"dropped": False}
                 waited = self._progress_handed_off()
+                in_line = getattr(self._progress, "_wait_in_line", None)
+                if waited is not None and callable(in_line):
+                    in_line(waited)
                 wanted = validator
 
                 def validator(job: int) -> bool:
@@ -2728,13 +2731,14 @@ class DirectPipeline:
                 emit("cancelled", 0)
                 return
             unheard = reason == FAILED_NO_SPEECH
-            emit("edit_failed", reason)
+            # The panel first: what it shows needs no notification from the tray.
             if ask_live() and unheard:
                 from .ask_panel import UNHEARD_TEXT
 
                 self._ask_state("failed", UNHEARD_TEXT)
             elif ask_job and ask_live() and not hermes_offline["active"]:
                 self._ask_state("failed", None)
+            emit("edit_failed", reason)
 
         def hermes_unavailable(exc: Optional[BaseException] = None, code: int = 0) -> None:
             """Report Hermes as offline, then end the job like a failure."""

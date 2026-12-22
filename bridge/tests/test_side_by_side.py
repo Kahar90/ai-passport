@@ -22,11 +22,13 @@ from bridge.direct import (
 from bridge.overlay import EDIT_RESULTS, pill_view
 from bridge.progress import DictationProgress
 from bridge.protocol import (
+    FAILED_NO_SPEECH,
     TYPE_AUDIO,
     TYPE_CANCEL,
     TYPE_DONE,
     TYPE_END,
     TYPE_START,
+    DictationStatus,
     Packet,
 )
 from bridge.session import Receiver
@@ -94,6 +96,22 @@ class SideBySideTests(unittest.TestCase):
         self.assertTrue(first() and second())
         control.shutdown()
         self.assertFalse(first() or second())
+
+
+class FailedRequestTests(unittest.TestCase):
+    def notices(self, shown, reason=0):
+        told = []
+        launcher = passport.TrayLauncher(ask_controller=SimpleNamespace(failure_shown=True))
+        launcher.set_on_notify(lambda message, _title: told.append(message))
+        launcher.handle_dictation_status(DictationStatus.EDITING)
+        launcher._ask_controller.failure_shown |= shown
+        launcher.handle_dictation_status(DictationStatus.EDIT_FAILED(reason))
+        return len(told)
+
+    def test_a_failure_is_told_once(self):
+        self.assertEqual(self.notices(shown=False), 1)
+        self.assertEqual(self.notices(shown=True), 0)  # the panel has it
+        self.assertEqual(self.notices(False, FAILED_NO_SPEECH), 0)  # the pill has it
 
 
 class LostRecordingTests(unittest.TestCase):

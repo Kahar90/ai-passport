@@ -375,6 +375,14 @@ def pill_view(snapshot: Any) -> PillView:
             job_id=job_id,
             outcome=outcome,
         )
+    if phase == "edit_transcribing" and outcome == "waiting":
+        return PillView(
+            visible=True,
+            stage="transcribing",
+            label="Next in line",
+            job_id=job_id,
+            outcome=outcome,
+        )
     if phase == "edit_transcribing":
         return PillView(
             visible=True,
@@ -577,9 +585,13 @@ def _edit_breakdown(phase: str, outcome: str, snapshot: Any) -> BreakdownView:
         return BreakdownView(
             phase=phase,
             outcome=outcome,
-            heading="Transcribing command",
+            heading="Next in line" if outcome == "waiting" else "Transcribing command",
             total=total,
-            detail="Reading your instruction on this PC.",
+            detail=(
+                "Starts when Hermes has finished your last request."
+                if outcome == "waiting"
+                else "Reading your instruction on this PC."
+            ),
             outcome_label="In progress",
             transcription=command,
             polishing="Pending",

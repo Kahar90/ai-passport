@@ -111,7 +111,7 @@ window, so it follows you between monitors. It never takes focus.
 |---|---|
 | Hold ▲ and talk | **Recording** and the seconds so far |
 | Let go of ▲ | **Transcribing**, then **Polishing** if AI polishing is on, each with its own timer. After 5 seconds of polishing, **Use original** types the transcript without waiting. |
-| Hold ▼ and speak an edit | **Recording edit**, **Transcribing command**, then **Applying edit** |
+| Hold ▼ and say what you want | **Listening**, **Transcribing command**, then **Thinking**. While Hermes is still busy with your last request, it shows **Next in line**. |
 | Finish | **Typed** or **Updated** with the total time. A failed edit says what to do next, such as **Select text first** or **Press ▼ to retry**. |
 
 The app window keeps the times of the last dictation or edit.

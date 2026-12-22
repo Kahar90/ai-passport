@@ -21,6 +21,7 @@ from bridge.direct import (
     MinutesPolisher,
     TranscriptionError,
 )
+from bridge.overlay import pill_view
 from bridge.progress import (
     DictationProgress,
     ProgressSnapshot,
@@ -238,6 +239,16 @@ class DictationProgressTests(unittest.TestCase):
         self.assertAlmostEqual(fresh.polishing_s, 0.0)
         self.assertEqual(fresh.outcome, "")
         self.assertFalse(fresh.can_skip)
+
+    def test_a_request_in_line_says_so_until_it_starts(self):
+        progress = DictationProgress()
+        job = progress._begin_recording(edit=True)
+        progress._end_recording(job, handoff=True)
+        self.assertEqual(pill_view(progress.snapshot()).label, "Transcribing command")
+        progress._wait_in_line(job)
+        self.assertEqual(pill_view(progress.snapshot()).label, "Next in line")
+        self.assertEqual(progress._begin_transcription(edit=True, job_id=job), job)
+        self.assertEqual(pill_view(progress.snapshot()).label, "Transcribing command")
 
     def test_reset_clears_snapshot_without_reusing_job_ids(self):
         clock = FakeClock()
