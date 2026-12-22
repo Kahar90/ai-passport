@@ -40,11 +40,19 @@ SILENCE = bytes(4 * SAMPLE_RATE * 3 // 10)
 MIN_SEGMENT_SECONDS = 4.0
 PAUSE_SECONDS = 0.24
 MAX_SEGMENT_SECONDS = 8.0
+# Somebody who talks on without a pause gets a text ahead of time too, once this much is open
+# and then after each further part. At release only the end is left to hear, together with this
+# much of what came before it, so that both texts can be joined at words that they share.
+AHEAD_FROM_SECONDS = 3.0
+AHEAD_EVERY_SECONDS = 1.5
+OVERLAP_SECONDS = 1.6
+JOIN_WORDS = 3
 ENERGY_BLOCK_MS = 20
 ENERGY_BLOCK_SAMPLES = SAMPLE_RATE * ENERGY_BLOCK_MS // 1000
 ENERGY_BLOCK_BYTES = ENERGY_BLOCK_SAMPLES * SAMPLE_WIDTH
 QUIET_RMS_THRESHOLD = 100.0
 CLOSE_JOIN_SECONDS = 5.0
+WORD = r"[\w'\u2019]+"
 MAX_FAST_RESULT_CHARS = MAX_TEXT_CHARS
 
 # Why a session fell back to the full-file pass; logged as `fast_fallback <code>`.
@@ -142,6 +150,34 @@ def _resolve_boundary(left: str, right: str, probe: str) -> Optional[str]:
     return left[:end] + right[after[0].end():]
 
 
+def _join_tail(ahead: str, tail: str) -> Optional[str]:
+    """``ahead`` up to the last words that both texts share, then the rest of ``tail``.
+
+    The last word of the one and the first word of the other may be cut in half, so they
+    don't count. None when the texts differ near the seam or the place isn't certain.
+    """
+
+    before = list(re.finditer(WORD, ahead))[:-1]
+    after = list(re.finditer(WORD, tail))[1:]
+    left = [m.group().casefold() for m in before]
+    right = [m.group().casefold() for m in after]
+    hits = [
+        (i, j)
+        for i in range(len(left) - JOIN_WORDS + 1)
+        for j in range(len(right) - JOIN_WORDS + 1)
+        if left[i : i + JOIN_WORDS] == right[j : j + JOIN_WORDS]
+    ]
+    if not hits:
+        return None
+    i, j = hits[-1]
+    left_out = len(before) + 1 - (i + JOIN_WORDS)
+    if left_out > 2 or len(after) - (j + JOIN_WORDS) < left_out:
+        return None  # the tail must have something for every word that it replaces
+    if sum(hit[0] == i or hit[1] == j for hit in hits) > 1:
+        return None  # said more than once
+    return ahead[: before[i + JOIN_WORDS - 1].end()] + tail[after[j + JOIN_WORDS - 1].end() :]
+
+
 class FastSession:
     """Decoder, buffers and segment transcripts for one press."""
 
@@ -180,6 +216,8 @@ class FastSession:
         # It counts only while everything after it is surely the quiet room.
         self._early: Optional[Tuple[int, str]] = None
         self._room = Room()
+        # The same for the newest text of the open segment, whatever was said after it.
+        self._ahead: Optional[Tuple[int, str]] = None
         self._decoded_bytes = 0
         self._carry = b""
         self._last_audio = b""
@@ -270,6 +308,7 @@ class FastSession:
             self._boundary = None
             self._quiet_samples = 0
             self._early = None
+            self._ahead = None
             self._carry = b""
             self._last_audio = b""
             self._decoder = None
@@ -810,13 +849,44 @@ class FastDictation:
             split = _quietest_boundary(session._levels, minimum)
             return self._send_prefix(session, split)
         if session._room.still == EARLY_BLOCKS and max(session._levels) > self._quiet_rms:
-            text = self._recognize(session, session._carry + bytes(session._segment_pcm))
-            if text is None:
+            if not self._hear_ahead(session):
                 return False
-            session._early = (len(session._levels), text)
+            session._early = session._ahead
+        elif self._talks_on(session):
+            return self._hear_ahead(session)
         return True
 
-    def _send_prefix(self, session: FastSession, blocks: int) -> bool:
+    def _hear_ahead(self, session: FastSession) -> bool:
+        text = self._recognize(session, session._carry + bytes(session._segment_pcm))
+        if text is None:
+            return False
+        session._ahead = (len(session._levels), text)
+        return True
+
+    @staticmethod
+    def _talks_on(session: FastSession) -> bool:
+        blocks = len(session._levels)
+        known = session._ahead[0] if session._ahead else 0
+        return (
+            blocks * ENERGY_BLOCK_SAMPLES >= AHEAD_FROM_SECONDS * SAMPLE_RATE
+            and (blocks - known) * ENERGY_BLOCK_SAMPLES >= AHEAD_EVERY_SECONDS * SAMPLE_RATE
+            and not session._room.still
+            and not session._finalized  # the last run is next, so nothing may hold it up
+            and not session._pending
+        )
+
+    def _hear_tail(self, session: FastSession, ahead: Any, pcm: bytes) -> Optional[str]:
+        """The text of ``pcm`` from hearing only its end, or None to hear all of it."""
+
+        if ahead is None or len(re.findall(WORD, ahead[1])) < 2 * JOIN_WORDS:
+            return None
+        start = ahead[0] * ENERGY_BLOCK_BYTES - int(OVERLAP_SECONDS * SAMPLE_RATE) * SAMPLE_WIDTH
+        if start < SAMPLE_RATE * SAMPLE_WIDTH:  # under a second to save
+            return None
+        tail = self._recognize(session, pcm[start:])
+        return _join_tail(ahead[1], tail) if tail else None
+
+    def _send_prefix(self, session: FastSession, blocks: int, last: bool = False) -> bool:
         # Only the prefix leaves the queue. The next run starts at the exact
         # sample after the split, even if release arrives during inference.
         size = blocks * ENERGY_BLOCK_BYTES
@@ -830,7 +900,9 @@ class FastDictation:
         previous = session._boundary
         session._boundary = None
         early, session._early = session._early, None
+        ahead, session._ahead = session._ahead, None
         if session._carry:
+            ahead = None
             pcm = session._carry + pcm
             session._carry = b""
             peak = max(peak, self._quiet_rms + 1.0)
@@ -839,7 +911,9 @@ class FastDictation:
         if early is not None and early[0] <= blocks:
             text = early[1]  # only quiet came after it
         else:
-            text = self._recognize(session, pcm)
+            text = self._hear_tail(session, ahead, pcm) if last else None
+            if text is None:
+                text = self._recognize(session, pcm)
         if text is None:
             return False
         if not text.strip():
@@ -962,7 +1036,9 @@ class FastDictation:
                 return
             session._segment_pcm.extend(leftover)
             self._note_level(session, leftover)
-        if session._levels and not self._send_prefix(session, len(session._levels)):
+        if session._levels and not self._send_prefix(
+            session, len(session._levels), last=True
+        ):
             session.discard_audio()
             return
         if session._carry and not self._resolve_tail(session):

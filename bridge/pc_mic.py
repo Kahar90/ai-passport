@@ -68,7 +68,9 @@ def open_stream(callback: Callable[..., None]) -> Any:
     try:
         return attempt()
     except Exception:
-        # The list of devices can be from before a headset came or went.
+        # The list of devices can be from before a headset came or went. A new one takes 0.2 s,
+        # so the log says why this opening was slow.
+        print("event mic_devices_again 1", flush=True)
         sd._terminate()
         sd._initialize()
         return attempt()

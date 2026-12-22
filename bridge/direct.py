@@ -429,6 +429,18 @@ def needs_space(before: str, text: str) -> bool:
 
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
+# Another program may have the clipboard open for a moment, such as a clipboard history.
+CLIPBOARD_TRIES = 20
+CLIPBOARD_RETRY_SECONDS = 0.005
+
+
+def _open_clipboard(user32: Any) -> bool:
+    for attempt in range(CLIPBOARD_TRIES):
+        if attempt:
+            time.sleep(CLIPBOARD_RETRY_SECONDS)
+        if user32.OpenClipboard(None):
+            return True
+    return False
 
 
 def _clipboard_libs() -> tuple:
@@ -468,7 +480,7 @@ def _clipboard_set_text(user32: Any, kernel32: Any, text: str) -> None:
             ctypes.memmove(pointer, data, len(data))
         finally:
             kernel32.GlobalUnlock(handle)
-        if not user32.OpenClipboard(None):
+        if not _open_clipboard(user32):
             raise PasteError("clipboard open failed")
         try:
             if not user32.EmptyClipboard():

@@ -5,12 +5,15 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from bridge.audio import AudioError
 from bridge.direct import DirectControl, DirectPipeline, DirectSink
-from bridge.fast import FAIL_EMPTY_RESULT, FAIL_POWER, FAIL_WORKER_LOAD, FastDictation
+from bridge.fast import (
+    FAIL_EMPTY_RESULT, FAIL_POWER, FAIL_WORKER_LOAD, FastDictation, _join_tail,
+)
 from bridge.status import status_from_direct_event
 from bridge.worker import WorkerCancelled, WorkerError, WorkerSettings
 
@@ -241,6 +244,7 @@ class FastDictationTests(unittest.TestCase):
         session.finalize()
         return session, session.wait_result(timeout)
 
+    @mock.patch("bridge.fast.AHEAD_FROM_SECONDS", 1e9)  # only the cuts matter here
     def test_lazy_load_early_run_before_release_and_final_tail(self):
         engine = self.build_engine()
         self.assertEqual(self.factory.instances, [])
@@ -417,6 +421,7 @@ class FastDictationTests(unittest.TestCase):
         self.assertTrue(worker.closed_event.wait(2.0))
         self.assertFalse(engine.warm)
 
+    @mock.patch("bridge.fast.AHEAD_FROM_SECONDS", 1e9)
     def test_continuous_speech_runs_early_keeps_every_sample_and_reuses_worker(self):
         engine = self.build_engine()
         session = engine.begin_session()
@@ -497,6 +502,47 @@ class FastDictationTests(unittest.TestCase):
         # It is level for 180 ms, and only then the real room shows.
         parts = ((2000, 10), (50, 3), (30, 1), (10, 1))
         self.assertGreaterEqual(self.heard(*parts), 14 * 0.06)
+
+    def talk_on(self, *texts):
+        """Speech without a pause, released after an ahead run. Returns the runs and the text."""
+        engine = self.build_engine(factory=WorkerFactory(responses=list(texts)))
+        session = engine.begin_session()
+        for frame in speech(50):
+            session.append(frame)
+        self.assertTrue(wait_until(lambda: self.factory.instances and self.factory.instances[0].runs))
+        for frame in speech(12):
+            session.append(frame)
+        session.finalize()
+        text = session.wait_result(5)
+        return [run["audio_seconds"] for run in self.factory.instances[0].runs], text
+
+    def test_only_the_end_is_left_when_the_user_talks_on(self):
+        runs, text = self.talk_on(
+            "Please ask the team to send their no", "the team to send their notes today.")
+        self.assertEqual(text, "Please ask the team to send their notes today.")
+        self.assertEqual(len(runs), 2)
+        self.assertAlmostEqual(runs[1], 62 * 0.06 - (runs[0] - 1.6), delta=0.03)
+
+    def test_texts_that_do_not_fit_are_heard_as_a_whole(self):
+        for tail in ("something else was said here", "", "the team the team to send"):
+            with self.subTest(tail=tail):
+                runs, text = self.talk_on(
+                    "Please ask the team to send their no", tail, "The whole text.")
+                self.assertEqual(text, "The whole text.")
+                self.assertAlmostEqual(runs[-1], 62 * 0.06, delta=0.03)
+
+    def test_joining_never_guesses(self):
+        for ahead, tail, joined in (
+            ("I think we should go ho", "I think we should go home now.", "I think we should go home now."),
+            ("one two three four fi", "Two, three four five.", None),  # two shared words only
+            ("say no no no no no", "no no no no thanks", None),  # which "no" is which?
+            ("we met Anna and then Bob and Carl left ea", "Anna and then Rob and Karl left early", None),
+            ("It is fine but the end is lo", "the end is long.", None),
+            ("Please ask the team to send their no", "the team to send", None),  # a word is missing
+            ("It is fine, but the end is lo", "but the end is long. Bye.", "It is fine, but the end is long. Bye."),
+        ):
+            with self.subTest(ahead=ahead):
+                self.assertEqual(_join_tail(ahead, tail), joined)
 
     def test_no_model_is_loaded_after_the_end(self):
         asked, go = threading.Event(), threading.Event()

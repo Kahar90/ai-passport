@@ -562,6 +562,19 @@ class WindowsClipboardTests(unittest.TestCase):
         self.assertEqual(user32.closed, 0)
         self.assertEqual(kernel32.buffers, {})
 
+    def test_a_clipboard_that_is_in_use_for_a_moment_is_tried_again(self):
+        clipboard, user32, _kernel32 = self.make()
+        opens, tries = user32.OpenClipboard, []
+
+        def in_use_twice(owner):
+            tries.append(owner)
+            return opens(owner) if len(tries) > 2 else 0
+
+        user32.OpenClipboard = in_use_twice
+        clipboard.set_text("hello")
+        self.assertEqual(user32.text, "hello\x00")
+        self.assertEqual(user32.closed, 1)
+
     def test_open_failure_frees_handle(self):
         clipboard, user32, kernel32 = self.make(user32=FakeUser32(fail_open=True))
         with self.assertRaises(PasteError):
