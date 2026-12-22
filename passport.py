@@ -538,6 +538,9 @@ class TrayLauncher:
             if (event == "recording" or event == "recording_edit"
                     or event == "task_stop_press"):
                 self._interrupt_ask_voice()
+            if event == "cancelled":
+                # A cancelled job sends the device no status, so nothing else ends it here.
+                self._finish_request("Ready", generation)
             wake = False
             with self._state_lock:
                 if generation != self._generation:
@@ -617,6 +620,21 @@ class TrayLauncher:
             text = self._last_edit_original
         return self._copy_edit_text(text, "Original text copied, paste with Ctrl+V")
 
+    def _finish_request(self, text: str, generation: Optional[int]) -> None:
+        """Leave "Editing\u2026" or "Transcribing\u2026" when a job ends with nothing typed.
+
+        Any other state is newer than the job, such as a lost connection, and stays.
+        """
+        with self._state_lock:
+            if generation is not None and generation != self._generation:
+                return
+            if self._state != "transcribing":
+                return
+            self._polishing = False
+            self._state = "ready"
+            self._status = text
+        self._notify_change()
+
     def handle_dictation_status(
         self, status: Any, *, generation: Optional[int] = None
     ) -> None:
@@ -655,6 +673,11 @@ class TrayLauncher:
                 self._state = "ready"
                 self._status = "Updated"
             self._notify_change()
+        elif code == protocol.STATUS_ANSWERED:
+            self._finish_request("Answered", generation)
+        elif code == protocol.STATUS_TASK_WORKING:
+            # The task card shows the work from here on.
+            self._finish_request("Ready", generation)
         elif code == protocol.STATUS_SELECT_TEXT_FIRST:
             with self._state_lock:
                 if generation is not None and generation != self._generation:
@@ -2849,8 +2872,8 @@ class AskPanelController:
             self._close_conversation()
 
     def close(self) -> None:
+        self.close_windows()
         self.stop_task()
-        self._catch_escape(False)
         self._close_desktop_gateway()
         router = self._task_router
         self._task_router = None
@@ -2859,6 +2882,16 @@ class AskPanelController:
                 router.stop_all()
             except Exception:
                 pass
+
+    def close_windows(self) -> None:
+        """Close everything that touches Tk. Call it on the Tk thread.
+
+        Once the main loop has ended, each Tk call from another thread waits
+        about a second and then fails.
+        """
+
+        self.stop_voice()
+        self._catch_escape(False)
         presenter = self._guide
         self._guide = None
         panel = self._panel
@@ -3677,8 +3710,8 @@ def run_tray(
     try:
         ui.run()
     finally:
-        # Win32 hotkeys and the tray icon belong to the thread that created them,
-        # so stop them here, in order. Only the closes that can block go under a
+        # Win32 hotkeys, the tray icon and Tk windows belong to the thread that
+        # created them, so stop them here, in order. Only the closes that can block go under a
         # shared deadline so a stuck one cannot keep the process alive and stop
         # main from marking the run clean.
         if hotkey is not None:
@@ -3689,6 +3722,12 @@ def run_tray(
         if companion_hotkey is not None:
             try:
                 companion_hotkey.stop()
+            except Exception:
+                pass
+        close_windows = getattr(ask_controller, "close_windows", None)
+        if callable(close_windows):
+            try:
+                close_windows()
             except Exception:
                 pass
         deadline = time.monotonic() + SHUTDOWN_DEADLINE_SECONDS

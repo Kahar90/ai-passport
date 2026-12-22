@@ -32,6 +32,7 @@ Preconditions:
 - **Follow up.** Type a second question the same way. `v sent hermes` now shows `session.resume` with the same `chat` as before, not another `session.create`.
 - **Copy.** Run `v click Copy --run NAME` and `v wait "Copied" --run NAME`. `v sent clipboard` holds the answer.
 - **Close.** Run `v hotkey escape --run NAME` and `v wait "Ask Passport" --gone --run NAME`.
+- **Window follows.** With the handset connected, run `v open --run NAME`. The main window's heading is `Answered`. If you press Esc before the answer is complete, it goes back to `Ready` after `event cancelled` is logged.
 - **Ask about a selection.** Run `v document "Ask me" --select --run NAME`, `v hotkey ask --run NAME` and `v wait "Selected text" --run NAME`. Ask `Shorten it`. The prompt in `v sent hermes` has the question and `Selected text:` with `Ask me`.
 - **Replace.** Run `v click "Replace selection" --run NAME` and `v wait "Replaced the selection" --run NAME`. `v document` holds the answer.
 - **Offline.** Run `v hermes offline --run NAME` and ask. `v wait "Hermes is offline. Start Hermes Desktop, then try again." --run NAME` succeeds. Run `v hermes online --run NAME` and `v click Retry --run NAME`. The answer arrives.
@@ -43,6 +44,6 @@ Preconditions:
 - Without a selection, Ctrl+Alt+/ starts a screen snip. Snips are blocked here, so nothing opens. Use `--select` first.
 - The placeholder (`Ask a follow-up…`) shows up as a button in `v tree`. It isn't typed text.
 - `v hotkey escape` works only while the panel is open, as Esc does for the user. `v key Escape` presses it inside the panel.
-- In 0.15.0, the main window stays on `Editing…` after an answer in a run with the handset connected. That is an app bug, not a failed recipe.
-- In 0.15.0, quitting after the panel was open takes about 5 seconds and logs `shutdown_slow ask_controller`.
+- `Copied` shows for 1.2 seconds. With many runs at once, `v wait` can miss it. `v sent clipboard` is the proof.
+- `shutdown_slow ask_controller` in the log after `stop` is an app bug: something touched a window from another thread while quitting.
 - `v hermes reply "..."` sets only the next answer. Use it for tables, code blocks and long answers.

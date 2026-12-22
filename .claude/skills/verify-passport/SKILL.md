@@ -111,7 +111,7 @@ v stop --run myfix
 ```
 
 It quits through the app's own `--quit` path, waits up to 15 seconds, copies the logs and
-the `sent` records into `evidence` and deletes the private state. It usually takes 4 to 6
+the `sent` records into `evidence` and deletes the private state. It usually takes 1 to 3
 seconds. `FORCED` in the output means the app didn't quit by itself, which is a finding.
 Speech workers end with the app. Evidence is never deleted.
 

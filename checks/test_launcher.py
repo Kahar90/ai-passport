@@ -2032,6 +2032,48 @@ class RememberSpellingTrayTests(unittest.TestCase):
         self.assertIn("Select a word or name", notes[0][0])
 
 
+class RequestEndsTests(unittest.TestCase):
+    def setUp(self):
+        self.launcher = passport.TrayLauncher(FakeBridge(), stop_timeout=3.0)
+        self.addCleanup(self.launcher.stop)
+        self.event = self.launcher._make_dictation_event_handler(
+            self.launcher._generation
+        )
+
+    def test_a_cancelled_job_leaves_the_busy_status(self):
+        for busy in (
+            protocol.DictationStatus.EDITING,
+            protocol.DictationStatus.TRANSCRIBING,
+        ):
+            changes = []
+            self.launcher.handle_dictation_status(busy)
+            self.launcher.set_on_change(lambda: changes.append(self.launcher.status))
+            self.event("cancelled", 0)
+            self.assertEqual(self.launcher.state, "ready")
+            self.assertEqual(changes[-1:], ["Ready"])
+
+    def test_a_late_ending_never_hides_a_newer_state(self):
+        launcher = self.launcher
+        launcher.handle_dictation_status(protocol.DictationStatus.EDITING)
+        launcher._set_status(passport.WAITING, False)
+        launcher.handle_dictation_status(protocol.DictationStatus.ANSWERED(5))
+        self.event("cancelled", 0)
+        self.assertEqual(
+            (launcher.status, launcher.state), (passport.WAITING, "disconnected")
+        )
+        launcher.handle_dictation_status(protocol.DictationStatus.TYPED(12))
+        self.event("cancelled", 0)
+        self.assertEqual(launcher.status, "Typed 12 characters")
+
+    def test_an_ending_from_an_older_session_is_ignored(self):
+        launcher = self.launcher
+        launcher.handle_dictation_status(protocol.DictationStatus.EDITING)
+        launcher.handle_dictation_status(
+            protocol.DictationStatus.ANSWERED(5), generation=launcher._generation - 1
+        )
+        self.assertEqual(launcher.status, "Editing\u2026")
+
+
 class VoiceEditTrayTests(unittest.TestCase):
     def test_edit_status_words_colours_and_no_audio_kept_notice(self):
         fake = FakeBridge()
@@ -2052,6 +2094,13 @@ class VoiceEditTrayTests(unittest.TestCase):
         status_cb(protocol.DictationStatus.UPDATED(7))
         self.assertEqual(launcher.status, "Updated")
         self.assertEqual(launcher.state, "ready")
+        for ending, words in (
+            (protocol.DictationStatus.ANSWERED(49), "Answered"),
+            (protocol.DictationStatus.TASK_WORKING, "Ready"),
+        ):
+            status_cb(protocol.DictationStatus.EDITING)
+            status_cb(ending)
+            self.assertEqual((launcher.status, launcher.state), (words, "ready"))
         status_cb(protocol.DictationStatus.SELECT_TEXT_FIRST)
         self.assertEqual(launcher.status, "Select text first")
         self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["edit_failed"])

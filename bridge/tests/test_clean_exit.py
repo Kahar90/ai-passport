@@ -164,6 +164,38 @@ class RunTrayShutdownTests(unittest.TestCase):
         self.assertTrue(blocker.entered.is_set())
 
 
+class AskWindowsCloseTests(unittest.TestCase):
+    def test_windows_close_on_the_tk_thread_and_the_rest_under_the_deadline(self):
+        import checks.test_launcher as launcher_tests
+
+        threads = {}
+
+        class Window:
+            def __init__(self, name):
+                self.name = name
+
+            def close(self):
+                threads.setdefault(self.name, []).append(threading.current_thread())
+
+        controller = passport.AskPanelController(None, 1.0)
+        controller._panel = Window("panel")
+        controller._visuals = Window("visuals")
+        controller._guide = Window("presenter")
+        controller._desktop_gateway = Window("gateway")
+
+        code, _pystray, _ui = launcher_tests.run_fake_tray(
+            passport.parse_tray_args(cli, []),
+            lambda icon, ui: ui.quit(),
+            bridge_cli=launcher_tests.FakeBridge(),
+            ask_controller=controller,
+        )
+        self.assertEqual(code, 0)
+        here = threading.current_thread()
+        for name in ("panel", "visuals", "presenter"):
+            self.assertEqual(threads[name], [here], name)
+        self.assertEqual([t.name for t in threads["gateway"]], ["passport-close"])
+
+
 class RunTrayQuitRequestTests(unittest.TestCase):
     def test_quit_request_goes_through_ui_post_and_shuts_down(self):
         import checks.test_launcher as launcher_tests
