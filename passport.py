@@ -2471,6 +2471,23 @@ class AskPanelController:
     def __call__(self, conversation: Any, result: Any = None) -> None:
         self.on_conversation(conversation, result)
 
+    def on_ask_failed(self, conversation: Any, question: str, reason: str) -> None:
+        """Open the panel on a spoken question that Hermes couldn't answer, with Retry."""
+        epoch = self._epoch
+
+        def work() -> None:
+            view = self._view_state()
+            if self._epoch != epoch or (view.mode != "closed" and view.notice is None):
+                return  # an open panel shows the failure itself
+            from bridge.ask_panel import reduce
+
+            self._last_question = question.strip()
+            for event in (("open", conversation), ("thinking", question), ("failed", reason)):
+                view = reduce(view, event)
+            self._show(view, False)
+
+        self._schedule(work)
+
     def on_ask_state(self, state: str, question: Optional[str] = None) -> None:
         if state in ("working", "waiting"):
             # Status-only updates from the Hermes gateway. They must never

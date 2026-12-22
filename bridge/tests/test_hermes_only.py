@@ -115,6 +115,44 @@ class HermesOnlyTests(unittest.TestCase):
         failed = [q for s, q in controller.ask_states if s == "failed"]
         self.assertTrue(any("Hermes is offline" in (q or "") for q in failed))
 
+    def test_a_spoken_question_that_failed_can_be_sent_again(self):
+        asker = FakeHermesAsker(
+            results=[GatewayError("gateway unavailable"), AskResult("answer", "done")]
+        )
+        controller = FakeController(asker=asker)
+        kept = []
+        controller.on_ask_failed = lambda *args: kept.append(args)
+        pipeline = make_pipeline(controller, selection=FakeSelection())
+        try:
+            snapshot = SimpleNamespace(text="hello", editable=True)
+            self.assertTrue(pipeline.submit_edit([b"\x01"], 1, snapshot))
+            self.assertTrue(pipeline.wait_idle(5.0))
+            (conversation, question, reason), = kept
+            self.assertEqual((conversation.text, question), ("hello", "make it formal"))
+            self.assertIn("Hermes is offline", reason)
+            self.assertTrue(pipeline.submit_typed(question))  # Retry
+            self.assertTrue(pipeline.wait_idle(5.0))
+            self.assertEqual(len(kept), 1)
+        finally:
+            pipeline.close()
+        self.assertEqual(len(asker.calls), 2)
+        self.assertEqual(pipeline.conversation.turns[-1].answer, "done")
+
+    def test_a_typed_question_that_failed_opens_nothing(self):
+        controller = FakeController(asker=FakeHermesAsker(error=GatewayError("closed")))
+        kept = []
+        controller.on_ask_failed = lambda *args: kept.append(args)
+        pipeline = make_pipeline(controller, selection=FakeSelection())
+        try:
+            self.assertTrue(
+                pipeline.start_conversation(SimpleNamespace(text="hello", editable=True))
+            )
+            self.assertTrue(pipeline.submit_typed("why?"))
+            self.assertTrue(pipeline.wait_idle(5.0))
+        finally:
+            pipeline.close()
+        self.assertEqual(kept, [])
+
     def test_rejected_turn_reports_model_setup(self):
         asker = FakeHermesAsker(error=GatewayRejected("bad model"))
         controller = FakeController(asker=asker)

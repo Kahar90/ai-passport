@@ -2410,6 +2410,25 @@ def ask_controller(
 
 
 class AskTrayTests(unittest.TestCase):
+    def test_a_failed_spoken_question_opens_the_panel_with_retry(self):
+        from bridge.ask import AskConversation
+
+        controller, state = ask_controller(post=lambda work: work())
+        talk = AskConversation.companion(0, web=False)
+        controller.on_ask_failed(talk, "What is a tide?", "Hermes is offline.")
+        view = controller._view_state()
+        self.assertEqual(
+            (view.mode, view.pending, view.error, view.busy),
+            ("compact", "What is a tide?", "Hermes is offline.", False),
+        )
+        sent = []
+        controller._submit = sent.append
+        controller._on_action("retry", None)
+        self.assertEqual(sent, ["What is a tide?"])
+        # An open panel is left alone: it shows the failure itself.
+        controller.on_ask_failed(talk, "Another?", "Hermes is offline.")
+        self.assertEqual(controller._view_state().pending, "What is a tide?")
+
     def test_talking_during_an_answer_stops_the_voice_and_not_the_answer(self):
         controller, _state = ask_controller(FakeSelectionSource(None), post=lambda work: work())
         cancels = []

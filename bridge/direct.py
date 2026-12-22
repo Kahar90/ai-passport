@@ -2491,6 +2491,21 @@ class DirectPipeline:
                 pass
         return True
 
+    def _keep_question(
+        self, conversation: AskConversation, question: str, reason: str, epoch: int
+    ) -> None:
+        """Hermes didn't answer a spoken question: show it, so nobody has to say it again."""
+        with self._lock:
+            if self._closed or self._ask_epoch != epoch:
+                return
+            self._conversation = conversation
+        callback = getattr(self._on_conversation, "on_ask_failed", None)
+        if callable(callback):
+            try:
+                callback(conversation, question, reason)
+            except Exception:
+                pass
+
     def _ask_state(self, state: str, question: Optional[str] = None) -> None:
         callback = self._on_ask_state
         if callback is None:
@@ -2651,6 +2666,7 @@ class DirectPipeline:
             return self._guide_voice_live(voice_target, job_epoch)
 
         hermes_offline = {"active": False, "code": 0}
+        spoken: Optional[str] = None  # the request, once its words are known
 
         unheard = False
 
@@ -2691,6 +2707,8 @@ class DirectPipeline:
                 log["window"] = None
                 emit("guide_done", log["number"])
             if ask_job and ask_live():
+                if spoken is not None:
+                    self._keep_question(conversation, spoken, failure_text(code), job_epoch)
                 self._ask_state("failed", failure_text(code))
             fail()
 
@@ -3198,6 +3216,8 @@ class DirectPipeline:
                 return
             if use_asker:
                 turn_typed = typed_text is not None and not voice_job
+                if typed_text is None:
+                    spoken = instruction
                 # Resolve the Hermes brain once, before any guide or ask call,
                 # so walkthrough steps and follow-ups share it.
                 asker = None

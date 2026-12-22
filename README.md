@@ -178,8 +178,9 @@ offline** and leaves your text unchanged. ▲ dictation works without Hermes.
 
 Spoken ▼ edits go to Hermes Desktop, which decides whether to replace the
 selected text or do something else with it. Passport carries out the
-replacement with its existing code. If Hermes Desktop is not running, Passport
-shows **Hermes is offline**.
+replacement with its existing code. If Hermes Desktop is not running, the Ask
+panel opens with what you said and **Hermes is offline**. Start Hermes, then
+select **Retry**. You don't have to say it again.
 
 Minutes transcribes the instruction locally. Passport sends the selected text
 and the instruction to Hermes Desktop. Avoid selecting sensitive material.
