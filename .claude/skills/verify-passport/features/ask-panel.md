@@ -41,6 +41,8 @@ Preconditions:
 - **Long questions.** Shift+Enter adds a line, and the box grows to six lines. Paste a big text with `v type "..." --paste --window "Ask panel" --run NAME`. The box shows a marker such as `[Pasted text, 401 lines]`, and `v sent hermes` has the whole text.
 - **Dictate meanwhile.** Run `v hermes delay 0.4 --run NAME`, ask, and run `v speak "Typed meanwhile." --run NAME`. The words are typed and the answer still arrives.
 - **Stopped in Hermes.** Run `v hermes fail stopped --after 2 --run NAME` and ask. The panel says `This answer was stopped.` and `Retry` works.
+- **Very long answers.** Script one with `v hermes reply`, ask, run `v click "icon:expand" --run NAME` and `v scroll 2000 --run NAME`. `v shot` shows the end of the answer. Long code and tables end with `… more lines. Copy has them all.`
+- **Broken messages.** `v hermes raw '<text>' --run NAME` sends that text to Passport as it is, before the next answer. `{session}` stands for the chat. The answer still arrives.
 - **Hermes needs permission.** Run `v hermes fail approval --run NAME` and ask. `v wait "Hermes needs your OK. Open Hermes Desktop to answer." --run NAME` succeeds. Run `v hermes approve --run NAME`. The answer arrives.
 - **Not installed.** In a run started with `--hermes absent`, ask. The panel says `Hermes is offline. Install Hermes Desktop, then try again.`
 - **Proof.** Run `v shot asked --run NAME` before Return and `v shot answered --run NAME` after.

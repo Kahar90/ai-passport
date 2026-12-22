@@ -366,6 +366,8 @@ def cmd_hermes(run: Run, args) -> str:
         return run.ask("hermes", delay=args.text)
     if not args.text:
         raise Problem("this needs text")
+    if args.set == "raw":
+        return run.ask("hermes", raw=args.text)
     if args.set == "reply":
         return run.ask("hermes", reply=args.text)
     return run.ask("hermes", tool=[args.set, args.text])
@@ -397,6 +399,9 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--window", default="")
     one.add_argument("--clear", action="store_true", help="empty the box first")
     one.add_argument("--paste", action="store_true", help="put it in at once, as Ctrl+V does")
+    one = add("scroll", simple("scroll", "notches", "window"), "turn the mouse wheel over the newest answer")
+    one.add_argument("notches", type=int, help="down; start with - for up")
+    one.add_argument("--window", default="Ask panel")
     one = add("key", simple("key", "key", "window"), "press Return, Escape, space...")
     one.add_argument("key")
     one.add_argument("--window", default="")
@@ -420,8 +425,10 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--fast", action="store_true", help="send a long recording faster than real time")
     one = add("passport", simple("passport", "mode"), "switch the stand-in Passport")
     one.add_argument("mode", choices=("on", "off", "pairing"))
+    one = add("packet", simple("packet", "hex"), "send these bytes from the Passport as they are")
+    one.add_argument("hex")
     one = add("hermes", cmd_hermes, "script the stand-in Hermes")
-    one.add_argument("set", choices=("offline", "online", "reply", "replace_selection", "do_on_computer", "show_me_how",
+    one.add_argument("set", choices=("offline", "online", "reply", "raw", "replace_selection", "do_on_computer", "show_me_how",
                                     "fail", "delay", "restart", "approve"))
     one.add_argument("text", nargs="?", help="fail: error, drop, hang, deaf, busy, gone, stopped or approval; delay: seconds per word")
     one.add_argument("--after", type=int, default=0, help="fail after this many words")

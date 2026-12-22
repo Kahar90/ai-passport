@@ -17,6 +17,7 @@ import base64
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -82,6 +83,19 @@ class _GatewayDisconnected(GatewayError):
 
 class _ResumeRejected(GatewayRejected):
     """The gateway rejected a ``session.resume`` (the session is gone)."""
+
+
+_NOT_TEXT = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def clean_reply(text: str) -> str:
+    """One broken letter or terminal color code must not cost the whole answer."""
+
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return _NOT_TEXT.sub("", text)
 
 
 def _sanitized_env(base: Dict[str, str]) -> Dict[str, str]:
@@ -831,8 +845,10 @@ class DesktopGateway:
             if on_state is not None:
                 on_state("waiting")
 
+        half = ""  # an emoji can arrive in two pieces
+
         def handle_event(params: Dict[str, Any]) -> Optional[str]:
-            nonlocal waiting
+            nonlocal waiting, half
             event_type = params.get("type")
             payload = params.get("payload")
             if not isinstance(payload, dict):
@@ -841,6 +857,12 @@ class DesktopGateway:
                 waiting = False
                 delta = payload.get("text")
                 if isinstance(delta, str) and delta:
+                    delta, half = half + delta, ""
+                    if "\ud800" <= delta[-1] <= "\udbff":
+                        delta, half = delta[:-1], delta[-1]
+                    delta = clean_reply(delta)
+                    if not delta:
+                        return None
                     chunks.append(delta)
                     if on_chunk is not None:
                         on_chunk(delta)
@@ -882,7 +904,7 @@ class DesktopGateway:
                 if isinstance(final, str):
                     if final == "" and chunks:
                         return "".join(chunks)
-                    return final
+                    return clean_reply(final)
                 return "".join(chunks)
             if event_type in ("error", "turn.error", "message.error", "session.replay_gap"):
                 raise GatewayError("gateway error")

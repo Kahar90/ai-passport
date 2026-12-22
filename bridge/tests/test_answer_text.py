@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import time
 import tkinter as tk
 import unittest
 from types import SimpleNamespace
 
-from bridge.ask import AskTurn, answer_blocks, answer_spans, plain_answer
+from bridge.ask import AnswerBlock, AskConversation, AskResult, AskTurn, answer_blocks, answer_spans, plain_answer
 from bridge.ask_panel import (
     AskPanel,
+    PanelView,
     reads_right_to_left,
+    reduce,
     right_to_left,
+    shown_block,
     shown_question,
     table_widths,
+    wrap_points,
     wrap_words,
 )
 from bridge.onboarding import SetupController
@@ -165,6 +170,62 @@ class SetupEndsTests(unittest.TestCase):
         ui._quit()
         self.assertEqual(ended, [True, "quit"])
         self.assertIsNone(controller._wait_for_code())
+
+
+
+class LongAnswerTests(unittest.TestCase):
+    def test_rows_start_where_the_words_no_longer_fit(self):
+        text = "one two three four"
+        self.assertEqual(wrap_points(text, len, 9), [8, 14])
+        self.assertEqual(wrap_points("short", len, 9), [])
+
+    def test_a_word_wider_than_a_row_is_cut(self):
+        self.assertEqual(wrap_points("x" * 25, len, 10), [10, 20])
+        self.assertEqual(wrap_points("ab " + "x" * 12, len, 10), [3, 13])
+        self.assertEqual(wrap_points("xx", lambda text: 99, 10), [1])
+
+    def test_a_long_block_says_how_much_more_there_is(self):
+        code = AnswerBlock("code", "\n".join(map(str, range(501))))
+        shown, more = shown_block(code)
+        self.assertEqual(shown.text.count("\n"), 499)
+        self.assertEqual(more, "1 more line. Copy has them all.")
+        self.assertEqual(shown_block(AnswerBlock("code", "a\nb")), (AnswerBlock("code", "a\nb"), ""))
+        self.assertEqual(len(shown_block(AnswerBlock("code", "x" * 90000))[0].text), 20001)
+
+    def test_a_big_table_is_cut_by_its_cells(self):
+        def table(rows, columns, cell="a"):
+            return AnswerBlock("table", rows=((cell,) * columns,) * (rows + 1))
+
+        shown, more = shown_block(table(1500, 2))
+        self.assertEqual((len(shown.rows), more), (201, "1,300 more rows. Copy has them all."))
+        self.assertEqual(len(shown_block(table(300, 14))[0].rows), 29)
+        self.assertEqual(shown_block(table(5, 2))[1], "")
+        self.assertEqual(len(shown_block(table(300, 2, "x" * 900))[0].rows), 6)
+
+    def test_a_long_paragraph_is_quick_and_copies_without_the_row_breaks(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("no display for tkinter")
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        panel = AskPanel(root, lambda *_args: None)
+        self.addCleanup(panel.close)
+        words = " ".join(f"word{number}" for number in range(3000))
+        view = reduce(PanelView(), ("open", AskConversation.companion(0, web=False)))
+        talk = view.conversation.after("q", AskResult("answer", f"Start **{words}**\nend"), typed=True)
+        started = time.perf_counter()
+        panel.show(reduce(view, ("answered", talk)))
+        root.update()
+        self.assertLess(time.perf_counter() - started, 3)  # it took 15 seconds
+        answer = panel._latest_answer_widget
+        self.assertGreater(int(answer.index("end-1c").split(".")[0]), 100)
+        answer.tag_add("sel", "1.0", "end-1c")
+        copied = []
+        panel._root = SimpleNamespace(clipboard_clear=copied.clear, clipboard_append=copied.append)
+        panel._copy_selection(answer)
+        panel._root = root
+        self.assertEqual(copied, [f"Start {words}\nend"])
 
 
 if __name__ == "__main__":

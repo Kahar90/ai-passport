@@ -139,6 +139,12 @@ ANIM_FPS = 60
 WAVE_FPS = 30
 WAVE_BARS = 5
 CLICK_POLL_MS = 30
+LONG_LINE = 600  # letters
+CODE_LINES = 500
+CODE_CHARS = 20000
+TABLE_CELLS = 400
+TABLE_CHARS = 10000
+CELL_CHARS = 1000
 HINT_TEXT = "Press \u25bc to ask by voice \u00b7 Esc to close"
 WAITING_TEXT = "Enter sends your next question after this answer"
 QUEUED_TEXT = "Sends after this answer \u00b7 Esc to close"
@@ -468,6 +474,59 @@ def wrap_words(text: str, measure: Callable[[str], int], room: int) -> List[str]
         row = longer
     rows.append(row)
     return rows
+
+
+def shown_block(block: AnswerBlock) -> Tuple[AnswerBlock, str]:
+    """The part of a long block to draw, and what to say about the rest.
+
+    Windows draws nothing of a window over 32767 pixels, and thousands of table
+    cells take seconds. Copy still has the whole block.
+    """
+
+    if block.kind == "table":
+        rows, letters = [], 0
+        most = max(10, TABLE_CELLS // len(block.rows[0]))
+        for row in block.rows[: most + 1]:
+            rows.append(tuple(cell if len(cell) <= CELL_CHARS else cell[:CELL_CHARS] + "\u2026" for cell in row))
+            letters += sum(map(len, rows[-1]))
+            if letters > TABLE_CHARS and len(rows) > 1:
+                break
+        more = len(block.rows) - len(rows)
+        return replace(block, rows=tuple(rows)), (
+            f"{more:,} more row{'s' * (more > 1)}. Copy has them all." if more else ""
+        )
+    lines = block.text.split("\n")
+    kept = "\n".join(lines[:CODE_LINES])
+    more = max(0, len(lines) - CODE_LINES)
+    if len(kept) > CODE_CHARS:
+        return replace(block, text=kept[:CODE_CHARS] + "\u2026"), "This goes on. Copy has it all."
+    return replace(block, text=kept), (
+        f"{more:,} more line{'s' * (more > 1)}. Copy has them all." if more else ""
+    )
+
+
+def wrap_points(text: str, measure: Callable[[str], int], room: int) -> List[int]:
+    """Where the rows after the first one start, with too long words cut to fit."""
+
+    points: List[int] = []
+    start = 0
+    for word in re.finditer(r"\S+\s*|\s+", text):
+        if word.start() > start and measure(text[start:word.end()].rstrip()) > room:
+            start = word.start()
+            points.append(start)
+        while measure(text[start:min(word.end(), start + 1000)].rstrip()) > room:
+            least, most = 1, min(word.end() - start, 1000)
+            while least < most:
+                middle = (least + most + 1) // 2
+                if measure(text[start : start + middle]) > room:
+                    most = middle - 1
+                else:
+                    least = middle
+            if start + least >= word.end():
+                break
+            start += least
+            points.append(start)
+    return points
 
 
 def table_widths(
@@ -2186,7 +2245,11 @@ class AskPanel:
 
     def _copy_selection(self, widget: tk.Text) -> str:
         try:
-            text = widget.get("sel.first", "sel.last")
+            text, start, end = "", widget.index("sel.first"), widget.index("sel.last")
+            while cut := widget.tag_nextrange("wrap", start, end):
+                text += widget.get(start, cut[0])
+                start = cut[1]
+            text += widget.get(start, end)
         except tk.TclError:
             return "break"
         try:
@@ -2357,7 +2420,7 @@ class AskPanel:
                 answer.window_create("end", window=make(answer, block, width), pady=self.px(4))
         answer.configure(state="disabled")
         answer.pack(fill="both", expand=True)
-        answer.bind("<Control-c>", lambda _event, w=answer: self._copy_selection(w))
+        answer.bind("<<Copy>>", lambda _event, w=answer: self._copy_selection(w))
         self._texts.append((answer, holder, plain_answer(turn.answer), max_lines))
         if turn.mode == "answer":
             sites = source_sites(getattr(turn, "sources", ()))
@@ -2388,8 +2451,22 @@ class AskPanel:
                 answer.window_create("end", window=self._right_to_left_line(answer, words, strong, width))
                 continue
             tag = "_rtl" if has_right_to_left(words) else ""
+            cuts: List[int] = []
+            if len(words) > LONG_LINE:
+                # A text box lays out a long line again for each of its rows, which
+                # takes seconds for a page without line breaks.
+                bold_too = any(bold for _piece, bold in line)
+                font = self._fonts[("answer_strong" if bold_too else "answer") + tag]
+                cuts = wrap_points(words, font.measure, width - self.px(2))
+            done = 0
             for piece, bold in line:
-                answer.insert("end", piece, ("strong" + tag,) if bold else ("words" + tag,) if tag else ())
+                tags = ("strong" + tag,) if bold else ("words" + tag,) if tag else ()
+                while cuts and cuts[0] <= done + len(piece):
+                    first = cuts.pop(0) - done
+                    answer.insert("end", piece[:first], tags, "\n", ("wrap",))
+                    piece, done = piece[first:], done + first
+                answer.insert("end", piece, tags)
+                done += len(piece)
 
     def _right_to_left_line(self, parent: tk.Text, words: str, strong: bool, width: int) -> tk.Frame:
         """Arabic or Hebrew, wrapped here: a text box would put the words in the wrong order."""
@@ -2500,15 +2577,24 @@ class AskPanel:
 
     def _code_block(self, parent: tk.Text, block: AnswerBlock, width: int) -> tk.Frame:
         frame, body = self._block_frame(parent, block, width)
+        block, more = shown_block(block)
         tk.Label(
             body, text=block.text.expandtabs(4), font=self._fonts["code"], bg=BLOCK_BG, fg=ANSWER_TEXT,
             justify="left", anchor="w", wraplength=max(1, width - self.px(14) - frame.copy_width),
             bd=0, padx=0, pady=0,
         ).pack(fill="x")
+        if more:
+            self._more_label(body, more).pack(fill="x", pady=(self.px(8), 0))
         return self._finish_block(frame, body)
+
+    def _more_label(self, body: tk.Frame, text: str) -> tk.Label:
+        return tk.Label(
+            body, text=text, font=self._fonts["muted"], bg=BLOCK_BG, fg=BLOCK_HEAD, anchor="w", bd=0, padx=0, pady=0
+        )
 
     def _table_block(self, parent: tk.Text, block: AnswerBlock, width: int) -> tk.Frame:
         frame, body = self._block_frame(parent, block, width)
+        block, more = shown_block(block)
         mirrored = reads_right_to_left(" ".join(block.rows[0]))
         if mirrored:
             block = replace(block, rows=tuple(row[::-1] for row in block.rows))
@@ -2527,6 +2613,8 @@ class AskPanel:
         )
         if widths is None:
             self._table_as_cards(body, block, width - self.px(26), mirrored)
+            if more:
+                self._more_label(body, more).grid(columnspan=2, sticky="ew", pady=(self.px(8), 0))
             return self._finish_block(frame, body)
         amounts = {
             column for column, cells in enumerate(zip(*block.rows[1:]))
@@ -2549,6 +2637,8 @@ class AskPanel:
                 )
         for column, size in enumerate(widths):
             body.grid_columnconfigure(column, minsize=size + (gap if column < len(widths) - 1 else 0))
+        if more:
+            self._more_label(body, more).grid(columnspan=len(widths), sticky="ew", pady=(self.px(8), 0))
         return self._finish_block(frame, body)
 
     def _table_as_cards(self, body: tk.Frame, block: AnswerBlock, room: int, mirrored: bool) -> None:

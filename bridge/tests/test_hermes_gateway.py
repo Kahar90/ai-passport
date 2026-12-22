@@ -9,6 +9,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from bridge import hermes_gateway as hg
+from bridge.hermes_gateway import clean_reply
 
 
 def _profile():
@@ -330,6 +331,22 @@ class DesktopGatewayTests(unittest.TestCase):
         result = self._run_ask(ws, on_chunk=chunks.append)
         self.assertEqual(result, "hello world")
         self.assertEqual(chunks, ["hello ", "world"])
+
+    def test_broken_letters_and_color_codes_do_not_cost_the_answer(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.delta", {"text": "a\ud83d"}),
+            _event("sess-1", "adm-1", "message.delta", {"text": "\ude00b\x00"}),
+            _event("sess-1", "adm-1", "message.delta", {"text": "\x07"}),
+            _event("sess-1", "adm-1", "message.delta", {"text": "\ud83dc\n\t\x1b[31mred\x1b[0m"}),
+            _event("sess-1", "adm-1", "message.complete", {"text": ""}),
+        ])
+        chunks = []
+        result = self._run_ask(ws, on_chunk=chunks.append)
+        self.assertEqual(result, "a\U0001f600b\ufffdc\n\tred")
+        self.assertEqual(chunks, ["a", "\U0001f600b", "\ufffdc\n\tred"])
+        self.assertEqual(clean_reply("\ud83d\ude00 ok\ud83d"), "\U0001f600 ok\ufffd")
 
     def test_ask_sends_resume_then_submit_with_uuid(self):
         ws = FakeWS([

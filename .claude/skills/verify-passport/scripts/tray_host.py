@@ -324,6 +324,7 @@ class StandInHermes:
         self.home = STATE / "hermes-stub"
         self.reply = None
         self.tool = None
+        self.raw: list = []
         self.delay = 0.05
         self.fail = None  # (how, after this many words), for the next answer only
         self.approved = threading.Event()
@@ -447,6 +448,9 @@ class StandInHermes:
                         reply = "Stand-in Hermes got: " + text.splitlines()[0]
                     fail, self.fail = self.fail, None
                     words = re.findall(r"\S+\s*", reply)
+                    raw, self.raw = self.raw, []
+                    for frame in raw:
+                        socket.send(frame.replace("{session}", session))
                     for word in words[:fail[1]] if fail else words:
                         event("message.delta", text=word)
                         if stop.wait(self.delay):
@@ -688,6 +692,26 @@ def type_text(text: str, window: str, clear: bool, paste: bool = False) -> str:
     return f"typed {len(text)} characters"
 
 
+def scroll(notches: int, window: str) -> str:
+    """Turn the mouse wheel over the text: down for more than 0, up for less."""
+    top = next(t for t in windows() if window in window_name(t))
+    found: list = []
+
+    def walk(widget) -> None:
+        if widget.winfo_ismapped():
+            if widget.winfo_class() == "Text" and str(widget.cget("state")) == "disabled":
+                found.append(widget)
+            for child in widget.winfo_children():
+                walk(child)
+
+    walk(top)
+    if not found:
+        raise RuntimeError("no text to scroll")
+    for _ in range(abs(notches)):
+        found[-1].event_generate("<MouseWheel>", delta=-120 if notches > 0 else 120)
+    return f"scrolled {notches}; the text shows {found[-1].yview()}"
+
+
 def press_key(name: str, window: str) -> str:
     """Press a key where the focus is, or in the one window that --window names."""
     target = HOLDER["ui"].root.focus_get()
@@ -811,6 +835,8 @@ def command(request: dict):
         return on_tk(lambda: type_text(request["text"], window, request.get("clear", False), request.get("paste", False)))
     if name == "key":
         return on_tk(lambda: press_key(request["key"], window))
+    if name == "scroll":
+        return on_tk(lambda: scroll(request["notches"], window))
     if name == "shot":
         for _ in range(6):
             saved, half_drawn = on_tk(lambda: screenshot(request["folder"], request["name"]))
@@ -842,6 +868,9 @@ def command(request: dict):
                                request.get("lose") or 0, request.get("cut") or 0,
                                request.get("fast", False))
         return f"sent {frames} audio frames"
+    if name == "packet":
+        PASSPORT.link.on_packet(bytes.fromhex(request["hex"]))
+        return "sent"
     if name == "passport":
         PASSPORT.set_mode(request["mode"])
         return "the stand-in Passport is " + request["mode"]
@@ -852,6 +881,8 @@ def command(request: dict):
             HERMES.reply = request["reply"]
         if request.get("tool"):
             HERMES.tool = tuple(request["tool"])
+        if request.get("raw") is not None:
+            HERMES.raw.append(request["raw"])
         if request.get("restart"):
             HERMES.restart()
         if request.get("approve"):
