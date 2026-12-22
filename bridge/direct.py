@@ -4818,6 +4818,11 @@ class DirectSink:
         if self._session is not None:
             self._session.ending = True
 
+    def sound_ends(self, samples: int) -> None:
+        """Only silence that fills the last packet comes after this many samples."""
+        if self._session is not None:
+            self._session.recorded = samples
+
     def flush(self) -> None:
         if not self._capturing:
             return

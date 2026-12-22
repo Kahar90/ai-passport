@@ -219,6 +219,9 @@ class FastSession:
         # The newest text of the open segment that was heard as a whole, whatever was said
         # after it. Later texts are joined to it and never to each other.
         self._ahead: Optional[Tuple[int, str]] = None
+        # How many samples were recorded, when silence was put behind them to fill a packet.
+        # That silence is not the room, so it says nothing about the pause before it.
+        self.recorded: Optional[int] = None
         self.ending = False  # the key is up and only the last sound is still on its way
         self._decoded_bytes = 0
         self._carry = b""
@@ -805,6 +808,8 @@ class FastDictation:
             if session._decoded_bytes + len(data) > MAX_PCM_BYTES:
                 self._fail_session(session, FAIL_TOO_LONG)
                 return False
+            if session.recorded is not None:
+                data = data[: max(0, session.recorded * SAMPLE_WIDTH - session._decoded_bytes)]
             session._decoded_bytes += len(data)
             if session.is_terminal():
                 return False
@@ -902,6 +907,7 @@ class FastDictation:
     def _send_prefix(self, session: FastSession, blocks: int, last: bool = False) -> bool:
         # Only the prefix leaves the queue. The next run starts at the exact
         # sample after the split, even if release arrives during inference.
+        only_room = last and session._texts and session._room.still >= blocks
         size = blocks * ENERGY_BLOCK_BYTES
         pcm = bytes(session._segment_pcm[:size])
         peak = max(session._levels[:blocks])
@@ -919,6 +925,8 @@ class FastDictation:
             pcm = session._carry + pcm
             session._carry = b""
             peak = max(peak, self._quiet_rms + 1.0)
+        elif only_room:
+            return True  # the pause behind the last cut
         if peak == 0:
             return True
         if early is not None and early[0] <= blocks:

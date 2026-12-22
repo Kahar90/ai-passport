@@ -646,6 +646,18 @@ class Microphone(unittest.TestCase):
         heard = np.frombuffer(b"".join(decoder.decode(packet) for packet in packets), dtype="<i2")
         self.assertGreater(int(np.abs(heard[4000:12000]).max()), 5000)
 
+    def test_it_says_where_the_sound_ends(self):
+        from bridge.audio import create_opus_decoder
+
+        frames, decoder = pc_mic.OpusFrames(), create_opus_decoder()
+        rng = np.random.default_rng(1)
+        packets = frames.feed((rng.normal(size=20000) * 3000).astype("<i2").tobytes())
+        ends = frames.samples
+        packets += frames.finish()
+        heard = np.frombuffer(b"".join(map(decoder.decode, packets)), "<i2").astype("f4")
+        self.assertGreater(np.abs(heard[ends - 320 : ends]).mean(), 500)
+        self.assertLess(np.abs(heard[ends + 80 :]).mean(), 100)
+
     def test_a_silent_room_is_no_speech_and_a_voice_is(self):
         mic = pc_mic.PcMic(lambda sound: None, open_stream=lambda callback: None)
         room = (np.random.default_rng(1).normal(0, 25, 320)).astype("<i2").tobytes()

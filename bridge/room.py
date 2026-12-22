@@ -20,7 +20,7 @@ OVER_ROOM = 1.5
 OVER_ROOM_60_MS = 1.25
 # Below both of these nothing can be a word: the loudness of a block, and of its high tones.
 # An "s" or an "f" hardly adds loudness, but many times the high tones of a room.
-SMALLEST = (15.0, 3.0)
+SMALLEST = (8.0, 3.0)
 # Louder than an ordinary room, so it may be a whisper.
 ROOM_RMS = 60.0
 

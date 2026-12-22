@@ -9,8 +9,10 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from bridge.arrays import np
 from bridge.audio import AudioError
 from bridge.direct import DirectControl, DirectPipeline, DirectSink
+from bridge.room import Room
 from bridge.fast import (
     FAIL_EMPTY_RESULT, FAIL_POWER, FAIL_WORKER_LOAD, FastDictation, _join_tail,
 )
@@ -522,6 +524,37 @@ class FastDictationTests(unittest.TestCase):
         self.assertEqual(text, "Please ask the team to send their notes today.")
         self.assertEqual(len(runs), 2)
         self.assertAlmostEqual(runs[1], 62 * 0.06 - (runs[0] - 1.6), delta=0.03)
+
+    def test_silence_that_fills_the_last_packet_is_not_the_room(self):
+        # A room with some hiss; the zeros behind it would look like a much quieter room.
+        rng = np.random.default_rng(1)
+        room = lambda level: (rng.normal(size=960) * level).astype("<i2").tobytes()
+        session = self.build_engine().begin_session()
+        self.decoders[-1].decode = lambda payload: bytes(payload)
+        for level in [2000] * 20 + [20] * 4:
+            session.append(room(level))
+        session.recorded = 24 * 960 + 320
+        session.append(room(20)[:640] + bytes(1280))
+        session.append(bytes(1920))
+        session.finalize()
+        self.assertEqual(session.wait_result(5), "s1")
+        self.assertEqual(len(self.factory.instances[0].runs), 1)
+
+    def test_a_word_hardly_louder_than_the_hiss_is_not_the_room(self):
+        rng = np.random.default_rng(1)
+        room = Room()
+        hear = lambda level: room.hear((rng.normal(size=320) * level).astype("<i2").tobytes())
+        for level in [2000] * 20 + [9] * 12:
+            hear(level)
+        self.assertGreaterEqual(room.still, 6)
+        for level in [13] * 5:
+            hear(level)
+        self.assertLess(room.still, 6)
+
+    def test_a_quiet_room_behind_the_last_cut_is_not_heard(self):
+        session, text = self.run_session(self.build_engine(), speech(48) + quiet(8))
+        self.assertEqual(text, "s1")
+        self.assertEqual(len(self.factory.instances[0].runs), 1)
 
     def test_nothing_new_is_heard_ahead_once_the_key_is_up(self):
         session = self.build_engine().begin_session()

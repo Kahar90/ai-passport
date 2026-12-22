@@ -15,6 +15,7 @@ from .room import Room
 
 BIT_RATE = 16000  # 120 bytes in 60 ms, the most that a packet may hold
 BLOCK_MS = 20
+DELAY_SAMPLES = 104  # what comes out of Opus is 6.5 ms late
 # Speech is louder than this, and much louder than the quietest moment so far.
 SPEECH_RMS = 120.0
 SPEECH_OVER_ROOM = 3.0
@@ -164,6 +165,11 @@ class OpusFrames:
             packets += self._encode(bytes(self._rest[:FRAME_BYTES]))
             del self._rest[:FRAME_BYTES]
         return packets
+
+    @property
+    def samples(self) -> int:
+        """How much sound came in, and with it the moment by which the receiver is late."""
+        return self._at + len(self._rest) // 2 + DELAY_SAMPLES
 
     def finish(self) -> List[bytes]:
         """The last packets, with silence behind a frame that isn't full."""

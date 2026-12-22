@@ -267,6 +267,9 @@ class PcVoice:
         if silent and self._clock() - self._began < SHORT_SECONDS:
             self._drop()
             return
+        sound_ends = getattr(self._sink, "sound_ends", None)
+        if callable(sound_ends) and hasattr(self._encoder, "samples"):
+            sound_ends(self._encoder.samples)
         self._send(self._encoder.finish())
         self._recording = False
         self._close_mic()
