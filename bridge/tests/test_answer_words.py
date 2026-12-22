@@ -17,6 +17,7 @@ class AnswerWordsTests(unittest.TestCase):
         self.shown = []
         self.pipeline = direct.DirectPipeline.__new__(direct.DirectPipeline)
         self.pipeline._last_words = None
+        self.pipeline._words_lock = threading.RLock()
         self.pipeline._on_conversation = SimpleNamespace(
             on_companion_event=lambda name, data: self.shown.append((name, data.get("text"))))
         self.on_chunk, _ = self.pipeline._desktop_streamers("question")

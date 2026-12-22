@@ -1251,12 +1251,15 @@ class DesktopGateway:
 
     # -- cancel ------------------------------------------------------------
 
-    def _stop_turn(self, conn: _Connection, session_id: str) -> None:
+    def _stop_turn(
+        self, conn: _Connection, session_id: str, admission: Optional[str] = None
+    ) -> None:
         """Ask Hermes to stop our question, by its name: it can't touch another
         one, and it works while the question still waits in line."""
 
-        with self._lock:
-            admission = self._active_admission
+        if admission is None:
+            with self._lock:
+                admission = self._active_admission
         if admission is None:
             return
         self._stop_id = conn.next_id()
@@ -1303,7 +1306,7 @@ class DesktopGateway:
 
         def _send() -> None:
             if admission is not None:  # else it is stopped as soon as Hermes has named it
-                self._stop_turn(conn, session_id)
+                self._stop_turn(conn, session_id, admission)
             end = time.monotonic() + CANCEL_GRACE
             while time.monotonic() < end:
                 with self._lock:

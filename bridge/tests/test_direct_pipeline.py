@@ -293,6 +293,16 @@ class PipelineTests(unittest.TestCase):
         self.assertIn(("focus_changed", 0), statuses)
         pipeline.close()
 
+    def test_no_paste_in_a_window_that_came_up_during_the_wait_for_alt_tab(self):
+        paster, focus = FakePaster(), FakeFocus(7)
+        paster.ready = lambda: setattr(focus, "hwnd", 9)
+        pipeline, statuses = self.make(paster=paster, focus=focus)
+        self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: True))
+        self.assertTrue(pipeline.wait_idle(5.0))
+        self.assertEqual(paster.texts, [])
+        self.assertIn(("focus_changed", 0), statuses)
+        pipeline.close()
+
     def test_zero_hwnd_skips_paste(self):
         pipeline, statuses = self.make(focus=FakeFocus(0))
         self.assertTrue(pipeline.submit([b"\x01"], 1, 0, lambda t: True))

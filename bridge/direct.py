@@ -1472,6 +1472,7 @@ class DirectPipeline:
         self.stopping = False  # Passport quits or changes how it types
         self._transcript_last = 0.0
         self._last_words: Optional[threading.Timer] = None  # will show words of the answer that wait
+        self._words_lock = threading.RLock()  # a new question waits until those words are out
         self._last_typed: Optional[tuple] = None
         # Last, so nobody can use a half-built pipeline.
         attach = getattr(on_conversation, "attach_pipeline", None)
@@ -2788,7 +2789,8 @@ class DirectPipeline:
                 pass
 
     def _companion_event(self, name: str, data: Dict[str, Any]) -> None:
-        self._last_words = None  # this has them, or they are of an answer that is over
+        with self._words_lock:
+            self._last_words = None  # this has them, or they are of an answer that is over
         callback = getattr(self._on_conversation, "on_companion_event", None)
         if callable(callback):
             try:
@@ -2896,13 +2898,15 @@ class DirectPipeline:
 
         pieces = []
         next_frame = 0.0
-        self._last_words = None  # any that still wait are of the answer before
+        with self._words_lock:
+            self._last_words = None  # any that still wait are of the answer before
 
         def show_last() -> None:
             """Hermes went quiet: show the words that came too soon after the ones before."""
-            if self._last_words is threading.current_thread():
-                self._last_words = None
-                show(late=True)
+            with self._words_lock:
+                if self._last_words is threading.current_thread():
+                    self._last_words = None
+                    show(late=True)
 
         def show(late: bool = False) -> None:
             preview = "".join(pieces)
@@ -4404,6 +4408,12 @@ class DirectPipeline:
             try:
                 marks["paste_start"] = time.monotonic()
                 with self._keystroke_lock:
+                    ready = getattr(self._paster, "ready", None)
+                    if callable(ready):
+                        ready()  # Alt+Tab holds a key down, and then another window is in front
+                        if self._focus.current() != expected_hwnd:
+                            emit("focus_changed", 0)
+                            return
                     self._paster.paste(" " * self._follows_on(expected_hwnd, text) + text)
                     self._remember_paste(expected_hwnd, text)
                 marks["paste_end"] = time.monotonic()

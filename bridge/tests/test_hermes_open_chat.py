@@ -159,6 +159,17 @@ class OpenChatTests(unittest.TestCase):
             self.ask("two")
         self.assertIn(("prompt.cancel", chat), self.hermes.calls)
 
+    def test_a_late_stop_leaves_the_next_question_alone(self):
+        gateway, sent = self.gateway, []
+        gateway._conn = mock.Mock(next_id=lambda: 1, send=sent.append)
+        gateway._inflight, gateway._active_session = True, "chat"
+        gateway._active_admission, gateway._turn = "question-2", 2
+        with mock.patch.object(hg.threading, "Thread") as thread:
+            gateway.cancel()
+        gateway._active_admission, gateway._turn = "question-3", 3
+        thread.call_args.kwargs["target"]()
+        self.assertEqual([call["params"]["admission_id"] for call in sent], ["question-2"])
+
     def test_a_chat_that_another_program_uses_is_busy(self):
         self.ask("one", new=True)
         chat = self.hermes.prompts[0][0]
