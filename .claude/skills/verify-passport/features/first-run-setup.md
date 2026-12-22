@@ -1,0 +1,40 @@
+# First-run setup
+
+On the first start, Passport opens **Set up Passport**. The user names the computer, pairs
+the handset with a 6-digit code and tries a dictation. They can also go on without a Passport.
+
+## Sub-features
+
+- `setup-name` saves the computer name.
+- `setup-pair` pairs with the code on the handset.
+- `setup-wrong-code` explains a wrong code and offers `Try again`.
+- `setup-skip` finishes without a Passport.
+- `setup-again` opens the same window later.
+
+## How to get to it (user POV)
+
+- Start Passport for the first time.
+- Choose `Set up Passport…` in the main window or the tray menu.
+
+## Driving it with verify.py
+
+Preconditions:
+
+- `v start --first-run --run NAME`. The handset is off and nothing is saved: `v settings` says `no settings saved`.
+
+- **Name.** The box is filled with `VERIFY-PC`. Run `v type "Den PC" --clear --run NAME` and `v click Continue --run NAME`. `v settings` has the name `Den PC`.
+- **Find.** Run `v wait "Put the Passport in pairing mode" --run NAME`, then `v passport pairing --run NAME` and `v wait "Type the code" --run NAME`. `v sent passport` shows the code on the handset.
+- **Pair.** Run `v type 482913 --run NAME`, `v click Pair --run NAME`, `v wait "all set" --run NAME` and `v wait "Ready" --run NAME`. `v log` has `event connected`.
+- **Finish.** Run `v click Finish --run NAME`. The window closes and the app keeps running.
+- **Wrong code.** In a new first run, type `000000` and choose `Pair`. `v wait "Try again" --run NAME` shows `The code did not match, or it ran out of time.`
+- **Without a Passport.** In a new first run, choose `Continue`, then run `v click "Use without a Passport" --run NAME`. The window closes, the name is saved, and [Ask](./ask-panel.md) opens with `v hotkey companion`.
+- **Again later.** In a baseline run, run `v menu "Set up Passport…" --run NAME` and `v wait "The Passport shows this name" --run NAME`.
+- **Proof.** Run `v shot` at the name, code and `all set` steps, and `v settings --run NAME`.
+
+## Gotchas
+
+- The stand-in handset always shows `482913`.
+- `v click Pair` can say that there is more than one match if the texts change. The exact text wins.
+- The recipe skips `Choose a speech model` because it uses the user's downloaded model. That page can't be reached here.
+- The try-it box takes real dictation only for a user. Here, `v speak` types into the document.
+- Installing to Programs, the Start menu entry and start at sign-in happen only in the packaged app.

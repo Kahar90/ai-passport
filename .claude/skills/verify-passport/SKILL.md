@@ -1,0 +1,142 @@
+---
+name: verify-passport
+description: Launch and drive the real Passport Windows tray app (passport.py, bridge/) in a private, hidden copy and capture proof. Use after changing the tray app, dictation, Ask, ▼ requests, Hermes handoff, setup or pairing windows, or when asked to run, screenshot or verify Passport. Not for firmware screens or the packaged installer.
+---
+
+# Verify Passport
+
+Passport is a Windows tray app. People touch it through a Bluetooth handset (hold ▲ to
+dictate, hold ▼ to ask), global shortcuts, a tray menu and a few Tk windows.
+
+`scripts/verify.py` runs the real `passport.main()` from this checkout on a hidden
+Windows desktop. Nothing appears on the user's screen, and their own Passport keeps
+running. Only the outside world is replaced:
+
+| Real | Stand-in |
+|---|---|
+| `passport.py`, `bridge/`, every window, the tray menu, the settings code | Bluetooth radio and handset: same packets, real Opus audio |
+| Minutes, the speech engine, with the user's model | Hermes: a `hermes.cmd` and a local WebSocket gateway |
+| Passport's own MCP server, called over HTTP | The app in front: a window called `Document (stand-in)` |
+| Quit and second start, through the app's own signals | Clipboard, Ctrl+V, browser, global shortcut keys |
+
+Run everything from the repository root in PowerShell. Shell functions don't survive
+between tool calls, so start each call with these two lines:
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+function v { .\.venv\Scripts\python.exe .claude\skills\verify-passport\scripts\verify.py @args }
+```
+
+`v --help` lists the commands. Each one exits 0 when it worked and 1 when it didn't.
+
+## Launch
+
+Once per checkout or worktree, build the environment:
+
+```powershell
+C:\Python314\python.exe -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --quiet -r bridge\requirements.txt
+```
+
+Any python.org Python 3.12 or later works. Don't use one from the Python install manager
+(`AppData\Local\Python\pythoncore-*`): programs it starts can't write to AppData, and
+Minutes crashes. `home` in `.venv\pyvenv.cfg` says which one a `.venv` uses. Minutes must
+be installed with a speech model downloaded.
+
+```powershell
+v start --run myfix               # settings saved, handset connected, Hermes ready
+v start --run myfix --first-run   # nothing saved: opens Set up Passport
+```
+
+`start` takes 1 to 3 seconds. It returns when the app is usable: the handset is connected
+and has been greeted, the shortcuts are registered and Hermes knows Passport's tools. With
+`--first-run`, it returns when the setup window is visible. It starts from an empty settings folder
+each time. Other options: `--passport off|pairing`, `--hermes absent`.
+
+Pick a new `--run` name for each proof. Runs with different names can go at the same time,
+so drive unrelated features in parallel. One name is one app: `start` refuses a name that is
+already running. About 16 runs fit at once. Don't drive a run you didn't start.
+
+## Doctor
+
+```powershell
+v doctor --run myfix
+```
+
+Read-only. It checks that the process is alive, that it runs this checkout and version,
+that the source hasn't changed since the start, and that settings, Hermes and shortcuts are
+private. Run it first when anything looks off. `FAIL source unchanged since start` means
+you edited code after `start`: stop and start again.
+
+## Drive
+
+Read the matching file in [features/](features/README.md) first. The main commands:
+
+| Command | What it does |
+|---|---|
+| `v tree` | Lists visible windows with their texts, buttons, switches and text boxes |
+| `v click "Continue"` | Clicks a button or switch by the text `tree` shows |
+| `v type "words"`, `v key Return` | Sends real key events to the text box |
+| `v hotkey companion` | Ctrl+Alt+Space. `ask` is Ctrl+Alt+/, `escape` is Esc while Ask is open |
+| `v speak "words"` | Holds ▲, says the words in real time, lets go. `--button down` for ▼ |
+| `v document "text" --select` | Fills the app in front. Without text, reads it |
+| `v menu`, `v menu Advanced "Speak Ask answers"` | Prints the tray menu, or chooses an item |
+| `v hermes reply "text"`, `v hermes offline` | Scripts the next answer, or breaks the connection |
+| `v passport off` | Turns the handset off or on |
+| `v wait "text"`, `v wait --log "event pasted"` | Waits up to 10 s (`--timeout`) |
+| `v open` | Starts Passport again, which shows its main window |
+
+Add `--run NAME` to every command. Always `wait` for the result; don't sleep.
+
+## Evidence
+
+Proof goes to `build\verify\NAME\evidence` (ignored by git). `actions.log` there records
+every command with its output and exit code.
+
+- `v shot NAME` saves a picture and the text of every visible window. Take one before the
+  action and one after. Look at the pictures. A line that ends in `BLANK` isn't proof.
+- `v sent hermes|passport|paste|replace|clipboard|opened|notifications` shows what left the
+  app: prompts sent, handset packets, typed text. `v log` shows `bridge.log`. `v settings`
+  shows the saved settings.
+- A proof has the user's action, the visible result and the matching side effect. For
+  dictation that is `speak`, the text in `document`, and `TYPED` in `sent passport`.
+- Go through the user's path. Don't import `bridge` to call or set things directly.
+- Report what a stand-in covered. "Typed into the stand-in document" is true. "Typed into
+  Word" is not.
+
+## Cleanup
+
+```powershell
+v stop --run myfix
+```
+
+It quits through the app's own `--quit` path, waits up to 15 seconds, copies the logs and
+the `sent` records into `evidence` and deletes the private state. It usually takes 4 to 6
+seconds. `FORCED` in the output means the app didn't quit by itself, which is a finding.
+Speech workers end with the app. Evidence is never deleted.
+
+Never stop `Passport.exe`, `minutes.exe` or `python.exe` by name, and don't run
+`packaging\quit_passport.ps1`. Those are the user's.
+
+## Not covered here
+
+Say so when a change touches one of these. Don't count a run of this skill as proof.
+
+| Area | Use instead |
+|---|---|
+| Handset screens and firmware logic | `python checks/render_screens.py out`, `python checks/contract.py radio handset` |
+| Real Bluetooth and a real handset | `python checks/drive_passport.py COM11 state`, and the user |
+| Ctrl+V into other apps, reading a selection from other apps | The user dictates into Notepad with their Passport |
+| Screen snips, questions about the screen, walkthroughs | Screen capture is blocked. Unit tests in `checks/test_guide_*.py` |
+| Computer tasks | DeepSeek Harness is hidden from the run. `python checks/render_motion.py out` films the card |
+| Real Hermes answers | `hermes -z "Reply with the single word OK."`, only if the user agrees |
+| Packaged `Passport.exe`, install, start at sign-in | `packaging\build.ps1`, then `dist\Passport.exe --version` |
+| Polishing with AI, VB-Cable mode | Polish uses the user's paid key, so `speak` refuses while it is on |
+
+## Helpers
+
+- `scripts/verify.py`: the command above. Standard library only.
+- `scripts/tray_host.py`: runs inside the app process and holds the stand-ins. When a rename
+  in `bridge/` breaks `start`, fix `install_stand_ins()`. It must keep every line that
+  blocks Bluetooth, key injection, screen capture and the real shortcuts.
+- `scripts/hermes_stub.py`: what the stand-in `hermes` command answers.

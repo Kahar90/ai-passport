@@ -6,7 +6,9 @@ held ▲ types the user's words wherever the cursor is.
 
 [SETUP.md](SETUP.md) is the same install written for a person. Use it to
 explain a step to the user. For development work in this repository, see the
-[Develop](README.md#develop) section of the README.
+[Develop](README.md#develop) section of the README. To run the app and prove a
+change works, follow
+[verify-passport](.claude/skills/verify-passport/SKILL.md).
 
 ## Rules
 

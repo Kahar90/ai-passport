@@ -1,0 +1,48 @@
+# Ask panel
+
+A small panel where the user types a question and Hermes answers. It works without a
+Passport. With text selected, the answer can replace the selection.
+
+## Sub-features
+
+- `ask-open` opens an empty panel from the keyboard.
+- `ask-selection` opens it on the selected text.
+- `ask-answer` shows the answer as Hermes writes it.
+- `ask-follow-up` keeps the conversation in the same Hermes chat.
+- `ask-copy` copies the answer.
+- `ask-replace` puts the answer in place of the selection.
+- `ask-offline` says that Hermes is offline and offers `Retry`.
+- `ask-close` closes with Esc or the close icon.
+
+## How to get to it (user POV)
+
+- Press Ctrl+Alt+Space anywhere.
+- Select text and press Ctrl+Alt+/.
+- Hold ▼ on the Passport: see [Voice request](./voice-request.md).
+
+## Driving it with verify.py
+
+Preconditions:
+
+- A baseline run. Repeat with `v start --passport off --run NAME` to prove it works without a handset.
+
+- **Open.** Press Ctrl+Alt+Space. Run `v hotkey companion --run NAME` and `v wait "Ask Passport" --run NAME`. A window `Ask panel` has one focused text box.
+- **Ask.** Run `v type "What is a tide?" --run NAME`, then `v key Return --run NAME` and `v wait "Stand-in Hermes got: What is a tide?" --run NAME`. The question and the answer are both in the panel.
+- **Hermes got it.** Run `v sent hermes --run NAME`. There is one `session.create` and one `prompt.submit` with the exact question.
+- **Follow up.** Type a second question the same way. `v sent hermes` now shows `session.resume` with the same `chat` as before, not another `session.create`.
+- **Copy.** Run `v click Copy --run NAME` and `v wait "Copied" --run NAME`. `v sent clipboard` holds the answer.
+- **Close.** Run `v hotkey escape --run NAME` and `v wait "Ask Passport" --gone --run NAME`.
+- **Ask about a selection.** Run `v document "Ask me" --select --run NAME`, `v hotkey ask --run NAME` and `v wait "Selected text" --run NAME`. Ask `Shorten it`. The prompt in `v sent hermes` has the question and `Selected text:` with `Ask me`.
+- **Replace.** Run `v click "Replace selection" --run NAME` and `v wait "Replaced the selection" --run NAME`. `v document` holds the answer.
+- **Offline.** Run `v hermes offline --run NAME` and ask. `v wait "Hermes is offline. Start Hermes Desktop, then try again." --run NAME` succeeds. Run `v hermes online --run NAME` and `v click Retry --run NAME`. The answer arrives.
+- **Not installed.** In a run started with `--hermes absent`, ask. The panel says `Hermes is offline. Install Hermes Desktop, then try again.`
+- **Proof.** Run `v shot asked --run NAME` before Return and `v shot answered --run NAME` after.
+
+## Gotchas
+
+- Without a selection, Ctrl+Alt+/ starts a screen snip. Snips are blocked here, so nothing opens. Use `--select` first.
+- The placeholder (`Ask a follow-up…`) shows up as a button in `v tree`. It isn't typed text.
+- `v hotkey escape` works only while the panel is open, as Esc does for the user. `v key Escape` presses it inside the panel.
+- In 0.15.0, the main window stays on `Editing…` after an answer in a run with the handset connected. That is an app bug, not a failed recipe.
+- In 0.15.0, quitting after the panel was open takes about 5 seconds and logs `shutdown_slow ask_controller`.
+- `v hermes reply "..."` sets only the next answer. Use it for tables, code blocks and long answers.
