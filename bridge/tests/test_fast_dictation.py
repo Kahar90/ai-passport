@@ -607,6 +607,12 @@ class FastDictationTests(unittest.TestCase):
             ("we met Anna and then Bob and Carl left ea", "Anna and then Rob and Karl left early", None),
             ("It is fine but the end is lo", "the end is long.", None),
             ("Please ask the team to send their no", "the team to send", None),  # a word is missing
+            ("A B C D E F", "A B C D E F G", "A B C D E F G"),
+            ("The code is one two three four", "one two three four one two three four", None),
+            ("Then dial one two three four one two three fo", "three four one two three four five", None),
+            ("I said no no no", "no no no thanks", None),
+            ("It is for O'Neil for one mo", "O'Neil for one more O'Neil for one more", None),
+            ("Please call the shop and ask for the pri", "in the stop and ask for the price", None),
             ("It is fine, but the end is lo", "but the end is long. Bye.", "It is fine, but the end is long. Bye."),
         ):
             with self.subTest(ahead=ahead):

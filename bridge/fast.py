@@ -157,25 +157,28 @@ def _join_tail(ahead: str, tail: str) -> Optional[str]:
     don't count. None when the texts differ near the seam or the place isn't certain.
     """
 
-    before = list(re.finditer(WORD, ahead))[:-1]
-    after = list(re.finditer(WORD, tail))[1:]
+    before, after = list(re.finditer(WORD, ahead)), list(re.finditer(WORD, tail))
     left = [m.group().casefold() for m in before]
     right = [m.group().casefold() for m in after]
-    hits = [
-        (i, j)
-        for i in range(len(left) - JOIN_WORDS + 1)
-        for j in range(len(right) - JOIN_WORDS + 1)
-        if left[i : i + JOIN_WORDS] == right[j : j + JOIN_WORDS]
-    ]
-    if not hits:
-        return None
-    i, j = hits[-1]
-    left_out = len(before) + 1 - (i + JOIN_WORDS)
-    if left_out > 2 or len(after) - (j + JOIN_WORDS) < left_out:
-        return None  # the tail must have something for every word that it replaces
-    if sum(hit[0] == i or hit[1] == j for hit in hits) > 1:
-        return None  # said more than once
-    return ahead[: before[i + JOIN_WORDS - 1].end()] + tail[after[j + JOIN_WORDS - 1].end() :]
+
+    def places(words: List[str], shared: List[str]) -> List[int]:
+        return [i for i in range(len(words)) if words[i : i + JOIN_WORDS] == shared]
+
+    for left_out in (1, 2):  # words at the end of ``ahead`` that the tail replaces
+        i = len(left) - left_out - JOIN_WORDS
+        shared = left[max(i, 0) : i + JOIN_WORDS]
+        found = places(right, shared)
+        if i < 0 or not found or found == [0]:
+            continue
+        j = found[0]
+        if len(set(shared)) < JOIN_WORDS or len(found) > 1 or len(places(left, shared)) > 1:
+            return None  # said more than once
+        if j - 1 > i or left[i - j + 1 : i] != right[1:j]:
+            return None  # the tail begins inside ``ahead``, so all of it up to here is there too
+        if len(right) - (j + JOIN_WORDS) < left_out:
+            return None  # the tail must have something for every word that it replaces
+        return ahead[: before[i + JOIN_WORDS - 1].end()] + tail[after[j + JOIN_WORDS - 1].end() :]
+    return None
 
 
 class FastSession:
