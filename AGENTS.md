@@ -57,7 +57,7 @@ Passport and chooses **Pair a computer**.
 ```powershell
 $dir = Join-Path "$env:USERPROFILE\Downloads" ("ai-passport-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
-$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.16.0"
+$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.17.0"
 $files = "Passport.exe", "ai-passport-firmware.bin"
 foreach ($file in ($files + "SHA256SUMS.txt")) {
 	Invoke-WebRequest "$base/$file" -OutFile "$dir\$file"
@@ -344,8 +344,6 @@ numbers, never the user's words. It's safe to read and quote.
 - Hermes is bad at working out places. When its drawings of some kind come out as a tangle, give
   it a tool that takes names and does the placing (`diagram()`, `f.stack()`, `engine()`), not
   more advice. Let that tool hand back the facts too (`e.order`), or Hermes makes them up.
-- Raise `TOOLS_VERSION` in `bridge/passport_mcp.py` when you change a tool. Hermes loads the
-  tools again only when their address changes.
 - Run one real-Hermes test at a time. Two Passports fight over the port and Hermes loses its tools.
 - Windows ransomware protection (Controlled folder access) can keep `Passport.exe` out of
   Documents. Save the user's files in `results_dir()`, which tries the folder first.
@@ -384,3 +382,7 @@ numbers, never the user's words. It's safe to read and quote.
   a Windows Security prompt, can be in front. Use the `verify-passport` skill, which works on
   a hidden desktop. Its `--hermes real` option also reaches the user's own Hermes.
 - Screens refresh at up to 165 Hz, so a page or window that animates needs its own limit.
+- To release: raise `__version__` in `bridge/__init__.py` and the download address in step 2 of
+  this file, run every check, then `packaging\build.ps1`. Push `main` and the tag, and publish
+  `Passport.exe`, both firmware files and `SHA256SUMS.txt`. Reuse the last release's firmware
+  files while `firmware/` is unchanged. Then download the release and check it as step 2 does.
