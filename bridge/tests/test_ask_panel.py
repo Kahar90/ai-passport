@@ -844,6 +844,15 @@ class NextQuestionTests(unittest.TestCase):
                 self.answered()
                 self.assertFalse(before.winfo_exists())
 
+    def test_a_long_answer_on_its_way_draws_only_what_shows(self):
+        words = "word " * 5000
+        self.step(("stream", words))
+        drawn = self.panel._texts[-1][0]
+        self.assertLess(len(drawn.get("1.0", "end")), 5000)
+        self.assertGreater(self.panel._display_lines(drawn, ""), self.panel._compact_max_lines())
+        self.step(("expand", None))
+        self.assertGreater(len(self.panel._texts[-1][0].get("1.0", "end")), 20000)
+
     def test_closing_forgets_it(self):
         self.enter("Second?")
         self.step(("close", None))

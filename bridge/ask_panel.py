@@ -2704,7 +2704,9 @@ class AskPanel:
     def _add_pending(self, parent: tk.Misc, view: PanelView, width: int) -> None:
         if view.partial:
             limit = self._compact_max_lines() if view.mode == "compact" else None
-            turn = AskTurn(view.pending or "", view.partial, typed=True)
+            # The small panel shows the first lines only, so leave the rest for the end.
+            words = view.partial if limit is None else view.partial[: limit * 200]
+            turn = AskTurn(view.pending or "", words, typed=True)
             self._add_turn(parent, turn, width, limit)
             if not view.activity:
                 return
