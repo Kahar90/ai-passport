@@ -5,7 +5,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from bridge.ask import AskImage
-from bridge.hermes_asker import HermesAsker, compose_prompt
+from bridge.explain import DRAW_NOW, DRAW_TEXT, FOLLOW_HINT
+from bridge.hermes_asker import WAITING_NOTE, HermesAsker, compose_prompt
 from bridge.passport_mcp import Hands, HandsError
 
 
@@ -18,7 +19,7 @@ class _FakeGateway:
         self.hands = None
         self.calls = []
 
-    def ask(self, target, prompt, *, on_chunk=None, on_state=None, images=(), new_chat=False):
+    def ask(self, target, prompt, *, on_chunk=None, on_state=None, images=(), new_chat=False, **more):
         self.calls.append(
             {
                 "new_chat": new_chat,
@@ -27,6 +28,7 @@ class _FakeGateway:
                 "images": list(images),
                 "on_chunk": on_chunk,
                 "on_state": on_state,
+                **more,
             }
         )
         if self.record is not None:
@@ -43,7 +45,7 @@ class _ErrorGateway:
         self.error = error
         self.hands = None
 
-    def ask(self, target, prompt, *, on_chunk=None, on_state=None, images=(), new_chat=False):
+    def ask(self, target, prompt, *, on_chunk=None, on_state=None, images=(), new_chat=False, **more):
         raise self.error
 
 
@@ -119,36 +121,82 @@ class HermesAskerTests(unittest.TestCase):
         self.assertEqual(result.text, "just words")
         self.assertIsNone(asker.last_walkthrough)
 
-    def test_only_a_request_for_a_drawing_gets_the_hint(self):
-        for text, up, hint in (
-            ("What is a tide?", False, None),
-            ("Draw how tides work", False, "draw_to_explain"),
-            ("And at night?", True, "still on the user's screen"),
-        ):
+    def test_a_question_stays_as_it_was_asked(self):
+        for up in (False, True):
             gateway = _FakeGateway(reply="words")
             asker, _ = self._asker(gateway)
-            asker.ask("sess", text, drawing_guide=lambda: "rules", drawing_up=up)
-            sent = gateway.calls[0]["prompt"]
-            if hint is None:
-                self.assertEqual(sent, text)
-            else:
-                self.assertIn(hint, sent)
+            asker.ask("sess", "What is a tide?", drawing_guide=lambda: "rules", drawing_up=up)
+            call = gateway.calls[0]
+            self.assertEqual(call["prompt"], "What is a tide?")
+            self.assertEqual(call["note"], WAITING_NOTE + ("\n\n" + FOLLOW_HINT if up else ""))
+            self.assertEqual(call["hidden"], "")
 
-    def test_the_drawing_rules_turn_thinking_off(self):
-        gateway = _FakeGateway(reply="words")
+    def test_a_request_for_a_drawing_takes_the_rules_along(self):
+        gateway = _FakeGateway(reply="```js\nstep(1)\n```")
         asker, hands = self._asker(gateway)
-        order = []
-        gateway.stop_thinking = lambda: order.append("stop")
+        shown = []
+        asker.ask(
+            "sess", "Draw a tide", drawing_guide=lambda: "rules", drawing_up=True, draw=True,
+            on_chunk=shown.append,
+        )
+        call = gateway.calls[0]
+        self.assertEqual(call["prompt"], "Draw a tide")
+        self.assertEqual(call["hidden"], "rules\n\n" + DRAW_NOW)
+        call["on_chunk"]("words")  # nothing is held back
+        self.assertEqual(shown, ["words"])
+        self.assertEqual(call["then"]("words"), "")
 
-        def ask(*_args, **_kwargs):
-            order.append(hands.drawing_guide())
-            return "words"
+    def test_without_a_screen_to_draw_on_the_question_goes_alone(self):
+        def broken():
+            raise RuntimeError
+
+        gateway = _FakeGateway(reply="words")
+        asker, _ = self._asker(gateway)
+        asker.ask("sess", "Draw a tide", drawing_guide=broken, draw=True)
+        self.assertEqual(gateway.calls[0]["hidden"], "")
+
+    def _tool(self, first, calls_tool=True):
+        """One question whose first reply is ``first``, in pieces of three letters."""
+        gateway = _FakeGateway()
+        asker, hands = self._asker(gateway)
+        shown, more = [], []
+
+        def ask(*_args, on_chunk, then, then_text, hidden, **_kwargs):
+            self.assertEqual((then_text, hidden), (DRAW_TEXT, ""))
+            on_chunk("So. ")
+            if calls_tool:
+                # Hermes marks a longer answer of a tool as not to be followed.
+                self.assertLess(len(hands.drawing_guide()), 18)
+            for at in range(0, len(first), 3):
+                on_chunk(first[at:at + 3])
+            more.append(then(first))
+            if not more[-1]:
+                return first
+            on_chunk("```js\nstep(1)")
+            return "```js\nstep(1)"
 
         gateway.ask = ask
-        asker.ask("sess", "Draw it", drawing_guide=lambda: "rules")
-        self.assertEqual(order, ["stop", "rules"])
+        result = asker.ask(
+            "sess", "Why tides?", drawing_guide=lambda: "rules", on_chunk=shown.append
+        )
         with self.assertRaises(HandsError):
             hands.drawing_guide()
+        return result.text, "".join(shown), more[0]
+
+    def test_after_the_tool_hermes_gets_the_rules_with_a_second_prompt(self):
+        text, shown, more = self._tool("OK")
+        self.assertEqual(more, "rules\n\n" + DRAW_NOW)
+        self.assertEqual(text, "```js\nstep(1)")
+        self.assertEqual(shown, "So. ```js\nstep(1)")
+
+    def test_a_drawing_written_right_away_is_shown_and_not_asked_for_again(self):
+        text, shown, more = self._tool("```js\nstep(2)\n```")
+        self.assertEqual(more, "")
+        self.assertEqual(shown, "So. " + text)
+
+    def test_an_answer_in_words_is_left_alone(self):
+        text, shown, more = self._tool("The moon.", calls_tool=False)
+        self.assertEqual((text, shown, more), ("The moon.", "So. The moon.", ""))
 
     def test_empty_reply_no_action_is_empty_answer(self):
         gateway = _FakeGateway(reply="")
@@ -184,12 +232,12 @@ class HermesAskerTests(unittest.TestCase):
         gateway = _FakeGateway(reply="ok")
         asker, _ = self._asker(gateway)
         asker.ask("sess", "hi", allowed=("replace",))
-        self.assertEqual(gateway.calls[0]["prompt"], "hi")
+        self.assertEqual(gateway.calls[0]["note"], WAITING_NOTE)
         asker.ask("sess", "hi", allowed=("task", "walkthrough"))
-        prompt = gateway.calls[1]["prompt"]
-        self.assertTrue(prompt.startswith("hi\n\n"))
-        self.assertIn("do_on_computer", prompt)
-        self.assertIn("show_me_how", prompt)
+        self.assertEqual([call["prompt"] for call in gateway.calls], ["hi", "hi"])
+        note = gateway.calls[1]["note"]
+        self.assertIn("do_on_computer", note)
+        self.assertIn("show_me_how", note)
 
     def test_gateway_error_closes_turn_and_propagates(self):
         from bridge.hermes_gateway import GatewayError

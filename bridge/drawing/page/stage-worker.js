@@ -145,6 +145,17 @@ const api = {
     figure.view = opts => { push({ do: 'view3d', fig: id }, opts); return figure; };
     // Every motion in the figure at this speed (0.5 half, 2 twice as fast), and its labels shown or not.
     figure.tempo = (k, opts) => { if (finite(k) && k > 0) push({ do: 'tempo3d', fig: id, tempo: k }, opts); else warn('tempo() needs a speed above 0, like 0.5'); return figure; };
+    // Passport: only(a, b) takes every other part away, and only() brings them all back.
+    figure.only = (...keep) => {
+      const all = figureParts.get(id) || [], kept = new Set(keep.flat().flatMap(part => part && (part.ids || part.id) || []));
+      if (keep.length && !all.some(part => kept.has(part.id))) { warn('only() needs parts of this figure'); return figure; }
+      const inside = part => !!part && (kept.has(part.id) || inside(all.find(other => other.id === part.parent)));
+      const holds = part => inside(part) || all.some(other => other.parent === part.id && holds(other));
+      for (const [ids, hidden] of [[all.filter(part => keep.length && !holds(part)), true], [all.filter(part => !keep.length || holds(part)), false]]) {
+        if (ids.length) push({ do: 'change3d', fig: id, part: ids.map(part => part.id), params: { hidden } });
+      }
+      return figure;
+    };
     figure.labels = shown => { push({ do: 'labels3d', fig: id, shown: shown !== false }); return figure; };
     return figure;
   },
@@ -461,6 +472,7 @@ function timeline(x, y, w, o) {
 const PART_KINDS = ['box', 'cyl', 'cone', 'sphere', 'torus', 'capsule', 'tube', 'pipe', 'lathe', 'extrude', 'spring', 'gear', 'blob', 'arrow', 'piece'];
 const MOTIONS = ['spin', 'bob', 'stroke', 'pulse', 'orbit', 'move', 'path'];
 let figureCount = 0, partCount = 0;
+const figureParts = new Map(); // figure id -> [{id, parent}]
 const plain = o => { try { return JSON.parse(JSON.stringify(options(o))); } catch (_) { return {}; } };
 
 function part3d(fig, kind, o) {
@@ -468,6 +480,8 @@ function part3d(fig, kind, o) {
   if (o && o.parent && o.parent.id) params.parent = o.parent.id;
   const id = 'part' + (++partCount);
   push({ do: 'part3d', fig, id, kind, params });
+  if (!figureParts.has(fig)) figureParts.set(fig, []);
+  figureParts.get(fig).push({ id, parent: params.parent });
   const handle = { id };
   for (const motion of MOTIONS) handle[motion] = opts => { push({ do: 'motion3d', fig, part: id, kind: motion, params: plain(opts) }); return handle; };
   handle.label = (words, opts) => { push({ do: 'label3d', fig, part: id, text: String(words) }, opts); return handle; };
@@ -2123,7 +2137,10 @@ api.mitosis = withFigure(mitosis);
 
 // const x = ..., let x = ..., var x = ... (each name of `const a = 1, b = 2`) and function f() {...} at the start of a
 // statement are kept in `scope`, so later statements see them; everything else runs as written.
+// `f.cyl({…}).hide` and `lid.show;` without their brackets do nothing in JavaScript (and leave a lid over the works):
+// they are called.
 function rewrite(statement) {
+  statement = statement.replace(/([\w$)\]]\s*\.\s*(?:hide|show))(\s*;?\s*)$/, (all, call, end) => (/\/\/[^\n]*$/.test(all) ? all : call + '()' + end));
   const declaration = /^\s*(?:const|let|var)\s+(?=[A-Za-z_$])/.exec(statement);
   if (declaration) {
     const declarators = splitTopLevelCommas(statement.slice(declaration[0].length).trim().replace(/;$/, ''));

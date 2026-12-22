@@ -23,11 +23,11 @@ import tempfile
 import threading
 import time
 import uuid
-from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
+from bridge.doing import doing
 from bridge.hermes_command import find_hermes_command
 from bridge.hermes_target import PASSPORT_CHAT
 
@@ -52,7 +52,6 @@ START_TIMEOUT = 25
 # connection is loopback, so a dead gateway shows up as a closed socket.
 RESUME_TIMEOUT = 20.0
 SUBMIT_TIMEOUT = 20.0
-ASIDE_TIMEOUT = 3.0  # for a small request beside a running turn
 # A turn may run for minutes while Hermes works, so the wait ends only when
 # Hermes goes quiet for TURN_IDLE_TIMEOUT, or after TURN_MAX_TIMEOUT in all.
 TURN_IDLE_TIMEOUT = 120.0
@@ -258,6 +257,12 @@ def _parse_ready(raw: str) -> Dict[str, Any]:
     }
 
 
+def _model_of(session: Dict[str, Any]) -> Optional[str]:
+    info = session.get("info")
+    model = info.get("model") if isinstance(info, dict) else None
+    return model if isinstance(model, str) and model.strip() else None
+
+
 class _Connection:
     """One warm loopback WebSocket plus its session binding."""
 
@@ -269,7 +274,7 @@ class _Connection:
         self.generation: Optional[Any] = None
         self._next_id = 0
         self._id_lock = threading.Lock()
-        self.asides: Dict[int, "Future[Dict[str, Any]]"] = {}
+        self.model: Optional[str] = None  # the model of the bound session
 
     def next_id(self) -> int:
         with self._id_lock:
@@ -281,23 +286,6 @@ class _Connection:
             self.ws.send(json.dumps(message, ensure_ascii=False))
         except Exception:
             raise _GatewayDisconnected("gateway disconnected")
-
-    def aside(self, method: str, params: Dict[str, Any], timeout: float) -> Dict[str, Any]:
-        """A request from another thread, while the turn's own thread reads the socket."""
-        req_id = self.next_id()
-        answer: "Future[Dict[str, Any]]" = Future()
-        self.asides[req_id] = answer
-        try:
-            self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
-            message = answer.result(timeout)
-        except TimeoutError:
-            raise GatewayError("gateway timeout")
-        finally:
-            self.asides.pop(req_id, None)
-        if "error" in message:
-            raise GatewayRejected("gateway error")
-        result = message.get("result")
-        return result if isinstance(result, dict) else {}
 
     def recv(self, deadline: float) -> Dict[str, Any]:
         while True:
@@ -326,10 +314,7 @@ class _Connection:
             except ValueError:
                 continue
             if isinstance(message, dict):
-                answer = self.asides.get(message.get("id")) if "method" not in message else None
-                if answer is None:
-                    return message
-                answer.set_result(message)
+                return message
 
     def request(
         self,
@@ -388,8 +373,6 @@ class DesktopGateway:
         # Set when Hermes could not reload its tools as Passport started; the
         # next turn asks again.
         self._tools_reload_pending = False
-        # (chat, level): how much Hermes thinks there once this turn has ended.
-        self._thinking_before: Optional[Tuple[str, str]] = None
 
     def ready(self) -> bool:
         """True only while an open connection is held. Never blocks or starts."""
@@ -551,8 +534,17 @@ class DesktopGateway:
         on_state: Optional[Callable[[str], None]] = None,
         images: Sequence[Any] = (),
         new_chat: bool = False,
+        hidden: str = "",
+        note: str = "",
+        then: Optional[Callable[[str], str]] = None,
+        then_text: str = "",
     ) -> str:
         """Resume a session, submit one prompt, and return the reply text.
+
+        ``note`` and ``hidden`` are more for the model, which the chat does not
+        show. With ``hidden``, Hermes answers without thinking first. ``then`` gets the reply and may
+        return the hidden part of one more prompt, ``then_text``, whose reply is
+        returned instead.
 
         ``images`` is a sequence of ``bridge.ask.AskImage``; each is attached
         before the prompt is submitted. ``new_chat`` applies only to
@@ -582,60 +574,33 @@ class DesktopGateway:
             self._active_generation = None
         try:
             if session_id == PASSPORT_CHAT:
-                return self._ask_passport(
-                    text, on_chunk, on_state, image_list, new_chat=new_chat
+                reply = self._ask_passport(
+                    text, on_chunk, on_state, image_list, new_chat=new_chat, hidden=hidden, note=note
                 )
-            return self._ask_locked(session_id, text, on_chunk, on_state, image_list)
+            else:
+                reply = self._ask_locked(
+                    session_id, text, on_chunk, on_state, image_list, hidden, note
+                )
+            more = then(reply) if then is not None else ""
+            if not more:
+                return reply
+            with self._lock:
+                conn, chat = self._conn, self._active_session
+                self._active_generation = None
+            if conn is None or chat is None:
+                raise GatewayError("connection lost")
+            return self._submit_and_wait(
+                conn, chat, then_text, on_chunk, on_state, [], more
+            )
         except GatewayError as exc:
             if self._cancelled_turn == turn and not isinstance(exc, GatewayCancelled):
                 raise GatewayCancelled("gateway cancelled") from exc
             raise
         finally:
-            self._think_as_before()
             with self._lock:
                 self._inflight = False
                 self._active_session = None
                 self._active_generation = None
-
-    def stop_thinking(self) -> bool:
-        """Let Hermes write the rest of this turn without thinking first.
-
-        For the thread that answers a tool call during a turn. Only this chat
-        changes, and only until the turn ends. Never raises.
-        """
-
-        with self._lock:
-            conn, chat = self._conn, self._active_session
-            if not self._inflight or conn is None or not chat or chat == PASSPORT_CHAT:
-                return False
-        where = {"key": "reasoning", "session_id": chat}
-        try:
-            level = conn.aside("config.get", where, ASIDE_TIMEOUT).get("value")
-            if not isinstance(level, str) or not level or level == "none":
-                return False
-            self._thinking_before = (chat, level)
-            conn.aside("config.set", {**where, "value": "none", "scope": "session"}, ASIDE_TIMEOUT)
-            return True
-        except GatewayError:
-            return False
-
-    def _think_as_before(self) -> None:
-        before, self._thinking_before = self._thinking_before, None
-        if before is None:
-            return
-        chat, level = before
-        change = {"key": "reasoning", "session_id": chat, "value": level, "scope": "session"}
-        for _ in range(2):  # a dropped connection gets one new try
-            conn = None
-            try:
-                conn = self._ensure_connection()
-                conn.request("config.set", change, timeout=ASIDE_TIMEOUT)
-                return
-            except GatewayRejected:
-                return
-            except Exception:
-                if conn is not None:
-                    self._drop_connection(conn)
 
     def reload_tools(self) -> bool:
         """Ask a running Hermes to connect to its tool servers again.
@@ -668,6 +633,8 @@ class DesktopGateway:
         images: List[Any],
         *,
         new_chat: bool = False,
+        hidden: str = "",
+        note: str = "",
     ) -> str:
         """Ask the current Passport chat, or start a new one.
 
@@ -683,14 +650,14 @@ class DesktopGateway:
             # A new request id, so the gateway mints a new chat rather than
             # answering a retry of the previous create.
             self._write_chat_state({"version": 1, "pending": uuid.uuid4().hex})
-            return self._create_and_ask(text, on_chunk, on_state, images)
+            return self._create_and_ask(text, on_chunk, on_state, images, hidden, note)
         stored = self._read_chat_state().get("session")
         if isinstance(stored, str) and stored and stored != PASSPORT_CHAT:
             try:
-                return self._ask_locked(stored, text, on_chunk, on_state, images)
+                return self._ask_locked(stored, text, on_chunk, on_state, images, hidden, note)
             except _ResumeRejected:
                 pass
-        return self._create_and_ask(text, on_chunk, on_state, images)
+        return self._create_and_ask(text, on_chunk, on_state, images, hidden, note)
 
     def _create_and_ask(
         self,
@@ -698,6 +665,8 @@ class DesktopGateway:
         on_chunk: Optional[Callable[[str], None]],
         on_state: Optional[Callable[[str], None]],
         images: List[Any],
+        hidden: str = "",
+        note: str = "",
     ) -> str:
         state = self._read_chat_state()
         pending = state.get("pending")
@@ -736,6 +705,7 @@ class DesktopGateway:
             raise GatewayError("session create failed")
         conn.session_id = session_id
         conn.generation = None
+        conn.model = _model_of(result)
         with self._lock:
             self._active_session = session_id
             self._active_generation = None
@@ -743,7 +713,9 @@ class DesktopGateway:
         # Keep the chat from now on, even if this first turn fails: the next
         # ask resumes it instead of creating another one.
         self._write_chat_state({"version": 1, "session": stored_session_id})
-        return self._submit_and_wait(conn, session_id, text, on_chunk, on_state, images)
+        return self._submit_and_wait(
+            conn, session_id, text, on_chunk, on_state, images, hidden, note
+        )
 
     def _chat_file(self) -> Path:
         if self._chat_path is not None:
@@ -800,6 +772,8 @@ class DesktopGateway:
         on_chunk: Optional[Callable[[str], None]],
         on_state: Optional[Callable[[str], None]],
         images: List[Any],
+        hidden: str = "",
+        note: str = "",
     ) -> str:
         conn = self._ensure_connection()
 
@@ -836,8 +810,11 @@ class DesktopGateway:
             self._active_generation = generation
         conn.session_id = session_id
         conn.generation = generation
+        conn.model = _model_of(result)
 
-        return self._submit_and_wait(conn, session_id, text, on_chunk, on_state, images)
+        return self._submit_and_wait(
+            conn, session_id, text, on_chunk, on_state, images, hidden, note
+        )
 
     def _submit_and_wait(
         self,
@@ -847,12 +824,33 @@ class DesktopGateway:
         on_chunk: Optional[Callable[[str], None]],
         on_state: Optional[Callable[[str], None]],
         images: List[Any],
+        hidden: str = "",
+        note: str = "",
     ) -> str:
         if self._cancelled_turn == self._turn:
             # Cancelled while the connection was still coming up.
             raise GatewayCancelled("gateway cancelled")
-        submission_id = uuid.uuid4().hex
         submit_id = conn.next_id()
+        whole = "\n\n".join(part for part in (text, note, hidden) if part)
+        extras: Dict[str, Any] = {}
+        if whole != text:
+            extras["api_text"] = whole
+            if hidden and conn.model:
+                # A level for this prompt only. Changing the level of the chat
+                # during a turn would apply to the turn after it.
+                extras["model_override"] = {"model": conn.model, "reasoning": "none"}
+
+        def submit() -> None:
+            params = {
+                "session_id": session_id,
+                "submission_id": uuid.uuid4().hex,
+                "text": text if extras else whole,
+                **extras,
+            }
+            conn.send(
+                {"jsonrpc": "2.0", "id": submit_id, "method": "prompt.submit", "params": params}
+            )
+
         try:
             if self._tools_reload_pending:
                 # Sent ahead of the prompt without waiting: its reply is
@@ -880,18 +878,7 @@ class DesktopGateway:
             self._drop_connection(conn)
             raise
         try:
-            conn.send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": submit_id,
-                    "method": "prompt.submit",
-                    "params": {
-                        "session_id": session_id,
-                        "submission_id": submission_id,
-                        "text": text,
-                    },
-                }
-            )
+            submit()
         except GatewayError:
             self._drop_connection(conn)
             raise
@@ -954,7 +941,13 @@ class DesktopGateway:
             ):
                 waiting = False
                 if on_state is not None:
-                    on_state("working")
+                    step = ""
+                    if event_type == "tool.start":
+                        step = clean_reply(doing(payload.get("name"), payload.get("args")))
+                    if step:
+                        on_state("working", step)
+                    else:
+                        on_state("working")
                 return None
             if event_type in ("message.complete", "turn.complete"):
                 status = payload.get("status")
@@ -1007,6 +1000,11 @@ class DesktopGateway:
                         "result" in message or "error" in message
                     ):
                         if "error" in message:
+                            if extras:  # a Hermes that does not know them took nothing in
+                                extras.clear()
+                                submit_id = conn.next_id()
+                                submit()
+                                continue
                             raise GatewayError("gateway error")
                         receipt = message.get("result")
                         if not isinstance(receipt, dict):

@@ -350,53 +350,87 @@ class DesktopGatewayTests(unittest.TestCase):
         self.assertEqual(chunks, ["a", "\U0001f600b", "\ufffdc\n\tred"])
         self.assertEqual(clean_reply("\ud83d\ude00 ok\ud83d"), "\U0001f600 ok\ufffd")
 
-    def _ask_while_a_tool_runs(self, level, switch=None):
-        """One turn in which Passport's tool thread calls ``stop_thinking``."""
-        switch = switch or {"jsonrpc": "2.0", "id": 0, "result": {"value": "none"}}
+    def _ask_then(self, frames, then=lambda reply: "rules", info=None, **ask):
+        resumed = _resume_ok("sess-1")
+        resumed["result"]["info"] = {"model": "small-1"} if info is None else info
         ws = FakeWS([
-            _resume_ok("sess-1"),
+            resumed,
             _submit_ok(),
-            _event("sess-1", "adm-1", "tool.start", {}),
-            {"jsonrpc": "2.0", "id": 0, "result": {"value": level}},
-            switch,
-            {"jsonrpc": "2.0", "id": 0, "result": {"value": level}},
+            _event("sess-1", "adm-1", "message.complete", {"text": "OK"}),
+            *frames,
         ])
         client = hg.DesktopGateway()
         self.addCleanup(client.close)
-        done = []
-
-        def tool():
-            done.append(client.stop_thinking())
-            ws.push(_event("sess-1", "adm-1", "message.complete", {"text": "ok"}))
-
-        def on_state(_state):
-            threading.Thread(target=tool, daemon=True).start()
-
         with self._patch_discovery(), mock.patch(
             "websockets.sync.client.connect", FakeConnect(ws)
         ):
-            self.assertEqual(client.ask("sess-1", "draw", on_state=on_state), "ok")
-        sent = [m["params"] for m in ws.sent if m["method"] == "config.set"]
-        return done, [(p["value"], p["session_id"], p["scope"]) for p in sent]
+            try:
+                reply = client.ask("sess-1", "draw", then=then, then_text="now", **ask)
+            except hg.GatewayError as exc:
+                reply = exc
+        sent = [m["params"] for m in ws.sent if m["method"] == "prompt.submit"]
+        return reply, [(p["text"], p.get("api_text"), p.get("model_override")) for p in sent], sent
 
-    def test_a_drawing_is_written_without_thinking_and_the_level_comes_back(self):
-        done, levels = self._ask_while_a_tool_runs("medium")
-        self.assertEqual(done, [True])
-        self.assertEqual(levels, [("none", "sess-1", "session"), ("medium", "sess-1", "session")])
+    def test_a_second_prompt_in_the_turn_is_answered_without_thinking(self):
+        reply, sent, raw = self._ask_then([
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "drawn"}),
+        ])
+        self.assertEqual(reply, "drawn")
+        self.assertEqual(sent, [
+            ("draw", None, None),
+            ("now", "now\n\nrules", {"model": "small-1", "reasoning": "none"}),
+        ])
+        self.assertNotEqual(raw[0]["submission_id"], raw[1]["submission_id"])
 
-    def test_a_chat_that_does_not_think_is_left_alone(self):
-        self.assertEqual(self._ask_while_a_tool_runs("none"), ([False], []))
+    def test_no_second_prompt_when_the_reply_needs_none(self):
+        reply, sent, _ = self._ask_then([], then=lambda reply: "")
+        self.assertEqual((reply, len(sent)), ("OK", 1))
 
-    def test_an_older_hermes_that_refuses_changes_nothing(self):
-        refused = {"jsonrpc": "2.0", "id": 0, "error": {"code": -32601}}
-        done, levels = self._ask_while_a_tool_runs("medium", refused)
-        self.assertEqual(done, [False])
-        self.assertEqual([level for level, *_ in levels], ["none", "medium"])
+    def test_an_older_hermes_that_refuses_gets_it_all_in_the_text(self):
+        reply, sent, _ = self._ask_then([
+            {"jsonrpc": "2.0", "id": 0, "error": {"code": 4001}},
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "drawn"}),
+        ])
+        self.assertEqual(reply, "drawn")
+        self.assertEqual(sent[2:], [("now\n\nrules", None, None)])
 
-    def test_stop_thinking_outside_a_turn_does_nothing(self):
-        client = hg.DesktopGateway()
-        self.addCleanup(client.close)
-        self.assertFalse(client.stop_thinking())
+    def test_an_unknown_model_sends_no_level(self):
+        _, sent, _ = self._ask_then([
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "drawn"}),
+        ], info={})
+        self.assertEqual(sent[1], ("now", "now\n\nrules", None))
+
+    def test_a_question_can_have_a_hidden_part(self):
+        _, sent, _ = self._ask_then([], then=None, hidden="rules")
+        self.assertEqual(
+            sent, [("draw", "draw\n\nrules", {"model": "small-1", "reasoning": "none"})]
+        )
+
+    def test_a_note_leaves_the_thinking_as_it_is(self):
+        _, sent, _ = self._ask_then([], then=None, note="be quick")
+        self.assertEqual(sent, [("draw", "draw\n\nbe quick", None)])
+        _, sent, _ = self._ask_then([], then=None, note="be quick", hidden="rules")
+        self.assertEqual(sent[0][1], "draw\n\nbe quick\n\nrules")
+
+    def test_a_cancel_before_the_second_prompt_stops_the_turn(self):
+        client_box = []
+        real = hg.DesktopGateway
+
+        def build(*args, **kwargs):
+            client_box.append(real(*args, **kwargs))
+            return client_box[-1]
+
+        def then(_reply):
+            client_box[0]._cancelled_turn = client_box[0]._turn
+            return "rules"
+
+        with mock.patch.object(hg, "DesktopGateway", build):
+            reply, sent, _ = self._ask_then([], then=then)
+        self.assertIsInstance(reply, hg.GatewayCancelled)
+        self.assertEqual(len(sent), 1)
 
     def test_ask_sends_resume_then_submit_with_uuid(self):
         ws = FakeWS([
@@ -427,6 +461,23 @@ class DesktopGatewayTests(unittest.TestCase):
         result = self._run_ask(ws, on_state=states.append)
         self.assertEqual(result, "done")
         self.assertEqual(states, ["working", "waiting"])
+
+    def test_says_which_step_it_is_on(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "tool.generating", {"name": "web_search"}),
+            _event("sess-1", "adm-1", "tool.start", {"name": "web_search", "args": {"query": "night train Sofia"}}),
+            _event("sess-1", "adm-1", "tool.complete", {"name": "web_search"}),
+            _event("sess-1", "adm-1", "tool.start", {"name": "something_new", "args": {"a": 1}}),
+            _event("sess-1", "adm-1", "message.complete", {"text": "done"}),
+        ])
+        states = []
+        self._run_ask(ws, on_state=lambda *state: states.append(state))
+        self.assertEqual(
+            states,
+            [("working",), ("working", "Searching the web: night train Sofia"), ("working",), ("working",)],
+        )
 
     def test_ignores_events_for_other_sessions_and_admissions(self):
         ws = FakeWS([

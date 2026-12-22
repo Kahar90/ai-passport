@@ -338,8 +338,16 @@ numbers, never the user's words. It's safe to read and quote.
   [bridge/drawing/README.md](bridge/drawing/README.md) first. A COM callback object must live
   until the page closes. Freeing it inside its own call crashes some time later.
 - A DeepSeek model with thinking on plans a whole drawing first: 90 seconds of nothing. "Low"
-  doesn't help, only `none` does (about 9 seconds). `stop_thinking` switches it off for the
-  rest of the turn, in Passport's own Hermes chat, and the level comes back afterwards.
+  doesn't help, only `none` does (about 9 seconds). Hermes applies a level that is set during
+  a turn to the next turn, so `_Board` in `bridge/hermes_asker.py` turns it off with the
+  `model_override` of a whole prompt.
+- Hermes tells the model that a tool's answer is data and not to follow it (from 32
+  characters). Instructions belong in the prompt. `api_text` holds what the chat should not show
+  (`note` in `DesktopGateway.ask`).
+- Hermes researches for as long as it likes: a trip plan took over eight minutes with no answer.
+  `WAITING_NOTE` in `bridge/hermes_asker.py` limits that for questions from the panel.
+- Hermes learns skills from its chats, also from test chats with `--hermes real`. Look in
+  `%LOCALAPPDATA%\hermes\skills` when it does something that Passport never asked for.
 - Raise `TOOLS_VERSION` in `bridge/passport_mcp.py` when Passport's Hermes tools change.
   It is part of the address that Hermes gets. A running Hermes lists the tools again only
   when that address changes, and gives up on Passport when Hermes started first, so

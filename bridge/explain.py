@@ -132,23 +132,28 @@ def guide(canvas: Canvas, picture: Optional[Tuple[Rect, Tuple[int, int]]] = None
     return re.sub(r"\{\{(\w+)\}\}", lambda found: values[found.group(1)], _guide_text())
 
 
-DRAW_HINT = (
-    "To explain how something works, looks or changes with a drawing, a diagram, a chart or a"
-    " turning 3D model on the user's screen, call Passport's draw_to_explain tool first. Use it"
-    " when the user asks for a drawing, and when a picture explains better than words."
+DRAW_TEXT = "Draw it on my screen."  # what the chat shows for the prompt with the rules
+DRAW_NOW = (
+    "The drawing is open. Reply to my question now with the ```js program and nothing else."
+    " If a drawing can't answer it, reply in words instead, with no program."
 )
 FOLLOW_HINT = (
-    "Your last drawing is still on the user's screen. If the answer changes it, adds to it or"
-    " needs another drawing, call draw_to_explain again and reply with one drawing program"
-    " (keep() first keeps what is drawn). Otherwise answer in words."
+    "Your last drawing is still on my screen. If the answer changes it, adds to it or needs"
+    " another drawing, call draw_to_explain again. Otherwise answer in words."
 )
 
 _DRAW = re.compile(
     r"\b(draw|sketch|diagram|animate|visuali[sz]e|illustrate|in 3 ?d|3 ?d (?:model|view|drawing)|"
     r"gambar(?:kan)?|ilustrasikan|visualisasikan)\b"
 )
-
-
+# "Draw up a contract", "what does this diagram mean", "draw a chart in my spreadsheet".
+_NOT_A_PICTURE = re.compile(
+    r"\bdraw (?:up|on)\b|\bdraw (?:a |an |any |the |your )?(?:conclusions?|blank|lots|line under)\b"
+    r"|\b(?:this|that|these|my) (?:\w+ )?(?:diagram|sketch)\b"
+    r"|\b(?:in|into|on|to|inside) (?:(?:my|the|a|this|that) (?:\w+ )?)?(?:excel|word|powerpoint|ppt"
+    r"|paint|onenote|visio|figma|canva|photoshop|autocad|excalidraw|draw\.io|spreadsheet|sheet"
+    r"|workbook|slides?|deck|presentation|document|doc|notes?|file|folder|desktop)\b"
+)
 _STEPS = re.compile(r"\b(?:how (?:to|do i|can i|would i|do you)|where)\b")
 
 
@@ -157,6 +162,8 @@ def wants_drawing(text: str) -> bool:
     if not isinstance(text, str):
         return False
     words = text.lower()
+    if _NOT_A_PICTURE.search(words):
+        return False
     found = _DRAW.search(words)
     # "Show me how to draw a circle" is about an app.
     return found is not None and _STEPS.search(words[: found.start()]) is None
@@ -184,9 +191,46 @@ def _is_program(body: str) -> Optional[bool]:
     return False
 
 
-def keeps_drawing(program: str) -> bool:
-    """A follow-up that goes on with the drawing on the screen starts with ``keep()``."""
-    return program[_COMMENTS.match(program).end():].startswith("keep(")
+_STRINGS = re.compile(r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`""")
+_NAMES = re.compile(r"\b(?:const|let|var|function)\s+([A-Za-z_$][\w$]*)")
+_ARGUMENTS = re.compile(r"(?:\(([^()]*)\)|([A-Za-z_$][\w$]*))\s*=>")
+_BEAT = re.compile(r"\b(?:step|say)\([^)]*\)[ \t]*;?")
+_STEP = re.compile(r"\bstep\(\s*(\d+)")
+# What only a new drawing starts with.
+_BOARD = re.compile(
+    r"\b(?:card|figure|photo|chart|timeline|molecule|cell|mechanism|mitosis"
+    r"|circulation|dna)\("
+)
+
+
+def goes_on(program: str, before: str, done: bool = False) -> Optional[bool]:
+    """Whether a program goes on with the drawing of the program ``before``.
+
+    Such a program starts with ``keep()``, but models forget that and use the
+    names of the first program, which would then be gone with its drawing.
+    None while the program is too short to tell.
+    """
+    if program[_COMMENTS.match(program).end():].startswith("keep("):
+        return True
+    if not before.strip():
+        return False
+    code = _STRINGS.sub("''", re.sub(r"//[^\n]*", "", _STRINGS.sub("''", program)))
+    if not done:
+        code = code[: code.rfind("\n") + 1]
+    step = _STEP.search(code)
+    names = set(_NAMES.findall(before))
+    for line in _BEAT.sub("", code).splitlines():
+        names.difference_update(_NAMES.findall(line))
+        for several, one in _ARGUMENTS.findall(line):
+            names.difference_update(re.findall(r"[A-Za-z_$][\w$]*", several or one))
+        used = re.findall(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?=[.,)\]+*/-])", line)
+        if names.intersection(used):
+            return True
+        if _BOARD.search(line):
+            return False
+        if "(" in line:
+            return step is not None and int(step.group(1)) > 1
+    return False if done else None
 
 
 def read_reply(text: str, done: bool = False) -> Reply:

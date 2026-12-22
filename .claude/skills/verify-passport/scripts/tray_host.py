@@ -329,7 +329,6 @@ class StandInHermes:
         self.fail = None  # (how, after this many words), for the next answer only
         self.approved = threading.Event()
         self.sockets: set = set()
-        self.thinking: dict = {}
 
     def start(self) -> None:
         from websockets.sync.server import serve
@@ -393,16 +392,6 @@ class StandInHermes:
                     record("hermes", method="session.interrupt")
                     stop.set()
                     continue
-                if message.get("method") in ("config.get", "config.set"):
-                    # Hermes answers these while a turn runs, so this thread does too.
-                    params = message.get("params") or {}
-                    chat = params.get("session_id")
-                    if message["method"] == "config.set":
-                        self.thinking[chat] = params.get("value")
-                        record("hermes", method="config.set", chat=chat, value=params.get("value"))
-                    socket.send(json.dumps({"jsonrpc": "2.0", "id": message.get("id"), "result": {
-                        "key": params.get("key"), "value": self.thinking.get(chat, "medium")}}))
-                    continue
                 inbox.put(message)
         except Exception as exc:
             print(f"hermes stub: {type(exc).__name__}: {exc}", flush=True)
@@ -429,7 +418,8 @@ class StandInHermes:
                 if method == "session.create":
                     chat = "stub-" + uuid.uuid4().hex[:8]
                     record("hermes", method=method, chat=chat)
-                    answer({"session_id": chat, "stored_session_id": chat})
+                    answer({"session_id": chat, "stored_session_id": chat,
+                            "info": {"model": "stand-in"}})
                 elif method == "session.resume":
                     record("hermes", method=method, chat=session)
                     if self.fail is not None and self.fail[0] == "gone":
@@ -440,21 +430,33 @@ class StandInHermes:
                     busy = self.fail is not None and self.fail[0] == "busy"
                     if busy:
                         self.fail = None
-                    answer({"session_id": session, "running": busy})
+                    answer({"session_id": session, "running": busy,
+                            "info": {"model": "stand-in"}})
                 elif method == "image.attach_bytes":
                     images += 1
                     answer({})
                 elif method == "prompt.submit":
                     text = params.get("text", "")
-                    record("hermes", method=method, chat=session, images=images, text=text)
+                    rules = "THE CANVAS" in params.get("api_text", "")
+                    level = (params.get("model_override") or {}).get("reasoning")
+                    record("hermes", method=method, chat=session, images=images, text=text,
+                           **({"thinking": level} if level else {}),
+                           **({"drawing_rules": True} if rules else {}))
                     images = 0
                     stop.clear()
                     answer({"admission_id": uuid.uuid4().hex, "status": "accepted"})
                     tool, self.tool = self.tool, None
+                    if rules and tool and tool[0] == "draw_to_explain":
+                        tool = None  # the rules came with the question
                     if tool:
                         event("tool.start", name=tool[0])
                         record("hermes", method="tool", name=tool[0],
                                result=self.call_tool(*tool))
+                    if tool and tool[0] == "draw_to_explain":
+                        # Hermes has the rules now. Passport asks for the drawing next.
+                        event("message.delta", text="OK")
+                        event("message.complete", text="OK")
+                        continue
                     reply, self.reply = self.reply, None
                     if reply is None:
                         reply = "Stand-in Hermes got: " + text.splitlines()[0]
@@ -463,6 +465,8 @@ class StandInHermes:
                     raw, self.raw = self.raw, []
                     for frame in raw:
                         socket.send(frame.replace("{session}", session))
+                        if stop.wait(self.delay):
+                            break
                     for word in words[:fail[1]] if fail else words:
                         event("message.delta", text=word)
                         if stop.wait(self.delay):

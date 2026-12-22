@@ -45,6 +45,7 @@ from .overlay import (
     _work_area,
     enable_dpi_awareness,
 )
+from .doing import for_how_long
 from .veil import Veil
 
 _GCL_STYLE, _CS_VREDRAW, _CS_HREDRAW = -26, 1, 2
@@ -173,6 +174,7 @@ class PanelView:
     scope_label: Optional[str] = None
     partial: str = ""
     activity: Optional[str] = None  # "working" with a tool, or "waiting" for the user
+    step: str = ""  # what it is working on: "Searching the web: ..."
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -349,12 +351,15 @@ def reduce(view: PanelView, event: Any) -> PanelView:
         )
     if kind == "stream":
         if view.busy and view.pending and isinstance(payload, str):
+            if payload.rstrip() == view.partial.rstrip():
+                return view  # an empty line between two steps is no news
             return replace(view, partial=payload, activity=None)
         return view
     if kind == "activity":
-        if not view.busy or view.activity == payload:
-            return view
-        return replace(view, activity=payload)
+        activity, step = payload if isinstance(payload, tuple) else (payload, "")
+        if not view.busy or (view.activity == activity and step in ("", view.step)):
+            return view  # between two steps the last one stays up
+        return replace(view, activity=activity, step=step)
     if kind == "thinking":
         if not isinstance(payload, str):
             return view
@@ -1111,6 +1116,9 @@ class AskPanel:
         self._wave_height = 1.0
         self._wave_start = 0.0
         self._wave_rate = 1.6
+        self._busy_since: Optional[float] = None
+        self._busy_with: Optional[str] = None
+        self._step_label: Optional[Tuple[tk.Label, str, int, Optional[str]]] = None  # with its words, room and time
         self._copy_id: Optional[str] = None
         self._click_id: Optional[str] = None
         self._buttons_down = False
@@ -1291,6 +1299,8 @@ class AskPanel:
     def show(self, view: PanelView, activate: bool = False) -> None:
         previous = self._view
         self._view = view
+        if not view.busy:
+            self._busy_since = None
         if view.mode == "closed":
             self._send_next = None
             self._cancel_timers()
@@ -1390,10 +1400,15 @@ class AskPanel:
             if activate:
                 self.activate()
             current = self._rect or target
-            if current != target:
+            # A movement can be under way to an older target. It must not finish
+            # there, also when the panel happens to be at the new one right now,
+            # and a panel that was still fading in goes on doing so.
+            fading = self._anim is not None and self._anim["kind"] == "open"
+            moving = self._anim is not None and self._anim["to"] != target
+            if current != target or moving:
                 duration = MORPH_ANIM_MS if mode_changed else HEIGHT_ANIM_MS
                 if self._animations and duration > 0:
-                    self._start_anim("move", current, target, duration)
+                    self._start_anim("open" if fading else "move", current, target, duration)
                 else:
                     self._rect = target
                     self._apply_rect(target)
@@ -1935,6 +1950,7 @@ class AskPanel:
         canvas = self._wave_canvas
         if canvas is None or not self._wave_bars:
             return
+        self._show_step()
         elapsed = time.monotonic() - self._wave_start
         heights = wave_heights(elapsed, len(self._wave_bars), self._wave_rate)
         half = self._wave_height / 2.0
@@ -2799,7 +2815,7 @@ class AskPanel:
         wave.pack(side="left")
         label = tk.Label(
             status,
-            text=ACTIVITY_TEXT.get(view.activity, "Thinking\u2026"),
+            text="",
             font=self._fonts["muted"],
             bg=CARD_BG,
             fg=ANSWER_TEXT if view.activity == "waiting" else MUTED_TEXT,
@@ -2810,6 +2826,35 @@ class AskPanel:
             bd=0,
         )
         label.pack(side="left", padx=(self.px(8), 0))
+        words = ACTIVITY_TEXT.get(view.activity, "Thinking\u2026")
+        if view.activity == "waiting":  # the one that needs reading in full
+            label.configure(text=words)
+            return
+        if self._busy_since is None or self._busy_with != view.pending:
+            self._busy_since, self._busy_with = time.monotonic(), view.pending
+        if view.activity == "working" and view.step:
+            words = view.step
+        self._step_label = (label, words, max(1, width - self.px(60)), None)
+        self._show_step()
+
+    def _show_step(self) -> None:
+        """One line: what is being done and, after a minute, for how long. The
+        panel must not grow and shrink with every step."""
+
+        if self._step_label is None or self._busy_since is None:
+            return
+        label, words, room, shown = self._step_label
+        time_spent = for_how_long(time.monotonic() - self._busy_since)
+        tail = f" \u00b7 {time_spent}" if time_spent else ""
+        if tail == shown:
+            return
+        self._step_label = (label, words, room, tail)
+        measure = self._fonts["muted"].measure
+        text = selection_quote(words, limit=0, measure=measure, width=room - measure(tail)) + tail
+        try:
+            label.configure(text=text)
+        except tk.TclError:
+            self._step_label = None
 
     def _on_wheel(self, event: Any) -> None:
         canvas = self._turn_canvas
@@ -3483,6 +3528,10 @@ class AskPanel:
         if turns_key != self._turns_key:
             self._turns_key = turns_key
             self._render_turns(view, inner_w, gap)
+        elif view.activity == "working" and view.step and self._step_label is not None:
+            label, _words, room, _tail = self._step_label
+            self._step_label = (label, view.step, room, None)
+            self._show_step()
         self._render_actions(view, inner_w, gap)
         if conversation is not None:
             self._ensure_input()

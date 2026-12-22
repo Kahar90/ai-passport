@@ -128,6 +128,11 @@ class DrawingStage:
         return self._canvas is not None
 
     @property
+    def program(self) -> str:
+        """The program of the drawing that is up."""
+        return "\n".join(self._programs) if self.showing else ""
+
+    @property
     def finished(self) -> bool:
         """The drawing is complete and waits for the next question."""
         return self.showing and self._finished

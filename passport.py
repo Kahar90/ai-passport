@@ -1519,12 +1519,6 @@ class _DrawingTurn:
             raise RuntimeError("no drawing")
         return guide(self.canvas, self._picture)
 
-    @staticmethod
-    def keeps(program: str) -> bool:
-        from bridge.explain import keeps_drawing
-
-        return keeps_drawing(program)
-
     def feed(self, program: str, done: bool) -> None:
         if program == self._sent and not done:
             return
@@ -1786,10 +1780,15 @@ class AskPanelController:
         if stage is None or turn.epoch != self._epoch:
             return
         if not turn.begun:
+            from bridge.explain import goes_on
+
+            keep = goes_on(program, stage.program, done)
+            if keep is None:
+                return
             turn.begun = True
             self._clear_visuals()
             self._dock_panel(True)
-            stage.begin(turn.canvas or self._drawing_canvas(), keep=turn.keeps(program))
+            stage.begin(turn.canvas or self._drawing_canvas(), keep=keep)
             self._catch_escape(True)  # the panel may still be closed
         stage.feed(program, done)
 
@@ -2683,7 +2682,7 @@ class AskPanelController:
         """What the question that comes next is about."""
         self._about = conversation
 
-    def on_ask_state(self, state: str, question: Optional[str] = None) -> None:
+    def on_ask_state(self, state: str, question: Optional[str] = None, step: str = "") -> None:
         if state in ("working", "waiting", "drawing"):
             # Status-only updates from the Hermes gateway. They must never
             # call interrupt(): that would cancel the turn they describe.
@@ -2691,8 +2690,8 @@ class AskPanelController:
 
             def note() -> None:
                 view = self._view_state()
-                if self._epoch == turn_epoch and view.busy and view.activity != state:
-                    self._apply(("activity", state), False)
+                if self._epoch == turn_epoch and view.busy and (view.activity != state or step):
+                    self._apply(("activity", (state, step) if step else state), False)
 
             self._schedule(note)
             return

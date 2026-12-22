@@ -27,7 +27,7 @@ BIND_RETRY_SECONDS = 10.0
 _WINDOWS_ADDR_IN_USE = 10048
 
 KINDS = ("replace", "task", "walkthrough")
-TOOLS_VERSION = 2  # raise it when the tools change, so Hermes loads them again
+TOOLS_VERSION = 3  # raise it when the tools change, so Hermes loads them again
 MAX_TEXT = 20000
 MAX_BODY = 65536
 MAX_DRAIN = 1024 * 1024
@@ -166,8 +166,9 @@ def _tool_defs() -> list:
                 "turning 3D model of a machine, a body or a thing, cut open and "
                 "labelled part by part. Use it when the user asks you to draw, "
                 "sketch or show something in 3D, and when a picture explains how "
-                "something works better than words. Call it before you answer: it "
-                "returns how to write the drawing in your reply."
+                "something works better than words. Call it before you answer, and "
+                "then end your answer with only the word OK: Passport opens the "
+                "drawing and asks you for it."
             ),
             "inputSchema": {
                 "type": "object",

@@ -43,6 +43,7 @@ Preconditions:
 - **Stopped in Hermes.** Run `v hermes fail stopped --after 2 --run NAME` and ask. The panel says `This answer was stopped.` and `Retry` works.
 - **Very long answers.** Script one with `v hermes reply`, ask, run `v click "icon:expand" --run NAME` and `v scroll 2000 --run NAME`. `v shot` shows the end of the answer. Long code and tables end with `… more lines. Copy has them all.`
 - **Broken messages.** `v hermes raw '<text>' --run NAME` sends that text to Passport as it is, before the next answer. `{session}` stands for the chat. The answer still arrives.
+- **Steps.** Send a `tool.start` event the same way: `{"jsonrpc":"2.0","method":"event","params":{"type":"tool.start","session_id":"{session}","payload":{"name":"web_search","args":{"query":"night trains"}}}}`, with `v hermes delay 1.5` so that it stays up. The panel says `Searching the web: night trains` and keeps its height from step to step.
 - **Hermes needs permission.** Run `v hermes fail approval --run NAME` and ask. `v wait "Hermes needs your OK. Open Hermes Desktop to answer." --run NAME` succeeds. Run `v hermes approve --run NAME`. The answer arrives.
 - **Not installed.** In a run started with `--hermes absent`, ask. The panel says `Hermes is offline. Install Hermes Desktop, then try again.`
 - **Proof.** Run `v shot asked --run NAME` before Return and `v shot answered --run NAME` after.

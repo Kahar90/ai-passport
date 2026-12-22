@@ -90,6 +90,7 @@
     drawn.clear();
     clearQuizzes();
     cards = [];
+    boxes = [];
     strokes = [];
     while (svg.lastChild) svg.removeChild(svg.lastChild);
     if (window.Figure3D) window.Figure3D.clear();
@@ -404,9 +405,18 @@
     showCaption(finishing ? null : shown);
   }
 
+  let captionCards = 0;
   function showCaption(line) {
     if (!line || recording) { caption.hidden = true; return; }
-    if (caption.textContent !== line.text) caption.textContent = line.text;
+    const cards = svg.querySelectorAll('[data-kind="card"]').length;
+    if (caption.textContent !== line.text || captionCards !== cards) {
+      caption.textContent = line.text;
+      captionCards = cards;
+      // Passport: under the drawing, which leaves room for the app's own panel on one side.
+      const box = cards ? contentBounds() : null, half = caption.offsetWidth / 2 + 16;
+      const middle = box ? box.x + box.w / 2 : window.innerWidth / 2;
+      caption.style.left = Math.max(half, Math.min(window.innerWidth - half, middle)) + 'px';
+    }
     caption.hidden = false;
   }
 
@@ -417,10 +427,12 @@
   // off the strokes drawn so far when it can be, and an arrow with an end at it moves that end along with it. Labels
   // are drawn in a layer of their own over every stroke, so a stroke drawn after one never covers it.
   const CARD_EDGE = 10;   // words keep this far from their card's left and right edges
+  const BOX_W = 200, BOX_H = 120; // a box drawn at least this big holds words, as a card does
   const LABEL_PAD = 3;    // around a label's letters and their white edge
   const LABEL_REACH = 30; // an arrow's end this close to a label's box (where the model put it) is at the label
   let labels = [];        // labels placed so far: {from: the box the model gave it, box: where it is, dx, dy}
   let cards = [];         // the cards' boxes: a label put on a card stays on it
+  let boxes = [];         // big boxes drawn on a card (the columns of a comparison): words written in one stay in it
   let strokes = [];       // the pen strokes so far, as straight pieces: {box, pieces: [[x1, y1, x2, y2], …]}
   let labelLayer = null;  // the <g> the labels are drawn in, last in the SVG
 
@@ -452,6 +464,7 @@
     else if (m.do === 'rect') { const [x, y] = m.at; pts = [[x, y], [x + m.w, y], [x + m.w, y + m.h], [x, y + m.h]]; closed = true; }
     else if (m.do === 'ellipse') { pts = range24.map(k => [m.at[0] + m.rx * Math.cos(k * Math.PI / 12), m.at[1] + m.ry * Math.sin(k * Math.PI / 12)]); closed = true; }
     if (!pts || pts.length < 2) return;
+    if (m.do === 'rect' && m.w >= BOX_W && m.h >= BOX_H) boxes.push({ x: m.at[0], y: m.at[1], w: m.w, h: m.h });
     const pieces = [];
     for (let i = 1; i < pts.length + (closed ? 1 : 0); i++) {
       const a = pts[i - 1], b = pts[i % pts.length];
@@ -493,6 +506,13 @@
     const newestFirst = cards.slice().reverse();
     let frame = newestFirst.find(card => distanceTo(centre, card) === 0)
       || newestFirst.filter(card => areaOn(card) > 0).sort((a, b) => areaOn(b) - areaOn(a))[0] || { x: 0, y: 0, w: W, h: H };
+    const card = frame;
+    // The smallest big box it is written in: its middle is in there, or it starts well inside and a quarter of it is.
+    // Words across the box's top or bottom, as a heading is, stay there.
+    const startsIn = b => m.at[0] >= b.x + CARD_EDGE && m.at[0] <= b.x + b.w - CARD_EDGE && areaOn(b) >= from.w * from.h / 4;
+    const box = boxes.filter(b => (distanceTo(centre, b) === 0 || startsIn(b)) && from.y >= b.y && from.y + from.h <= b.y + b.h)
+      .sort((a, b) => a.w * a.h - b.w * b.h)[0];
+    if (box) frame = box;
     // Words wider than their card are written smaller until they fit across it, down to six tenths of their size.
     const room = frame.w - 2 * CARD_EDGE;
     if (from.w > room && room > 0) {
@@ -503,7 +523,8 @@
       centre = [from.x + from.w / 2, from.y + from.h / 2];
     }
     // The strip along a card's bottom is takeaway()'s: a moved label stays out of it.
-    if (cards.includes(frame) && from.y + from.h <= frame.y + frame.h - 60) frame = Object.assign({}, frame, { h: frame.h - 60 });
+    const strip = card.y + card.h - 60;
+    if (cards.includes(card) && from.y + from.h <= strip && frame.y + frame.h > strip) frame = Object.assign({}, frame, { h: strip - frame.y });
     const fits = box => inside(box, frame) && !labels.some(other => overlaps(box, other.box));
     let dx = 0, dy = 0;
     if (!fits(from)) {
@@ -532,7 +553,7 @@
       }
       // No free spot near it: words that stick out of their card are still brought onto it, by the shortest way,
       // even over another label. Words off the paper are worse than words that touch.
-      if (best === Infinity && !inside(from, frame)) {
+      if (best === Infinity && !inside(from, frame) && !(box && inside(from, card) && !covered.length)) {
         const into = (low, size, frameLow, frameSize) => (size > frameSize ? frameLow + (frameSize - size) / 2 - low
           : Math.max(frameLow - low, Math.min(0, frameLow + frameSize - size - low)));
         dx = into(from.x, from.w, frame.x + CARD_EDGE, frame.w - 2 * CARD_EDGE);

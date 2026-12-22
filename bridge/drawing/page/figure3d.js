@@ -1081,9 +1081,10 @@ function addMotion(m) {
 // A follow-up's change to a part, in place (change3d): size (times as big as it is now; 0 hides it), color, opacity,
 // hidden (true takes it away, false brings it back), over secs.
 function changePart(m) {
+  const o = m.params || {};
+  if (Array.isArray(m.part)) { for (const id of m.part) changePart({ part: id, params: o }); return; }
   const part = parts.get(m.part);
   if (!part) return;
-  const o = m.params || {};
   const t = part.figure.age, seconds = Math.max(0.05, num(o.secs, 0.8));
   // to: the size it is going to; kept: its size while it is hidden, to come back to.
   const k = part.sizeK = part.sizeK || { now: 1, from: 1, to: 1, start: 0, seconds: 1, kept: null };
@@ -1094,7 +1095,9 @@ function changePart(m) {
     const times = Math.min(5, o.size);
     if (k.kept !== null) k.kept *= times; else target *= times;
   }
-  Object.assign(k, { from: k.now, to: target, start: t, seconds });
+  if (target !== k.to || k.now !== k.to) Object.assign(k, { from: k.now, to: target, start: t, seconds });
+  // Passport: the view closes in on what is left, so a zoom meant for the whole figure would cut that off.
+  if (target === 0) part.figure.zoom = Math.min(part.figure.zoom, CLOSE);
   const color = typeof o.color === 'string' ? colorOf(o.color, null) : null;
   const opacity = typeof o.opacity === 'number' && isFinite(o.opacity) ? Math.max(0.05, Math.min(1, o.opacity)) : null;
   if (color || opacity !== null) {
@@ -1117,12 +1120,28 @@ function setTempo(m) {
   figure.tempoTo = { from: figure.tempo, to: Math.max(0.05, Math.min(5, m.tempo)), start: figure.age, seconds: Math.max(0.1, num(m.secs, 0.8)) };
 }
 
+const CLOSE = 1.15; // the most a program zooms in once it has taken parts away
+const takenAway = object => !!object.userData.takenAway;
+
+// Passport: the box round what a figure shows. A part taken away shrinks to a point, which would still count.
+const own = new THREE.Box3();
+function boxOfShown(object, into) {
+  if (takenAway(object) && !object.visible) return into;
+  if (object.geometry) {
+    if (object.isInstancedMesh) { if (!object.boundingBox) object.computeBoundingBox(); own.copy(object.boundingBox); }
+    else { if (!object.geometry.boundingBox) object.geometry.computeBoundingBox(); own.copy(object.geometry.boundingBox); }
+    into.union(own.applyMatrix4(object.matrixWorld));
+  }
+  for (const child of object.children) boxOfShown(child, into);
+  return into;
+}
+
 function setView(m) {
   const figure = figures.get(m.fig);
   if (!figure) return;
   if (isFinite(m.tilt)) figure.tilt = Math.max(-80, Math.min(80, m.tilt));
   if (isFinite(m.turn)) figure.turn = m.turn;
-  if (isFinite(m.zoom)) figure.zoom = Math.max(0.3, Math.min(3, m.zoom));
+  if (isFinite(m.zoom)) figure.zoom = Math.max(0.3, Math.min(figure.root.children.some(takenAway) ? CLOSE : 3, m.zoom));
   if (isFinite(m.spin)) { figure.spin = m.spin; figure.sway = m.spin ? 0 : 32; }
 }
 
@@ -1182,6 +1201,7 @@ function updatePart(part, t, clock = t) {
     const k = part.sizeK, e = Math.min(1, (t - k.start) / k.seconds);
     k.now = k.from + (k.to - k.from) * e * e * (3 - 2 * e);
     scale *= k.now;
+    object.userData.takenAway = k.to === 0;
   }
   if (part.tweening) {
     let busy = false;
@@ -1230,7 +1250,7 @@ function updateFigure(figure, dt) {
   // The figure's own box, as the person turned it but without its sway, so the framing holds still while it sways.
   figure.root.quaternion.copy(figure.held);
   figure.root.updateMatrixWorld(true);
-  box.setFromObject(figure.root);
+  boxOfShown(figure.root, box.makeEmpty());
   figure.root.quaternion.premultiply(swayed.setFromAxisAngle(AXES.y, turned));
   figure.root.updateMatrixWorld(true);
   for (const plane of figure.cuts.values()) plane.world.copy(plane.local).applyMatrix4(figure.root.matrixWorld);

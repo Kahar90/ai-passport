@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Callable, Iterable, Optional, Sequence
 
 from .ask import AskImage, AskResult
-from .explain import DRAW_HINT, FOLLOW_HINT, wants_drawing
+from .explain import DRAW_NOW, DRAW_TEXT, FOLLOW_HINT
 from .passport_mcp import Hands
 
 # Numeric reason codes for the ``hermes_unavailable`` status event.
@@ -115,11 +115,65 @@ _ACTION_HINTS = (
 )
 
 
-def _with_hints(prompt: str, allowed: frozenset) -> str:
-    hints = [text for kind, text in _ACTION_HINTS if kind in allowed]
-    if not hints:
-        return prompt
-    return prompt + "\n\n" + "\n".join(hints)
+# Without this, "plan a train trip" had Hermes look up fares for over eight minutes.
+WAITING_NOTE = (
+    "The user asked this in Passport, a small panel over their work, and waits for "
+    "the answer. Look things up when that helps, but only for about a minute (five "
+    "look-ups at most). Then answer with what you have, and say in a few words what "
+    "you could not check. Take longer only when the user asks for deep research."
+)
+
+
+def _notes(allowed: frozenset) -> str:
+    """What Hermes should know with every question. The chat does not show it."""
+    return "\n".join([WAITING_NOTE, *(text for kind, text in _ACTION_HINTS if kind in allowed)])
+
+
+class _Board:
+    """Gets a drawing written at once, by rules that the model follows.
+
+    A model that thinks plans every line, and the user looks at an empty screen
+    for one to four minutes. Thinking can only be off for a whole prompt, and
+    Hermes tells the model not to follow what a tool returns. So the rules go
+    with a prompt: with the question when it asks for a drawing, else with a
+    second one after Hermes has called the tool.
+    """
+
+    def __init__(self, guide: Callable[[], str], on_chunk) -> None:
+        self._guide, self._on_chunk = guide, on_chunk
+        self._rules = ""  # for the second prompt
+        self._given = False
+        self._held = ""
+
+    def rules(self) -> str:
+        """The rules to send with the question. Empty when nothing can be drawn."""
+        try:
+            rules = self._guide()
+        except Exception:
+            return ""
+        self._given = True
+        return rules + "\n\n" + DRAW_NOW
+
+    def tool(self) -> str:
+        """What Hermes gets when it calls the tool."""
+        if self._given:
+            return "Draw now"
+        self._rules = self._guide() + "\n\n" + DRAW_NOW
+        self._given = True
+        return "Now say only: OK"
+
+    def chunk(self, delta: str) -> None:
+        if self._rules:
+            self._held += delta
+            if "```" not in self._held:
+                return
+            self._rules, delta = "", self._held  # it draws right away after all
+        if self._on_chunk is not None:
+            self._on_chunk(delta)
+
+    def then(self, reply: str) -> str:
+        rules, self._rules = self._rules, ""
+        return "" if "```" in reply else rules
 
 
 class HermesAsker:
@@ -129,15 +183,6 @@ class HermesAsker:
         self._gateway = gateway
         self._hands = hands
         self.last_walkthrough: Optional[str] = None
-
-    def _start_drawing(self, drawing_guide: Callable[[], str]) -> str:
-        """The rules of the drawing. Hermes writes it right away: a model that plans
-        every line first leaves the user in front of an empty screen for a minute."""
-        guide = drawing_guide()
-        stop = getattr(self._gateway, "stop_thinking", None)
-        if callable(stop):
-            stop()
-        return guide
 
     def ask(
         self,
@@ -151,30 +196,34 @@ class HermesAsker:
         new_chat: bool = False,
         drawing_guide: Optional[Callable[[], str]] = None,
         drawing_up: bool = False,
+        draw: bool = False,
     ) -> AskResult:
         """``drawing_guide`` lets Hermes answer with a drawing. ``drawing_up`` says
-        that its last one is still on the screen."""
+        that its last one is still on the screen, and ``draw`` that the user asks
+        for one."""
 
         self.last_walkthrough = None
         allowed = frozenset(allowed)
-        if drawing_guide is not None:
-            allowed |= {"drawing"}
-            # Other questions stay as they were asked: they are read again in Hermes,
-            # and the tool itself says when a drawing helps.
-            hint = FOLLOW_HINT if drawing_up else DRAW_HINT if wants_drawing(prompt) else ""
-            prompt = "\n\n".join(part for part in (prompt, hint) if part)
-        if drawing_guide is not None:
-            token = self._hands.open_turn(allowed, lambda: self._start_drawing(drawing_guide))
-        else:
+        extra = {"note": _notes(allowed)}
+        if drawing_guide is None:
             token = self._hands.open_turn(allowed)
+        else:
+            board = _Board(drawing_guide, on_chunk)
+            on_chunk = board.chunk
+            hidden = board.rules() if draw else ""
+            if drawing_up and not hidden:
+                extra["note"] += "\n\n" + FOLLOW_HINT
+            extra |= {"hidden": hidden, "then": board.then, "then_text": DRAW_TEXT}
+            token = self._hands.open_turn(allowed | {"drawing"}, board.tool)
         try:
             reply = self._gateway.ask(
                 target,
-                _with_hints(prompt, allowed),
+                prompt,
                 on_chunk=on_chunk,
                 on_state=on_state,
                 images=images,
                 new_chat=new_chat,
+                **extra,
             )
         finally:
             action = self._hands.close_turn(token)

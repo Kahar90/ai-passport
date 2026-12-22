@@ -2559,13 +2559,13 @@ class DirectPipeline:
             except Exception:
                 pass
 
-    def _ask_state(self, state: str, question: Optional[str] = None) -> None:
+    def _ask_state(self, state: str, question: Optional[str] = None, step: str = "") -> None:
         callback = self._on_ask_state
         if callback is None:
             callback = getattr(self._on_conversation, "on_ask_state", None)
         if callable(callback):
             try:
-                callback(state, question)
+                callback(state, question, step) if step else callback(state, question)
             except Exception:
                 pass
 
@@ -2703,12 +2703,12 @@ class DirectPipeline:
 
         asked_user = False
 
-        def on_state(state: str) -> None:
+        def on_state(state: str, step: str = "") -> None:
             nonlocal asked_user
             if pieces:  # nothing may follow for a while, so show the last words too
                 show()
             if state in ("working", "waiting"):
-                self._ask_state(state, instruction)
+                self._ask_state(state, instruction, step)
             if state == "waiting" and not asked_user:
                 asked_user = True
                 self._status("hermes_waiting", 0)
@@ -3663,7 +3663,11 @@ class DirectPipeline:
                     on_chunk, on_state = self._desktop_streamers(instruction, drawing)
                     # Only a turn that can draw says so: other askers don't know the words.
                     how = (
-                        {"drawing_guide": drawing.guide, "drawing_up": drawing.up}
+                        {
+                            "drawing_guide": drawing.guide,
+                            "drawing_up": drawing.up,
+                            "draw": wants_drawing(words),
+                        }
                         if drawing is not None
                         else {}
                     )

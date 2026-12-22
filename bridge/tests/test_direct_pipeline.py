@@ -1337,7 +1337,7 @@ class DrawnAnswerTests(unittest.TestCase):
         test = self
 
         class Asker(FakeHermesAsker):
-            def ask(self, target, prompt, *, drawing_guide=None, drawing_up=None, **kwargs):
+            def ask(self, target, prompt, *, drawing_guide=None, drawing_up=None, draw=None, **kwargs):
                 test.guide = drawing_guide
                 for chunk in chunks:
                     kwargs["on_chunk"](chunk)

@@ -3,6 +3,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+import time
 import unittest
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
@@ -820,6 +821,42 @@ class NextQuestionTests(unittest.TestCase):
         self.assertEqual(self.sent(), ["Second?"])
         self.assertEqual(self.panel._entry.shown, "")
 
+    def settle(self):
+        end = time.monotonic() + 3
+        while self.panel._anim is not None and time.monotonic() < end:
+            self.root.update()
+            time.sleep(0.005)
+
+    def test_growing_back_at_once_wins_over_shrinking(self):
+        self.panel._animations = True
+        self.step(("stream", "I'll look it up."))
+        self.step(("activity", ("working", "Searching the web")))
+        self.settle()
+        tall = self.panel._rect[3]
+        self.view = reduce(self.view, ("stream", "I'll look it up. Found"))
+        self.panel._cancel_anim()
+        self.panel.show(self.view)
+        self.panel._rect = (*self.panel._rect[:3], tall)  # its first frame has not moved it yet
+        self.panel.show(reduce(self.view, ("activity", ("working", "Reading"))))
+        self.settle()
+        self.assertEqual(self.panel._rect, self.panel._target_rect)
+        self.assertEqual(self.panel._rect[3], tall)
+
+    def test_a_change_while_it_fades_in_leaves_it_solid(self):
+        self.panel._animations = True
+        rect = self.panel._rect
+        self.panel._alpha = 0.2
+        self.panel._start_anim("open", rect, rect, 200)
+        self.step(("stream", "Some words"))
+        self.settle()
+        self.assertEqual(self.panel._rect, self.panel._target_rect)
+        self.assertEqual(self.panel._alpha, 1.0)
+
+    def test_an_empty_line_between_steps_changes_nothing(self):
+        view = reduce(self.view, ("stream", "I'll look it up."))
+        view = reduce(view, ("activity", ("working", "Reading")))
+        self.assertIs(reduce(view, ("stream", "I'll look it up.\n\n")), view)
+
     def test_an_edit_waits_for_enter_again(self):
         self.enter("Second")
         self.panel._entry.insert("end", " thought")
@@ -1136,6 +1173,25 @@ class ScopeRenderTests(unittest.TestCase):
             with self.subTest(state):
                 panel = self._render(reduce(view, ("activity", state)))
                 self.assertIn(text, labels(panel._top))
+
+    def test_names_the_step_on_one_line_and_says_how_long(self):
+        view = reduce(PanelView(mode="compact", conversation=make_conversation()), ("thinking", "go"))
+        view = reduce(view, ("activity", ("working", "Searching the web: night train")))
+        self.assertIs(reduce(view, ("activity", "working")), view)  # between two steps
+        panel = self._render(view)
+        self.assertIn("Searching the web: night train", labels(panel._top))
+        height = panel._top.winfo_reqheight()
+        panel.show(reduce(view, ("activity", ("working", "Searching the web: " + "very long " * 30))))
+        shown = panel._step_label[0]
+        self.assertTrue(shown.cget("text").endswith("\u2026"))
+        panel._top.update_idletasks()
+        self.assertEqual(panel._top.winfo_reqheight(), height)
+        panel._busy_since -= 130
+        panel._show_step()
+        self.assertTrue(shown.cget("text").endswith("\u2026 \u00b7 2 min"))
+        self.assertEqual(reduce(view, ("stream", "The")).activity, None)
+        panel.show(reduce(view, ("answered", make_conversation())))
+        self.assertIsNone(panel._busy_since)
 
     def test_long_scope_label_is_truncated(self):
         conversation = make_conversation()

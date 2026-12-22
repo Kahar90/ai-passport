@@ -82,6 +82,9 @@ class WantsDrawingTests(unittest.TestCase):
             "Show me a heart in 3D",
             "Visualise how DNS works",
             "gambarkan cara mesin bekerja",
+            "Draw a chart of these numbers and mark the highest",
+            "Now draw a diagram that compares it with a quartz watch",
+            "Draw a word cloud of the main ideas",
         ):
             self.assertTrue(explain.wants_drawing(text), text)
 
@@ -92,6 +95,12 @@ class WantsDrawingTests(unittest.TestCase):
             "How do I animate a slide?",
             "How does a jet engine work?",
             "withdraw the offer",
+            "Draw a chart of the sales in Excel",
+            "Draw a rocket on my second slide",
+            "Sketch a plan and save it to a file",
+            "Draw up a contract for a freelancer",
+            "What conclusion can we draw? Draw a conclusion from this",
+            "What does this flow diagram mean?",
             "",
             None,
         ):
@@ -139,8 +148,39 @@ class ReadReplyTests(unittest.TestCase):
         self.assertEqual(read_reply(text).words, text)
 
     def test_follow_up_keeps_the_drawing(self):
-        self.assertTrue(explain.keeps_drawing("// more\nkeep()\nstep(1)"))
-        self.assertFalse(explain.keeps_drawing("step(1)\nkeep()"))
+        self.assertTrue(explain.goes_on("// more\nkeep()\nstep(1)", ""))
+        self.assertFalse(explain.goes_on("step(1)\nkeep()", ""))
+
+    WATCH = (
+        "step(1); say('A watch.')\nconst c = {x: 1}\nconst f = figure(c.x, 2, 3, 4)\n"
+        "const lever = f.box({r: 1})\nfor (let k = 0; k < 2; k++) f.box({w: k})\n"
+    )
+
+    def test_a_follow_up_that_forgot_keep_goes_on_with_what_it_uses(self):
+        for program in (
+            "// closer\n\nstep(7); say(\"Zoom in on the lever, please.\")\nf.only(lever)\n",
+            "step(7); say('The lever.')\nconst red = f.box({w: 1})\n",
+            "step(7)\nsay('Here.')\nlever.change({color: 'red'})\n",
+            "step(7); say('Here.')\narrow([[c.x + 5, 2], [3, 4]])\n",
+            "step(7); say('Here.')\ntext(10, 20, 'lever')\n",
+        ):
+            self.assertIs(explain.goes_on(program, self.WATCH), True, program)
+
+    def test_a_new_drawing_does_not(self):
+        for program in (
+            "step(1); say('Side by side.')\nconst c = {x: 5}\ncard(c.x, 2, 3, 4)\n",
+            "step(7); say('The lever, f.only(lever).')\nconst f = figure(1, 2, 3, 4)\nf.box({w: 1})\n",
+            "step(1); say('A chart.')\nchart(1, 2, 3, 4)\n",
+            "step(1); say('Hi.')\ntext(10, 20, 'lever')\n",
+            "step(1); say('Hi.')\nconst lever = 4\nplot(lever => lever.x)\n",
+        ):
+            self.assertIs(explain.goes_on(program, self.WATCH), False, program)
+            self.assertIs(explain.goes_on(program, ""), False, program)
+
+    def test_it_waits_until_the_program_tells(self):
+        for program in ("", "step(7); say('The le", "step(7); say('Hm.')\nf.on", "step(1)\nconst c = {x: 5}\n"):
+            self.assertIsNone(explain.goes_on(program, self.WATCH), program)
+        self.assertIs(explain.goes_on("step(7); say('Hm.')\nf.only()", self.WATCH, True), True)
 
     def test_spoken_lines(self):
         program = "say(\"It\\'s hot.\")\nsay('Two  words')\nsay(`At ${n} degrees`)\nsay(line)"

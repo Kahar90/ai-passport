@@ -22,7 +22,7 @@ Preconditions:
 - A baseline run. Programs to use are in `checks/drawing/samples/`.
 
 - **Draw.** Run `v hermes draw_to_explain "tides" --run NAME`, then `v hermes reply` with a sample inside a js code block, `v hotkey companion`, `v type "Draw how tides work"` and `v key Return`. `v drawing` goes from `"showing": true` to `"finished": true` with `"errors": 0`. The panel has the spoken lines and no code.
-- **Thinking goes off and comes back.** `v sent hermes` has `config.set` with `none`, then with `medium`, for the same chat.
+- **No long think.** In `v sent hermes`, a question with "draw" or "in 3D" has `"thinking": "none"` and `"drawing_rules": true`. Any other question that Hermes answers with the tool has a second prompt, "Draw it on my screen.", which has both.
 - **Follow-up.** Script a program that starts with `keep()` and ask again. `v log` has `event drawing 1`. A plain reply leaves the drawing up.
 - **Buttons.** `v drawing --act save` logs `event drawing_saved 1` and puts a PNG in the evidence folder under `Passport`. `--act replay`, `--act close`, and `--act figurePart --text "fan"` do the rest.
 - **Hermes fails.** Run `v hermes fail error --after 30` before asking. The half drawing goes and the panel has `Retry`.
