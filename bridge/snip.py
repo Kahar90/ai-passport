@@ -24,6 +24,7 @@ QUALITY_STEP = 15
 SHRINK_FACTOR = 0.8
 MIN_DRAG = 8
 DIM_FACTOR = 0.45
+BRIGHT_MS = 40  # after the overlay is up
 _DIM_LUT = [int(value * DIM_FACTOR) for value in range(256)] * 3
 
 CARD_BG = "#142036"
@@ -234,6 +235,9 @@ def _pill_photo(
 
 
 class SnipOverlay:
+    _bright_photo: Any = None
+    _display: Optional[Image.Image] = None  # what the bright picture is made of
+
     def __init__(self, root: tk.Misc, scale: Optional[float] = None) -> None:
         self._root = root
         if scale is None:
@@ -255,7 +259,6 @@ class SnipOverlay:
         self._finished = False
         self._selection: Tuple[int, int, int, int] = (0, 0, 0, 0)
         self._background_photo: Any = None
-        self._bright_photo: Any = None
         self._selection_photo: Any = None
         self._hint_photo: Any = None
         self._hint_bg_photo: Any = None
@@ -289,7 +292,8 @@ class SnipOverlay:
             screenshot = ImageGrab.grab(all_screens=True)
             if not isinstance(screenshot, Image.Image):
                 raise ValueError("screenshot failed")
-            screenshot = screenshot.convert("RGB")
+            if screenshot.mode != "RGB":
+                screenshot = screenshot.convert("RGB")
             self._screenshot = screenshot
             self._screen_left = left
             self._screen_top = top
@@ -360,7 +364,7 @@ class SnipOverlay:
             )
         dimmed = display.point(_DIM_LUT)
         self._background_photo = ImageTk.PhotoImage(dimmed, master=top)
-        self._bright_photo = ImageTk.PhotoImage(display, master=top)
+        self._display = display
         canvas.create_image(
             0,
             0,
@@ -389,7 +393,6 @@ class SnipOverlay:
             0,
             0,
             anchor="nw",
-            image=self._bright_photo,
         )
         self._selection_rect_item = highlight_canvas.create_rectangle(
             0,
@@ -444,6 +447,13 @@ class SnipOverlay:
             canvas.focus_set()
         except tk.TclError:
             pass
+        self._root.after(BRIGHT_MS, lambda: self._window is top and self._brighten())
+
+    def _brighten(self) -> None:
+        """Make the picture that shows inside the selection. Nobody waits for it to open."""
+        if self._bright_photo is None and self._display is not None and self._highlight_canvas is not None:
+            self._bright_photo = ImageTk.PhotoImage(self._display, master=self._window)
+            self._highlight_canvas.itemconfigure(self._selection_image_item, image=self._bright_photo)
 
     def _create_hint(
         self, top: tk.Toplevel, dimmed: Optional[Image.Image] = None
@@ -563,6 +573,7 @@ class SnipOverlay:
         self._selection = (0, 0, 0, 0)
         self._background_photo = None
         self._bright_photo = None
+        self._display = None
         self._selection_photo = None
         self._hint_photo = None
         self._hint_bg_photo = None
@@ -711,6 +722,7 @@ class SnipOverlay:
         highlight_canvas = self._highlight_canvas
         if frame is None or highlight_canvas is None:
             return
+        self._brighten()
         frame.place(x=x, y=y, width=width, height=height)
         try:
             frame.lift()
