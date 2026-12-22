@@ -119,6 +119,37 @@ class HermesAskerTests(unittest.TestCase):
         self.assertEqual(result.text, "just words")
         self.assertIsNone(asker.last_walkthrough)
 
+    def test_only_a_request_for_a_drawing_gets_the_hint(self):
+        for text, up, hint in (
+            ("What is a tide?", False, None),
+            ("Draw how tides work", False, "draw_to_explain"),
+            ("And at night?", True, "still on the user's screen"),
+        ):
+            gateway = _FakeGateway(reply="words")
+            asker, _ = self._asker(gateway)
+            asker.ask("sess", text, drawing_guide=lambda: "rules", drawing_up=up)
+            sent = gateway.calls[0]["prompt"]
+            if hint is None:
+                self.assertEqual(sent, text)
+            else:
+                self.assertIn(hint, sent)
+
+    def test_the_drawing_rules_turn_thinking_off(self):
+        gateway = _FakeGateway(reply="words")
+        asker, hands = self._asker(gateway)
+        order = []
+        gateway.stop_thinking = lambda: order.append("stop")
+
+        def ask(*_args, **_kwargs):
+            order.append(hands.drawing_guide())
+            return "words"
+
+        gateway.ask = ask
+        asker.ask("sess", "Draw it", drawing_guide=lambda: "rules")
+        self.assertEqual(order, ["stop", "rules"])
+        with self.assertRaises(HandsError):
+            hands.drawing_guide()
+
     def test_empty_reply_no_action_is_empty_answer(self):
         gateway = _FakeGateway(reply="")
         asker, _ = self._asker(gateway)

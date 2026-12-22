@@ -79,6 +79,7 @@ class ClickWatchContinuityTests(unittest.TestCase):
     def _panel(self, view):
         actions = []
         panel = AskPanel.__new__(AskPanel)
+        panel._docked = False
         panel._root = self.FakeRoot()
         panel._on_action = lambda name, payload: actions.append((name, payload))
         panel._visible = True

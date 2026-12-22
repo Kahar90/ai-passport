@@ -473,6 +473,7 @@ class ReduceTests(unittest.TestCase):
 class AnswerFadeTests(unittest.TestCase):
     def test_answer_is_new_for_fresh_answer_and_changed_text(self):
         panel = AskPanel.__new__(AskPanel)
+        panel._docked = False
         conversation = make_conversation().after("q", AskResult("answer", "a"))
         answered = PanelView(mode="compact", conversation=conversation)
         self.assertTrue(panel._answer_is_new(PanelView(), answered))
@@ -668,6 +669,7 @@ class DisplayHeightTests(unittest.TestCase):
 
     def test_three_line_answer_counts_display_breaks_plus_one(self):
         panel = AskPanel.__new__(AskPanel)
+        panel._docked = False
         widget = self.FakeText((2,), "3.0")
         self.assertEqual(panel._display_lines(widget, "one\ntwo\nthree"), 3)
         self.assertEqual(panel._display_lines(self.FakeText((0,), "1.5"), "one"), 1)
@@ -675,6 +677,7 @@ class DisplayHeightTests(unittest.TestCase):
 
     def test_display_lines_fallbacks(self):
         panel = AskPanel.__new__(AskPanel)
+        panel._docked = False
         self.assertEqual(
             panel._display_lines(self.FakeText(None, "3.4"), "a\nb\nc"), 3
         )
@@ -702,6 +705,7 @@ class ClickOutsideTests(unittest.TestCase):
 
         actions = []
         panel = AskPanel.__new__(AskPanel)
+        panel._docked = False
         panel._root = self.FakeRoot()
         panel._on_action = lambda name, payload: actions.append(name)
         panel._visible = True

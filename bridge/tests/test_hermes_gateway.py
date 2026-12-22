@@ -350,6 +350,54 @@ class DesktopGatewayTests(unittest.TestCase):
         self.assertEqual(chunks, ["a", "\U0001f600b", "\ufffdc\n\tred"])
         self.assertEqual(clean_reply("\ud83d\ude00 ok\ud83d"), "\U0001f600 ok\ufffd")
 
+    def _ask_while_a_tool_runs(self, level, switch=None):
+        """One turn in which Passport's tool thread calls ``stop_thinking``."""
+        switch = switch or {"jsonrpc": "2.0", "id": 0, "result": {"value": "none"}}
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            _submit_ok(),
+            _event("sess-1", "adm-1", "tool.start", {}),
+            {"jsonrpc": "2.0", "id": 0, "result": {"value": level}},
+            switch,
+            {"jsonrpc": "2.0", "id": 0, "result": {"value": level}},
+        ])
+        client = hg.DesktopGateway()
+        self.addCleanup(client.close)
+        done = []
+
+        def tool():
+            done.append(client.stop_thinking())
+            ws.push(_event("sess-1", "adm-1", "message.complete", {"text": "ok"}))
+
+        def on_state(_state):
+            threading.Thread(target=tool, daemon=True).start()
+
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", FakeConnect(ws)
+        ):
+            self.assertEqual(client.ask("sess-1", "draw", on_state=on_state), "ok")
+        sent = [m["params"] for m in ws.sent if m["method"] == "config.set"]
+        return done, [(p["value"], p["session_id"], p["scope"]) for p in sent]
+
+    def test_a_drawing_is_written_without_thinking_and_the_level_comes_back(self):
+        done, levels = self._ask_while_a_tool_runs("medium")
+        self.assertEqual(done, [True])
+        self.assertEqual(levels, [("none", "sess-1", "session"), ("medium", "sess-1", "session")])
+
+    def test_a_chat_that_does_not_think_is_left_alone(self):
+        self.assertEqual(self._ask_while_a_tool_runs("none"), ([False], []))
+
+    def test_an_older_hermes_that_refuses_changes_nothing(self):
+        refused = {"jsonrpc": "2.0", "id": 0, "error": {"code": -32601}}
+        done, levels = self._ask_while_a_tool_runs("medium", refused)
+        self.assertEqual(done, [False])
+        self.assertEqual([level for level, *_ in levels], ["none", "medium"])
+
+    def test_stop_thinking_outside_a_turn_does_nothing(self):
+        client = hg.DesktopGateway()
+        self.addCleanup(client.close)
+        self.assertFalse(client.stop_thinking())
+
     def test_ask_sends_resume_then_submit_with_uuid(self):
         ws = FakeWS([
             _resume_ok("sess-1"),

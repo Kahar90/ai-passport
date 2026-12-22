@@ -334,3 +334,12 @@ numbers, never the user's words. It's safe to read and quote.
   thread for each processor core, for every recording.
 - Test with Latin alphabets only. Don't spend time on Arabic, Chinese or
   Japanese text.
+- Drawings (`bridge/drawing`, `bridge/explain*.py`, `bridge/webview.py`): read
+  [bridge/drawing/README.md](bridge/drawing/README.md) first. A COM callback object must live
+  until the page closes. Freeing it inside its own call crashes some time later.
+- A DeepSeek model with thinking on plans a whole drawing first: 90 seconds of nothing. "Low"
+  doesn't help, only `none` does (about 9 seconds). `stop_thinking` switches it off for the
+  rest of the turn, in Passport's own Hermes chat, and the level comes back afterwards.
+- Raise `TOOLS_VERSION` in `bridge/passport_mcp.py` when Passport's Hermes tools change.
+  Otherwise Hermes keeps its old list after an update.
+- Screens refresh at up to 165 Hz, so a page or window that animates needs its own limit.

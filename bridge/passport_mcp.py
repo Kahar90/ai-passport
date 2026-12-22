@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from . import __version__
 from .config import app_dir
@@ -27,6 +27,7 @@ BIND_RETRY_SECONDS = 10.0
 _WINDOWS_ADDR_IN_USE = 10048
 
 KINDS = ("replace", "task", "walkthrough")
+TOOLS_VERSION = 2  # raise it when the tools change, so Hermes loads them again
 MAX_TEXT = 20000
 MAX_BODY = 65536
 MAX_DRAIN = 1024 * 1024
@@ -55,14 +56,31 @@ class Hands:
         self._open = False
         self._allowed: frozenset = frozenset()
         self._action: Optional[Action] = None
+        self._guide: Optional[Callable[[], str]] = None
 
-    def open_turn(self, allowed: Iterable[str]) -> int:
+    def open_turn(
+        self, allowed: Iterable[str], drawing_guide: Optional[Callable[[], str]] = None
+    ) -> int:
         with self._lock:
             self._token += 1
             self._open = True
             self._allowed = frozenset(allowed)
             self._action = None
+            self._guide = drawing_guide
             return self._token
+
+    def drawing_guide(self) -> str:
+        """How to draw on the user's screen. Hermes then draws in its reply."""
+        with self._lock:
+            if not self._open:
+                raise HandsError("no open turn")
+            guide = self._guide if "drawing" in self._allowed else None
+        if guide is None:
+            raise HandsError("drawing not possible in this turn, so answer in words")
+        try:
+            return guide()
+        except Exception:
+            raise HandsError("drawing not possible now, so answer in words") from None
 
     def record(self, kind: str, text: str, background: bool = False) -> str:
         if not isinstance(text, str):
@@ -88,6 +106,7 @@ class Hands:
             action = self._action
             self._action = None
             self._allowed = frozenset()
+            self._guide = None
             return action
 
 
@@ -137,6 +156,23 @@ def _tool_defs() -> list:
                 "type": "object",
                 "properties": {"goal": {"type": "string"}},
                 "required": ["goal"],
+            },
+        },
+        {
+            "name": "draw_to_explain",
+            "description": (
+                "Explain something by drawing it on the user's screen while you "
+                "talk: a hand-drawn diagram, a chart, a timeline, a molecule, or a "
+                "turning 3D model of a machine, a body or a thing, cut open and "
+                "labelled part by part. Use it when the user asks you to draw, "
+                "sketch or show something in 3D, and when a picture explains how "
+                "something works better than words. Call it before you answer: it "
+                "returns how to write the drawing in your reply."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"topic": {"type": "string"}},
+                "required": ["topic"],
             },
         },
     ]
@@ -289,6 +325,8 @@ class _Handler(BaseHTTPRequestHandler):
                 if not isinstance(goal, str):
                     return _rpc_error(msg_id, -32602, "Invalid params")
                 result = hands.record("walkthrough", goal)
+            elif name == "draw_to_explain":
+                result = hands.drawing_guide()
             else:
                 return _rpc_error(msg_id, -32602, "Unknown tool")
         except HandsError as exc:
@@ -405,13 +443,13 @@ def _marker_matches(marker: Path, url: str) -> bool:
         raw = json.loads(marker.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return isinstance(raw, dict) and raw.get("version") == 1 and raw.get("url") == url
+    return isinstance(raw, dict) and raw.get("version") == TOOLS_VERSION and raw.get("url") == url
 
 
 def _write_marker(marker: Path, url: str) -> None:
     marker.parent.mkdir(parents=True, exist_ok=True)
     temp = marker.with_suffix(marker.suffix + ".tmp")
-    temp.write_text(json.dumps({"version": 1, "url": url}), encoding="utf-8")
+    temp.write_text(json.dumps({"version": TOOLS_VERSION, "url": url}), encoding="utf-8")
     os.replace(temp, marker)
 
 

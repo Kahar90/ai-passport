@@ -8,9 +8,10 @@ plus ``bridge.ask`` and ``bridge.passport_mcp`` only.
 
 from __future__ import annotations
 
-from typing import Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 
 from .ask import AskImage, AskResult
+from .explain import DRAW_HINT, FOLLOW_HINT, wants_drawing
 from .passport_mcp import Hands
 
 # Numeric reason codes for the ``hermes_unavailable`` status event.
@@ -129,6 +130,15 @@ class HermesAsker:
         self._hands = hands
         self.last_walkthrough: Optional[str] = None
 
+    def _start_drawing(self, drawing_guide: Callable[[], str]) -> str:
+        """The rules of the drawing. Hermes writes it right away: a model that plans
+        every line first leaves the user in front of an empty screen for a minute."""
+        guide = drawing_guide()
+        stop = getattr(self._gateway, "stop_thinking", None)
+        if callable(stop):
+            stop()
+        return guide
+
     def ask(
         self,
         target: str,
@@ -139,10 +149,24 @@ class HermesAsker:
         on_chunk=None,
         on_state=None,
         new_chat: bool = False,
+        drawing_guide: Optional[Callable[[], str]] = None,
+        drawing_up: bool = False,
     ) -> AskResult:
+        """``drawing_guide`` lets Hermes answer with a drawing. ``drawing_up`` says
+        that its last one is still on the screen."""
+
         self.last_walkthrough = None
         allowed = frozenset(allowed)
-        token = self._hands.open_turn(allowed)
+        if drawing_guide is not None:
+            allowed |= {"drawing"}
+            # Other questions stay as they were asked: they are read again in Hermes,
+            # and the tool itself says when a drawing helps.
+            hint = FOLLOW_HINT if drawing_up else DRAW_HINT if wants_drawing(prompt) else ""
+            prompt = "\n\n".join(part for part in (prompt, hint) if part)
+        if drawing_guide is not None:
+            token = self._hands.open_turn(allowed, lambda: self._start_drawing(drawing_guide))
+        else:
+            token = self._hands.open_turn(allowed)
         try:
             reply = self._gateway.ask(
                 target,

@@ -37,6 +37,7 @@ code works.
 
 - [Dictation](./dictation.md): hold ▲, speak, and the words are typed. Cancel, no speech, recovery.
 - [Ask panel](./ask-panel.md): typed questions, follow-ups, copy, replace, Hermes offline.
+- [Drawing](./drawing.md): an answer drawn on the screen, follow-ups, save, replay, failures.
 - [Voice request](./voice-request.md): hold ▼ to ask or to change selected text.
 - [First-run setup](./first-run-setup.md): name, pairing code, wrong code, use without a Passport.
 - [Main window and tray](./main-window-and-tray.md): status, reconnect, menu settings, quit.

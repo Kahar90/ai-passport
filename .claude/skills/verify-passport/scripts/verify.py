@@ -194,9 +194,11 @@ def cmd_start(run: Run, args) -> str:
     env = private_env(run)
     env["MINUTES_EXE"] = minutes
     (run.state / "env.json").write_text(json.dumps(env), "utf-8")
-    launch(run, [])
+    started = launch(run, [])
 
     def ready():
+        if created(started.pid) is None:
+            raise Problem("the app ended while it was starting")
         if not run.alive():
             return False
         try:
@@ -300,6 +302,11 @@ def cmd_shot(run: Run, args) -> str:
     tree = run.evidence / f"{args.name}.tree.txt"
     tree.write_text(run.ask("tree") + "\n", "utf-8")
     return "\n".join([str(tree), *run.ask("shot", folder=str(run.evidence), name=args.name)])
+
+
+def cmd_drawing(run: Run, args) -> str:
+    path = str(run.evidence / f"{args.name}.png") if args.name else None
+    return json.dumps(run.ask("drawing", path=path, act=args.act, text=args.text), indent=1)
 
 
 def cmd_settings(run: Run, _args) -> str:
@@ -428,8 +435,13 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("mode", choices=("on", "off", "pairing"))
     one = add("packet", simple("packet", "hex"), "send these bytes from the Passport as they are")
     one.add_argument("hex")
+    one = add("drawing", cmd_drawing, "how far the drawing on the screen is; with a name, a picture of it")
+    one.add_argument("name", nargs="?")
+    one.add_argument("--act", choices=("replay", "save", "close", "figurePart"), help="press one of its buttons")
+    one.add_argument("--text", help="the part, for figurePart")
     one = add("hermes", cmd_hermes, "script the stand-in Hermes")
     one.add_argument("set", choices=("offline", "online", "reply", "raw", "replace_selection", "do_on_computer", "show_me_how",
+                                    "draw_to_explain",
                                     "fail", "delay", "restart", "approve"))
     one.add_argument("text", nargs="?", help="fail: error, drop, hang, deaf, busy, gone, stopped or approval; delay: seconds per word")
     one.add_argument("--after", type=int, default=0, help="fail after this many words")

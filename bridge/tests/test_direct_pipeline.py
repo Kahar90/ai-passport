@@ -1310,6 +1310,77 @@ class CompanionEventTests(unittest.TestCase):
         self.assertEqual(live[0]["text"], "a")
 
 
+class _DrawingTurn:
+    """Stands in for passport._DrawingTurn."""
+
+    up = False
+
+    def __init__(self, lines=("It turns.", "It stops.")):
+        self.said, self.fed = lines, []
+
+    def guide(self):
+        return "how to draw"
+
+    def feed(self, program, done):
+        self.fed.append((program, done))
+
+    def lines(self):
+        return None if self.said is None else list(self.said)
+
+
+class DrawnAnswerTests(unittest.TestCase):
+    make = CompanionEventTests.make
+    run_via_sink = CompanionEventTests.run_via_sink
+    PROGRAM = 'step(1)\nsay("It turns.")\nsay("It stops.")\n'
+
+    def ask(self, reply, turn, chunks=()):
+        test = self
+
+        class Asker(FakeHermesAsker):
+            def ask(self, target, prompt, *, drawing_guide=None, drawing_up=None, **kwargs):
+                test.guide = drawing_guide
+                for chunk in chunks:
+                    kwargs["on_chunk"](chunk)
+                return super().ask(target, prompt, **kwargs)
+
+        self.talk = _RecordingConversation()
+        if turn is not None:
+            self.talk.drawing_turn = lambda picture, follow_up: turn
+        pipeline = self.make(Asker(result=AskResult("answer", reply)), conversation=self.talk)
+        try:
+            with mock.patch("bridge.direct.capture_window", return_value=None):
+                self.run_via_sink(pipeline, SimpleNamespace(text="", bounds=()), window=1)
+        finally:
+            pipeline.close()
+        return pipeline.conversation.turns[-1].answer
+
+    def test_the_answer_is_what_the_drawing_says(self):
+        turn = _DrawingTurn()
+        reply = f"```js\n{self.PROGRAM}```"
+        answer = self.ask(reply, turn, chunks=[reply[:20], reply[20:]])
+        self.assertEqual(answer, "It turns. It stops.")
+        self.assertEqual(turn.fed[-1], (self.PROGRAM, True))
+        self.assertTrue(all(not done for _program, done in turn.fed[:-1]))
+        streamed = [data["text"] for name, data in self.talk.companion_events if name == "stream"]
+        self.assertFalse([text for text in streamed if "step" in text or "`" in text])
+        self.assertIn(("drawing_ran", 2), self.events)
+
+    def test_words_when_the_drawing_cannot_be_shown(self):
+        answer = self.ask(f"```js\n{self.PROGRAM}```", _DrawingTurn(lines=None))
+        self.assertIn("It turns. It stops.", answer)
+        self.assertNotIn("```", answer)
+
+    def test_code_and_words_stay_as_they_are(self):
+        for reply in ("Plain words.", "```js\nconsole.log(1)\n```"):
+            turn = _DrawingTurn()
+            self.assertEqual(self.ask(reply, turn), reply)
+            self.assertEqual(turn.fed, [])
+
+    def test_no_drawing_is_offered_without_a_screen_for_it(self):
+        self.ask("Plain words.", None)
+        self.assertIsNone(self.guide)
+
+
 class BoundedLineReaderTests(unittest.TestCase):
     def test_progress_after_long_unbroken_output(self):
         from bridge import direct

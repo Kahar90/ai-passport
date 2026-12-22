@@ -32,7 +32,7 @@ import tkinter as tk  # noqa: E402
 
 import passport  # noqa: E402
 from bridge import (  # noqa: E402
-    ask_panel, ble, cli, direct, engine, onboarding, pairing, passport_mcp, protocol, single_instance,
+    ask_panel, ble, cli, direct, engine, office_com, onboarding, pairing, passport_mcp, protocol, single_instance,
 )
 from bridge import keys as bridge_keys  # noqa: E402
 from bridge import ui as bridge_ui  # noqa: E402
@@ -329,6 +329,7 @@ class StandInHermes:
         self.fail = None  # (how, after this many words), for the next answer only
         self.approved = threading.Event()
         self.sockets: set = set()
+        self.thinking: dict = {}
 
     def start(self) -> None:
         from websockets.sync.server import serve
@@ -369,7 +370,8 @@ class StandInHermes:
         import urllib.request
 
         config = json.loads((self.home / "config.json").read_text("utf-8"))
-        arguments = {"text": text} if name == "replace_selection" else {"goal": text}
+        key = {"replace_selection": "text", "draw_to_explain": "topic"}.get(name, "goal")
+        arguments = {key: text}
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": name, "arguments": arguments}}
         request = urllib.request.Request(
@@ -390,6 +392,16 @@ class StandInHermes:
                 if message.get("method") == "session.interrupt":
                     record("hermes", method="session.interrupt")
                     stop.set()
+                    continue
+                if message.get("method") in ("config.get", "config.set"):
+                    # Hermes answers these while a turn runs, so this thread does too.
+                    params = message.get("params") or {}
+                    chat = params.get("session_id")
+                    if message["method"] == "config.set":
+                        self.thinking[chat] = params.get("value")
+                        record("hermes", method="config.set", chat=chat, value=params.get("value"))
+                    socket.send(json.dumps({"jsonrpc": "2.0", "id": message.get("id"), "result": {
+                        "key": params.get("key"), "value": self.thinking.get(chat, "medium")}}))
                     continue
                 inbox.put(message)
         except Exception as exc:
@@ -772,6 +784,23 @@ def screenshot(folder: str, name: str) -> tuple:
     return saved, half_drawn
 
 
+def drawing(request: dict) -> dict:
+    """The drawing on the screen: how far it is, and a picture the page makes of itself."""
+    stage = getattr(HOLDER.get("asker"), "_drawing", None)
+    if stage is None:
+        return {"showing": False, "finished": False}
+    act = request.get("act")
+    if act:  # as a click on the page's button would
+        on_tk(lambda: stage._receive({"type": act, "text": request.get("text")}))
+    found = {"showing": stage.showing, "finished": stage.finished, "lines": list(stage._lines),
+             "errors": stage._errors, "available": stage.available, "speaks": stage._speaks}
+    if request.get("path") and stage._page is not None:
+        data = stage._page.picture().result(10)
+        Path(request["path"]).write_bytes(data)
+        found["picture"] = request["path"]
+    return found
+
+
 # -- tray menu -----------------------------------------------------------------
 
 BLOCKED_MENU = {
@@ -844,6 +873,8 @@ def command(request: dict):
                 break
             time.sleep(0.15)
         return saved
+    if name == "drawing":
+        return drawing(request)
     if name == "document":
         if request.get("text") is not None:
             on_tk(lambda: document().set(request["text"], request.get("select", False)))
@@ -976,6 +1007,8 @@ def install_stand_ins() -> None:
 
     passport.AskHotkey = SpareHotkey
     passport_mcp.PassportMcpServer.__init__.__defaults__ = (0, "127.0.0.1")
+    # Files the app makes stay with the evidence, out of the user's Documents.
+    office_com.results_dir = lambda: STATE.parent / "evidence" / "Passport"
     webbrowser.open = lambda url, *_a, **_k: record("opened", what=url) or True
 
     def no_screen(*_args, **_kwargs):
@@ -991,6 +1024,14 @@ def install_stand_ins() -> None:
         HOLDER["document"] = Document(self.root)
 
     bridge_ui.Ui.__init__ = ui_init
+
+    real_controller = passport.AskPanelController.__init__
+
+    def controller_init(self, *args, **kwargs) -> None:
+        real_controller(self, *args, **kwargs)
+        HOLDER["asker"] = self
+
+    passport.AskPanelController.__init__ = controller_init
 
     real_panel = ask_panel.AskPanel.__init__
 

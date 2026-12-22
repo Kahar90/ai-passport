@@ -96,6 +96,7 @@ class AskResult:
     guide_frame: Optional[Tuple[int, Tuple[int, int, int, int], bytes]] = field(
         default=None, repr=False, compare=False
     )
+    drawn: bool = False  # the answer is being drawn on the screen, which also says it
 
     def __post_init__(self) -> None:
         if self.mode not in ("replace", "answer", "task"):

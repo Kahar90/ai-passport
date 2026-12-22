@@ -223,7 +223,7 @@ the panel or hold ▼ and say it. The panel shows the answer. Follow-ups,
 spoken or typed, refer to the same selection until the panel closes.
 **Replace** puts the answer into the editable selection, **Copy** copies the
 answer, and Esc closes the panel. A click elsewhere closes it too, unless an
-answer is still coming or you have typed something. You can type the next
+answer is still coming, a drawing is up or you have typed something. You can type the next
 question while Hermes answers: Enter sends it when the answer is complete.
 
 To ask about a screen area instead of text, select nothing and press
@@ -241,6 +241,25 @@ without a Bluetooth Passport and without a text selection, so you can ask a
 question from the keyboard alone. Ctrl+Alt+/ keeps its selection-or-snip
 behavior: it asks about the selected text, or starts a drag-to-capture overlay
 when nothing is selected.
+
+### See it drawn on your screen
+
+Ask Passport to draw something, or to show it in 3D: “Draw how DNS finds a website”, “How
+does a jet engine work? Show me in 3D”, “Compare these numbers in a chart”. Passport draws
+the answer on your screen step by step, next to the Ask panel, with a caption for each
+step. Hermes can also choose to draw when a picture explains better than words. The first
+stroke usually takes about ten seconds.
+
+- Turn on **Advanced → Speak Ask answers** to hear each step in a Windows voice.
+- Drag a 3D model to turn it. Click one of its parts to ask what it does.
+- Ask a follow-up to change the drawing or add to it, such as “make the fan red”.
+- **Play again** repeats it. **Save picture** puts a PNG in **Documents\Passport**.
+- Esc or a new conversation takes the drawing away. The words stay in the panel.
+
+The drawing gets no network access and leaves your clicks to the app below it, except on
+the 3D models and buttons. It is left out of screenshots and screen sharing. It needs the
+Microsoft WebView2 runtime, which Windows 11 includes. Without it you get the answer in
+words.
 
 ### One memory for every Ask
 
@@ -481,6 +500,10 @@ rebuild), run `.\packaging\quit_passport.ps1`. It asks Passport to quit like
 the tray's Quit and forces it only after 15 s.
 
 ## License
+
+The drawings use the draw-stage engine of
+[OpenClicky](https://github.com/prasanthsasikumar/openclicky) and three.js, both under the
+MIT license, and Microsoft's WebView2 loader. See [bridge/drawing](bridge/drawing/README.md).
 
 `firmware/` includes the FoloToy board support code under the MIT license in
 `firmware/LICENSE`.

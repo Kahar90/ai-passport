@@ -132,7 +132,7 @@ class ServerTest(unittest.TestCase):
     def test_tools_list(self):
         status, data = self._rpc("tools/list")
         names = [t["name"] for t in data["result"]["tools"]]
-        self.assertEqual(names, ["replace_selection", "do_on_computer", "show_me_how"])
+        self.assertEqual(names, ["replace_selection", "do_on_computer", "show_me_how", "draw_to_explain"])
 
     def test_tools_call_records(self):
         token = self.hands.open_turn(["replace"])
@@ -307,7 +307,7 @@ class RegisterTest(unittest.TestCase):
 
     def test_marker_skip(self):
         self.marker.write_text(
-            json.dumps({"version": 1, "url": "http://127.0.0.1:47821/mcp"}), encoding="utf-8"
+            json.dumps({"version": pm.TOOLS_VERSION, "url": "http://127.0.0.1:47821/mcp"}), encoding="utf-8"
         )
         calls = []
 

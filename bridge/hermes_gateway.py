@@ -23,8 +23,9 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from bridge.hermes_command import find_hermes_command
@@ -51,6 +52,7 @@ START_TIMEOUT = 25
 # connection is loopback, so a dead gateway shows up as a closed socket.
 RESUME_TIMEOUT = 20.0
 SUBMIT_TIMEOUT = 20.0
+ASIDE_TIMEOUT = 3.0  # for a small request beside a running turn
 # A turn may run for minutes while Hermes works, so the wait ends only when
 # Hermes goes quiet for TURN_IDLE_TIMEOUT, or after TURN_MAX_TIMEOUT in all.
 TURN_IDLE_TIMEOUT = 120.0
@@ -267,6 +269,7 @@ class _Connection:
         self.generation: Optional[Any] = None
         self._next_id = 0
         self._id_lock = threading.Lock()
+        self.asides: Dict[int, "Future[Dict[str, Any]]"] = {}
 
     def next_id(self) -> int:
         with self._id_lock:
@@ -278,6 +281,23 @@ class _Connection:
             self.ws.send(json.dumps(message, ensure_ascii=False))
         except Exception:
             raise _GatewayDisconnected("gateway disconnected")
+
+    def aside(self, method: str, params: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+        """A request from another thread, while the turn's own thread reads the socket."""
+        req_id = self.next_id()
+        answer: "Future[Dict[str, Any]]" = Future()
+        self.asides[req_id] = answer
+        try:
+            self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            message = answer.result(timeout)
+        except TimeoutError:
+            raise GatewayError("gateway timeout")
+        finally:
+            self.asides.pop(req_id, None)
+        if "error" in message:
+            raise GatewayRejected("gateway error")
+        result = message.get("result")
+        return result if isinstance(result, dict) else {}
 
     def recv(self, deadline: float) -> Dict[str, Any]:
         while True:
@@ -306,7 +326,10 @@ class _Connection:
             except ValueError:
                 continue
             if isinstance(message, dict):
-                return message
+                answer = self.asides.get(message.get("id")) if "method" not in message else None
+                if answer is None:
+                    return message
+                answer.set_result(message)
 
     def request(
         self,
@@ -365,6 +388,8 @@ class DesktopGateway:
         # Set after Passport registers its tools server in Hermes's config
         # while the gateway already runs; the next turn reloads Hermes's tools.
         self._tools_reload_pending = False
+        # (chat, level): how much Hermes thinks there once this turn has ended.
+        self._thinking_before: Optional[Tuple[str, str]] = None
 
     def ready(self) -> bool:
         """True only while an open connection is held. Never blocks or starts."""
@@ -566,10 +591,51 @@ class DesktopGateway:
                 raise GatewayCancelled("gateway cancelled") from exc
             raise
         finally:
+            self._think_as_before()
             with self._lock:
                 self._inflight = False
                 self._active_session = None
                 self._active_generation = None
+
+    def stop_thinking(self) -> bool:
+        """Let Hermes write the rest of this turn without thinking first.
+
+        For the thread that answers a tool call during a turn. Only this chat
+        changes, and only until the turn ends. Never raises.
+        """
+
+        with self._lock:
+            conn, chat = self._conn, self._active_session
+            if not self._inflight or conn is None or not chat or chat == PASSPORT_CHAT:
+                return False
+        where = {"key": "reasoning", "session_id": chat}
+        try:
+            level = conn.aside("config.get", where, ASIDE_TIMEOUT).get("value")
+            if not isinstance(level, str) or not level or level == "none":
+                return False
+            self._thinking_before = (chat, level)
+            conn.aside("config.set", {**where, "value": "none", "scope": "session"}, ASIDE_TIMEOUT)
+            return True
+        except GatewayError:
+            return False
+
+    def _think_as_before(self) -> None:
+        before, self._thinking_before = self._thinking_before, None
+        if before is None:
+            return
+        chat, level = before
+        change = {"key": "reasoning", "session_id": chat, "value": level, "scope": "session"}
+        for _ in range(2):  # a dropped connection gets one new try
+            conn = None
+            try:
+                conn = self._ensure_connection()
+                conn.request("config.set", change, timeout=ASIDE_TIMEOUT)
+                return
+            except GatewayRejected:
+                return
+            except Exception:
+                if conn is not None:
+                    self._drop_connection(conn)
 
     def reload_tools(self, session_id: str) -> bool:
         """Best effort: ask the gateway to reload MCP tools for a session.

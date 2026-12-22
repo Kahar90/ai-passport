@@ -53,6 +53,7 @@ WDA_EXCLUDEFROMCAPTURE = 0x00000011
 ERROR_TEXT = "Couldn't get an answer. Try again."
 ACTIVITY_TEXT = {
     "working": "Working on it\u2026",
+    "drawing": "Drawing it on your screen\u2026",
     "waiting": "Hermes needs your OK. Open Hermes Desktop to answer.",
 }
 REPLACE_ERROR_TEXT = "Couldn't replace the selection. Answer copied."
@@ -1122,6 +1123,7 @@ class AskPanel:
         self._rect: Optional[Tuple[int, int, int, int]] = None
         self._target_rect: Optional[Tuple[int, int, int, int]] = None
         self._avoid_target: Optional[Tuple[int, int, int, int]] = None
+        self._docked = False
         # Rect and edge the open compact panel resizes around; None follows the pointer.
         self._anchor: Optional[Tuple[Tuple[int, int, int, int], bool]] = None
         self._entry: Optional[AskBox] = None
@@ -1511,6 +1513,24 @@ class AskPanel:
         x, y, width, height = rect
         self._top.geometry(f"{width}x{height}+{x}+{y}")
 
+    def dock(self, on: bool) -> None:
+        """Keep the panel in the bottom right corner while a drawing has the room beside it."""
+        if self._docked == on:
+            return
+        self._docked = on
+        if on:
+            self._refresh_guide_placement()
+
+    def dock_rect(self) -> Tuple[int, int, int, int]:
+        """The part of the screen a docked panel may use, as tall as the screen."""
+        work = _work_area(self._top)
+        view = self._view
+        width = self.px(EXPANDED_WIDTH if view.mode == "expanded" else COMPACT_WIDTH)
+        return work[2] - self.px(PANEL_MARGIN) - width, work[1], work[2], work[3]
+
+    def _cornered(self, view: Optional[PanelView] = None) -> bool:
+        return self._docked or self._guide_view(view)
+
     def _guide_view(self, view: Optional[PanelView] = None) -> bool:
         if view is None:
             view = getattr(self, "_view", None)
@@ -1609,7 +1629,7 @@ class AskPanel:
         return rect
 
     def _refresh_guide_placement(self) -> None:
-        if self._top is None or not self._visible or not self._guide_view():
+        if self._top is None or not self._visible or not self._cornered():
             return
         base = self._target_rect or self._rect
         if base is None:
@@ -1763,8 +1783,11 @@ class AskPanel:
             self._click_id = None
 
     def _stays_open(self) -> bool:
-        """A click elsewhere must not throw away an answer on its way or a draft."""
-        if self._guide_view() or self._view.busy:
+        """A click elsewhere must not throw away an answer on its way or a draft.
+
+        Beside a drawing it may be a click on the drawing itself.
+        """
+        if self._cornered() or self._view.busy:
             return True
         try:
             return self._entry is not None and bool(self._entry.value.strip())
@@ -3542,7 +3565,7 @@ class AskPanel:
                 if bbox:
                     canvas.configure(scrollregion=bbox)
                 self._place_talk(canvas)
-            if self._guide_view(view):
+            if self._cornered(view):
                 self._target_rect = self._guide_placement(
                     width, avail_h, work, margin, True
                 )
@@ -3550,7 +3573,7 @@ class AskPanel:
                 self._target_rect = place_expanded((width, avail_h), work, margin)
         else:
             size_h = min(natural, avail_h)
-            if self._guide_view(view):
+            if self._cornered(view):
                 rect = self._guide_placement(
                     width, size_h, work, margin, False
                 )

@@ -77,6 +77,7 @@ a = Analysis(
     binaries=[],
     datas=[
         (str(ROOT / "assets" / "screens"), "assets/screens"),
+        (str(ROOT / "bridge" / "drawing"), "bridge/drawing"),
         (
             str(ROOT / "integrations" / "hermes-desktop" / "plugin.js"),
             "integrations/hermes-desktop",

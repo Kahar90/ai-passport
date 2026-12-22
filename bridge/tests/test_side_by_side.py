@@ -262,6 +262,7 @@ class LongTalkTests(unittest.TestCase):
         heights = [9000, 200, 40000, 12000]
         placed = []
         panel = AskPanel.__new__(AskPanel)
+        panel._docked = False
         panel._show_all = None
         panel.px = int
         panel._answer_line_px = lambda: 20

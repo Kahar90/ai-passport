@@ -1477,6 +1477,66 @@ class _NullFocus:
         return None
 
 
+class _DrawingTurn:
+    """One request that Hermes may answer with a drawing. Used from its own thread."""
+
+    def __init__(self, controller: Any, picture: Any, up: bool) -> None:
+        self._controller = controller
+        self._picture = picture
+        self.up = up
+        self.epoch = controller._epoch
+        self.canvas: Any = None
+        self.begun = False
+        self._sent = ""
+
+    def _on_tk(self, work: Callable[[], Any], seconds: float) -> Any:
+        done = threading.Event()
+        found: List[Any] = []
+
+        def run() -> None:
+            try:
+                found.append(work())
+            finally:
+                done.set()
+
+        self._controller._schedule(run)
+        done.wait(seconds)
+        return found[0] if found else None
+
+    def guide(self) -> str:
+        """The drawing rules for this screen. The browser starts meanwhile."""
+        from bridge.explain import guide
+
+        def ready() -> Any:
+            stage = self._controller._ensure_drawing()
+            if stage is None or not stage.available:
+                return None
+            stage.prepare()
+            return self._controller._drawing_canvas()
+
+        self.canvas = self._on_tk(ready, 5.0)
+        if self.canvas is None:
+            raise RuntimeError("no drawing")
+        return guide(self.canvas, self._picture)
+
+    @staticmethod
+    def keeps(program: str) -> bool:
+        from bridge.explain import keeps_drawing
+
+        return keeps_drawing(program)
+
+    def feed(self, program: str, done: bool) -> None:
+        if program == self._sent and not done:
+            return
+        self._sent = program
+        self._controller._schedule(lambda: self._controller._draw(self, program, done))
+
+    def lines(self) -> Optional[List[str]]:
+        """What the drawing says. None when it can't be shown."""
+        stage = self._on_tk(lambda: self._controller._drawing, 5.0)
+        return stage.wait_for_lines(8.0) if stage is not None else None
+
+
 class AskPanelController:
     """Feeds the Tk Ask panel from pipeline callbacks and panel actions."""
 
@@ -1504,6 +1564,7 @@ class AskPanelController:
         scope_registry: Any = None,
         local_pipeline_factory: Optional[Callable[[], Any]] = None,
         hands: Any = None,
+        drawing_factory: Optional[Callable[[Any], Any]] = None,
     ) -> None:
         self._root = root
         # An answer opens without the keyboard focus, so Escape is caught while it shows.
@@ -1527,6 +1588,8 @@ class AskPanelController:
         self._speak_ask = False
         self._guide_presenter_factory = guide_presenter_factory
         self._guide: Any = None
+        self._drawing_factory = drawing_factory
+        self._drawing: Any = None
         self._confirm_hands_free = confirm_hands_free
         self._guide_listener_factory = guide_listener_factory
         self._hands_free_clock = hands_free_clock
@@ -1622,6 +1685,8 @@ class AskPanelController:
             self._stop_hands_free("interrupted")
         else:
             self._stop_presenter_voice()
+        if self._drawing is not None:
+            self._schedule(self._hush_drawing)
         presenter = self._guide
         cancel = getattr(presenter, "cancel_cue", None) if presenter is not None else None
         if callable(cancel):
@@ -1651,6 +1716,99 @@ class AskPanelController:
             self.hush(stop_live)
         else:
             self.interrupt(stop_live)
+
+    def _ensure_drawing(self) -> Any:
+        """The drawing on the screen. Tk thread only."""
+        if self._drawing is not None or self._root is None:
+            return self._drawing
+        try:
+            if callable(self._drawing_factory):
+                self._drawing = self._drawing_factory(self)
+            else:
+                from bridge.explain_stage import DrawingStage
+                from bridge.silk import reduced_motion
+
+                self._drawing = DrawingStage(
+                    self._schedule,
+                    self._root.after,
+                    self._root.after_cancel,
+                    voice_enabled=self.speak_ask,
+                    still=reduced_motion,
+                    on_event=lambda name, number: print(f"event {name} {number}", flush=True),
+                    on_part=self._ask_about_part,
+                    on_save=self._save_drawing,
+                    on_close=self._clear_drawing,
+                )
+        except Exception:
+            self._drawing = None
+        return self._drawing
+
+    def drawing_turn(self, picture: Any, follow_up: bool) -> Any:
+        """What a request needs to be answered with a drawing, or None."""
+        stage = self._drawing
+        if self._root is None or (stage is not None and not stage.available):
+            return None
+        return _DrawingTurn(self, picture, follow_up and stage is not None and stage.finished)
+
+    def _drawing_canvas(self) -> Any:
+        from bridge.explain import make_canvas
+        from bridge.overlay import _work_area
+
+        panel = self._ensure_panel()
+        room = getattr(panel, "dock_rect", None)
+        return make_canvas(
+            _work_area(None), self._scale or 1.0, room() if callable(room) else None
+        )
+
+    def _hush_drawing(self) -> None:
+        if self._drawing is not None:
+            self._drawing.hush()
+
+    def _clear_drawing(self) -> None:
+        if self._drawing is None or not self._drawing.showing:
+            return
+        self._drawing.clear()
+        self._dock_panel(False)
+
+    def _drop_half_drawing(self) -> None:
+        """The request that was drawing ended early. A part of a drawing explains nothing."""
+        if self._drawing is not None and self._drawing.half:
+            self._clear_drawing()
+
+    def _dock_panel(self, on: bool) -> None:
+        dock = getattr(self._panel, "dock", None)
+        if callable(dock):
+            dock(on)
+
+    def _draw(self, turn: Any, program: str, done: bool) -> None:
+        """Show as much of the program as has come. Tk thread only."""
+        stage = self._drawing
+        if stage is None or turn.epoch != self._epoch:
+            return
+        if not turn.begun:
+            turn.begun = True
+            self._clear_visuals()
+            self._dock_panel(True)
+            stage.begin(turn.canvas or self._drawing_canvas(), keep=turn.keeps(program))
+            self._catch_escape(True)  # the panel may still be closed
+        stage.feed(program, done)
+
+    def _ask_about_part(self, part: str) -> None:
+        view = self._view_state()
+        if view.mode != "closed" and view.conversation is not None and not view.busy:
+            self._ask_again(f"What does the {part} do?")
+
+    def _save_drawing(self, picture: Any) -> None:
+        stage = self._drawing
+
+        def work() -> None:
+            from bridge.explain_stage import save_picture
+
+            path = save_picture(picture)
+            print(f"event drawing_saved {int(path is not None)}", flush=True)
+            self._schedule(lambda: stage.saved(path is not None))
+
+        _in_thread(work, "drawing-save")
 
     def _ensure_guide(self) -> Any:
         if self._guide is not None:
@@ -2444,7 +2602,9 @@ class AskPanelController:
                             muted = False
                 if text and not muted:
                     presenter = self._guide
-                    if presenter is None and self.speak_ask():
+                    if getattr(result, "drawn", False) is True:
+                        presenter = None  # the drawing says it, line by line
+                    elif presenter is None and self.speak_ask():
                         presenter = self._ensure_guide()
                     if presenter is not None:
                         speak = getattr(presenter, "speak", None)
@@ -2457,6 +2617,10 @@ class AskPanelController:
                 self.stop_voice()
             guide = getattr(result, "guide", None)
             frame = getattr(result, "guide_frame", None)
+            if getattr(result, "drawn", False) is not True and (
+                guide is not None or len(getattr(conversation, "turns", ())) <= 1
+            ):
+                self._clear_drawing()  # it belongs to an earlier question
             if guide is None and turn is not None:
                 guide = getattr(turn, "guide", None)
             if effective_mode == "answer" and (guide is not None or frame is not None):
@@ -2520,7 +2684,7 @@ class AskPanelController:
         self._about = conversation
 
     def on_ask_state(self, state: str, question: Optional[str] = None) -> None:
-        if state in ("working", "waiting"):
+        if state in ("working", "waiting", "drawing"):
             # Status-only updates from the Hermes gateway. They must never
             # call interrupt(): that would cancel the turn they describe.
             turn_epoch = self._epoch
@@ -2567,6 +2731,8 @@ class AskPanelController:
 
             if self._epoch != epoch:
                 return
+            if state in ("thinking", "failed"):
+                self._drop_half_drawing()
             if state == "thinking" and isinstance(question, str) and question.strip():
                 self._last_question = question.strip()
             view = reduce(self._view_state(), event)
@@ -2641,10 +2807,14 @@ class AskPanelController:
         if not started:
             self._open_later(self._open_companion, tries)
             return
+        self._open_conversation(pipeline)
+
+    def _open_conversation(self, pipeline: Any) -> None:
         conversation = getattr(pipeline, "conversation", None)
         if conversation is None:
             return
         self._epoch += 1
+        self._clear_drawing()
         self._apply(("open", conversation), True)
 
     def _ensure_local_pipeline(self) -> Any:
@@ -2718,11 +2888,7 @@ class AskPanelController:
         if not started:
             self._open_later(lambda left: self._open_image(image, left), tries)
             return
-        conversation = getattr(pipeline, "conversation", None)
-        if conversation is None:
-            return
-        self._epoch += 1
-        self._apply(("open", conversation), True)
+        self._open_conversation(pipeline)
 
     def _open_snapshot(self, snapshot: Any, tries: int = OPEN_TRIES) -> None:
         self.interrupt()
@@ -2740,11 +2906,7 @@ class AskPanelController:
             else:
                 self._apply(("notice", BAD_SELECTION_TEXT), False)
             return
-        conversation = getattr(pipeline, "conversation", None)
-        if conversation is None:
-            return
-        self._epoch += 1
-        self._apply(("open", conversation), True)
+        self._open_conversation(pipeline)
 
     def _submit(self, question: str, tries: int = 20) -> None:
         pipeline = self._current_pipeline() or self._ensure_local_pipeline()
@@ -2939,6 +3101,7 @@ class AskPanelController:
             except Exception:
                 pass
         self._last_question = None
+        self._clear_drawing()
         self._apply(("close", None), False)
 
     def _on_action(self, action: str, payload: Any) -> None:
@@ -3012,6 +3175,12 @@ class AskPanelController:
 
         self.stop_voice()
         self._catch_escape(False)
+        drawing, self._drawing = self._drawing, None
+        if drawing is not None:
+            try:
+                drawing.close()
+            except Exception:
+                pass
         presenter = self._guide
         self._guide = None
         panel = self._panel

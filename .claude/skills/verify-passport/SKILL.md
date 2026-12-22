@@ -88,6 +88,7 @@ Read the matching file in [features/](features/README.md) first. The main comman
 | `v hermes reply "text"`, `v hermes offline` | Scripts the next answer, or breaks the connection |
 | `v hermes fail error`, `v hermes delay 0.5`, `v hermes restart` | Makes the next answer fail (`error`, `drop`, `hang`, `deaf`, `busy`, `gone`, `stopped`), slows answers, or restarts Hermes |
 | `v hermes fail approval`, `v hermes approve` | Hermes stops to ask for permission, then gets it |
+| `v hermes draw_to_explain "topic"`, `v drawing NAME` | Hermes asks for the drawing rules in the next answer; script the program with `v hermes reply`. `v drawing` tells how far the drawing is and saves a picture of it |
 | `v passport off` | Turns the handset off or on |
 | `v wait "text"`, `v wait --log "event pasted"` | Waits up to 10 s (`--timeout`) |
 | `v open` | Starts Passport again, which shows its main window |
