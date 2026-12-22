@@ -96,6 +96,7 @@ class FakeGateway:
         self._ready = ready
         self.asks = []
         self.warms = 0
+        self.prepared = 0
         self.cancels = 0
         self.closes = 0
 
@@ -104,6 +105,9 @@ class FakeGateway:
 
     def warm(self):
         self.warms += 1
+
+    def prepare(self):
+        self.prepared += 1
 
     def ask(self, session_id, text, on_chunk=None, on_state=None):
         self.asks.append((session_id, text))
@@ -343,7 +347,7 @@ class DesktopTalkTests(unittest.TestCase):
         self.assertEqual(len(asker.calls), 1)
         self.assertEqual(len(asker.calls[0][2]), 0)
 
-    def test_not_ready_gateway_still_targets_hermes_and_warms(self):
+    def test_not_ready_gateway_still_targets_hermes_and_prepares(self):
         import passport
 
         gateway = FakeGateway(ready=False)
@@ -355,7 +359,7 @@ class DesktopTalkTests(unittest.TestCase):
         finally:
             controller._desktop_gateway = None
         self.assertEqual(target, "passport-chat")
-        self.assertEqual(gateway.warms, 1)
+        self.assertEqual(gateway.prepared, 1)
 
     def test_hermes_asker_none_without_hands(self):
         import passport

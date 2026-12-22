@@ -351,6 +351,7 @@ class StandInHermes:
         self.fail = None  # (how, after this many words), for the next answer only
         self.approved = threading.Event()
         self.sockets: set = set()
+        self.chat = ""  # of the last question
 
     def start(self) -> None:
         from websockets.sync.server import serve
@@ -422,6 +423,16 @@ class StandInHermes:
             stop.set()
             inbox.put(None)
 
+    def say_busy(self) -> None:
+        """Hermes tells everyone in a chat when a question runs there."""
+        for socket in list(self.sockets):
+            try:
+                socket.send(json.dumps({"jsonrpc": "2.0", "method": "event", "params": {
+                    "type": "session.info", "session_id": self.chat,
+                    "payload": {"running": True, "pending": []}}}))
+            except Exception:
+                pass
+
     def serve_turns(self, socket, inbox, stop) -> None:
         self.sockets.add(socket)
         images = 0
@@ -458,7 +469,13 @@ class StandInHermes:
                 elif method == "image.attach_bytes":
                     images += 1
                     answer({})
+                elif method == "prompt.submit" and self.fail is not None and self.fail[0] == "gone":
+                    # The chat was deleted. Passport tries to open it again, and that fails too.
+                    record("hermes", method=method, chat=session, refused=True)
+                    socket.send(json.dumps({"jsonrpc": "2.0", "id": message.get("id"),
+                                            "error": {"code": 404, "message": "no such session"}}))
                 elif method == "prompt.submit":
+                    self.chat = session
                     text = params.get("text", "")
                     rules = "THE CANVAS" in params.get("api_text", "")
                     level = (params.get("model_override") or {}).get("reasoning")
@@ -1095,6 +1112,8 @@ def command(request: dict):
             HERMES.approved.set()
         if request.get("fail"):
             HERMES.fail = None if request["fail"] == "none" else (request["fail"], int(request.get("after") or 0))
+            if request["fail"] == "busy":
+                HERMES.say_busy()
         if request.get("delay") is not None:
             HERMES.delay = float(request["delay"])
         return "ok"

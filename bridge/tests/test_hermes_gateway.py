@@ -118,6 +118,13 @@ class FakeWS:
                     raise TimeoutError("timed out")
             return self._inbox.pop(0)
 
+    def ping(self):
+        if self.closed:
+            raise ConnectionError("closed")
+        pong = threading.Event()
+        pong.set()
+        return pong
+
     def close(self):
         with self._cond:
             self.closed = True
@@ -698,7 +705,6 @@ class DesktopGatewayTests(unittest.TestCase):
             _resume_ok("sess-1"),
             _submit_ok(),
             _event("sess-1", "adm-1", "message.complete", {"text": "one"}),
-            _resume_ok("sess-1"),
             _submit_ok(),
             _event("sess-1", "adm-1", "message.complete", {"text": "two"}),
         ])

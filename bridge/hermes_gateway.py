@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
@@ -57,6 +58,9 @@ START_TIMEOUT = 25
 # connection is loopback, so a dead gateway shows up as a closed socket.
 RESUME_TIMEOUT = 20.0
 SUBMIT_TIMEOUT = 20.0
+PING_TIMEOUT = 3.0
+# A chat made ahead has the model that was set in Hermes then.
+SPARE_CHAT_SECONDS = 600.0
 # A turn may run for minutes while Hermes works, so the wait ends only when
 # Hermes goes quiet for TURN_IDLE_TIMEOUT, or after TURN_MAX_TIMEOUT in all.
 TURN_IDLE_TIMEOUT = 120.0
@@ -89,6 +93,10 @@ class _GatewayDisconnected(GatewayError):
 
 class _ResumeRejected(GatewayRejected):
     """The gateway rejected a ``session.resume`` (the session is gone)."""
+
+
+class _ChatClosed(GatewayError):
+    """A chat that was open is not any more. Hermes did not take the question."""
 
 
 _NOT_TEXT = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -269,17 +277,18 @@ def _model_of(session: Dict[str, Any]) -> Optional[str]:
 
 
 class _Connection:
-    """One warm loopback WebSocket plus its session binding."""
+    """One warm loopback WebSocket and the chats that are open on it."""
 
     def __init__(self, url: str, protocols: List[str], ws: Any) -> None:
         self.url = url
         self.protocols = protocols
         self.ws = ws
-        self.session_id: Optional[str] = None
-        self.generation: Optional[Any] = None
+        # The chats that are open here, with their models. A question for one of
+        # them needs no reopening, which takes Hermes half a second.
+        self.chats: Dict[str, Optional[str]] = {}
+        self._busy: set = set()  # chats in which a question runs, or messages were lost
         self._next_id = 0
         self._id_lock = threading.Lock()
-        self.model: Optional[str] = None  # the model of the bound session
 
     def next_id(self) -> int:
         with self._id_lock:
@@ -319,7 +328,26 @@ class _Connection:
             except ValueError:
                 continue
             if isinstance(message, dict):
+                self._note(message)
                 return message
+
+    def _note(self, message: Dict[str, Any]) -> None:
+        """Keep what Hermes tells about the chats, also about questions of other programs."""
+
+        params = message.get("params")
+        if message.get("method") != "event" or not isinstance(params, dict):
+            return
+        chat, payload = params.get("session_id"), params.get("payload")
+        if chat not in self.chats:
+            return
+        if params.get("type") == "session.replay_gap":
+            self._busy.add(chat)
+        elif params.get("type") == "session.info" and isinstance(payload, dict):
+            self.chats[chat] = _model_of({"info": payload}) or self.chats[chat]
+            if payload.get("running") or payload.get("pending"):
+                self._busy.add(chat)
+            elif "running" in payload:
+                self._busy.discard(chat)
 
     def request(
         self,
@@ -342,6 +370,32 @@ class _Connection:
             result = message.get("result")
             return result if isinstance(result, dict) else {}
 
+    def idle(self, session_id: str) -> bool:
+        """Whether Hermes is there and the chat, open on this connection, does nothing.
+
+        Reads what came in since the last answer. Hermes sends the answer to a
+        ping after everything that it sent before.
+        """
+
+        try:
+            pong = self.ws.ping()
+        except Exception:
+            raise _GatewayDisconnected("gateway disconnected")
+        end = time.monotonic() + PING_TIMEOUT
+        while True:
+            answered = pong.wait(0.02)
+            while True:
+                try:
+                    self.recv(time.monotonic() + 0.001)
+                except _GatewayDisconnected:
+                    raise
+                except GatewayError:
+                    break
+            if answered:
+                return session_id not in self._busy
+            if time.monotonic() > end:
+                return False
+
     def close(self) -> None:
         try:
             self.ws.close()
@@ -352,6 +406,26 @@ class _Connection:
 def _is_open(conn: _Connection) -> bool:
     state = getattr(conn.ws, "state", None)
     return state is None or getattr(state, "name", state) == "OPEN" or state == 1
+
+
+def _hermes_settings() -> Any:
+    """Changes when the user changes a setting in Hermes, for example the model."""
+    try:
+        found = os.stat(os.path.join(_default_profile_id() or "", "config.yaml"))
+    except OSError:
+        return None
+    return found.st_mtime_ns, found.st_size
+
+
+@dataclass(frozen=True)
+class _Spare:
+    """A new chat, made while the user still types or talks."""
+
+    conn: _Connection
+    session_id: str
+    stored_id: str
+    settings: Any
+    made: float
 
 
 class DesktopGateway:
@@ -377,6 +451,9 @@ class DesktopGateway:
         self._stop_id: Optional[int] = None
         self._active_admission: Optional[str] = None  # Hermes's name for our running question
         self._warm_thread: Optional[threading.Thread] = None
+        self._talking = threading.Lock()  # held by the one who reads the connection
+        self._spare: Optional[_Spare] = None
+        self._spare_wanted = False
         # Set when Hermes could not reload its tools as Passport started; the
         # next turn asks again.
         self._tools_reload_pending = False
@@ -493,6 +570,61 @@ class DesktopGateway:
 
         self._start_connecting()
 
+    def prepare(self) -> None:
+        """The user is about to ask: connect, and have a new chat ready. Never waits.
+
+        Hermes hides a chat with nothing in it, and removes it later.
+        """
+
+        with self._lock:
+            if self._closed or self._spare_wanted:
+                return
+            self._spare_wanted = True
+        threading.Thread(target=self._prepare_run, name="hermes-gateway-prepare", daemon=True).start()
+
+    def _prepare_run(self) -> None:
+        try:
+            thread, _ = self._start_connecting()
+            if thread is not None:
+                thread.join()
+            with self._talking:
+                with self._lock:
+                    conn = self._conn
+                    if self._closed or self._inflight or conn is None or not _is_open(conn):
+                        return
+                if self._good_spare(conn) is None:
+                    try:
+                        self._spare = self._new_chat(conn, uuid.uuid4().hex)
+                    except GatewayError:
+                        self._drop_connection(conn)
+        finally:
+            with self._lock:
+                self._spare_wanted = False
+
+    def _good_spare(self, conn: _Connection) -> Optional[_Spare]:
+        spare = self._spare
+        if (
+            spare is None
+            or spare.conn is not conn
+            or time.monotonic() - spare.made > SPARE_CHAT_SECONDS
+            or spare.settings != _hermes_settings()
+        ):
+            return None
+        return spare
+
+    def _new_chat(self, conn: _Connection, request_id: str) -> _Spare:
+        settings = _hermes_settings()
+        # No title: a titled create reopens the chat already holding that title.
+        # Hermes names the chat after its first turn.
+        result = conn.request("session.create", {"request_id": request_id}, timeout=RESUME_TIMEOUT)
+        session_id, stored_id = result.get("session_id"), result.get("stored_session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise GatewayError("session create failed")
+        if not isinstance(stored_id, str) or not stored_id.strip():
+            raise GatewayError("session create failed")
+        conn.chats[session_id] = _model_of(result)
+        return _Spare(conn, session_id, stored_id, settings, time.monotonic())
+
     def _start_connecting(self) -> Tuple[Optional[threading.Thread], bool]:
         """The thread that connects, and whether it was at it already."""
 
@@ -582,7 +714,12 @@ class DesktopGateway:
             turn = self._turn
             self._active_session = session_id
             self._active_generation = None
+        talking = False
         try:
+            while not talking:  # a new chat may be on its way: it is the one we need
+                talking = self._talking.acquire(timeout=0.05)
+                if self._cancelled_turn == turn:
+                    raise GatewayCancelled("gateway cancelled")
             if session_id == PASSPORT_CHAT:
                 reply = self._ask_passport(
                     text, on_chunk, on_state, image_list, new_chat=new_chat, hidden=hidden, note=note
@@ -612,6 +749,8 @@ class DesktopGateway:
                 self._active_session = None
                 self._active_generation = None
                 self._active_admission = None
+            if talking:
+                self._talking.release()
 
     def reload_tools(self) -> bool:
         """Ask a running Hermes to connect to its tool servers again.
@@ -658,6 +797,19 @@ class DesktopGateway:
         """
 
         if new_chat:
+            conn = self._conn
+            spare = self._good_spare(conn) if conn is not None else None
+            self._spare = None
+            if spare is not None:
+                try:
+                    if conn.idle(spare.session_id):
+                        return self._ask_new(
+                            spare, text, on_chunk, on_state, images, hidden, note, ahead=True
+                        )
+                except _GatewayDisconnected:
+                    self._drop_connection(conn)
+                except _ChatClosed:
+                    pass
             # A new request id, so the gateway mints a new chat rather than
             # answering a retry of the previous create.
             self._write_chat_state({"version": 1, "pending": uuid.uuid4().hex})
@@ -688,44 +840,37 @@ class DesktopGateway:
         conn = self._ensure_connection(on_state)
         try:
             try:
-                result = conn.request(
-                    "session.create",
-                    # No title: a titled create reopens the chat already holding
-                    # that title. Hermes names the chat after its first turn.
-                    {"request_id": pending},
-                    timeout=RESUME_TIMEOUT,
-                )
+                chat = self._new_chat(conn, pending)
             except _GatewayDisconnected:
                 # Before the prompt is submitted, so a closed idle socket is
                 # safe to retry once. The request_id makes the create idempotent.
                 self._drop_connection(conn)
                 conn = self._ensure_connection(on_state)
-                result = conn.request(
-                    "session.create",
-                    {"request_id": pending},
-                    timeout=RESUME_TIMEOUT,
-                )
+                chat = self._new_chat(conn, pending)
         except GatewayError:
             self._drop_connection(conn)
             raise
-        session_id = result.get("session_id")
-        stored_session_id = result.get("stored_session_id")
-        if not isinstance(session_id, str) or not session_id.strip():
-            raise GatewayError("session create failed")
-        if not isinstance(stored_session_id, str) or not stored_session_id.strip():
-            raise GatewayError("session create failed")
-        conn.session_id = session_id
-        conn.generation = None
-        conn.model = _model_of(result)
-        with self._lock:
-            self._active_session = session_id
-            self._active_generation = None
+        return self._ask_new(chat, text, on_chunk, on_state, images, hidden, note)
 
+    def _ask_new(
+        self,
+        chat: _Spare,
+        text: str,
+        on_chunk: Optional[Callable[[str], None]],
+        on_state: Optional[Callable[[str], None]],
+        images: List[Any],
+        hidden: str,
+        note: str,
+        ahead: bool = False,
+    ) -> str:
+        with self._lock:
+            self._active_session = chat.session_id
+            self._active_generation = None
         # Keep the chat from now on, even if this first turn fails: the next
         # ask resumes it instead of creating another one.
-        self._write_chat_state({"version": 1, "session": stored_session_id})
+        self._write_chat_state({"version": 1, "session": chat.stored_id})
         return self._submit_and_wait(
-            conn, session_id, text, on_chunk, on_state, images, hidden, note
+            chat.conn, chat.session_id, text, on_chunk, on_state, images, hidden, note, ahead
         )
 
     def _chat_file(self) -> Path:
@@ -788,6 +933,19 @@ class DesktopGateway:
     ) -> str:
         conn = self._ensure_connection(on_state)
 
+        # A chat that is still open on this connection needs no resume.
+        if session_id in conn.chats:
+            try:
+                if conn.idle(session_id):
+                    return self._submit_and_wait(
+                        conn, session_id, text, on_chunk, on_state, images, hidden, note, True
+                    )
+            except _GatewayDisconnected:
+                self._drop_connection(conn)
+            except _ChatClosed:
+                pass
+            conn = self._ensure_connection(on_state)
+
         # Resume the exact session; never silently create a new one. The resume
         # runs before the prompt is submitted, so a closed idle socket here is
         # safe to retry once with a fresh connection. A drop after submit is not
@@ -819,9 +977,8 @@ class DesktopGateway:
         with self._lock:
             self._active_session = session_id
             self._active_generation = generation
-        conn.session_id = session_id
-        conn.generation = generation
-        conn.model = _model_of(result)
+        conn.chats[session_id] = _model_of(result)
+        conn._busy.discard(session_id)
 
         return self._submit_and_wait(
             conn, session_id, text, on_chunk, on_state, images, hidden, note
@@ -837,7 +994,11 @@ class DesktopGateway:
         images: List[Any],
         hidden: str = "",
         note: str = "",
+        ahead: bool = False,
     ) -> str:
+        """``ahead``: the chat was opened before this question. When Hermes has closed it
+        since, ``_ChatClosed`` tells that it did not take the question."""
+
         if self._cancelled_turn == self._turn:
             # Cancelled while the connection was still coming up.
             raise GatewayCancelled("gateway cancelled")
@@ -848,10 +1009,11 @@ class DesktopGateway:
         extras: Dict[str, Any] = {}
         if whole != text:
             extras["api_text"] = whole
-            if hidden and conn.model:
+            model = conn.chats.get(session_id)
+            if hidden and model:
                 # A level for this prompt only. Changing the level of the chat
                 # during a turn would apply to the turn after it.
-                extras["model_override"] = {"model": conn.model, "reasoning": "none"}
+                extras["model_override"] = {"model": model, "reasoning": "none"}
 
         def submit() -> None:
             params = {
@@ -887,8 +1049,10 @@ class DesktopGateway:
                     },
                     timeout=RESUME_TIMEOUT,
                 )
-        except GatewayError:
+        except GatewayError as exc:
             self._drop_connection(conn)
+            if ahead and isinstance(exc, GatewayRejected):
+                raise _ChatClosed("chat closed")
             raise
         try:
             submit()
@@ -1012,6 +1176,8 @@ class DesktopGateway:
                         "result" in message or "error" in message
                     ):
                         if "error" in message:
+                            if ahead:
+                                raise _ChatClosed("chat closed")
                             if extras:  # a Hermes that does not know them took nothing in
                                 extras.clear()
                                 submit_id = conn.next_id()
@@ -1032,7 +1198,6 @@ class DesktopGateway:
                         admission_id = admission
                         receipt_generation = receipt.get("execution_generation")
                         if receipt_generation is not None:
-                            conn.generation = receipt_generation
                             with self._lock:
                                 self._active_generation = receipt_generation
                         with self._lock:

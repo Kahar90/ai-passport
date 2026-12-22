@@ -3058,6 +3058,7 @@ class AskPanelController:
         if look is not None or conversation.image is not None:
             view = reduce(view, ("context", self._context_words(conversation)))
         self._show(view, True)
+        self._wake_hermes()
         self._read_cells(conversation)
 
     def _ensure_local_pipeline(self) -> Any:
@@ -3208,10 +3209,12 @@ class AskPanelController:
     def _wake_hermes(self) -> Any:
         """Have Hermes ready for the request that the user is about to make. Never waits."""
         gateway = self.desktop_gateway()
-        warm = getattr(gateway, "warm", None)
-        if callable(warm):
+        talk = getattr(self._current_pipeline(), "conversation", None)
+        follow_up = bool(getattr(talk, "turns", ()))  # it goes to the chat that is open
+        ready = getattr(gateway, "warm" if follow_up else "prepare", None)
+        if callable(ready):
             try:
-                warm()
+                ready()
             except Exception:
                 pass
         return gateway

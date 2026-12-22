@@ -29,7 +29,7 @@ Preconditions:
 - **Open.** Press Ctrl+Alt+Space. Run `v hotkey companion --run NAME` and `v wait "Ask Passport" --run NAME`. A window `Ask panel` has one focused text box.
 - **Ask.** Run `v type "What is a tide?" --run NAME`, then `v key Return --run NAME` and `v wait "Stand-in Hermes got: What is a tide?" --run NAME`. The question and the answer are both in the panel.
 - **Hermes got it.** Run `v sent hermes --run NAME`. There is one `session.create` and one `prompt.submit` with the exact question.
-- **Follow up.** Type a second question the same way. `v sent hermes` now shows `session.resume` with the same `chat` as before, not another `session.create`.
+- **Follow up.** Type a second question the same way. `v sent hermes` now shows another `prompt.submit` with the same `chat` as before. Between them there is no `session.resume`: the chat is still open. A `session.create` that nothing follows is the chat for the next conversation, made ahead when Ask opens.
 - **Ask ahead.** With `v hermes delay 0.4`, ask, then type and press Return again before the answer is complete. The panel's last line says `Sends after this answer`. The second question goes to Hermes when the first answer is in. After an error it stays in the box.
 - **Copy.** Run `v click Copy --run NAME` and `v wait "Copied" --run NAME`. `v sent clipboard` holds the answer.
 - **Close.** Run `v hotkey escape --run NAME` and `v wait "Ask Passport" --gone --run NAME`.
