@@ -86,12 +86,14 @@ class PcMic:
         self._loud = 0
         self._room = 0.0
         self.quiet_blocks = 0  # since the last loud one
+        self.delay = 0.06  # how old sound can be when it arrives
         self.speech = False
         self.peak = 0
 
     def start(self) -> None:
         try:
             self._stream = self._open(self._block)
+            self.delay = float(getattr(self._stream, "latency", 0.04)) + BLOCK_MS / 1000
         except Exception as exc:
             raise MicError(type(exc).__name__) from exc
 

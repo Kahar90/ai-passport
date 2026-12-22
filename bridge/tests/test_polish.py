@@ -7,6 +7,7 @@ import io
 import json
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -117,7 +118,7 @@ class MinutesPolisherTests(unittest.TestCase):
         self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
 
     def test_the_program_that_started_during_the_talk_gets_the_text(self):
-        process = RunningProcess(b'{"text": "Hello."}')
+        process = RunningProcess(b'{"text": "Hello."}\n')
         fake, polisher = self.make(process)
         polisher.get_ready()
         self.assertTrue(wait_until(lambda: polisher._waiting is process))
@@ -137,7 +138,7 @@ class MinutesPolisherTests(unittest.TestCase):
         polisher.get_ready()
         self.assertTrue(wait_until(lambda: polisher._waiting is gone))
         gone.returncode = 1
-        fake.process = RunningProcess(b'{"text": "Hello."}')
+        fake.process = RunningProcess(b'{"text": "Hello."}\n')
         self.assertEqual(polisher.polish("hello"), "Hello.")
 
     def test_a_program_that_was_never_needed_is_ended(self):
@@ -148,11 +149,15 @@ class MinutesPolisherTests(unittest.TestCase):
         fake.process = second
         polisher.get_ready()
         self.assertTrue(wait_until(lambda: first.killed))
-        polisher.close()
+        self.assertTrue(wait_until(lambda: polisher._waiting is second))
+        polisher.let_go()
         self.assertTrue(second.killed)
         fake.process = late
-        polisher.get_ready()
-        self.assertTrue(wait_until(lambda: late.killed))
+        with polisher._lock:  # let go while it is still starting
+            threading.Thread(target=polisher.get_ready).start()
+            time.sleep(0.05)
+        polisher.let_go()
+        self.assertTrue(wait_until(lambda: late.killed or polisher._waiting is None))
 
     def test_raw_utf8_written_to_stdin(self):
         process = FakeProcess(stdout=b'{"text": "caf\\u00e9"}')

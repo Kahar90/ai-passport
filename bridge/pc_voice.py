@@ -23,7 +23,8 @@ from .pc_mic import SILENT_PEAK, MicError, OpusFrames, PcMic
 KEEP_BEFORE_MS = 400
 # People let go of the key while the last word is still ringing.
 TAIL_SECONDS = 0.10
-# Nothing rings any more after this many quiet blocks of 20 ms, so there is no need to wait.
+# After this many quiet blocks of 20 ms no word rings on, so only the sound that Windows
+# still holds has to come in.
 QUIET_BLOCKS = 8
 # A silent press this short was a shortcut that never came, so it ends quietly.
 SHORT_SECONDS = 1.2
@@ -253,8 +254,11 @@ class PcVoice:
         if not self._recording or mic is None:
             self._close_mic()
             return
+        released = self._clock()
+        if mic.quiet_blocks >= QUIET_BLOCKS:
+            self._listen_on(min(mic.delay, TAIL_SECONDS))
         if mic.quiet_blocks < QUIET_BLOCKS:
-            self._listen_on(TAIL_SECONDS)
+            self._listen_on(released + TAIL_SECONDS - self._clock())
         silent = not mic.speech
         if silent and self._clock() - self._began < SHORT_SECONDS:
             self._drop()

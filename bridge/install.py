@@ -9,6 +9,7 @@ folder, and replacing the small exe switches to it in one step.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -21,6 +22,7 @@ SHORTCUT_NAME = "Passport.lnk"
 RUN_VALUE_NAME = "Passport"
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_FOLDERS = "app-*"
+OUR_FOLDER = re.compile(r"app-\d+(\.\d+)*-[0-9a-f]+(\.new|\.old)*")
 BUNDLED_APP = "installed"
 COPY_CHUNK_BYTES = 1024 * 1024
 SHORTCUT_TIMEOUT = 30.0
@@ -201,24 +203,43 @@ def _remove_folder(folder: Path) -> None:
 
 
 def _app_folders(target: Path) -> list[Path]:
-    return [path for path in target.parent.glob(APP_FOLDERS) if path.is_dir()]
+    return [path for path in target.parent.glob(APP_FOLDERS)
+            if OUR_FOLDER.fullmatch(path.name) and path.is_dir()]
+
+
+def _is_whole(folder: Path, root: Path) -> bool:
+    """Whether the folder still has every file of the download. A virus scanner may take some."""
+
+    for path in root.rglob("*"):
+        part = path.relative_to(root)
+        if part.parts[0] == BUNDLED_APP or path.is_dir():
+            continue
+        try:
+            if (folder / part).stat().st_size != path.stat().st_size:
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def copy_app(app: Path, target: Path) -> bool:
     """Install the unpacked files of this run as the app; False when it is there already."""
 
     folder = target.with_name(app.parent.name)
-    if folder.is_dir() and _files_identical(app, target):
+    root = app.parents[2]
+    whole = _is_whole(folder, root)
+    if whole and _files_identical(app, target):
         return False
     fresh = folder.with_name(folder.name + ".new")
     try:
         shutil.rmtree(fresh, ignore_errors=True)
-        if not folder.is_dir():
-            root = app.parents[2]
+        if not whole:
             shutil.copytree(
                 root, fresh,
                 ignore=lambda where, _names: [BUNDLED_APP] if Path(where) == root else [],
             )
+            if folder.is_dir():
+                _remove_folder(folder)
             os.replace(fresh, folder)
     except (OSError, shutil.Error) as exc:
         shutil.rmtree(fresh, ignore_errors=True)
@@ -552,8 +573,9 @@ def uninstall(
         except OSError as exc:
             errors.append(InstallError("cannot remove installed file"))
 
-    for folder in _app_folders(target):
-        _remove_folder(folder)
+    if not target.exists():  # an exe that is left needs its files
+        for folder in _app_folders(target):
+            _remove_folder(folder)
 
     try:
         target.parent.rmdir()

@@ -375,6 +375,7 @@ class FakeMic:
         self.speech = True
         self.peak = 4000
         self.quiet_blocks = 0
+        self.delay = 0.04
         self.stopped = False
         FakeMic.made.append(self)
 
@@ -494,6 +495,18 @@ class PcVoiceTests(unittest.TestCase):
         self.settle()
         self.assertLess(time.monotonic() - began, 0.08)
         self.assertEqual(self.control.did, ["press", "release"])
+
+    def test_a_word_that_windows_still_holds_after_a_pause_is_kept(self):
+        self.record(self.voice.dictate, b"one", b"two")
+        FakeMic.made[-1].quiet_blocks = 8
+        self.voice.finish()
+        time.sleep(0.02)
+        FakeMic.made[-1].quiet_blocks = 0
+        FakeMic.made[-1].say(b"late")
+        time.sleep(0.04)
+        FakeMic.made[-1].say(b"word")
+        self.settle()
+        self.assertEqual(self.sink.packets[-3:], [b"late", b"word", b"end"])
 
     def test_a_press_that_comes_while_the_last_one_ends_is_not_lost(self):
         self.record(self.voice.dictate, b"one", b"two")

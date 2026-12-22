@@ -495,7 +495,7 @@ class InstallTests(unittest.TestCase):
         """An unpacked download that carries the app of this build."""
         unpacked = root / f"_MEI{build}"
         write_file(unpacked / "library.dll", b"library " + build.encode())
-        write_file(unpacked / "installed" / f"app-{build}" / "Passport.exe", b"small " + build.encode())
+        write_file(unpacked / "installed" / f"app-1.0-{build}" / "Passport.exe", b"small " + build.encode())
         return mock.patch.object(sys, "_MEIPASS", str(unpacked), create=True)
 
     def test_the_download_installs_its_unpacked_files_once(self):
@@ -508,8 +508,8 @@ class InstallTests(unittest.TestCase):
                 self.assertTrue(update_install(source, env=env))
                 self.assertFalse(update_install(source, env=env))
             self.assertEqual(target.read_bytes(), b"small 1")
-            self.assertEqual((target.parent / "app-1" / "library.dll").read_bytes(), b"library 1")
-            self.assertFalse((target.parent / "app-1" / "installed").exists())
+            self.assertEqual((target.parent / "app-1.0-1" / "library.dll").read_bytes(), b"library 1")
+            self.assertFalse((target.parent / "app-1.0-1" / "installed").exists())
 
     def test_an_update_leaves_only_the_new_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -524,7 +524,7 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"small 2")
             self.assertEqual(
                 sorted(path.name for path in target.parent.iterdir()),
-                ["DictationEngine", "Passport.exe", "app-2"],
+                ["DictationEngine", "Passport.exe", "app-1.0-2"],
             )
 
     def test_a_copy_that_was_cut_off_is_done_again(self):
@@ -533,13 +533,13 @@ class InstallTests(unittest.TestCase):
             env = make_env(root)
             target = write_file(installed_exe(env), b"old")
             source = write_file(root / "download" / "Passport.exe", b"one file")
-            write_file(target.parent / "app-1.new" / "half")
+            write_file(target.parent / "app-1.0-1.new" / "half")
             with self.download(root, "1"):
                 self.assertTrue(update_install(source, env=env))
             self.assertEqual(
-                sorted(path.name for path in target.parent.iterdir()), ["Passport.exe", "app-1"]
+                sorted(path.name for path in target.parent.iterdir()), ["Passport.exe", "app-1.0-1"]
             )
-            self.assertFalse((target.parent / "app-1" / "half").exists())
+            self.assertFalse((target.parent / "app-1.0-1" / "half").exists())
 
     def test_files_in_use_stay_whole_until_the_next_update(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -549,14 +549,44 @@ class InstallTests(unittest.TestCase):
             source = write_file(root / "download" / "Passport.exe", b"one file")
             with self.download(root, "1"):
                 update_install(source, env=env)
-            with open(target.parent / "app-1" / "library.dll", "rb"), self.download(root, "2"):
+            with open(target.parent / "app-1.0-1" / "library.dll", "rb"), self.download(root, "2"):
                 self.assertTrue(update_install(source, env=env))
-                self.assertTrue((target.parent / "app-1" / "library.dll").exists())
+                self.assertTrue((target.parent / "app-1.0-1" / "library.dll").exists())
             with self.download(root, "3"):
                 update_install(source, env=env)
             self.assertEqual(
-                sorted(path.name for path in target.parent.iterdir()), ["Passport.exe", "app-3"]
+                sorted(path.name for path in target.parent.iterdir()), ["Passport.exe", "app-1.0-3"]
             )
+
+    def test_starting_the_download_again_brings_back_a_lost_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = make_env(root)
+            target = write_file(installed_exe(env), b"old")
+            source = write_file(root / "download" / "Passport.exe", b"one file")
+            library = target.parent / "app-1.0-1" / "library.dll"
+            with self.download(root, "1"):
+                update_install(source, env=env)
+                library.unlink()
+                self.assertTrue(update_install(source, env=env))
+            self.assertEqual(library.read_bytes(), b"library 1")
+
+    def test_uninstall_leaves_the_users_folders_and_a_locked_app_whole(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = make_env(root)
+            target = write_file(installed_exe(env), b"old")
+            source = write_file(root / "download" / "Passport.exe", b"one file")
+            mine = write_file(target.parent / "app-backup" / "notes.txt")
+            library = target.parent / "app-1.0-1" / "library.dll"
+            with self.download(root, "1"):
+                update_install(source, env=env)
+            with open(target, "rb"), self.assertRaises(InstallError):
+                uninstall(env=env, registry=FakeRegistry())
+            self.assertTrue(library.exists())
+            uninstall(env=env, registry=FakeRegistry())
+            self.assertFalse(library.exists())
+            self.assertTrue(mine.exists())
 
     def test_uninstall_removes_the_unpacked_files(self):
         with tempfile.TemporaryDirectory() as tmp:

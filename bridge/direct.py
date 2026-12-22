@@ -854,7 +854,9 @@ def _is_supported_text(text: str) -> bool:
 
 
 def _is_whole_json(output: bytearray) -> bool:
-    if not output.rstrip().endswith(b"}"):
+    """Minutes prints its answer as one line, and prints nothing at all when it fails."""
+
+    if not output.endswith(b"}\n"):
         return False
     try:
         json.loads(bytes(output))
@@ -890,7 +892,7 @@ class MinutesPolisher:
         self._popen = popen if popen is not None else subprocess.Popen
         self._lock = threading.Lock()
         self._waiting: Any = None  # a Minutes that has started and waits for its text
-        self._closed = False
+        self._wanted = False
 
     def _start(self) -> Any:
         kwargs: Dict[str, Any] = {
@@ -903,15 +905,6 @@ class MinutesPolisher:
             kwargs["creationflags"] = CREATE_NO_WINDOW
         return self._popen([self._exe, "--post-process", "--json"], **kwargs)
 
-    def _keep(self, process: Any) -> None:
-        with self._lock:
-            if self._closed:
-                old = process
-            else:
-                old, self._waiting = self._waiting, process
-        if old is not None:
-            self._cleanup(old, [])
-
     def get_ready(self) -> None:
         """Start Minutes now, while the user still talks. Returns at once.
 
@@ -921,23 +914,31 @@ class MinutesPolisher:
 
         def work() -> None:
             try:
-                self._keep(self._start())
+                process = self._start()
             except Exception:
-                pass
+                return
+            with self._lock:
+                if self._wanted:
+                    process, self._waiting = self._waiting, process
+            if process is not None:
+                self._cleanup(process, [])
 
+        with self._lock:
+            self._wanted = True
         threading.Thread(target=work, daemon=True, name="bridge-polish-start").start()
 
     def _take(self) -> Any:
         with self._lock:
-            process, self._waiting = self._waiting, None
+            process, self._waiting, self._wanted = self._waiting, None, False
         if process is not None and process.poll() is None:
             return process
         return self._start()
 
-    def close(self) -> None:
+    def let_go(self) -> None:
+        """End the Minutes that waits: there will be no text for it."""
+
         with self._lock:
-            self._closed = True
-            process, self._waiting = self._waiting, None
+            process, self._waiting, self._wanted = self._waiting, None, False
         if process is not None:
             self._cleanup(process, [])
 
@@ -1613,6 +1614,11 @@ class DirectPipeline:
         get_ready = getattr(self._polisher, "get_ready", None)
         if callable(get_ready) and self._should_polish():
             get_ready()
+
+    def expect_nothing(self) -> None:
+        let_go = getattr(self._polisher, "let_go", None)
+        if callable(let_go):
+            let_go()
 
     def _progress_handed_off(self) -> Optional[int]:
         method = getattr(self._progress, "_handed_off", None)
@@ -4366,6 +4372,7 @@ class DirectPipeline:
             finished_at = time.monotonic()
             if not accepted:
                 cancel_session()
+                self.expect_nothing()
                 if progress_job is not None:
                     if last_event == "cancelled":
                         self._progress_cancel(progress_job)
@@ -4411,9 +4418,7 @@ class DirectPipeline:
             executor.shutdown(wait=wait)
         if dictation_executor is not None:
             dictation_executor.shutdown(wait=wait)
-        close_polisher = getattr(self._polisher, "close", None)
-        if callable(close_polisher):
-            close_polisher()
+        self.expect_nothing()
 
 
 # Final edit events mapped to the (phase, outcome) the overlay shows.  Any other
@@ -4875,6 +4880,9 @@ class DirectSink:
         metered, self._meter_active = self._meter_active, False
         self._cancel_session(session)
         self._stop_recording()
+        expect_nothing = getattr(self._pipeline, "expect_nothing", None)
+        if callable(expect_nothing):
+            expect_nothing()
         if metered:
             self._end_companion()
 

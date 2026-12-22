@@ -32,11 +32,21 @@ from .worker import (
 # Loading the model takes over 2 seconds. It holds about 2 GB of the graphics card's memory.
 IDLE_EXPIRE_SECONDS = 1800.0
 POWER_CHECK_INTERVAL = 5.0
+# A graphics card that rests for over a second takes twice as long for the next text. So it
+# gets a moment of silence to work on now and then, only while the user talks.
+KEEP_AWAKE_SECONDS = 0.8
+SILENCE = bytes(4 * SAMPLE_RATE * 3 // 10)
 MIN_SEGMENT_SECONDS = 4.0
 PAUSE_SECONDS = 0.24
 # After this much quiet the words so far are transcribed ahead of time. People stop talking
 # before they let go of the key, so the text is often there when they do.
 EARLY_PAUSE_SECONDS = 0.12
+# In that pause, anything this much louder than the quiet itself may be a soft word, so the
+# text from ahead of time no longer counts. Below MIN_SOUND_RMS nothing can be a word.
+SOUND_OVER_QUIET = 1.25
+MIN_SOUND_RMS = 15.0
+# A pause louder than an ordinary room may be a whisper, so nothing is done ahead of time in it.
+ROOM_RMS = 60.0
 MAX_SEGMENT_SECONDS = 8.0
 ENERGY_BLOCK_MS = 20
 ENERGY_BLOCK_SAMPLES = SAMPLE_RATE * ENERGY_BLOCK_MS // 1000
@@ -183,6 +193,8 @@ class FastSession:
         self._quiet_samples = 0
         # (blocks, text) of the open segment, transcribed in a pause. Good until more is said.
         self._early: Optional[Tuple[int, str]] = None
+        self._still_samples = 0  # since the last sound, soft words included
+        self._stillness = 0.0  # the loudest block since then
         self._decoded_bytes = 0
         self._carry = b""
         self._last_audio = b""
@@ -377,6 +389,7 @@ class FastDictation:
         worker_factory: Optional[Callable[[str], Any]] = None,
         clock: Optional[Callable[[], float]] = None,
         idle_seconds: Optional[float] = None,
+        keep_awake_seconds: float = KEEP_AWAKE_SECONDS,
         power_interval: Optional[float] = None,
         min_segment_seconds: Optional[float] = None,
         pause_seconds: Optional[float] = None,
@@ -435,7 +448,10 @@ class FastDictation:
         self._lock = threading.Lock()
         self._queue: queue.Queue = queue.Queue()
         self._thread: Optional[threading.Thread] = None
+        self._keep_awake_seconds = keep_awake_seconds
+        self._last_run = self._clock() - KEEP_AWAKE_SECONDS
         self._closing = False
+        self._stop_loading = threading.Event()
         self._worker: Optional[Any] = None
         self._worker_model: Optional[str] = None
         self._worker_device: Optional[str] = None
@@ -522,6 +538,8 @@ class FastDictation:
         if not warm:
             return None
         deadlines = [self._next_power_check - now]
+        if active and self._worker_loaded:
+            deadlines.append(self._last_run + self._keep_awake_seconds - now)
         if not active:
             deadlines.append(last_used + self._idle_seconds - now)
         return max(0.0, min(deadlines))
@@ -542,7 +560,9 @@ class FastDictation:
                 session = item[1] if len(item) > 1 else None
                 try:
                     if kind == "warm":
-                        self._load_model(self._load_settings(), None, None)
+                        self._load_model(
+                            self._load_settings(), self._stop_loading, self._poll_power
+                        )
                     elif kind == "prepare" and isinstance(session, FastSession):
                         self._prepare_session(session)
                     elif kind == "drain" and isinstance(session, FastSession):
@@ -571,8 +591,23 @@ class FastDictation:
             if self._power_status() is not True:
                 self._lose_power()
                 return
+        if active and now - self._last_run >= self._keep_awake_seconds:
+            self._keep_awake()
         if not active and now - last_used >= self._idle_seconds:
             self._close_worker()
+
+    def _keep_awake(self) -> None:
+        with self._lock:
+            worker = self._worker if self._worker_loaded else None
+        if worker is None:
+            return
+        try:
+            worker.transcribe(
+                SILENCE, audio_seconds=0.3, cancel_event=self._stop_loading, poll=self._poll_power
+            )
+        except Exception:
+            self._close_worker()
+        self._last_run = self._clock()
 
     def _mark_power_lost(self) -> None:
         with self._lock:
@@ -591,8 +626,10 @@ class FastDictation:
         session.fail(reason)
 
     def _poll_worker_io(self, session: FastSession) -> None:
-        if session.is_terminal():
-            return
+        if not session.is_terminal():
+            self._poll_power()
+
+    def _poll_power(self) -> None:
         now = self._clock()
         with self._lock:
             warm = self._worker is not None
@@ -658,10 +695,15 @@ class FastDictation:
                 self._close_worker()
             worker = self._worker_factory(self._exe)
             with self._lock:
-                self._worker = worker
-                self._worker_model = model_path
-                self._worker_device = gpu_device
-                self._worker_loaded = False
+                closing = self._closing
+                if not closing:
+                    self._worker = worker
+                    self._worker_model = model_path
+                    self._worker_device = gpu_device
+                    self._worker_loaded = False
+            if closing:
+                worker.close()
+                return False
             worker.ensure_loaded(
                 model_path, gpu_device=gpu_device, cancel_event=cancel_event, poll=poll
             )
@@ -762,16 +804,28 @@ class FastDictation:
             del buffer[:offset]
         return True
 
+    def _note_level(self, session: FastSession, level: float) -> None:
+        session._levels.append(level)
+        session.loudest = max(session.loudest, level)
+        limit = self._quiet_rms
+        if session._early is not None:
+            limit = min(limit, max(MIN_SOUND_RMS, session._stillness * SOUND_OVER_QUIET))
+        if level > limit:
+            session._early = None
+            session._still_samples = 0
+            session._stillness = 0.0
+        else:
+            session._still_samples += ENERGY_BLOCK_SAMPLES
+            if session._early is None:
+                session._stillness = max(session._stillness, level)
+
     def _consume_block(self, session: FastSession, block: bytes) -> bool:
         level = _rms(block)
         session._segment_pcm.extend(block)
-        session._levels.append(level)
-        session.loudest = max(session.loudest, level)
+        self._note_level(session, level)
         session._quiet_samples = (
             session._quiet_samples + ENERGY_BLOCK_SAMPLES if level <= self._quiet_rms else 0
         )
-        if not session._quiet_samples:
-            session._early = None
         samples = len(session._levels) * ENERGY_BLOCK_SAMPLES
         if samples >= self._min_samples and session._quiet_samples >= self._pause_samples:
             return self._send_prefix(session, len(session._levels))
@@ -780,7 +834,8 @@ class FastDictation:
             split = _quietest_boundary(session._levels, minimum)
             return self._send_prefix(session, split)
         if (
-            session._quiet_samples == self._early_samples
+            session._still_samples == self._early_samples
+            and session._stillness <= ROOM_RMS
             and max(session._levels) > self._quiet_rms
         ):
             text = self._recognize(session, session._carry + bytes(session._segment_pcm))
@@ -897,7 +952,7 @@ class FastDictation:
             return None
         now = self._clock()
         with self._lock:
-            self._last_used = now
+            self._last_used = self._last_run = now
         return text
 
     def _resolve_tail(self, session: FastSession) -> bool:
@@ -934,8 +989,7 @@ class FastDictation:
                 session.discard_audio()
                 return
             session._segment_pcm.extend(leftover)
-            session._levels.append(_rms(leftover))
-            session.loudest = max(session.loudest, session._levels[-1])
+            self._note_level(session, _rms(leftover))
         if session._levels and not self._send_prefix(session, len(session._levels)):
             session.discard_audio()
             return
@@ -964,6 +1018,7 @@ class FastDictation:
     def close(self) -> None:
         with self._lock:
             self._closing = True
+            self._stop_loading.set()
             thread = self._thread
             sessions = list(self._active_sessions)
         for session in sessions:

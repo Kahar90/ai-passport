@@ -19,6 +19,7 @@ SAMPLE_FRAMES = 960  # 60 ms at 16 kHz
 S = bytes([1])
 Z = bytes([0])
 Q = bytes([2])
+W = bytes([3])  # a whisper: below the level of a quiet room's limit, above the room
 
 
 class FakeDecoder:
@@ -37,7 +38,7 @@ class FakeDecoder:
         self.decodes += 1
         self.payloads.append(bytes(payload))
         marker = payload[0] if payload else 0
-        value = {S[0]: 2000, Q[0]: 30, Z[0]: 0}.get(marker, 1000)
+        value = {S[0]: 2000, Q[0]: 30, W[0]: 90, Z[0]: 0}.get(marker, 1000)
         return struct.pack("<h", value) * SAMPLE_FRAMES
 
 
@@ -221,6 +222,7 @@ class FastDictationTests(unittest.TestCase):
             lambda: WorkerSettings(MODEL_PATH, ("KPro",))
         )
         power_check = power_check or (lambda: True)
+        kwargs.setdefault("keep_awake_seconds", 1e9)  # only its own test wants these runs
         engine = FastDictation(
             "C:/Apps/Minutes.exe",
             decoder_factory=make_decoder,
@@ -458,6 +460,53 @@ class FastDictationTests(unittest.TestCase):
         session.finalize()
         self.assertEqual(session.wait_result(5), "s2")
         self.assertAlmostEqual(self.factory.instances[0].runs[1]["audio_seconds"], 32 * 0.06, delta=0.03)
+
+    def test_a_soft_word_after_a_pause_is_not_lost(self):
+        session = self.build_engine().begin_session()
+        for frame in speech(20) + quiet(2):
+            session.append(frame)
+        self.assertTrue(wait_until(lambda: self.factory.instances and self.factory.instances[0].runs))
+        for frame in [W] * 5:
+            session.append(frame)
+        session.finalize()
+        session.wait_result(5)
+        self.assertAlmostEqual(self.factory.instances[0].runs[-1]["audio_seconds"], 27 * 0.06, delta=0.03)
+
+    def test_no_model_is_loaded_after_the_end(self):
+        asked, go = threading.Event(), threading.Event()
+
+        def slow_settings():
+            asked.set()
+            go.wait(3)
+            return WorkerSettings(MODEL_PATH, ())
+
+        engine = self.build_engine(settings_loader=slow_settings)
+        engine.warm_up()
+        asked.wait(3)
+        closing = threading.Thread(target=engine.close)
+        closing.start()
+        self.assertTrue(wait_until(lambda: engine._closing))
+        go.set()
+        closing.join(5)
+        self.assertTrue(all(not worker.ensure_calls and worker.closed for worker in self.factory.instances))
+
+    def test_the_graphics_card_is_kept_awake_only_while_the_user_talks(self):
+        engine = self.build_engine(keep_awake_seconds=0.05)
+        engine.warm_up()
+        self.assertTrue(wait_until(lambda: self.factory.instances and engine._worker_loaded))
+        worker, = self.factory.instances
+        time.sleep(0.15)
+        self.assertEqual(worker.runs, [])
+        session = engine.begin_session()
+        self.assertTrue(wait_until(lambda: len(worker.runs) >= 3))
+        for frame in speech(4):
+            session.append(frame)
+        session.finalize()
+        self.assertTrue(session.wait_result(5).startswith("s"))
+        self.assertNotIn(" ", session.wait_result(5))  # the silent runs add no words
+        done = len(worker.runs)
+        time.sleep(0.15)
+        self.assertEqual(len(worker.runs), done)
 
     def test_a_quiet_room_is_not_transcribed_ahead(self):
         session = self.build_engine().begin_session()
