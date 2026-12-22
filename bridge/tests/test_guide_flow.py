@@ -123,7 +123,7 @@ class _HermesAdapter:
 
     def ask(
         self, target, prompt, *, images=(), allowed=(), on_chunk=None,
-        on_state=None, new_chat=False,
+        on_state=None, new_chat=False, selected="",
     ):
         import base64
 

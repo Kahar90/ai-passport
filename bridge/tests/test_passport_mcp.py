@@ -75,6 +75,42 @@ class HandsTest(unittest.TestCase):
         self.assertEqual(hands.close_turn(token).text, "still here")
 
 
+class ChangesTest(unittest.TestCase):
+    def test_only_the_changes_are_made(self):
+        text = "Anna met Ben.\r\nAnnabel was late. The biggest customer were Ohm."
+        done = pm.apply_changes(text, [
+            {"find": "Anna", "replace": "Ben", "all": True},
+            {"find": "Ben", "replace": "Anna", "all": True},
+            {"find": "customer were", "replace": "customer was"},
+        ])
+        self.assertEqual(done, "Ben met Anna.\nAnnabel was late. The biggest customer was Ohm.")
+        self.assertEqual(pm.apply_changes("a\nb\nc", [{"find": "b\n", "replace": ""}]), "a\nc")
+        self.assertEqual(pm.apply_changes("5 euros, 7 euros", [{"find": "euros", "replace": r"\1$", "all": True}]), r"5 \1$, 7 \1$")
+
+    def test_a_change_that_is_not_clear_changes_nothing(self):
+        for changes, words in (
+            ([{"find": "cat", "replace": "dog"}], "2 times"),
+            ([{"find": "bird", "replace": "dog"}], "not in the selected text"),
+            ([{"find": "a cat", "replace": "x"}, {"find": "cat and", "replace": "y"}], "two changes"),
+            ([{"find": "", "replace": "x"}], "needs find"),
+            ([{"find": "cat"}], "needs find"),
+            ([], "list"), ("cat", "list"), ([3], "needs find"),
+        ):
+            with self.assertRaises(pm.HandsError) as raised:
+                pm.apply_changes("a cat and the cat", changes)
+            self.assertIn(words, str(raised.exception))
+
+    def test_changes_need_a_selection_that_may_change(self):
+        hands = pm.Hands()
+        change = [{"find": "helo", "replace": "hello"}]
+        hands.open_turn(["task"], selection="helo")
+        self.assertRaises(pm.HandsError, hands.change, change)
+        token = hands.open_turn(["replace"], selection="helo you")
+        self.assertEqual(hands.change(change), pm.RECORD_RESULT)
+        self.assertEqual(hands.close_turn(token), pm.Action("replace", "hello you"))
+        self.assertRaises(pm.HandsError, hands.change, change)
+
+
 class ServerTest(unittest.TestCase):
     def setUp(self):
         self.hands = pm.Hands()
@@ -142,6 +178,17 @@ class ServerTest(unittest.TestCase):
         self.assertFalse(data["result"]["isError"])
         self.assertEqual(data["result"]["content"][0]["text"], pm.RECORD_RESULT)
         self.assertEqual(self.hands.close_turn(token), pm.Action("replace", "hi"))
+
+    def test_tools_call_with_changes(self):
+        token = self.hands.open_turn(["replace"], selection="helo you, helo me")
+        call = {"name": "replace_selection", "arguments": {"changes": [{"find": "helo", "replace": "hello"}]}}
+        _status, data = self._rpc("tools/call", call)
+        self.assertTrue(data["result"]["isError"])
+        self.assertIn("2 times", data["result"]["content"][0]["text"])
+        call["arguments"]["changes"][0]["all"] = True
+        _status, data = self._rpc("tools/call", call)
+        self.assertFalse(data["result"]["isError"])
+        self.assertEqual(self.hands.close_turn(token), pm.Action("replace", "hello you, hello me"))
 
     def test_tools_call_no_open_turn(self):
         status, data = self._rpc(

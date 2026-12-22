@@ -58,9 +58,11 @@ class FakeHermesAsker:
         on_chunk=None,
         on_state=None,
         new_chat=False,
+        selected="",
     ):
         self.calls.append(
             {
+                "selected": selected,
                 "target": target,
                 "prompt": prompt,
                 "images": tuple(images),

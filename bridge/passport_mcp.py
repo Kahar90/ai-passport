@@ -9,6 +9,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -28,7 +29,7 @@ SPARE_PORTS = 9  # the ports after DEFAULT_PORT, for when another program keeps 
 _WINDOWS_ADDR_IN_USE = 10048
 
 KINDS = ("replace", "task", "walkthrough")
-TOOLS_VERSION = 3  # raise it when the tools change, so Hermes loads them again
+TOOLS_VERSION = 4  # raise it when the tools change, so Hermes loads them again
 MAX_TEXT = 20000
 MAX_BODY = 65536
 MAX_DRAIN = 1024 * 1024
@@ -48,6 +49,53 @@ class Action:
     background: bool = False
 
 
+def _shown(text: str) -> str:
+    return '"' + (text if len(text) <= 60 else text[:57] + "...") + '"'
+
+
+def apply_changes(selection: str, changes: object) -> str:
+    """The selected text with every change made in it, all at the same time.
+
+    A long text with a few wrong words needs only those words from Hermes, so it
+    is quick and the rest stays as it was. "At the same time" lets two names swap.
+    """
+    if not isinstance(changes, list) or not changes:
+        raise HandsError("changes must be a list of {find, replace}")
+    text = selection.replace("\r\n", "\n")
+    found = []
+    for change in changes:
+        old = change.get("find") if isinstance(change, dict) else None
+        new = change.get("replace") if isinstance(change, dict) else None
+        if not isinstance(old, str) or not old.strip() or not isinstance(new, str):
+            raise HandsError("every change needs find and replace, both text")
+        old, new = old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
+        everywhere = change.get("all") is True
+        pattern = re.escape(old)
+        if everywhere:  # whole words: "Ann" is not in "Anna"
+            pattern = (r"(?<!\w)" if re.match(r"\w", old) else "") + pattern
+            pattern += r"(?!\w)" if re.search(r"\w\Z", old) else ""
+        spots = [match.span() for match in re.finditer(pattern, text)]
+        if not spots:
+            raise HandsError(f"{_shown(old)} is not in the selected text. Nothing was changed")
+        if len(spots) > 1 and not everywhere:
+            raise HandsError(
+                f"{_shown(old)} is there {len(spots)} times. Give more of the text around it, "
+                "or all: true for every one. Nothing was changed"
+            )
+        found += [(start, end, new) for start, end in spots]
+    found.sort()
+    for before, after in zip(found, found[1:]):
+        if after[0] < before[1]:
+            raise HandsError(
+                f"two changes touch {_shown(text[after[0]:after[1]])}. Nothing was changed"
+            )
+    parts, at = [], 0
+    for start, end, new in found:
+        parts += [text[at:start], new]
+        at = end
+    return "".join(parts) + text[at:]
+
+
 class Hands:
     """Thread-safe holder of at most one open turn."""
 
@@ -58,9 +106,13 @@ class Hands:
         self._allowed: frozenset = frozenset()
         self._action: Optional[Action] = None
         self._guide: Optional[Callable[[], str]] = None
+        self._selection = ""
 
     def open_turn(
-        self, allowed: Iterable[str], drawing_guide: Optional[Callable[[], str]] = None
+        self,
+        allowed: Iterable[str],
+        drawing_guide: Optional[Callable[[], str]] = None,
+        selection: str = "",
     ) -> int:
         with self._lock:
             self._token += 1
@@ -68,7 +120,18 @@ class Hands:
             self._allowed = frozenset(allowed)
             self._action = None
             self._guide = drawing_guide
+            self._selection = selection
             return self._token
+
+    def change(self, changes: object) -> str:
+        """Replace the selected text by itself with ``changes`` made in it."""
+        with self._lock:
+            if not self._open:
+                raise HandsError("no open turn")
+            if "replace" not in self._allowed or not self._selection:
+                raise HandsError("action not allowed in this turn")
+            selection = self._selection
+        return self.record("replace", apply_changes(selection, changes))
 
     def drawing_guide(self) -> str:
         """How to draw on the user's screen. Hermes then draws in its reply."""
@@ -108,6 +171,7 @@ class Hands:
             self._action = None
             self._allowed = frozenset()
             self._guide = None
+            self._selection = ""
             return action
 
 
@@ -119,12 +183,34 @@ def _tool_defs() -> list:
                 "Replace the text the user had selected when they pressed the "
                 "Passport button. Use it when the user asks you to rewrite, fix, "
                 "shorten, translate or otherwise change the selected text. Give "
-                "only the new text. Passport replaces it after your reply."
+                "either text, the whole new text and nothing else, or changes. Use "
+                "changes when most of the text stays as it is: it is much faster. "
+                "Passport replaces the text after your reply."
             ),
             "inputSchema": {
                 "type": "object",
-                "properties": {"text": {"type": "string"}},
-                "required": ["text"],
+                "properties": {
+                    "text": {"type": "string", "description": "The whole new text"},
+                    "changes": {
+                        "type": "array",
+                        "description": "All made at the same time in the selected text",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "find": {
+                                    "type": "string",
+                                    "description": "Copied exactly, long enough to be there once",
+                                },
+                                "replace": {"type": "string"},
+                                "all": {
+                                    "type": "boolean",
+                                    "description": "Every place where find is a whole word",
+                                },
+                            },
+                            "required": ["find", "replace"],
+                        },
+                    },
+                },
             },
         },
         {
@@ -310,10 +396,13 @@ class _Handler(BaseHTTPRequestHandler):
         hands: Hands = self.server.hands
         try:
             if name == "replace_selection":
-                text = args.get("text")
-                if not isinstance(text, str):
+                text, changes = args.get("text"), args.get("changes")
+                if changes and not text:
+                    result = hands.change(changes)
+                elif isinstance(text, str):
+                    result = hands.record("replace", text)
+                else:
                     return _rpc_error(msg_id, -32602, "Invalid params")
-                result = hands.record("replace", text)
             elif name == "do_on_computer":
                 goal = args.get("goal")
                 if not isinstance(goal, str):

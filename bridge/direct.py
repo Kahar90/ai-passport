@@ -3673,6 +3673,8 @@ class DirectPipeline:
                         if drawing is not None
                         else {}
                     )
+                    if "replace" in allowed:
+                        how["selected"] = conversation.text
                     try:
                         result = asker.ask(
                             target,

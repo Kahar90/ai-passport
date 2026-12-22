@@ -110,6 +110,10 @@ def compose_prompt(
 # never reach the user from a ▼ request. These lines send that work to
 # Passport, which shows its own consent and progress.
 _ACTION_HINTS = (
+    ("replace", "When the user asks to change the selected text (fix, rewrite, shorten, "
+                "translate, reorder, remove a part), call Passport's replace_selection tool "
+                "and do not write the new text in the answer. If most of the text stays as it "
+                "is, give only the changes. Otherwise answer in words."),
     ("task", "To do something on this computer, call Passport's do_on_computer tool "
              "instead of using your own terminal or computer tools."),
     ("walkthrough", "To show the user how to do something on their screen, call "
@@ -125,8 +129,8 @@ WAITING_NOTE = (
     "could not be checked, say what in a few words. Otherwise say nothing about "
     "checking. Take longer only when the user asks for deep research.\n"
     "Give the answer once. The panel has a Copy button, so add no second copy to "
-    "paste. Write a table as a Markdown table. When the user asks for code or a "
-    "text, write it in the answer. Make files only when the user asks for a file."
+    "paste. Write a table as a Markdown table. When the user asks for new code or "
+    "a new text, write it in the answer. Make files only when the user asks for a file."
 )
 
 
@@ -254,12 +258,14 @@ class HermesAsker:
         new_chat: bool = False,
         drawing_guide: Optional[Callable[[], str]] = None,
         drawing_up: bool = False,
+        selected: str = "",
         draw: bool = False,
         redraw: bool = False,
     ) -> AskResult:
         """``drawing_guide`` lets Hermes answer with a drawing. ``drawing_up`` says
         that its last one is still on the screen, and ``draw`` that the user asks
-        for one. ``redraw`` asks for a closed one again."""
+        for one. ``redraw`` asks for a closed one again. ``selected`` is the text
+        that Hermes may change."""
 
         self.last_walkthrough = None
         allowed = frozenset(allowed)
@@ -272,7 +278,7 @@ class HermesAsker:
         before.when, before.stopped = time.monotonic(), prompt
         self._before = before
         if drawing_guide is None:
-            token = self._hands.open_turn(allowed)
+            token = self._hands.open_turn(allowed, selection=selected)
         else:
             board = _Board(drawing_guide, on_chunk)
             on_chunk = board.chunk
@@ -280,7 +286,7 @@ class HermesAsker:
             if drawing_up and not hidden:
                 extra["note"] += "\n\n" + FOLLOW_HINT
             extra |= {"hidden": hidden, "then": board.then, "then_text": DRAW_TEXT}
-            token = self._hands.open_turn(allowed | {"drawing"}, board.tool)
+            token = self._hands.open_turn(allowed | {"drawing"}, board.tool, selected)
         try:
             reply = self._gateway.ask(
                 target,

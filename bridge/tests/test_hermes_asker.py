@@ -137,7 +137,7 @@ class HermesAskerTests(unittest.TestCase):
         gateway = _FakeGateway(reply="ignored", record=("replace", "Sales were 412", False))
         asker, _ = self._asker(gateway)
         asker.ask("sess", "Fix this\n\nSales was 412", allowed=("replace",), new_chat=True)
-        self.assertEqual(gateway.calls[0]["note"], WAITING_NOTE)
+        self.assertNotIn("earlier", gateway.calls[0]["note"])
         gateway.record, gateway.reply = None, "Here.\n```js\nstep(1); say(\"Up.\")\n```"
         asker.ask("sess", "Draw a chart of the sales", new_chat=True)
         note = gateway.calls[1]["note"]
@@ -286,7 +286,8 @@ class HermesAskerTests(unittest.TestCase):
         gateway = _FakeGateway(reply="ok")
         asker, _ = self._asker(gateway)
         asker.ask("sess", "hi", allowed=("replace",))
-        self.assertEqual(gateway.calls[0]["note"], WAITING_NOTE)
+        self.assertIn("replace_selection", gateway.calls[0]["note"])
+        self.assertNotIn("do_on_computer", gateway.calls[0]["note"])
         asker.ask("sess", "hi", allowed=("task", "walkthrough"))
         self.assertEqual([call["prompt"] for call in gateway.calls], ["hi", "hi"])
         note = gateway.calls[1]["note"]
