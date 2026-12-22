@@ -85,6 +85,10 @@ class WantsDrawingTests(unittest.TestCase):
             "Draw a chart of these numbers and mark the highest",
             "Now draw a diagram that compares it with a quartz watch",
             "Draw a word cloud of the main ideas",
+            "Explain with a drawing how the kidney cleans blood, step by step",
+            "Make me a flowchart of the hiring process",
+            "Show me an animation of a piston",
+            "use a whiteboard to explain",
         ):
             self.assertTrue(explain.wants_drawing(text), text)
 
@@ -101,6 +105,10 @@ class WantsDrawingTests(unittest.TestCase):
             "Draw up a contract for a freelancer",
             "What conclusion can we draw? Draw a conclusion from this",
             "What does this flow diagram mean?",
+            "What is wrong in this drawing?",
+            "Put it in the picture frame",
+            "Write a story with a picture-perfect ending",
+            "Create a mind map of my notes in Word",
             "",
             None,
         ):
@@ -134,6 +142,8 @@ class WantsDrawingTests(unittest.TestCase):
             "What happens in there? Take a closer look",
             "quiz me on this",
             "Next",
+            "Take the third stage apart and show where the lunar module sat",
+            "What happens when the valve sticks?",
         ):
             self.assertTrue(explain.wants_change(text), text)
         for text in (

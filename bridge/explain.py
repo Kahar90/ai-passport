@@ -146,19 +146,24 @@ FOLLOW_HINT = (
 
 _DRAW = re.compile(
     r"\b(draw|sketch|diagram|animate|visuali[sz]e|illustrate|in 3 ?d|3 ?d (?:model|view|drawing)|"
+    r"(?:with|using|as|make|create|give|show)(?: me| us)? (?:a|an|some) (?:\w+ )?"
+    r"(?:drawings?|pictures?|animations?|illustrations?|flow ?charts?|mind ?maps?|org ?charts?|decision trees?)(?!-)|"
+    r"(?:use|using|on) (?:a|the) white ?board|"
     r"gambar(?:kan)?|ilustrasikan|visualisasikan)\b"
 )
 # "Draw up a contract", "what does this diagram mean", "draw a chart in my spreadsheet".
 _NOT_A_PICTURE = re.compile(
     r"\bdraw (?:up|on)\b|\bdraw (?:a |an |any |the |your )?(?:conclusions?|blank|lots|line under)\b"
-    r"|\b(?:this|that|these|my) (?:\w+ )?(?:diagram|sketch)\b"
+    r"|\b(?:this|that|these|my) (?:\w+ )?(?:diagram|sketch|drawing|picture|animation|illustration|flow ?chart)\b"
     r"|\b(?:in|into|on|to|inside) (?:(?:my|the|a|this|that) (?:\w+ )?)?(?:excel|word|powerpoint|ppt"
     r"|paint|onenote|visio|figma|canva|photoshop|autocad|excalidraw|draw\.io|spreadsheet|sheet"
     r"|workbook|slides?|deck|presentation|document|doc|notes?|file|folder|desktop)\b"
 )
 # Said while a drawing is up: "zoom in on the valve", "make the piston red", "quiz me".
 _CHANGE = re.compile(
-    r"\b(?:zoom|close[- ]?up|closer|quiz me|label (?:the|each|every|all|it)|step by step|point (?:at|to|out))\b"
+    r"\b(?:zoom|close[- ]?up|closer|quiz me|label (?:the|each|every|all|it)|step by step|point (?:at|to|out)"
+    r"|(?:take|pull|break) (?:\w+ ){0,5}apart|show (?:me |us )?(?:where|how|what|which|it|the|inside)"
+    r"|what (?:happens|would happen) (?:when|if|next))\b"
     r"|^\W*(?:(?:and|now|then|ok(?:ay)?|please|can you|could you)[ ,]+)*"
     r"(?:show(?: me)?|make|add|hide|remove|take away|bring back|highlight|mark|colou?r|rotate|turn|spin|flip|move"
     r"|slow|speed|play|enlarge|shrink|explode|open|cut|circle|continue|go on|next)\b"

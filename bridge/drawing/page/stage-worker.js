@@ -138,6 +138,11 @@ const api = {
       return new Proxy({}, { get: () => () => new Proxy({}, { get: () => () => null }) });
     }
     const id = 'fig' + (++figureCount);
+    if (!lastCard) { // over the user's windows nobody can make out a model or its tags: it gets its paper
+      const left = Math.max(8, x - 24), top = Math.max(8, y - 66);
+      lastCard = { x: left, y: top, w: Math.min(W - 8, x + w + 24) - left, h: Math.min(H * 0.86, y + h + 70) - top };
+      push({ do: 'card', at: [lastCard.x, lastCard.y], w: lastCard.w, h: lastCard.h });
+    }
     h = aboveStrip(x, y, h);
     push({ do: 'figure', id, at: [x, y], w, h }, o);
     const figure = { id };

@@ -13,7 +13,7 @@ THE CANVAS
 - W = {{W}} by H = {{H}} units, origin at the top-left, y grows downward. It covers the user's screen.
 - {{free}}
 - {{screen}}
-- Draw the explanation on one card() in that room, sized so the whole diagram fits. Keep 30 units of margin inside the card. Only marks that point at something on the real screen go outside it. For a 3D model on its own you may leave the card out, and the model floats on the screen.
+- Draw the explanation on one card() in that room, sized so the whole diagram fits. Keep 30 units of margin inside the card. Only marks that point at something on the real screen go outside it. A 3D model goes on a card too.
 - Keep the bottom 14% of the screen (below y = {{captionTop}}) empty: the spoken words are shown there as captions.
 - Keep the card's box in a const and place everything relative to it: const c = {x: …, y: …, w: …, h: …}.
 - Things that go round something (planets, electrons, a wheel): the thing in the middle is at the centre of the path, well inside it.

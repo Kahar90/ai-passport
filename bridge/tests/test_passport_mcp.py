@@ -214,7 +214,7 @@ class ServerTest(unittest.TestCase):
     def test_second_server_on_same_port_fails(self):
         other = pm.PassportMcpServer(pm.Hands(), port=self.port)
         with self.assertRaises(OSError):
-            other.start(retry_seconds=0.1, retry_interval=0.02)
+            other.start(retry_seconds=0.1, retry_interval=0.02, spare_ports=0)
         other.close()
 
 class BindRetryTest(unittest.TestCase):
@@ -256,8 +256,17 @@ class BindRetryTest(unittest.TestCase):
 
         server = pm.PassportMcpServer(pm.Hands(), port=port)
         with self.assertRaises(OSError):
-            server.start(retry_interval=0.02, retry_seconds=0.2)
+            server.start(retry_interval=0.02, retry_seconds=0.2, spare_ports=0)
         server.close()
+
+    def test_a_port_another_program_keeps_is_replaced_by_the_next_free_one(self):
+        held, port = self._hold_port()
+        self.addCleanup(held.close)
+        server = pm.PassportMcpServer(pm.Hands(), port=port)
+        self.addCleanup(server.close)
+        server.start(retry_interval=0.02, retry_seconds=0.1)
+        self.assertIn(server.port, range(port + 1, port + 1 + pm.SPARE_PORTS))
+        self.assertIn(f":{server.port}/", pm._tools_url(server.port))
 
     def test_address_in_use_detection(self):
         import errno as _errno

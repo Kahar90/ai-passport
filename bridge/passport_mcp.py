@@ -24,6 +24,7 @@ from .hermes_command import find_hermes_command
 DEFAULT_PORT = 47821
 BIND_RETRY_INTERVAL = 0.25
 BIND_RETRY_SECONDS = 10.0
+SPARE_PORTS = 9  # the ports after DEFAULT_PORT, for when another program keeps it
 _WINDOWS_ADDR_IN_USE = 10048
 
 KINDS = ("replace", "task", "walkthrough")
@@ -377,14 +378,17 @@ class PassportMcpServer:
         *,
         retry_interval: float = BIND_RETRY_INTERVAL,
         retry_seconds: float = BIND_RETRY_SECONDS,
+        spare_ports: int = SPARE_PORTS,
     ) -> None:
         """Bind the tools port, retrying while a just-exited copy still holds it.
 
         Without SO_REUSEADDR the bind fails with address in use until the old
         process releases the port. Retry every ``retry_interval`` for up to
-        ``retry_seconds`` so a quick restart keeps Hermes's tools, then raise
-        the last error so the caller logs one ``mcp_error port``. If ``close``
-        runs during the retry, stop at once and close any late-bound socket.
+        ``retry_seconds`` so a quick restart keeps Hermes's tools. When another
+        program keeps the port, take the next free one: Hermes gets the address
+        that ``port`` gives. Raise the first error when none is free, so the
+        caller logs one ``mcp_error port``. If ``close`` runs during the retry,
+        stop at once and close any late-bound socket.
         """
 
         deadline = time.monotonic() + retry_seconds
@@ -396,9 +400,13 @@ class PassportMcpServer:
                 httpd = _Server((self._host, self._requested_port), _Handler)
                 break
             except OSError as exc:
-                if not _is_address_in_use(exc) or time.monotonic() >= deadline:
+                if _is_address_in_use(exc) and time.monotonic() < deadline:
+                    time.sleep(retry_interval)
+                    continue
+                httpd = self._bind_spare(spare_ports)
+                if httpd is None:
                     raise
-                time.sleep(retry_interval)
+                break
         httpd.daemon_threads = True
         httpd.hands = self._hands
         with self._lock:
@@ -411,6 +419,14 @@ class PassportMcpServer:
             self._httpd = httpd
             self._thread = threading.Thread(target=httpd.serve_forever, daemon=True)
             self._thread.start()
+
+    def _bind_spare(self, count: int) -> Optional[ThreadingHTTPServer]:
+        for port in range(self._requested_port + 1, min(self._requested_port + count, 65535) + 1):
+            try:
+                return _Server((self._host, port), _Handler)
+            except OSError:
+                continue
+        return None
 
     def close(self) -> None:
         with self._lock:
