@@ -259,20 +259,19 @@ def running_build() -> Optional[Build]:
         return None
     folder = Path(root)
     try:
-        listing = (folder / LIST_NAME).read_text("utf-8")
-    except OSError:
-        return None
+        listing = _patiently(lambda: (folder / LIST_NAME).read_text("utf-8"))
+    except (OSError, ValueError) as exc:  # without its files the exe alone would not start
+        raise InstallError("cannot read the list of Passport files") from exc
     return Build(listing, lambda name: (exe if name == EXE_NAME else folder / name).read_bytes())
 
 
-def _patiently(work: Callable[[], Any]) -> None:
+def _patiently(work: Callable[[], Any]) -> Any:
     """Do it, and try again for a while when another program has the file open."""
 
     end = time.monotonic() + BUSY_SECONDS
     while True:
         try:
-            work()
-            return
+            return work()
         except PermissionError:
             if time.monotonic() >= end:
                 raise

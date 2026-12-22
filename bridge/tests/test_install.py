@@ -328,6 +328,19 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), b"small 1")
         self.assertFalse(installing.put_in_place(self.build("1"), self.target))
 
+    def test_setup_does_not_install_the_exe_without_its_files(self):
+        running = self.root / "temporary" / EXE_NAME
+        installing.put_in_place(self.build("1"), running)
+        files = running.parent / "app-1.0-1"
+        (files / installing.LIST_NAME).unlink()
+        with mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(sys, "executable", str(running)), \
+                mock.patch.object(sys, "_MEIPASS", str(files), create=True), \
+                self.assertRaises(InstallError):
+            install(env=self.env, registry=FakeRegistry(),
+                    shortcut_creator=lambda exe, path: path.write_bytes(b"lnk"))
+        self.assertFalse(self.target.exists())
+
     def test_a_download_with_arguments_changes_nothing(self):
         self.installed("1")
         started = []
