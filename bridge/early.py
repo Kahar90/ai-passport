@@ -16,10 +16,10 @@ from . import raw_config, single_instance
 from .controls import NO_DICTATION_KEY
 from .keyboard import Keyboard
 
-# Loaded at once beside the rest, because most of their time goes to Windows and not to Python.
+# Loaded at once beside the rest, because most of its time goes to Windows and not to Python.
 # Only whole packages of others belong here: two threads that enter modules which import each
 # other at different ends can see a half loaded one.
-BESIDE = ("sounddevice", "av")
+BESIDE = ("sounddevice",)
 LOAD_SECONDS = 20.0
 
 
