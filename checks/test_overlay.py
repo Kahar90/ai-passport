@@ -80,7 +80,7 @@ class PostTests(unittest.TestCase):
         worker.start()
         ui.run()
         worker.join(3)
-        self.assertLess(sorted(waits)[4], ui_module.POLL_MS / 1000 / 4)
+        self.assertLess(sorted(waits)[4], 0.06)
 
 
 class PresenterTests(unittest.TestCase):

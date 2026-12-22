@@ -1488,6 +1488,12 @@ class AskPanel:
             return False
         return True
 
+    def prepare(self) -> None:
+        """Build the hidden window ahead of the first question."""
+        self._ensure_window()
+        self._ensure_content()
+        self._ensure_input()
+
     def show(self, view: PanelView, activate: bool = False) -> None:
         previous = self._view
         if not activate and self._only_more_words(view, previous):

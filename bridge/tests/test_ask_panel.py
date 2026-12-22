@@ -775,6 +775,29 @@ class ClickOutsideTests(unittest.TestCase):
         self.assertEqual(actions, ["close"])
 
 
+class PrepareTests(unittest.TestCase):
+    def test_a_window_made_ahead_stays_hidden_and_is_the_one_that_opens(self):
+        try:
+            import tkinter as tk
+
+            root = tk.Tk()
+        except Exception:
+            self.skipTest("no display for tkinter")
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        panel = AskPanel(root, lambda *_: None)
+        self.addCleanup(panel.close)
+        panel.prepare()
+        root.update()
+        top = panel._top
+        self.assertFalse(top.winfo_viewable())
+        self.assertIsNone(panel.bounds())
+        panel.show(reduce(PanelView(), ("open", AskConversation.companion(0, web=False))))
+        root.update()
+        self.assertIs(panel._top, top)
+        self.assertTrue(top.winfo_viewable())
+
+
 class NextQuestionTests(unittest.TestCase):
     """Enter while Hermes is answering sends the question once the answer is in."""
 
