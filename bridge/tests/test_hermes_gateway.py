@@ -147,6 +147,8 @@ class FakeConnect:
         self.calls.append((uri, kwargs))
         if isinstance(self.ws, Exception):
             raise self.ws
+        if len(self.calls) > 1:
+            self.ws.state, self.ws.closed = "OPEN", False  # a new connection is open
         return self.ws
 
 
@@ -780,6 +782,71 @@ class DesktopGatewayTests(unittest.TestCase):
                 release.set()
                 if client._warm_thread is not None:
                     client._warm_thread.join(timeout=2.0)
+
+    # -- a question while Hermes starts ------------------------------------
+
+    def _starting(self, *answers):
+        """Discovery that takes a moment, and then ends as each answer says."""
+        left = list(answers)
+
+        def run(*_args, **_kwargs):
+            time.sleep(0.2)
+            return _Completed(json.dumps(_ready_record()), 0 if left.pop(0) else 1)
+
+        return mock.patch.object(hg.subprocess, "run", side_effect=run)
+
+    def test_a_question_waits_while_hermes_starts_and_says_so(self):
+        ws = FakeWS([_resume_ok("sess-1"), _submit_ok(),
+                     _event("sess-1", "adm-1", "message.complete", {"text": "done"})])
+        states = []
+        with self._starting(False, True), mock.patch(
+            "websockets.sync.client.connect", FakeConnect(ws)
+        ), mock.patch.object(hg, "STARTING_AFTER", 0.1), mock.patch.object(hg, "FAST_FAILURE", 0.05):
+            client = hg.DesktopGateway()
+            self.addCleanup(client.close)
+            self.assertEqual(client.ask("sess-1", "hi", on_state=lambda *s: states.append(s[0])), "done")
+        self.assertEqual(states[:2], ["starting", "working"])
+        self.assertEqual(states.count("starting"), 1)
+
+    def test_a_hermes_that_cannot_start_is_told_at_once(self):
+        with self._starting(False, True):
+            client = hg.DesktopGateway()
+            self.addCleanup(client.close)
+            began = time.monotonic()
+            with self.assertRaises(hg.GatewayError):
+                client.ask("sess-1", "hi")
+        self.assertLess(time.monotonic() - began, 1.5)
+
+    def test_a_cancelled_question_lets_go_while_hermes_goes_on_starting(self):
+        go = threading.Event()
+
+        def run(*_args, **_kwargs):
+            go.wait(5)
+            return _Completed(json.dumps(_ready_record()))
+
+        with mock.patch.object(hg.subprocess, "run", side_effect=run), mock.patch(
+            "websockets.sync.client.connect", FakeConnect(FakeWS([]))
+        ):
+            client = hg.DesktopGateway()
+            self.addCleanup(client.close)
+            raised = []
+
+            def ask():
+                try:
+                    client.ask("sess-1", "hi")
+                except hg.GatewayError as exc:
+                    raised.append(type(exc))
+
+            asking = threading.Thread(target=ask)
+            asking.start()
+            time.sleep(0.2)
+            client.cancel()
+            asking.join(1)
+            self.assertEqual(raised, [hg.GatewayCancelled])
+            self.assertFalse(client.ready())
+            go.set()
+            client._warm_thread.join(2)
+            self.assertTrue(client.ready())
 
     # -- cancel ------------------------------------------------------------
 

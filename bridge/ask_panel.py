@@ -55,6 +55,7 @@ WDA_EXCLUDEFROMCAPTURE = 0x00000011
 ERROR_TEXT = "Couldn't get an answer. Try again."
 ACTIVITY_TEXT = {
     "working": "Working on it\u2026",
+    "starting": "Hermes is starting. This can take half a minute\u2026",
     "drawing": "Drawing it on your screen\u2026",
     "waiting": "Hermes needs your OK. Open Hermes Desktop to answer.",
 }

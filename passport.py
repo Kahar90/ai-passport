@@ -2778,7 +2778,7 @@ class AskPanelController:
         self._about = conversation
 
     def on_ask_state(self, state: str, question: Optional[str] = None, step: str = "") -> None:
-        if state in ("working", "waiting", "drawing"):
+        if state in ("working", "waiting", "starting", "drawing"):
             # Status-only updates from the Hermes gateway. They must never
             # call interrupt(): that would cancel the turn they describe.
             turn_epoch = self._epoch
@@ -2920,6 +2920,7 @@ class AskPanelController:
         Not on the Tk thread: it can wait.
         """
         self._opening += 1
+        self._wake_hermes()
         if not look.own:
             look.finish(quick=True, clipboard=self._clipboard_lock())
         self._schedule(lambda: self._open_look(look))
@@ -3192,24 +3193,28 @@ class AskPanelController:
     def resolve_desktop_target(self, snapshot: Any) -> Optional[str]:
         if not self._desktop_enabled():
             return None
-        gateway = self.desktop_gateway()
-        if gateway is None:
-            return None
         # Hermes wins even before the connection is up: it reconnects, and if
         # needed starts its gateway, while the user is still speaking. Passport
         # shows "Hermes is offline" when Hermes cannot answer.
-        warm = getattr(gateway, "warm", None)
-        if callable(warm):
-            try:
-                warm()
-            except Exception:
-                pass
+        if self._wake_hermes() is None:
+            return None
         try:
             from bridge.hermes_target import resolve_target
 
             return resolve_target()
         except Exception:
             return None
+
+    def _wake_hermes(self) -> Any:
+        """Have Hermes ready for the request that the user is about to make. Never waits."""
+        gateway = self.desktop_gateway()
+        warm = getattr(gateway, "warm", None)
+        if callable(warm):
+            try:
+                warm()
+            except Exception:
+                pass
+        return gateway
 
     def desktop_gateway(self) -> Any:
         if not self._desktop_enabled():
@@ -4361,6 +4366,7 @@ def run_tray(
         launcher.start(args)
     if keyboard is not None:
         _quietly(keyboard.start)
+        print(f"keyboard listening={keyboard.listening} request_keys={not keyboard.ask_failed}", flush=True)
         if keyboard.ask_failed:
             notify(ASK_KEYS_TAKEN_TEXT)
     set_up_keyboard()

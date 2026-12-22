@@ -2802,7 +2802,7 @@ class DirectPipeline:
             nonlocal asked_user
             if pieces:  # nothing may follow for a while, so show the last words too
                 show()
-            if state in ("working", "waiting"):
+            if state in ("working", "waiting", "starting"):
                 self._ask_state(state, instruction, step)
             if state == "waiting" and not asked_user:
                 asked_user = True

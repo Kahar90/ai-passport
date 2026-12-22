@@ -7,6 +7,7 @@ The WebSocket gateway itself runs inside tray_host.py.
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 
@@ -14,6 +15,9 @@ def main(state, argv):
     home = Path(state) / "hermes-stub"
     if "attach" in argv:
         ready = home / "ready.json"
+        if (home / "starting").exists():  # Hermes needs this many seconds to start
+            time.sleep(float((home / "starting").read_text("utf-8")))
+            (home / "starting").unlink(missing_ok=True)
         if (home / "offline").exists() or not ready.exists():
             return 1
         record = json.loads(ready.read_text("utf-8"))

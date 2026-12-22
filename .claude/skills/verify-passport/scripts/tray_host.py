@@ -1086,6 +1086,9 @@ def command(request: dict):
             HERMES.tool = tuple(request["tool"])
         if request.get("raw") is not None:
             HERMES.raw.append(request["raw"])
+        if request.get("starting"):  # Hermes was closed; the next contact starts it
+            (STATE / "hermes-stub" / "starting").write_text(str(float(request["starting"])), "utf-8")
+            HERMES.restart()
         if request.get("restart"):
             HERMES.restart()
         if request.get("approve"):

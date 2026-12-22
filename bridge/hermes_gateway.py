@@ -44,6 +44,11 @@ MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 MAX_SESSIONS = 64
 DISCOVERY_TIMEOUT = 30.0
 CONNECT_TIMEOUT = 15.0
+# A question waits while Hermes starts: this many tries, unless one fails so fast
+# that Hermes isn't starting at all. After STARTING_AFTER the user is told.
+START_TRIES = 2
+FAST_FAILURE = 5.0
+STARTING_AFTER = 1.5
 # How long ``gateway attach --recover`` may spend starting Hermes's gateway.
 # It stays under DISCOVERY_TIMEOUT, which bounds the whole attach call.
 START_TIMEOUT = 25
@@ -441,46 +446,43 @@ class DesktopGateway:
             raise GatewayError("gateway unavailable")
         return _Connection(ready["url"], ready["protocols"], ws)
 
-    def _ensure_connection(self) -> _Connection:
-        stale: Optional[_Connection] = None
-        warm: Optional[threading.Thread] = None
-        with self._lock:
-            if self._closed:
-                raise GatewayError("gateway closed")
-            conn = self._conn
-            if conn is not None:
-                if _is_open(conn):
-                    return conn
-                self._conn = None
-                stale = conn
-            if (
-                self._warm_thread is not None
-                and self._warm_thread.is_alive()
-                and self._warm_thread is not threading.current_thread()
-            ):
-                warm = self._warm_thread
-        if stale is not None:
-            stale.close()
-        if warm is not None:
-            warm.join(timeout=DISCOVERY_TIMEOUT + CONNECT_TIMEOUT + 2.0)
-            with self._lock:
-                if self._closed:
-                    raise GatewayError("gateway closed")
-                conn = self._conn
+    def _ensure_connection(
+        self, on_state: Optional[Callable[[str], None]] = None
+    ) -> _Connection:
+        """The open connection, or a new one once Hermes has started.
+
+        The work goes on in the background, so a cancelled question lets go at once
+        and Hermes goes on starting for the next one.
+        """
+
+        began, told = time.monotonic(), False
+        for _ in range(START_TRIES):
+            try_began = time.monotonic()
+            thread, joined = self._start_connecting()
+            while True:
+                running = thread is not None and thread.is_alive()
+                with self._lock:
+                    if self._closed:
+                        raise GatewayError("gateway closed")
+                    conn = self._conn
+                    cancelled = self._inflight and self._cancelled_turn == self._turn
+                if cancelled:
+                    raise GatewayCancelled("gateway cancelled")
                 if conn is not None and _is_open(conn):
+                    if told and on_state is not None:
+                        on_state("working")
                     return conn
-        conn = self._open()
-        with self._lock:
-            if self._closed:
-                conn.close()
-                raise GatewayError("gateway closed")
-            if self._conn is not None:
-                existing = self._conn
-                if _is_open(existing):
-                    conn.close()
-                    return existing
-            self._conn = conn
-        return conn
+                if not running:
+                    break
+                if not told and time.monotonic() - began > STARTING_AFTER:
+                    told = True
+                    if on_state is not None:
+                        on_state("starting")
+                thread.join(0.05)
+            # One that connected and dropped at once is worth another try.
+            if conn is None and not joined and time.monotonic() - try_began < FAST_FAILURE:
+                break
+        raise GatewayError("gateway unavailable")
 
     def warm(self) -> None:
         """Best-effort, non-blocking: open the connection on a daemon thread.
@@ -489,23 +491,29 @@ class DesktopGateway:
         is replaced instead of blocking every later warm.
         """
 
+        self._start_connecting()
+
+    def _start_connecting(self) -> Tuple[Optional[threading.Thread], bool]:
+        """The thread that connects, and whether it was at it already."""
+
         stale: Optional[_Connection] = None
         with self._lock:
             if self._closed:
-                return
+                return None, False
             if self._conn is not None:
                 if _is_open(self._conn):
-                    return
+                    return None, False
                 stale, self._conn = self._conn, None
             if self._warm_thread is not None and self._warm_thread.is_alive():
-                return
+                return self._warm_thread, True
             thread = threading.Thread(
                 target=self._warm_run, name="hermes-gateway-warm", daemon=True
             )
             self._warm_thread = thread
+            thread.start()
         if stale is not None:
             stale.close()
-        thread.start()
+        return thread, False
 
     def _warm_run(self) -> None:
         try:
@@ -677,7 +685,7 @@ class DesktopGateway:
             pending = uuid.uuid4().hex
             self._write_chat_state({"version": 1, "pending": pending})
 
-        conn = self._ensure_connection()
+        conn = self._ensure_connection(on_state)
         try:
             try:
                 result = conn.request(
@@ -691,7 +699,7 @@ class DesktopGateway:
                 # Before the prompt is submitted, so a closed idle socket is
                 # safe to retry once. The request_id makes the create idempotent.
                 self._drop_connection(conn)
-                conn = self._ensure_connection()
+                conn = self._ensure_connection(on_state)
                 result = conn.request(
                     "session.create",
                     {"request_id": pending},
@@ -778,7 +786,7 @@ class DesktopGateway:
         hidden: str = "",
         note: str = "",
     ) -> str:
-        conn = self._ensure_connection()
+        conn = self._ensure_connection(on_state)
 
         # Resume the exact session; never silently create a new one. The resume
         # runs before the prompt is submitted, so a closed idle socket here is
@@ -791,7 +799,7 @@ class DesktopGateway:
                 )
             except _GatewayDisconnected:
                 self._drop_connection(conn)
-                conn = self._ensure_connection()
+                conn = self._ensure_connection(on_state)
                 result = conn.request(
                     "session.resume", {"session_id": session_id}, timeout=RESUME_TIMEOUT
                 )

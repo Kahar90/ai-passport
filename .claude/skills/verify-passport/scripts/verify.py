@@ -390,6 +390,8 @@ def cmd_hermes(run: Run, args) -> str:
         return run.ask("hermes", approve=True)
     if args.set == "fail":
         return run.ask("hermes", fail=args.text, after=args.after)
+    if args.set == "starting":
+        return run.ask("hermes", starting=args.text)
     if args.set == "delay":
         return run.ask("hermes", delay=args.text)
     if not args.text:
@@ -476,8 +478,8 @@ def parser() -> argparse.ArgumentParser:
     one = add("hermes", cmd_hermes, "script the stand-in Hermes")
     one.add_argument("set", choices=("offline", "online", "reply", "raw", "replace_selection", "do_on_computer", "show_me_how",
                                     "draw_to_explain",
-                                    "fail", "delay", "restart", "approve"))
-    one.add_argument("text", nargs="?", help="fail: error, drop, hang, deaf, busy, gone, stopped or approval; delay: seconds per word")
+                                    "fail", "delay", "restart", "starting", "approve"))
+    one.add_argument("text", nargs="?", help="fail: error, drop, hang, deaf, busy, gone, stopped or approval; delay: seconds per word; starting: seconds until Hermes is up")
     one.add_argument("--after", type=int, default=0, help="fail after this many words")
     one = add("sent", cmd_sent, "what left the app: passport, hermes, paste, replace, clipboard, opened, notifications")
     one.add_argument("what", choices=("passport", "hermes", "paste", "replace", "clipboard", "opened", "notifications"))

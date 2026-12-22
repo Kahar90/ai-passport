@@ -335,7 +335,8 @@ class _RawKeyboard(ctypes.Structure):
 
 
 class _RawInput(ctypes.Structure):
-    _fields_ = [("header", _RawHeader), ("key", _RawKeyboard)]
+    # The spare room makes it as large as Windows's own RAWINPUT, which also fits a mouse.
+    _fields_ = [("header", _RawHeader), ("key", _RawKeyboard), ("spare", ctypes.c_byte * 32)]
 
 
 def _open_raw_keyboard() -> int:
