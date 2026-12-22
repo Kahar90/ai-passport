@@ -502,8 +502,17 @@ class StageTests(unittest.TestCase):
         future.set_exception(RuntimeError("no"))
         self.assertIsNone(save_picture((future, {})))
         page = self.draw()
-        self.stage.saved(False)
+        self.stage.saved(None)
         self.assertEqual(page.sent[-1]["state"], "failed")
+
+    def test_the_page_says_where_the_picture_is(self):
+        page = self.draw()
+        for folder, words in (
+            (Path("C:/Somewhere/Documents"), "Saved in Documents, Passport"),
+            (Path.home(), "Saved in your user folder, Passport"),
+        ):
+            self.stage.saved(folder / "Passport" / "Drawing.png")
+            self.assertEqual(page.sent[-1]["text"], words)
 
     def test_close_ends_everything(self):
         page = self.draw()

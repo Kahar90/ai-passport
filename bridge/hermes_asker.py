@@ -120,8 +120,12 @@ _ACTION_HINTS = (
 WAITING_NOTE = (
     "The user asked this in Passport, a small panel over their work, and waits for "
     "the answer. Look things up when that helps, but only for about a minute (five "
-    "look-ups at most). Then answer with what you have, and say in a few words what "
-    "you could not check. Take longer only when the user asks for deep research."
+    "look-ups at most). Then answer with what you have. If something that matters "
+    "could not be checked, say what in a few words. Otherwise say nothing about "
+    "checking. Take longer only when the user asks for deep research.\n"
+    "Give the answer once. The panel has a Copy button, so add no second copy to "
+    "paste. Write a table as a Markdown table. When the user asks for code or a "
+    "text, write it in the answer. Make files only when the user asks for a file."
 )
 
 

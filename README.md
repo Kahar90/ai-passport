@@ -404,6 +404,8 @@ Passport saves a backup copy of an open workbook before an Excel task.
 
 Every file that a task makes goes to the **Passport** folder in your Documents:
 workbooks, decks, diagrams, reports and notes. The finished card offers **Open**.
+If Windows ransomware protection keeps Passport out of Documents, the **Passport**
+folder is in your user folder instead (`%USERPROFILE%\Passport`).
 Passport never overwrites a file there, and your original stays as it was.
 
 ### Remember a spelling

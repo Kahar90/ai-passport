@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from dataclasses import dataclass
@@ -379,8 +381,22 @@ def backup_excel_workbook(
     return ExcelBackup(source=doc.path, backup_path=str(backup_path))
 
 
+def _can_write(folder: Path) -> bool:
+    try:
+        with tempfile.TemporaryFile(dir=folder):
+            return True
+    except OSError:
+        return False
+
+
+@functools.lru_cache(maxsize=1)
 def results_dir() -> Path:
-    """Where finished files go: the Passport folder in the user's Documents."""
+    """Where finished files go: the Passport folder in the user's Documents.
+
+    Windows can keep apps out of Documents ("Controlled folder access"). Then the
+    folder is in the user's own folder. Tried once, because Windows shows a
+    warning each time.
+    """
     documents = Path.home() / "Documents"
     if os.name == "nt":
         import ctypes
@@ -390,7 +406,7 @@ def results_dir() -> Path:
         csidl_personal = 5
         if ctypes.windll.shell32.SHGetFolderPathW(None, csidl_personal, None, 0, found) == 0:
             documents = Path(found.value)
-    return documents / "Passport"
+    return (documents if _can_write(documents) else Path.home()) / "Passport"
 
 
 __all__ = [

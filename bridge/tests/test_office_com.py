@@ -169,6 +169,18 @@ class ActiveExplorerAndOutputDirTests(TempDirMixin, unittest.TestCase):
         self.assertTrue(folder.is_absolute())
         self.assertTrue(folder.parent.is_dir())
 
+    def test_a_closed_documents_folder_moves_the_results_to_the_user_folder(self):
+        self.addCleanup(results_dir.cache_clear)
+        for open_, same in ((True, False), (False, True)):
+            results_dir.cache_clear()
+            with mock.patch.object(office_com, "_can_write", return_value=open_) as tried:
+                folder = results_dir()
+                self.assertEqual(results_dir(), folder)
+            self.assertEqual(folder.parent == Path.home(), same)
+            tried.assert_called_once()
+        self.assertTrue(office_com._can_write(self.root))
+        self.assertFalse(office_com._can_write(self.root / "missing"))
+
 
 class WindowProgramTests(unittest.TestCase):
     def test_window_program_does_not_raise_name_error(self):

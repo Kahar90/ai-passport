@@ -343,12 +343,17 @@ class DrawingStage:
 
         self._after(PICTURE_MS, take)
 
-    def saved(self, good: bool) -> None:
+    def saved(self, path: Optional[Path]) -> None:
+        text = "Couldn't save the picture"
+        if path is not None:
+            above = path.parent.parent
+            where = "your user folder" if above == Path.home() else above.name
+            text = f"Saved in {where}, {path.parent.name}"
         self._send(
             {
                 "type": "saving",
-                "state": "done" if good else "failed",
-                "text": "Saved in Documents, Passport" if good else "Couldn't save the picture",
+                "state": "failed" if path is None else "done",
+                "text": text,
             }
         )
 

@@ -1809,7 +1809,7 @@ class AskPanelController:
 
             path = save_picture(picture)
             print(f"event drawing_saved {int(path is not None)}", flush=True)
-            self._schedule(lambda: stage.saved(path is not None))
+            self._schedule(lambda: stage.saved(path))
 
         _in_thread(work, "drawing-save")
 
