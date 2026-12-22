@@ -164,6 +164,15 @@ def _join_tail(ahead: str, tail: str) -> Optional[str]:
     def places(words: List[str], shared: List[str]) -> List[int]:
         return [i for i in range(len(words)) if words[i : i + JOIN_WORDS] == shared]
 
+    def fits(at: int) -> bool:
+        """Whether the tail can begin at this word of ``ahead``."""
+        shared = left[at:]
+        return (
+            len(shared) <= len(right)
+            and shared[1:-1] == right[1 : len(shared) - 1]
+            and (len(shared) > 2 or right[1].startswith(shared[1]))
+        )
+
     for left_out in (1, 2):  # words at the end of ``ahead`` that the tail replaces
         i = len(left) - left_out - JOIN_WORDS
         shared = left[max(i, 0) : i + JOIN_WORDS]
@@ -175,6 +184,8 @@ def _join_tail(ahead: str, tail: str) -> Optional[str]:
             return None  # said more than once
         if j - 1 > i or left[i - j + 1 : i] != right[1:j]:
             return None  # the tail begins inside ``ahead``, so all of it up to here is there too
+        if any(fits(at) for at in range(len(left) - 1) if at != i - j):
+            return None  # with words said twice, the tail could begin somewhere else too
         if len(right) - (j + JOIN_WORDS) < left_out:
             return None  # the tail must have something for every word that it replaces
         return ahead[: before[i + JOIN_WORDS - 1].end()] + tail[after[j + JOIN_WORDS - 1].end() :]

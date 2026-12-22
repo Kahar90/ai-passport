@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from random import Random
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -624,6 +625,7 @@ class FastDictationTests(unittest.TestCase):
             ("A B C D E F", "A B C D E F G", "A B C D E F G"),
             ("The code is one two three four", "one two three four one two three four", None),
             ("Then dial one two three four one two three fo", "three four one two three four five", None),
+            ("The code is one two three one two three", "one two three one two three thanks", None),
             ("I said no no no", "no no no thanks", None),
             ("It is for O'Neil for one mo", "O'Neil for one more O'Neil for one more", None),
             ("Please call the shop and ask for the pri", "in the stop and ask for the price", None),
@@ -631,6 +633,22 @@ class FastDictationTests(unittest.TestCase):
         ):
             with self.subTest(ahead=ahead):
                 self.assertEqual(_join_tail(ahead, tail), joined)
+
+    def test_joining_gives_the_whole_sentence_or_nothing(self):
+        random = Random(1)
+        joined = 0
+        for words in ("one two three four no", "O'Neil for one more call thanks"):
+            for _ in range(3000):
+                said = random.choices(words.split(), k=random.randint(8, 16))
+                end = random.randint(6, len(said) - 1)
+                ahead, tail = said[:end], said[end - random.randint(2, 6) :]
+                ahead[-1] = ahead[-1][: random.randint(1, len(ahead[-1]))]
+                tail[0] = tail[0][random.randint(0, len(tail[0]) - 1) :]
+                text = _join_tail(" ".join(ahead), " ".join(tail))
+                if text is not None:
+                    self.assertEqual(text, " ".join(said))
+                    joined += 1
+        self.assertGreater(joined, 300)
 
     def test_no_model_is_loaded_after_the_end(self):
         asked, go = threading.Event(), threading.Event()
