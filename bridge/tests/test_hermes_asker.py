@@ -162,24 +162,28 @@ class HermesAskerTests(unittest.TestCase):
         with mock.patch.object(gateway, "ask", side_effect=GatewayError("stopped")):
             with self.assertRaises(GatewayError):
                 asker.ask("sess", "Make it twenty boxes")
-        asker.ask("sess", "Go back to the tree", new_chat=True, drawing_up=True,
-                  drawing_guide=lambda: "rules")
-        note = gateway.calls[1]["note"]
+        rules = {"new_chat": True, "drawing_guide": lambda: "rules"}
+        asker.ask("sess", "Go back to the tree", redraw=True, **rules)
+        call = gateway.calls[1]
+        note = call["note"]
         self.assertIn("<earlier_request>\nDraw a tree\n", note)
         self.assertIn("<earlier_answer>\nA tree.\n", note)
         self.assertIn("stopped it", note)
         self.assertIn("<stopped_request>\nMake it twenty boxes\n", note)
-        self.assertIn("<drawing_on_screen>\nstep(1); say(\"A tree.\")", note)
-        # The drawing can stay up for an hour. Words in between don't lose it.
+        self.assertIn("<last_drawing>\nstep(1); say(\"A tree.\")", note)
+        self.assertTrue(call["hidden"].startswith("rules"))
+        # Words in between don't lose the drawing.
         gateway.reply = "Words."
         asker.ask("sess", "Why?")
-        with mock.patch("bridge.hermes_asker.time.monotonic", return_value=time.monotonic() + 3600):
-            asker.ask("sess", "Make it green", new_chat=True, drawing_up=True)
-        note = gateway.calls[3]["note"]
-        self.assertIn("A tree.", note)
-        self.assertNotIn("earlier_request", note)
-        asker.ask("sess", "What is a tide?", new_chat=True)
-        self.assertNotIn("drawing_on_screen", gateway.calls[4]["note"])
+        asker.ask("sess", "Make the tree green", redraw=True, **rules)
+        self.assertIn("<last_drawing>", gateway.calls[3]["note"])
+        asker.ask("sess", "What is a tide?", **rules)
+        self.assertNotIn("<last_drawing>", gateway.calls[4]["note"])
+        self.assertEqual(gateway.calls[4]["hidden"], "")
+        # Nothing was drawn, so there is nothing to bring back.
+        asker, _ = self._asker(gateway)
+        asker.ask("sess", "Go back to the tree", redraw=True, **rules)
+        self.assertEqual(gateway.calls[5]["hidden"], "")
 
     def test_a_request_for_a_drawing_takes_the_rules_along(self):
         gateway = _FakeGateway(reply="```js\nstep(1)\n```")

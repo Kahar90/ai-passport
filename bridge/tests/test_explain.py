@@ -133,6 +133,18 @@ class WantsDrawingTests(unittest.TestCase):
             self.assertEqual(text, explain.read_reply(text, done=True).words)
             self.assertFalse(explain.read_reply(text, done=True).program)
 
+    def test_a_closed_drawing_is_asked_for_again(self):
+        for text in (
+            "Go back to the tree and shorten every label to three words or less.",
+            "Bring that drawing back", "Make the bars red", "show me the chart again",
+        ):
+            self.assertTrue(explain.wants_back(text), text)
+        for text in (
+            "What is a tide?", "Open Excel", "Make a chart in Excel", "Add this to my notes",
+            "Go back to Paris in March?", "How tall do trees get?", None,
+        ):
+            self.assertFalse(explain.wants_back(text), text)
+
     def test_changes_to_the_drawing_that_is_up(self):
         for text in (
             "Zoom in on the escapement and show me, step by step, why it ticks.",

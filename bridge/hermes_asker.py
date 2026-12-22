@@ -157,7 +157,7 @@ class _Before:
     program: str = ""  # of the last drawing
 
 
-def _recap(before: _Before, drawing_up: bool) -> str:
+def _recap(before: _Before, drawing: bool) -> str:
     parts = []
     if before.asked:
         parts.append(
@@ -173,11 +173,12 @@ def _recap(before: _Before, drawing_up: bool) -> str:
             "unless this question asks for it again.\n"
             "<stopped_request>\n" + _short(before.stopped) + "\n</stopped_request>"
         )
-    if drawing_up and before.program:
+    if drawing:
         parts.append(
-            "This program made the drawing that is on the user's screen now. A change to "
-            "the drawing starts from it.\n"
-            "<drawing_on_screen>\n" + before.program + "\n</drawing_on_screen>"
+            "This program made the last drawing. It is closed now, and the user wants it "
+            "back. Write the whole program again with the changes they ask for, and without "
+            "keep(). You need no tools for that.\n"
+            "<last_drawing>\n" + before.program + "\n</last_drawing>"
         )
     return "\n\n".join(parts)
 
@@ -254,19 +255,20 @@ class HermesAsker:
         drawing_guide: Optional[Callable[[], str]] = None,
         drawing_up: bool = False,
         draw: bool = False,
+        redraw: bool = False,
     ) -> AskResult:
         """``drawing_guide`` lets Hermes answer with a drawing. ``drawing_up`` says
         that its last one is still on the screen, and ``draw`` that the user asks
-        for one."""
+        for one. ``redraw`` asks for a closed one again."""
 
         self.last_walkthrough = None
         allowed = frozenset(allowed)
         extra = {"note": _notes(allowed)}
         before = self._before
-        if new_chat:
-            if time.monotonic() - before.when >= RECAP_SECONDS:
-                before = _Before(program=before.program)
-            extra["note"] = "\n\n".join(filter(None, [extra["note"], _recap(before, drawing_up)]))
+        if new_chat and time.monotonic() - before.when < RECAP_SECONDS:
+            redraw = redraw and drawing_guide is not None and bool(before.program)
+            draw = draw or redraw
+            extra["note"] += "\n\n" + _recap(before, redraw)
         before.when, before.stopped = time.monotonic(), prompt
         self._before = before
         if drawing_guide is None:

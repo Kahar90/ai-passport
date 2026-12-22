@@ -186,6 +186,28 @@ def wants_drawing(text: str) -> bool:
     return found is not None and _STEPS.search(words[: found.start()]) is None
 
 
+_BACK = re.compile(
+    r"\b(?:go back|back to|bring (?:\w+ ){1,4}back|show (?:\w+ ){1,4}again|redraw|draw (?:it|that) again|continue|carry on|make|add"
+    r"|change|colou?r|label|shorten|simplify|zoom|quiz me|turn|swap|remove|hide)\b"
+)
+_DRAWING = re.compile(
+    r"\b(?:drawings?|pictures?|sketch|diagram|trees?|flow ?charts?|charts?|graph|bars?|time ?line|mind ?map|model"
+    r"|box(?:es)?|arrows?|labels?|whiteboard|animation|redraw|draw)\b"
+)
+
+
+def wants_back(text: str) -> bool:
+    """True when the words ask for a drawing that was closed a moment ago."""
+    if not isinstance(text, str):
+        return False
+    words = re.sub(r"\b(?:this|that|these|my)\b", "the", text.lower())
+    return (
+        _NOT_A_PICTURE.search(words) is None
+        and _BACK.search(words) is not None
+        and _DRAWING.search(words) is not None
+    )
+
+
 def wants_change(text: str) -> bool:
     """True when the words ask to change or go on with the drawing that is up."""
     if not isinstance(text, str):

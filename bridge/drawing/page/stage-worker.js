@@ -610,7 +610,7 @@ function diagram(x, y, w, h, o) {
         if (off < 9 && along > 0) cost += 60 + along * 3;
       } else if (crossesBox(piece, { x: Math.min(a1, a2), y: Math.min(b1, b2), w: Math.abs(a2 - a1), h: Math.abs(b2 - b1) })) cost += 45;
     }
-    for (const box of words) if (crossesBox(piece, box)) cost += 80;
+    for (const box of words) if (crossesBox(piece, out(box, 6))) cost += 80;
     for (const tip of tips) if (crossesBox(piece, tip)) cost += 90;
     return cost;
   }
