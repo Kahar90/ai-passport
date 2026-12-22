@@ -7,6 +7,7 @@ import io
 import json
 import subprocess
 import tempfile
+import time
 import unittest
 
 from bridge.direct import (
@@ -64,6 +65,29 @@ class FakeProcess:
         self.returncode = -9
 
 
+class RunningProcess(FakeProcess):
+    """Has said all it has to say, but takes long to close."""
+
+    def __init__(self, stdout):
+        super().__init__(stdout, returncode=None)
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            time.sleep(0.05)
+            self.returncode = 0
+        return self.returncode
+
+
+def wait_until(check, seconds=3.0):
+    end = time.monotonic() + seconds
+    while not check() and time.monotonic() < end:
+        time.sleep(0.005)
+    return check()
+
+
 class FakePopen:
     def __init__(self, process=None, launch_exc=None):
         self.process = process
@@ -91,6 +115,44 @@ class MinutesPolisherTests(unittest.TestCase):
         self.assertIs(kwargs["stdin"], subprocess.PIPE)
         self.assertIs(kwargs["stdout"], subprocess.PIPE)
         self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
+
+    def test_the_program_that_started_during_the_talk_gets_the_text(self):
+        process = RunningProcess(b'{"text": "Hello."}')
+        fake, polisher = self.make(process)
+        polisher.get_ready()
+        self.assertTrue(wait_until(lambda: polisher._waiting is process))
+        self.assertEqual(polisher.polish("hello"), "Hello.")
+        self.assertEqual(process.stdin.data, b"hello")
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_the_answer_counts_before_the_program_has_closed(self):
+        process = RunningProcess(b'{"text": "Hello."}\n')
+        _, polisher = self.make(process)
+        self.assertEqual(polisher.polish_outcome("hello"), ("Hello.", "polished"))
+        self.assertFalse(process.killed)
+
+    def test_a_waiting_program_that_has_ended_is_replaced(self):
+        gone = RunningProcess(b"")
+        fake, polisher = self.make(gone)
+        polisher.get_ready()
+        self.assertTrue(wait_until(lambda: polisher._waiting is gone))
+        gone.returncode = 1
+        fake.process = RunningProcess(b'{"text": "Hello."}')
+        self.assertEqual(polisher.polish("hello"), "Hello.")
+
+    def test_a_program_that_was_never_needed_is_ended(self):
+        first, second, late = (RunningProcess(b"") for _ in range(3))
+        fake, polisher = self.make(first)
+        polisher.get_ready()
+        self.assertTrue(wait_until(lambda: polisher._waiting is first))
+        fake.process = second
+        polisher.get_ready()
+        self.assertTrue(wait_until(lambda: first.killed))
+        polisher.close()
+        self.assertTrue(second.killed)
+        fake.process = late
+        polisher.get_ready()
+        self.assertTrue(wait_until(lambda: late.killed))
 
     def test_raw_utf8_written_to_stdin(self):
         process = FakeProcess(stdout=b'{"text": "caf\\u00e9"}')

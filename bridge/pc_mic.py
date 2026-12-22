@@ -85,6 +85,7 @@ class PcMic:
         self._running = True
         self._loud = 0
         self._room = 0.0
+        self.quiet_blocks = 0  # since the last loud one
         self.speech = False
         self.peak = 0
 
@@ -106,6 +107,7 @@ class PcMic:
                 self._room = min(self._room or level, level)
             loud = level >= max(SPEECH_RMS, self._room * SPEECH_OVER_ROOM)
             self._loud = self._loud + 1 if loud else 0
+            self.quiet_blocks = 0 if loud else self.quiet_blocks + 1
             if self._loud >= SPEECH_BLOCKS:
                 self.speech = True
         self._on_sound(sound)

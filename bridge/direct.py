@@ -610,9 +610,10 @@ def _os_code(exc: OSError) -> int:
 
 
 def _read_bounded(stream: Any, cap: int, buffer: bytearray, overflow: List[bool], index: int) -> None:
+    read = getattr(stream, "read1", stream.read)  # what is there, without waiting for more
     try:
         while True:
-            chunk = stream.read(IO_CHUNK_BYTES)
+            chunk = read(IO_CHUNK_BYTES)
             if not chunk:
                 break
             if isinstance(chunk, str):
@@ -823,7 +824,7 @@ class MinutesTranscriber:
 POLISH_MIN_TIMEOUT = 8.0
 POLISH_MAX_TIMEOUT = 30.0
 POLISH_CHARS_PER_SECOND = 200.0
-POLISH_POLL_SECONDS = 0.02
+POLISH_POLL_SECONDS = 0.005
 MAX_POLISH_STDOUT_BYTES = 1_000_000
 
 
@@ -852,6 +853,23 @@ def _is_supported_text(text: str) -> bool:
     return True
 
 
+def _is_whole_json(output: bytearray) -> bool:
+    if not output.rstrip().endswith(b"}"):
+        return False
+    try:
+        json.loads(bytes(output))
+    except ValueError:
+        return False
+    return True
+
+
+def _let_end(process: Any) -> None:
+    try:
+        process.wait(timeout=2.0)
+    except Exception:
+        _kill_process(process)
+
+
 class MinutesPolisher:
     """Polish text with ``Minutes.exe --post-process --json`` and raw UTF-8 on stdin.
 
@@ -870,6 +888,58 @@ class MinutesPolisher:
             raise MinutesNotFoundError("Minutes executable not configured")
         self._exe = exe
         self._popen = popen if popen is not None else subprocess.Popen
+        self._lock = threading.Lock()
+        self._waiting: Any = None  # a Minutes that has started and waits for its text
+        self._closed = False
+
+    def _start(self) -> Any:
+        kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "shell": False,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        return self._popen([self._exe, "--post-process", "--json"], **kwargs)
+
+    def _keep(self, process: Any) -> None:
+        with self._lock:
+            if self._closed:
+                old = process
+            else:
+                old, self._waiting = self._waiting, process
+        if old is not None:
+            self._cleanup(old, [])
+
+    def get_ready(self) -> None:
+        """Start Minutes now, while the user still talks. Returns at once.
+
+        Minutes takes about 90 ms to start, then waits for the text. It sends nothing
+        without one, and it ends by itself when Passport does.
+        """
+
+        def work() -> None:
+            try:
+                self._keep(self._start())
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True, name="bridge-polish-start").start()
+
+    def _take(self) -> Any:
+        with self._lock:
+            process, self._waiting = self._waiting, None
+        if process is not None and process.poll() is None:
+            return process
+        return self._start()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            process, self._waiting = self._waiting, None
+        if process is not None:
+            self._cleanup(process, [])
 
     @staticmethod
     def _timeout_for(text: str) -> float:
@@ -903,17 +973,8 @@ class MinutesPolisher:
             return text, "fallback"
         if cancel_event is not None and cancel_event.is_set():
             return text, "skipped"
-        argv = [self._exe, "--post-process", "--json"]
-        kwargs: Dict[str, Any] = {
-            "stdin": subprocess.PIPE,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.DEVNULL,
-            "shell": False,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = CREATE_NO_WINDOW
         try:
-            process = self._popen(argv, **kwargs)
+            process = self._take()
         except Exception:
             return text, "fallback"
         stdin = getattr(process, "stdin", None)
@@ -970,6 +1031,13 @@ class MinutesPolisher:
                     break
                 if returncode is not None:
                     break
+                if _is_whole_json(stdout_buffer):
+                    # Minutes needs about 80 ms more to close, and nobody has to wait for that.
+                    returncode = 0
+                    threading.Thread(
+                        target=_let_end, args=(process,), daemon=True, name="bridge-polish-end"
+                    ).start()
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     timed_out = True
@@ -995,7 +1063,8 @@ class MinutesPolisher:
         if wait_failed:
             self._cleanup(process, [reader, writer])
             return text, "fallback"
-        reader.join(IO_JOIN_SECONDS)
+        if not _is_whole_json(stdout_buffer):
+            reader.join(IO_JOIN_SECONDS)
         writer.join(IO_JOIN_SECONDS)
         if cancel_event is not None and cancel_event.is_set():
             return text, "skipped"
@@ -1537,6 +1606,13 @@ class DirectPipeline:
             return bool(self._polish_enabled())
         except Exception:
             return False
+
+    def expect_dictation(self) -> None:
+        """The user has begun to talk: get ready what the end of a dictation needs."""
+
+        get_ready = getattr(self._polisher, "get_ready", None)
+        if callable(get_ready) and self._should_polish():
+            get_ready()
 
     def _progress_handed_off(self) -> Optional[int]:
         method = getattr(self._progress, "_handed_off", None)
@@ -4335,6 +4411,9 @@ class DirectPipeline:
             executor.shutdown(wait=wait)
         if dictation_executor is not None:
             dictation_executor.shutdown(wait=wait)
+        close_polisher = getattr(self._polisher, "close", None)
+        if callable(close_polisher):
+            close_polisher()
 
 
 # Final edit events mapped to the (phase, outcome) the overlay shows.  Any other
@@ -4591,6 +4670,9 @@ class DirectSink:
         self._cancel_session(stale)
         self._session = self._new_session()
         self._start_recording(False)
+        expect = getattr(self._pipeline, "expect_dictation", None)
+        if callable(expect):
+            expect()
 
     def begin_edit(
         self,

@@ -16,8 +16,9 @@ from typing import Protocol
 ESCAPE = 0x1B
 SPACE = 0x20
 
-# A key held shorter than this may still be the start of a shortcut.
-HOLD_SECONDS = 0.18
+# A key held shorter than this may still be the start of a shortcut. The microphone takes
+# about as long to open, so a shorter time would not show the recording any sooner.
+HOLD_SECONDS = 0.12
 TAP_SECONDS = 0.30
 DOUBLE_TAP_SECONDS = 0.35
 # Another key this soon after the start means a shortcut, whatever was heard.

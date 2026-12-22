@@ -20,6 +20,9 @@ class FakeFast:
         self.closed = 0
         FakeFast.instances.append(self)
 
+    def warm_up(self):
+        self.warmed = True
+
     def close(self):
         self.closed += 1
 
@@ -62,6 +65,7 @@ class FastCliTests(unittest.TestCase):
         engine = FakeFast.instances[0]
         self.assertEqual(engine.exe, "C:/Minutes/Minutes.exe")
         self.assertIs(sink._fast, engine)
+        self.assertTrue(engine.warmed)
         close()
         self.assertGreaterEqual(engine.closed, 1)
 

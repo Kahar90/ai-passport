@@ -29,11 +29,14 @@ from .worker import (
     s16le_to_f32le,
 )
 
-# Keep the model loaded between occasional ▼ presses; it holds about 2.4 GB.
-IDLE_EXPIRE_SECONDS = 600.0
+# Loading the model takes over 2 seconds. It holds about 2 GB of the graphics card's memory.
+IDLE_EXPIRE_SECONDS = 1800.0
 POWER_CHECK_INTERVAL = 5.0
 MIN_SEGMENT_SECONDS = 4.0
 PAUSE_SECONDS = 0.24
+# After this much quiet the words so far are transcribed ahead of time. People stop talking
+# before they let go of the key, so the text is often there when they do.
+EARLY_PAUSE_SECONDS = 0.12
 MAX_SEGMENT_SECONDS = 8.0
 ENERGY_BLOCK_MS = 20
 ENERGY_BLOCK_SAMPLES = SAMPLE_RATE * ENERGY_BLOCK_MS // 1000
@@ -178,6 +181,8 @@ class FastSession:
         self._levels: List[float] = []
         self._boundary: Optional[Tuple[str, bytes]] = None
         self._quiet_samples = 0
+        # (blocks, text) of the open segment, transcribed in a pause. Good until more is said.
+        self._early: Optional[Tuple[int, str]] = None
         self._decoded_bytes = 0
         self._carry = b""
         self._last_audio = b""
@@ -267,6 +272,7 @@ class FastSession:
             self._levels.clear()
             self._boundary = None
             self._quiet_samples = 0
+            self._early = None
             self._carry = b""
             self._last_audio = b""
             self._decoder = None
@@ -424,6 +430,7 @@ class FastDictation:
         self._quiet_rms = float(quiet_rms)
         self._min_samples = max(1, int(round(self._min_segment_seconds * SAMPLE_RATE)))
         self._pause_samples = max(1, int(round(self._pause_seconds * SAMPLE_RATE)))
+        self._early_samples = int(EARLY_PAUSE_SECONDS * SAMPLE_RATE)
         self._max_samples = max(1, int(round(self._max_segment_seconds * SAMPLE_RATE)))
         self._lock = threading.Lock()
         self._queue: queue.Queue = queue.Queue()
@@ -480,6 +487,15 @@ class FastDictation:
         self._enqueue(("prepare", session))
         return session
 
+    def warm_up(self) -> None:
+        """Load the model before the first dictation needs it. Returns at once."""
+
+        with self._lock:
+            if self._closing:
+                return
+            self._start_thread_locked()
+        self._enqueue(("warm",))
+
     def _session_finished(self, session: FastSession) -> None:
         now = self._clock()
         with self._lock:
@@ -525,7 +541,9 @@ class FastDictation:
                     break
                 session = item[1] if len(item) > 1 else None
                 try:
-                    if kind == "prepare" and isinstance(session, FastSession):
+                    if kind == "warm":
+                        self._load_model(self._load_settings(), None, None)
+                    elif kind == "prepare" and isinstance(session, FastSession):
                         self._prepare_session(session)
                     elif kind == "drain" and isinstance(session, FastSession):
                         self._drain_session(session)
@@ -597,6 +615,67 @@ class FastDictation:
             except Exception:
                 pass
 
+    def _load_settings(self) -> Any:
+        """The settings that fast dictation can use, or None."""
+
+        try:
+            settings = self._settings_loader()
+        except Exception:
+            return None
+        model_path = getattr(settings, "model_path", None)
+        vocabulary = getattr(settings, "vocabulary", ())
+        if (
+            not isinstance(model_path, str)
+            or not model_path
+            or not isinstance(vocabulary, (tuple, list))
+            or any(not isinstance(word, str) for word in vocabulary)
+        ):
+            return None
+        return settings
+
+    def _load_model(
+        self,
+        settings: Any,
+        cancel_event: Optional[threading.Event],
+        poll: Optional[Callable[[], None]],
+    ) -> bool:
+        """Have the worker hold the model. False without mains power or settings."""
+
+        if settings is None or self._power_status() is not True:
+            return False
+        model_path = settings.model_path
+        gpu_device = getattr(settings, "gpu_device", None)
+        with self._lock:
+            worker = self._worker
+            ready = (
+                worker is not None
+                and self._worker_loaded
+                and self._worker_model == model_path
+                and self._worker_device == gpu_device
+            )
+        if not ready:
+            if worker is not None:
+                self._close_worker()
+            worker = self._worker_factory(self._exe)
+            with self._lock:
+                self._worker = worker
+                self._worker_model = model_path
+                self._worker_device = gpu_device
+                self._worker_loaded = False
+            worker.ensure_loaded(
+                model_path, gpu_device=gpu_device, cancel_event=cancel_event, poll=poll
+            )
+            if self._power_status() is not True:
+                self._close_worker()
+                return False
+            with self._lock:
+                self._worker_loaded = True
+        now = self._clock()
+        with self._lock:
+            self._last_used = now
+            self._next_power_check = now + self._power_interval
+        return True
+
     def _prepare_session(self, session: FastSession) -> None:
         if session.is_terminal():
             return
@@ -604,63 +683,21 @@ class FastDictation:
             self._close_worker()
             session.fail(FAIL_POWER)
             return
-        try:
-            settings = self._settings_loader()
-        except Exception:
-            settings = None
-        model_path = getattr(settings, "model_path", None)
-        gpu_device = getattr(settings, "gpu_device", None)
-        vocabulary = getattr(settings, "vocabulary", ())
-        if (
-            settings is None
-            or not isinstance(model_path, str)
-            or not model_path
-            or not isinstance(vocabulary, (tuple, list))
-            or any(not isinstance(word, str) for word in vocabulary)
-        ):
+        settings = self._load_settings()
+        if settings is None:
             self._close_worker()
             session.fail(FAIL_SETTINGS)
             return
         if session.is_terminal():
             return
         try:
-            with self._lock:
-                worker = self._worker
-                ready = (
-                    worker is not None
-                    and self._worker_loaded
-                    and self._worker_model == model_path
-                    and self._worker_device == gpu_device
-                )
-            if not ready:
-                if worker is not None:
-                    self._close_worker()
-                worker = self._worker_factory(self._exe)
-                with self._lock:
-                    self._worker = worker
-                    self._worker_model = model_path
-                    self._worker_device = gpu_device
-                    self._worker_loaded = False
-                worker.ensure_loaded(
-                    model_path,
-                    gpu_device=gpu_device,
-                    cancel_event=session.cancel_event,
-                    poll=lambda: self._poll_worker_io(session),
-                )
-                if self._power_status() is not True:
-                    self._close_worker()
-                    session.fail(FAIL_POWER)
-                    return
-                with self._lock:
-                    self._worker_loaded = True
-            if session.is_terminal():
+            if not self._load_model(
+                settings, session.cancel_event, lambda: self._poll_worker_io(session)
+            ):
+                self._close_worker()
+                session.fail(FAIL_POWER)
                 return
-            if not session.prepare_ready(model_path, tuple(vocabulary)):
-                return
-            now = self._clock()
-            with self._lock:
-                self._last_used = now
-                self._next_power_check = now + self._power_interval
+            session.prepare_ready(settings.model_path, tuple(settings.vocabulary))
         except Exception:
             self._close_worker()
             session.fail(FAIL_WORKER_LOAD)
@@ -733,6 +770,8 @@ class FastDictation:
         session._quiet_samples = (
             session._quiet_samples + ENERGY_BLOCK_SAMPLES if level <= self._quiet_rms else 0
         )
+        if not session._quiet_samples:
+            session._early = None
         samples = len(session._levels) * ENERGY_BLOCK_SAMPLES
         if samples >= self._min_samples and session._quiet_samples >= self._pause_samples:
             return self._send_prefix(session, len(session._levels))
@@ -740,6 +779,14 @@ class FastDictation:
             minimum = math.ceil(self._min_samples / ENERGY_BLOCK_SAMPLES)
             split = _quietest_boundary(session._levels, minimum)
             return self._send_prefix(session, split)
+        if (
+            session._quiet_samples == self._early_samples
+            and max(session._levels) > self._quiet_rms
+        ):
+            text = self._recognize(session, session._carry + bytes(session._segment_pcm))
+            if text is None:
+                return False
+            session._early = (len(session._levels), text)
         return True
 
     def _send_prefix(self, session: FastSession, blocks: int) -> bool:
@@ -755,13 +802,17 @@ class FastDictation:
         )
         previous = session._boundary
         session._boundary = None
+        early, session._early = session._early, None
         if session._carry:
             pcm = session._carry + pcm
             session._carry = b""
             peak = max(peak, self._quiet_rms + 1.0)
         if peak == 0:
             return True
-        text = self._recognize(session, pcm)
+        if early is not None and early[0] <= blocks:
+            text = early[1]  # only quiet came after it
+        else:
+            text = self._recognize(session, pcm)
         if text is None:
             return False
         if not text.strip():

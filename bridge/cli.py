@@ -630,6 +630,7 @@ def _build_direct_runtime(
             from .fast import FastDictation
 
             fast = FastDictation(exe)
+            fast.warm_up()
         except Exception:
             fast = None
     sink = DirectSink(pipeline, fast=fast, progress=progress)

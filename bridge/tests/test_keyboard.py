@@ -374,6 +374,7 @@ class FakeMic:
         self.say = on_sound
         self.speech = True
         self.peak = 4000
+        self.quiet_blocks = 0
         self.stopped = False
         FakeMic.made.append(self)
 
@@ -484,6 +485,15 @@ class PcVoiceTests(unittest.TestCase):
         FakeMic.made[-1].say(b"tail")
         self.settle()
         self.assertIn(b"tail", self.sink.packets)
+
+    def test_nobody_waits_for_a_last_word_after_a_pause(self):
+        self.record(self.voice.dictate, b"one", b"two")
+        FakeMic.made[-1].quiet_blocks = 8
+        began = time.monotonic()
+        self.voice.finish()
+        self.settle()
+        self.assertLess(time.monotonic() - began, 0.08)
+        self.assertEqual(self.control.did, ["press", "release"])
 
     def test_a_press_that_comes_while_the_last_one_ends_is_not_lost(self):
         self.record(self.voice.dictate, b"one", b"two")

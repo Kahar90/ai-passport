@@ -418,7 +418,7 @@ class FastDictationTests(unittest.TestCase):
     def test_continuous_speech_runs_early_keeps_every_sample_and_reuses_worker(self):
         engine = self.build_engine()
         session = engine.begin_session()
-        frames = (speech(91) + quiet(2) + speech(52)) * 4
+        frames = (speech(91) + quiet(1) + speech(52)) * 4
         for frame in frames:
             session.append(frame)
         self.assertTrue(wait_until(lambda: self.factory.instances and
@@ -427,7 +427,7 @@ class FastDictationTests(unittest.TestCase):
         text = session.wait_result(5)
         worker, = self.factory.instances
         self.assertEqual(text, " ".join(f"s{i+1}" for i in range(len(worker.runs))))
-        # A 120 ms gap is shorter than the normal pause threshold.
+        # A 60 ms gap is shorter than the normal pause threshold.
         self.assertAlmostEqual(worker.runs[0]["audio_seconds"], 5.52, delta=0.04)
         decoded = b"".join(struct.pack("<f", (2000 if f == S else 30) / 32768)
                            * SAMPLE_FRAMES for f in frames)
@@ -436,6 +436,50 @@ class FastDictationTests(unittest.TestCase):
         self.run_session(engine, speech(4))
         self.assertEqual(len(self.factory.instances), 1)
         self.assertEqual(len(worker.ensure_calls), 1)
+
+    def test_a_pause_before_the_key_goes_up_has_the_text_ready(self):
+        session = self.build_engine().begin_session()
+        for frame in speech(20) + quiet(2):
+            session.append(frame)
+        self.assertTrue(wait_until(lambda: self.factory.instances and self.factory.instances[0].runs))
+        for frame in quiet(1):
+            session.append(frame)
+        session.finalize()
+        self.assertEqual(session.wait_result(5), "s1")
+        self.assertEqual(len(self.factory.instances[0].runs), 1)
+
+    def test_words_after_a_pause_are_not_lost(self):
+        session = self.build_engine().begin_session()
+        for frame in speech(20) + quiet(2):
+            session.append(frame)
+        self.assertTrue(wait_until(lambda: self.factory.instances and self.factory.instances[0].runs))
+        for frame in speech(10):
+            session.append(frame)
+        session.finalize()
+        self.assertEqual(session.wait_result(5), "s2")
+        self.assertAlmostEqual(self.factory.instances[0].runs[1]["audio_seconds"], 32 * 0.06, delta=0.03)
+
+    def test_a_quiet_room_is_not_transcribed_ahead(self):
+        session = self.build_engine().begin_session()
+        for frame in quiet(30):
+            session.append(frame)
+        time.sleep(0.1)
+        self.assertEqual([run for worker in self.factory.instances for run in worker.runs], [])
+        session.cancel()
+
+    def test_the_model_is_loaded_before_the_first_dictation(self):
+        engine = self.build_engine()
+        engine.warm_up()
+        self.assertTrue(wait_until(lambda: self.factory.instances and self.factory.instances[0].ensure_calls))
+        self.run_session(engine, speech(4))
+        worker, = self.factory.instances
+        self.assertEqual(worker.ensure_calls, [MODEL_PATH])
+
+    def test_no_model_is_loaded_on_battery(self):
+        engine = self.build_engine(power_check=lambda: False)
+        engine.warm_up()
+        time.sleep(0.1)
+        self.assertEqual(self.factory.instances, [])
 
     def test_ambiguous_boundary_uses_joint_audio_instead_of_deleting_a_word(self):
         for combined in ("We did it before lunch.", "We did it before, before lunch."):
