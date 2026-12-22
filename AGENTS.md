@@ -372,15 +372,35 @@ numbers, never the user's words. It's safe to read and quote.
   Passport, a microphone and the keys are there.
 - Raw Input has one target window per process for the keyboard. A second `RegisterRawInputDevices`
   call for it takes the dictation key away from `bridge/keyboard.py`.
-- Run the tests with `PASSPORT_BLOCK_KEYS=1`. A test once reached the real Ctrl+C code because a
-  fake no longer covered it. Tests that need the keyboard focus fail when others run at the same
-  time. Run those alone before you believe them.
+- Run the tests with `python checks/run_all.py`: all of them in about 30 seconds. It runs a file
+  that fails once more alone, because tests that need the keyboard focus fail when others run at
+  the same time. It also sets `PASSPORT_BLOCK_KEYS=1`. Set that yourself when you run one file. A
+  test once reached the real Ctrl+C code because a fake no longer covered it.
 - A tray test must pass its own `save_…` functions, or it writes the user's real `config.json`.
 - The verify-passport stand-ins hid two bugs for months, because they gave the document the
   keyboard whatever was in front. They now say who has it. Keep that when you add a stand-in.
 - Never send keys or clicks to the user's own desktop to test Passport: another window, even
   a Windows Security prompt, can be in front. Use the `verify-passport` skill, which works on
   a hidden desktop. Its `--hermes real` option also reaches the user's own Hermes.
+- The download is one file and unpacks 180 MB at every start (2 seconds, or many more after a
+  restart of the PC). So the installed copy is unpacked once, by `copy_app` in `bridge/install.py`:
+  a small `Passport.exe` with an `app-<version>-<build>` folder next to it. Update it by starting
+  the new download, not by replacing the exe.
+- Nothing may stand between a key press and the recording pill. In `refresh()` in `passport.py`
+  the window comes first. The tray icon has its own thread, because each change writes an icon
+  file and waits for Explorer. The stand-ins of verify-passport have no Explorer, so they don't
+  show such a wait.
+- `Ui.post()` wakes the Tk thread with an event. Don't go back to a short timer, and don't call
+  `event_generate` from the posting thread: it waits until Tk has time.
+- A character that the font doesn't have makes Windows search all fonts, 0.3 seconds the first
+  time. A hidden ✓ behind a picture cost the main window that.
+- Measure dictation with voices that end in 0, 150 and 300 ms of quiet. `EARLY_PAUSE_SECONDS`
+  transcribes in a pause, so a recording with a long quiet end looks 30 times faster, and one
+  that ends on the last word gains nothing.
+- The microphone takes about 120 ms to open, in every Windows sound system. Don't keep it open to
+  save that: Windows then shows it in use, and Bluetooth headphones drop to call quality.
+- To time polishing without paying for it, start `minutes.exe --post-process --json` with
+  `HTTPS_PROXY` set to a local server that refuses. Without text on stdin it sends nothing.
 - Screens refresh at up to 165 Hz, so a page or window that animates needs its own limit.
 - To release: raise `__version__` in `bridge/__init__.py` and the download address in step 2 of
   this file, run every check, then `packaging\build.ps1`. Push `main` and the tag, and publish

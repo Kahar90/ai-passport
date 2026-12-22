@@ -158,7 +158,7 @@ Minutes:
 Leave **Type directly** selected. With external power, Minutes 0.9.11 and
 the [supported Qwen and GPU settings](SETUP.md#2-know-which-speech-model-you-want), the tray
 app starts processing ▲ audio during speech. It pastes once after release
-and keeps the worker ready for up to ten idle minutes. On battery, with
+and keeps the speech model loaded for 30 idle minutes. On battery, with
 unsupported settings, or if the worker fails, Passport uses the complete
 recording. No API key is needed.
 
@@ -498,17 +498,17 @@ Run the tests:
 
 ```powershell
 python checks/contract.py
-$env:PASSPORT_BLOCK_KEYS = "1"
-.\.venv\Scripts\python.exe -m unittest discover -s bridge/tests
-.\.venv\Scripts\python.exe -m unittest checks.test_launcher
+.\.venv\Scripts\python.exe checks/run_all.py
 ```
 
 `contract.py` compiles and runs the firmware logic tests in C on your computer
 (it needs a C compiler: `zig cc`, or `cc` set in `CC`) and runs the bridge
 tests.
 
-`PASSPORT_BLOCK_KEYS` stops a test that has a mistake from pressing real keys in the app
-that you have in front.
+`run_all.py` runs every test in about 30 seconds, several files at a time. Add words to run
+only the files with those words in their name, for example `run_all.py polish keyboard`. It
+sets `PASSPORT_BLOCK_KEYS`, which stops a test that has a mistake from pressing real keys in
+the app that you have in front. Set it yourself when you run one test file with `unittest`.
 
 See every Passport screen without a device:
 
