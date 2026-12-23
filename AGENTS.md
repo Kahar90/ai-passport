@@ -394,7 +394,10 @@ numbers, never the user's words. It's safe to read and quote.
   `put_in_place` in `bridge/install.py`: a small `Passport.exe` with an `app-<version>-<build>`
   folder next to it. Update it by starting the new download, not by replacing the exe.
 - `passport.files` in that folder lists our files. Updates and uninstall remove only those.
-- `bridge/early.py` runs first and makes the keys listen 57 ms after the start. Keep it,
+- Time a start the way the user does it, through Explorer (`explorer.exe Passport.exe`). The same
+  installed copy had its keys ready (`keys_ms`) after 90 ms when a script started it and after 420
+  to 450 ms through Explorer. A private build on a hidden desktop took 60 ms, which users never see.
+- `bridge/early.py` runs first and makes the keys listen before the rest is loaded. Keep it,
   `bridge/__init__.py` and `bridge/raw_config.py` free of `typing`, `pathlib` and `dataclasses`.
   Load only whole third-party packages on side threads: two threads that enter modules which
   import each other can see a half loaded one.
