@@ -38,6 +38,8 @@ MAX_DRAIN = 2 * MAX_BODY
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL = "2025-06-18"
 RECORD_RESULT = "Passport will do this after your reply."
+NOW_RESULT = "Passport does this now. Say only: OK"
+ACTS_NOW = ("replace", "task")  # these start without waiting for the end of Hermes's reply
 
 
 class HandsError(RuntimeError):
@@ -162,7 +164,12 @@ class Hands:
             if kind not in self._allowed:
                 raise HandsError("action not allowed in this turn")
             self._action = Action(kind=kind, text=text, background=bool(background))
-            return RECORD_RESULT
+            return NOW_RESULT if kind in ACTS_NOW else RECORD_RESULT
+
+    def acts_now(self) -> bool:
+        """True once Hermes has given Passport something that need not wait for its reply."""
+        with self._lock:
+            return self._action is not None and self._action.kind in ACTS_NOW
 
     def close_turn(self, token: int) -> Optional[Action]:
         with self._lock:

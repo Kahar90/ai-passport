@@ -140,7 +140,7 @@ class FakeHermesAsker:
 
     def ask(
         self, target, prompt, *, images=(), allowed=(), on_chunk=None, on_state=None,
-        new_chat=False, selected="",
+        new_chat=False, selected="", rewrite=False,
     ):
         self.calls.append((target, prompt, tuple(images), tuple(allowed)))
         self.new_chats.append(new_chat)

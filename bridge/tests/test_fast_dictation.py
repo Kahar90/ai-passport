@@ -458,6 +458,20 @@ class FastDictationTests(unittest.TestCase):
         self.assertEqual(session.wait_result(5), "s1")
         self.assertEqual(len(self.factory.instances[0].runs), 1)
 
+    @mock.patch("bridge.fast.AHEAD_FROM_SECONDS", 1e9)
+    def test_the_text_so_far_is_told_at_a_pause_and_not_after_the_key_is_up(self):
+        told = []
+        session = self.build_engine().begin_session(on_pause=told.append)
+        for frame in speech(20) + quiet(2):
+            session.append(frame)
+        self.assertTrue(wait_until(lambda: told))
+        self.assertEqual(set(told), {"s1"})
+        count = len(told)
+        session.finalize()
+        self.assertEqual(session.wait_result(5), "s1")
+        session.tell_pause("late")
+        self.assertEqual(len(told), count)
+
     def test_words_after_a_pause_are_not_lost(self):
         session = self.build_engine().begin_session()
         for frame in speech(20) + quiet(2):
@@ -916,7 +930,8 @@ class RecordingFast:
         self.sessions = []
         self.begin_calls = 0
 
-    def begin_session(self):
+    def begin_session(self, **hooks):
+        self.hooks = hooks
         self.begin_calls += 1
         session = RecordingSession()
         self.sessions.append(session)
@@ -956,6 +971,15 @@ class DirectSinkFastWiringTests(unittest.TestCase):
         self.assertEqual(frames, (b"\x01", b"\x02"))
         self.assertEqual((token, hwnd), (4, 9))
         self.assertIs(passed, session)
+
+    def test_pauses_are_told_only_while_polishing_is_on(self):
+        for polishes in (True, False):
+            with self.subTest(polishes):
+                fast, pipeline = RecordingFast(), RecordingPipeline()
+                pipeline._should_polish = lambda: polishes
+                pipeline.polish_ahead = lambda text: None
+                DirectSink(pipeline, fast=fast).begin(1, 7)
+                self.assertEqual(fast.hooks, {"on_pause": pipeline.polish_ahead} if polishes else {})
 
     def test_rejected_overflow_and_abort_cancel_session(self):
         fast = RecordingFast()

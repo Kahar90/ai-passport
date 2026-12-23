@@ -885,6 +885,52 @@ class DesktopGatewayTests(unittest.TestCase):
         self.assertEqual(raised, [hg.GatewayCancelled])
         self.assertTrue(ws.closed)
 
+    def test_a_stop_that_hermes_confirms_keeps_the_connection(self):
+        ws = FakeWS([_resume_ok("sess-1"), _submit_ok()])
+        for _ in self._cancel_once_sent(ws, "prompt.cancel"):
+            pass
+        self.assertFalse(ws.closed)
+
+    def test_an_answer_that_is_enough_returns_and_the_next_question_waits_for_the_rest(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            [_submit_ok(), _event("sess-1", "adm-1", "message.delta", {"text": "Do"})],
+            [_submit_ok("adm-2"), _event("sess-1", "adm-2", "message.complete", {"text": "two"})],
+        ])
+        with self._patch_discovery(), mock.patch("websockets.sync.client.connect", FakeConnect(ws)):
+            client = hg.DesktopGateway()
+            self.addCleanup(client.close)
+            self.assertEqual(client.ask("sess-1", "one", enough=lambda: True), "Do")
+            second = []
+            thread = threading.Thread(target=lambda: second.append(client.ask("sess-1", "two")))
+            thread.start()
+            time.sleep(0.1)
+            self.assertEqual(len([m for m in ws.sent if m["method"] == "prompt.submit"]), 1)
+            ws.push(_event("sess-1", "adm-1", "message.complete", {"text": "Done"}))
+            thread.join(timeout=5.0)
+        self.assertEqual(second, ["two"])
+
+    def test_a_rest_that_never_ends_does_not_block_for_long(self):
+        ws = FakeWS([
+            _resume_ok("sess-1"),
+            [_submit_ok(), _event("sess-1", "adm-1", "message.delta", {"text": "Do"})],
+        ])
+        with self._patch_discovery(), mock.patch(
+            "websockets.sync.client.connect", FakeConnect(ws)
+        ), mock.patch.object(hg, "REST_SECONDS", 0.1):
+            client = hg.DesktopGateway()
+            self.addCleanup(client.close)
+            client.ask("sess-1", "one", enough=lambda: True)
+            self.assertTrue(client._talking.acquire(timeout=3.0))
+            client._talking.release()
+
+    def test_a_second_prompt_can_bring_its_own_words(self):
+        _, sent, _ = self._ask_then([
+            _submit_ok(),
+            _event("sess-1", "adm-1", "message.complete", {"text": "drawn"}),
+        ], then=lambda reply: ("again", "rules"))
+        self.assertEqual(sent[1][:2], ("again", "again\n\nrules"))
+
     def test_a_connection_lost_halfway_is_not_reported_as_offline(self):
         from bridge.hermes_asker import REASON_LOST, failure_text, reason_code
 

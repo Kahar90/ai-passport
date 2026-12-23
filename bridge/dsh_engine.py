@@ -14,6 +14,7 @@ import queue
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -21,7 +22,7 @@ import uuid
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from bridge import sandbox_office
 from bridge.dsh_profile import (
@@ -93,6 +94,12 @@ DSH_SIGN_IN_DETAIL = (
 # How DeepSeek Harness says that it has no key, and that nobody is signed in.
 _SIGNED_OUT_RE = re.compile(r"no API key for provider|Sign in to DeepSeek", re.IGNORECASE)
 ACCOUNT_PROVIDER = "deepseek-account"
+# How much the model thinks before every step. Work with files and the web is as good without.
+# It has to be right from the start: DeepSeek refuses to begin with it in the middle of a task.
+QUICK_EFFORT = "off"
+EFFORT = "low"
+# DeepSeek Harness otherwise has DeepSeek answer a whole question for each web search.
+SEARCH_ENV = {"DSH_WEB_SEARCH_PROVIDER": "deepseek-search-api"}
 TITLE_DSH_PERMISSION = "Allow this action?"
 DSH_PERMISSION_DETAIL = "DeepSeek Harness didn't say what this action does."
 DSH_PERMISSION_NOTE = "This allows one action, this time only."
@@ -129,8 +136,10 @@ DSH_PROMPT_PREFIX = (
     "Get a reference of the current screen first; use one dedicated working browser tab and "
     "respect preexisting tabs. Batch related observations and actions into one cua_run_code "
     "program instead of one small action per turn, and prefer getAccessibilityTree over "
-    "screenshots when text suffices. After an action, poll briefly (150-250 ms) for the UI "
-    "change instead of a multi-second fixed sleep. "
+    "screenshots when text suffices. Each program costs the user a wait of seconds, so when you "
+    "know the next steps, write one program that finds each control by its name in a fresh tree, "
+    "acts, waits for the change and prints what the window shows at the end. After an action, "
+    "poll briefly (150-250 ms) for the UI change instead of a multi-second fixed sleep. "
     "The user must allow each app you look at, so leave apps alone that the request does not "
     "need. Open a program with cua.getApp, which starts it when it is not running. Never open a "
     "program, a file or a page from the shell or a script: windows cannot start there, and the "
@@ -150,6 +159,10 @@ DSH_PROMPT_PREFIX = (
     "Start the final reply with the answer itself in one short sentence."
 )
 
+DSH_RULES_TEXT = (
+    "This is the computer-use skill, complete and up to date. You have read it now, so do not "
+    "load it again.\n<skill name=\"computer-use\">\n{}\n</skill>"
+)
 DSH_BACKGROUND_TEXT = (
     "The user keeps working on this computer meanwhile. Do not bring windows to the "
     "front or move the focus unless there is no other way."
@@ -426,9 +439,63 @@ def find_dsh_runtime(
     )
 
 
-def task_brief(goal: str, workbench: Any = None, background: bool = False) -> str:
+_RULES_FILE = ("dsh", "node_modules", "@deepseek-ai", "dsh-cua", "assets", "computer-use.md")
+_RULES_LIMIT = 60_000
+
+
+def _read_packed(archive: str, parts: Sequence[str]) -> str:
+    """One text file out of the desktop app's archive (asar: a list of files, then the files)."""
+    with open(archive, "rb") as file:
+        _, header, _, size = struct.unpack("<4I", file.read(16))
+        entry = json.loads(file.read(size))
+        for part in parts:
+            entry = entry["files"][part]
+        if entry["size"] > _RULES_LIMIT:
+            raise ValueError("too long")
+        file.seek(8 + header + int(entry["offset"]))
+        return file.read(entry["size"]).decode("utf-8")
+
+
+def screen_rules(runtime: Any) -> str:
+    """The rules that every task that looks at the screen has to read first, or "".
+
+    DeepSeek Harness makes the model ask for them, which costs a trip to DeepSeek.
+    """
+    app = getattr(runtime, "app", "")
+    if not app:
+        return ""
+    archive = os.path.join(os.path.dirname(app), "resources", "app.asar")
+    try:
+        return _read_packed(archive, _RULES_FILE).strip()
+    except (OSError, ValueError, KeyError, TypeError, struct.error):
+        return ""
+
+
+_FILES_OR_WEB = re.compile(
+    r"\b(?:files?|folders?|csv|markdown|txt|pdf|json|xlsx|docx|pptx|spreadsheet|workbook|presentation|slides|"
+    r"(?:search|look\w*|find|check) (?:\S+ ){0,3}?(?:web|internet|online)|web ?search|research|berkas|cari di internet)\b"
+    r"|\.(?:csv|md|txt|pdf|json|xlsx|docx|pptx|png|jpe?g)\b", re.I)
+# Anything that may need a look at the screen, or that can't be taken back.
+_SCREEN_OR_OTHERS = re.compile(
+    r"\b(?:open(?:ed)?|launch|start|close|click|press|tap|type|select(?:ed)?|scroll|drag|apps?|applications?|programs?|"
+    r"windows?|screen\w*|buttons?|menus?|tabs?|browser|chrome|edge|firefox|websites?|pages?|sites?|log ?in|sign|accounts?|"
+    r"settings?|notepad|paint|calculator|word|excel|powerpoint|outlook|teams|whatsapp|discord|slack|spotify|e?mails?|"
+    r"send|messages?|play|post|publish|upload|book|buy|order|pay|cart|forms?|fill|delete|remove|install|uninstall|"
+    r"current|active|this|these|here|buka|klik|tekan|ketik|kirim|hapus|layar|jendela|aplikasi|ini)\b", re.I)
+
+
+def only_files_or_web(goal: str) -> bool:
+    """True when the words ask for work with files or the web, and surely nothing else."""
+    return bool(_FILES_OR_WEB.search(goal)) and not _SCREEN_OR_OTHERS.search(goal)
+
+
+def task_brief(
+    goal: str, workbench: Any = None, background: bool = False, rules: str = ""
+) -> str:
     """The user's request with what Passport knows about files, skills and focus."""
     parts = [DSH_PROMPT_PREFIX, DSH_HELP_TEXT]
+    if rules:
+        parts.insert(0, DSH_RULES_TEXT.format(rules))
     if background:
         parts.append(DSH_BACKGROUND_TEXT)
     if workbench is not None:
@@ -642,7 +709,7 @@ def _sanitized_env() -> Dict[str, str]:
         upper = key.upper()
         if upper in UNSAFE_ENV_NAMES or upper.startswith("DSH_CUA_"):
             env.pop(key, None)
-    return env
+    return {**SEARCH_ENV, **env}
 
 
 def _sanitize_ui_text(value: Any, limit: int = MAX_CONFIRM_CHARS) -> str:
@@ -1741,6 +1808,12 @@ class DshTaskRunner:
             session_id = self._resume_session_id
             self._session_id = session_id
             self._account_model = ""
+            if not only_files_or_web(self._goal):
+                try:  # the task before this one may have been plain work
+                    self._set_effort(session_id, EFFORT)
+                except _AbortRun as abort:
+                    if abort.reason in ("stopped", "denied"):
+                        raise
             self._notify_session(session_id)
             return session_id
         params = self._session_params(workspace, relay_js, runtime, profile)
@@ -1770,8 +1843,8 @@ class DshTaskRunner:
                 return _dict(option)
         return None
 
-    def _set_reasoning_low(self, session_id: str, config_options: Any) -> bool:
-        """Ask for low reasoning effort when the model offers it. Never fatal."""
+    def _set_reasoning(self, session_id: str, config_options: Any) -> bool:
+        """Ask for little thinking, or none for plain work, when the model offers it. Never fatal."""
         option = self._reasoning_effort_option(config_options)
         if option is None:
             return False
@@ -1787,25 +1860,27 @@ class DshTaskRunner:
             value = group.get("value")
             if isinstance(value, str):
                 values.append(value)
-        if "low" not in values:
-            return False
-        if option.get("currentValue") == "low":
+        level = QUICK_EFFORT if QUICK_EFFORT in values and only_files_or_web(self._goal) else EFFORT
+        if level not in values or option.get("currentValue") == level:
             return False
         try:
-            self._request_wait(
-                "session/set_config_option",
-                {"sessionId": session_id, "configId": "reasoning_effort", "value": "low"},
-                self._work_clock() + self._request_timeout,
-            )
+            self._set_effort(session_id, level)
         except _AbortRun:
             raise
         except Exception:
             return False
         return True
 
+    def _set_effort(self, session_id: str, level: str) -> None:
+        self._request_wait(
+            "session/set_config_option",
+            {"sessionId": session_id, "configId": "reasoning_effort", "value": level},
+            self._work_clock() + self._request_timeout,
+        )
+
     def _apply_reasoning_effort(self, session_id: str, config_options: Any) -> None:
         try:
-            self._set_reasoning_low(session_id, config_options)
+            self._set_reasoning(session_id, config_options)
         except _AbortRun:
             pass
         except Exception:
@@ -1871,7 +1946,9 @@ class DshTaskRunner:
 
     def _converse(self, session_id: str) -> Optional[str]:
         """Run the goal, then a further turn for whatever the user added meanwhile."""
-        text = task_brief(self._goal, self._workbench, self._background)
+        # A follow-up has the rules in its session already.
+        rules = "" if self._resume_session_id else screen_rules(self._runtime or find_dsh_runtime())
+        text = task_brief(self._goal, self._workbench, self._background, rules)
         while True:
             with self._lock:
                 notes, self._notes = self._notes, []

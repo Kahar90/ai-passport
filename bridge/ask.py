@@ -308,6 +308,22 @@ def about_selection(instruction: str) -> bool:
     return bool(_TO_TEXT.search(words) or _COUNT_WORDS.search(words)) and not _ON_SCREEN.search(words)
 
 
+_REWRITES = re.compile(
+    _POLITE + r"(?:make (?:this|it|that|these)|rewrite|rephrase|reword|translate|shorten|proofread|polish|correct|"
+    r"fix|change|replace|rename|terjemahkan|perbaiki|perpendek|ganti|ubah|jadikan|buat (?:ini|lebih))\b", re.I)
+# What a model gets wrong when it can't think first.
+_NEEDS_THOUGHT = re.compile(
+    r"\b(?:sort|order|rank|count|calculate|total|sum|average|percent\w*|code|bugs?|function|script|query|formula|"
+    r"json|table|columns?|rows?|dates?|numbers?|urutkan|hitung|jumlah|rumus|tabel|kolom|baris|angka|tanggal)\b", re.I)
+
+
+def rewrites(instruction: str) -> bool:
+    """True when the words ask for a plain change of the wording, such as "make this shorter"."""
+
+    words = " ".join(instruction.split())
+    return bool(_REWRITES.search(words)) and not _NEEDS_THOUGHT.search(words)
+
+
 _CONTEXT_WORDS = re.compile(
     r"\b(?:this(?! (?:morning|afternoon|evening|week|month|year)\b)|these|here|selected|selection|highlighted|above|below|cursor|page|tab|"
     r"document|slide|spreadsheet|worksheet|cells?|columns?|rows?|screenshot|clipboard|"

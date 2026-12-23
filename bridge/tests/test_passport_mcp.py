@@ -19,7 +19,7 @@ class HandsTest(unittest.TestCase):
         token = hands.open_turn(["replace"])
         self.assertIsInstance(token, int)
         result = hands.record("replace", "hello")
-        self.assertEqual(result, pm.RECORD_RESULT)
+        self.assertEqual(result, pm.NOW_RESULT)
         action = hands.close_turn(token)
         self.assertEqual(action, pm.Action(kind="replace", text="hello", background=False))
 
@@ -107,7 +107,7 @@ class ChangesTest(unittest.TestCase):
         hands.open_turn(["task"], selection="helo")
         self.assertRaises(pm.HandsError, hands.change, change)
         token = hands.open_turn(["replace"], selection="helo you")
-        self.assertEqual(hands.change(change), pm.RECORD_RESULT)
+        self.assertEqual(hands.change(change), pm.NOW_RESULT)
         self.assertEqual(hands.close_turn(token), pm.Action("replace", "hello you"))
         self.assertRaises(pm.HandsError, hands.change, change)
 
@@ -183,7 +183,7 @@ class ServerTest(unittest.TestCase):
             "tools/call", {"name": "replace_selection", "arguments": {"text": "hi"}}
         )
         self.assertFalse(data["result"]["isError"])
-        self.assertEqual(data["result"]["content"][0]["text"], pm.RECORD_RESULT)
+        self.assertEqual(data["result"]["content"][0]["text"], pm.NOW_RESULT)
         self.assertEqual(self.hands.close_turn(token), pm.Action("replace", "hi"))
 
     def test_tools_call_with_changes(self):

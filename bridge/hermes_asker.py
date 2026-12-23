@@ -8,13 +8,15 @@ plus ``bridge.ask`` and ``bridge.passport_mcp`` only.
 
 from __future__ import annotations
 
+import json
+import re
 import time
 from dataclasses import dataclass
-from typing import Callable, Iterable, Optional, Sequence, Tuple
+from typing import Any, Callable, Iterable, Optional, Sequence, Tuple
 
 from .ask import AskImage, AskResult
 from .explain import DRAW_NOW, DRAW_TEXT, FOLLOW_HINT, read_reply, spoken_lines
-from .passport_mcp import Hands
+from .passport_mcp import Hands, HandsError
 
 # Numeric reason codes for the ``hermes_unavailable`` status event.
 REASON_NOT_INSTALLED = 1
@@ -111,12 +113,16 @@ def compose_prompt(
 # Passport, which shows its own consent and progress.
 _ACTION_HINTS = (
     ("replace", "When the user asks to change the selected text (fix, rewrite, shorten, "
-                "translate, reorder, remove a part), call Passport's replace_selection tool "
-                "and do not write the new text in the answer. Its arguments are {text: the whole "
-                "new text}, or when most of the text stays as it is {changes: [{find, replace, "
-                "all}]}. The changes are made at the same time, so two names can swap. all: true "
-                "changes every place where find is a whole word. Without it find must be there "
-                "once. Any other question about the text gets an answer in words."),
+                "translate, reorder, remove a part), answer with only the change, in one of two "
+                "forms:\n"
+                "<new_text>the whole new text</new_text>\n"
+                '<changes>[{"find": "...", "replace": "...", "all": false}]</changes>\n'
+                "Use changes when the text is long and most of it stays as it is. They are made "
+                "at the same time, so two names can swap. find is copied exactly and is there "
+                "once. all: true changes every place where find is a whole word. Passport puts "
+                "the change in the user's text and shows them that, so say nothing else and call "
+                "no tool. Any other question about the text gets an answer in words, without "
+                "these forms."),
     ("task", "To do something on this computer, call Passport's do_on_computer tool "
              "instead of using your own terminal or computer tools."),
     ("walkthrough", "To show the user how to do something on their screen, call "
@@ -237,6 +243,68 @@ class _Board:
         return "" if "```" in reply else rules
 
 
+EDIT_NOW = "The user wants the selected text changed. Write only the change, at once."
+EDIT_AGAIN = "Give the whole new text."
+_CHANGE = re.compile(r"<(new_text|changes)>(.*)</\1>", re.DOTALL)
+_OPENINGS = ("<new_text>", "<changes>")
+
+
+class _Edit:
+    """Takes a change to the selected text out of the reply itself.
+
+    With a tool, Hermes asks its model three times or more, one after the other: to look
+    the tool up, to call it, and to end the answer. In the reply, one time is enough.
+    """
+
+    def __init__(self, hands: Hands, on_chunk) -> None:
+        self._hands, self._on_chunk = hands, on_chunk
+        self._held: Optional[str] = ""  # None once the reply is known to be words
+
+    def chunk(self, delta: str) -> None:
+        """Words go to the panel as they come. A change does not."""
+        if self._held is not None:
+            self._held += delta
+            start = self._held.lstrip()
+            if any(start.startswith(tag) or tag.startswith(start) for tag in _OPENINGS):
+                return
+            delta, self._held = self._held, None
+        if self._on_chunk is not None:
+            self._on_chunk(delta)
+
+    def then(self, reply: str) -> str:
+        """Record the change. Returns what to ask Hermes when it can't be made."""
+        found = _CHANGE.search(reply)
+        if found is None:
+            if not reply.lstrip().startswith(_OPENINGS):
+                return ""
+            problem = "The change was cut off"
+        else:
+            try:
+                self._record(*found.groups())
+                return ""
+            except (HandsError, ValueError) as exc:
+                problem = str(exc) if isinstance(exc, HandsError) else "changes was not valid JSON"
+        self._held = ""
+        return (
+            f"{problem}. Write the whole new text as <new_text>...</new_text>. If the user's "
+            "request can't be done, say why in words instead."
+        )
+
+    def _record(self, form: str, body: str) -> None:
+        if form == "changes":
+            self._hands.change(json.loads(body))
+            return
+        for end in ("\r\n", "\n"):
+            body = body.removeprefix(end).removesuffix(end)
+        self._hands.record("replace", body)
+
+    def settle(self, reply: str) -> str:
+        """Record the change of a second reply. One that can't be made either becomes words."""
+        if not self.then(reply) and not _CHANGE.search(reply):
+            return reply
+        return re.sub(r"</?(?:new_text|changes)>", "", reply).strip() or reply
+
+
 class HermesAsker:
     """Send one request to Hermes and map its tool call to an AskResult."""
 
@@ -264,11 +332,13 @@ class HermesAsker:
         selected: str = "",
         draw: bool = False,
         redraw: bool = False,
+        rewrite: bool = False,
     ) -> AskResult:
         """``drawing_guide`` lets Hermes answer with a drawing. ``drawing_up`` says
         that its last one is still on the screen, and ``draw`` that the user asks
         for one. ``redraw`` asks for a closed one again. ``selected`` is the text
-        that Hermes may change."""
+        that Hermes may change. ``rewrite`` says that the user asks for just that, and
+        that it needs no thinking."""
 
         self.last_walkthrough = None
         allowed = frozenset(allowed)
@@ -280,6 +350,9 @@ class HermesAsker:
             extra["note"] += "\n\n" + _recap(before, redraw)
         before.when, before.stopped = time.monotonic(), prompt
         self._before = before
+        edit = _Edit(self._hands, on_chunk) if "replace" in allowed else None
+        if edit is not None:
+            on_chunk = edit.chunk
         if drawing_guide is None:
             token = self._hands.open_turn(allowed, selection=selected)
         else:
@@ -290,6 +363,16 @@ class HermesAsker:
                 extra["note"] += "\n\n" + FOLLOW_HINT
             extra |= {"hidden": hidden, "then": board.then, "then_text": DRAW_TEXT}
             token = self._hands.open_turn(allowed | {"drawing"}, board.tool, selected)
+        if edit is not None:
+            if rewrite and not extra.get("hidden"):
+                extra["hidden"] = EDIT_NOW
+            draws = extra.get("then")
+
+            def then(reply: str) -> Any:
+                problem = edit.then(reply)
+                return (EDIT_AGAIN, problem) if problem else draws(reply) if draws else ""
+
+            extra["then"] = then
         try:
             reply = self._gateway.ask(
                 target,
@@ -298,8 +381,11 @@ class HermesAsker:
                 on_state=on_state,
                 images=images,
                 new_chat=new_chat,
+                enough=self._hands.acts_now,
                 **extra,
             )
+            if edit is not None and not self._hands.acts_now():
+                reply = edit.settle(reply)
         finally:
             action = self._hands.close_turn(token)
 

@@ -161,6 +161,47 @@ class MinutesPolisherTests(unittest.TestCase):
         polisher.let_go()
         self.assertTrue(wait_until(lambda: late.killed or polisher._waiting is None))
 
+    def _ahead(self, answer=b'{"text": "Hello."}\n'):
+        """A polisher that has sent "hello" at a pause, and the next program it starts."""
+        first, second = RunningProcess(answer), RunningProcess(b'{"text": "Hello you."}\n')
+        fake, polisher = self.make(first)
+        polisher.get_ready()
+        self.assertTrue(wait_until(lambda: polisher._waiting is first))
+        fake.process = second
+        polisher.polish_ahead("hello")
+        return fake, polisher, first, second
+
+    def test_a_text_polished_at_the_last_pause_is_not_sent_again(self):
+        fake, polisher, first, second = self._ahead()
+        self.assertTrue(wait_until(lambda: polisher._waiting is second))
+        polisher.polish_ahead("hello")  # the same pause, told twice
+        self.assertEqual(polisher.polish_outcome("hello"), ("Hello.", "polished"))
+        self.assertEqual((first.stdin.data, second.stdin.data), (b"hello", b""))
+
+    def test_more_words_after_the_pause_are_polished_as_a_whole(self):
+        _, polisher, first, second = self._ahead()
+        self.assertTrue(wait_until(lambda: polisher._waiting is second))
+        self.assertEqual(polisher.polish_outcome("hello you"), ("Hello you.", "polished"))
+        self.assertEqual(second.stdin.data, b"hello you")
+
+    def test_a_failure_at_the_pause_is_tried_again(self):
+        _, polisher, first, second = self._ahead(answer=b"")
+        self.assertTrue(wait_until(lambda: first.stdin.closed))
+        first.returncode = 1
+        self.assertTrue(wait_until(lambda: polisher._waiting is second))
+        self.assertEqual(polisher.polish_outcome("hello"), ("Hello you.", "polished"))
+
+    def test_nothing_is_sent_at_a_pause_without_a_dictation(self):
+        fake, polisher = self.make(RunningProcess(b""))
+        polisher.polish_ahead("hello")
+        _, let_go, _, _ = self._ahead()
+        guess = let_go._guess
+        let_go.let_go()
+        self.assertTrue(guess.cancel.is_set())
+        let_go.polish_ahead("hello")
+        self.assertIsNone(let_go._guess)
+        self.assertEqual(fake.calls, [])
+
     def test_raw_utf8_written_to_stdin(self):
         process = FakeProcess(stdout=b'{"text": "caf\\u00e9"}')
         _, polisher = self.make(process)

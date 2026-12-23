@@ -180,7 +180,8 @@ tray icon and check **Polish dictation with AI**. It starts off and takes
 effect on the next dictation without reconnecting Bluetooth.
 
 Minutes sends the transcript and saved Custom Words to your chosen provider, including when you
-recover a recording. Leave polishing off for private dictation. The audio
+recover a recording. To save time, it sends the words so far when you pause, before you let go.
+So they are sent even if you then cancel. Leave polishing off for private dictation. The audio
 stays local either way.
 
 While the tray says **Polishing…**, Minutes asks the model to remove false

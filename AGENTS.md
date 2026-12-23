@@ -444,9 +444,32 @@ numbers, never the user's words. It's safe to read and quote.
   `polished` in the log can be a request that failed.
 - Polishing 30 letters takes DeepSeek 0.8 seconds. The connection is 0.05 of that and the way there
   and back 0.11, so nearly all of it is time inside DeepSeek. The length of the text hardly matters.
+- Polishing starts at a pause, before the key is up (`polish_ahead`), so the words so far go to
+  DeepSeek then, also when the user talks on or cancels. When the user lets go 0.6 seconds after
+  the last word, the text is there after 0.3 seconds instead of 0.8. Within 0.3 seconds it gains
+  nothing.
 - To time polishing without paying for it, start `minutes.exe --post-process --json` with
   `HTTPS_PROXY` set to a local server that refuses. Without text on stdin it sends nothing.
 - Screens refresh at up to 165 Hz, so a page or window that animates needs its own limit.
+- A tool of Passport costs Hermes three calls to its model: it looks the tool up, calls it and ends
+  the answer. So a change to the selected text comes in the reply itself, as `<new_text>` or
+  `<changes>` (`_Edit` in `bridge/hermes_asker.py`). Six changes took 5.0 seconds in the middle
+  before and 3.1 after.
+- Leave a connection to Hermes open after Stop. Finding Hermes again takes 1.3 seconds.
+- `model_override` makes Hermes build its agent again for that turn and the next. Setting the level on
+  the chat (`config.set` with `reasoning`) does so too and saves only 30 ms.
+- A private Hermes installs all its packages again unless `HERMES_DISABLE_LAZY_INSTALLS=1` is set. Start
+  it with the Python in `%LOCALAPPDATA%\hermes\installs\*\environments\*\venv` and `PYTHONPATH` set to
+  `hermes-agent`.
+- When web search in Hermes is slow or finds nothing, look at `web.search_backend`. DuckDuckGo (`ddgs`)
+  is blocked on some connections.
+- DeepSeek Harness: `DSH_WEB_SEARCH_PROVIDER=deepseek-search-api` makes a web search one request (0.4
+  seconds instead of 1.7). The rules for using the screen come with the task, read from its
+  `app.asar`, because fetching them costs a trip to DeepSeek.
+- A computer task thinks before every step unless it is plain work with files or the web
+  (`only_files_or_web`). Decide that at the start: DeepSeek refuses thinking that begins in the middle of a
+  task. Screen control can't be tested on a hidden desktop, so nobody has shown that it works
+  without thinking.
 - To release: raise `__version__` in `bridge/__init__.py` and the download address in step 2 of
   this file, run every check, then `packaging\build.ps1`. Push `main` and the tag, and publish
   `Passport.exe`, both firmware files and `SHA256SUMS.txt`. Reuse the last release's firmware

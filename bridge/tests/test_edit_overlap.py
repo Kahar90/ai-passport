@@ -81,7 +81,7 @@ class FakeEditAsker:
         self.last_walkthrough = None
 
     def ask(self, target, prompt, *, images=(), allowed=(), on_chunk=None,
-            on_state=None, new_chat=False, selected=""):
+            on_state=None, new_chat=False, selected="", rewrite=False):
         self.calls.append((target, prompt))
         if len(self.calls) == 1:
             if self.block_first is not None:

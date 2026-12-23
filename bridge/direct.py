@@ -42,6 +42,7 @@ from .ask import (
     makes_file,
     plain_answer,
     plain_voice_question,
+    rewrites,
     reads_cells,
 )
 from .audio import (
@@ -884,6 +885,16 @@ def _let_end(process: Any) -> None:
         _kill_process(process)
 
 
+class _Guess:
+    """A text that was sent for polishing before the user let go of the key."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.cancel = threading.Event()
+        self.done = threading.Event()
+        self.result: tuple[str, str] = (text, "fallback")
+
+
 class MinutesPolisher:
     """Polish text with ``Minutes.exe --post-process --json`` and raw UTF-8 on stdin.
 
@@ -905,6 +916,7 @@ class MinutesPolisher:
         self._lock = threading.Lock()
         self._waiting: Any = None  # a Minutes that has started and waits for its text
         self._wanted = False
+        self._guess: Optional[_Guess] = None
 
     def _start(self) -> Any:
         kwargs: Dict[str, Any] = {
@@ -951,8 +963,53 @@ class MinutesPolisher:
 
         with self._lock:
             process, self._waiting, self._wanted = self._waiting, None, False
+            guess, self._guess = self._guess, None
+        if guess is not None:
+            guess.cancel.set()
         if process is not None:
             self._cleanup(process, [])
+
+    def polish_ahead(self, text: str) -> None:
+        """The user pauses, so this may be all of it: polish it now. Returns at once.
+
+        People stop talking before they let go of the key. When they say more after all,
+        this one is dropped and the whole text is polished as usual.
+        """
+
+        guess = _Guess(text)
+        with self._lock:
+            old = self._guess
+            if not self._wanted or (old is not None and old.text == text):
+                return
+            self._guess = guess
+            process, self._waiting = self._waiting, None
+        if old is not None:
+            old.cancel.set()
+
+        def work() -> None:
+            try:
+                guess.result = self._polish(text, guess.cancel, process)
+            finally:
+                guess.done.set()
+
+        threading.Thread(target=work, daemon=True, name="bridge-polish-ahead").start()
+        self.get_ready()  # for the whole text, if the user goes on
+
+    def _polished_ahead(
+        self, text: str, cancel_event: Optional[threading.Event]
+    ) -> Optional[tuple[str, str]]:
+        with self._lock:
+            guess, self._guess = self._guess, None
+        if guess is None:
+            return None
+        if guess.text != text:
+            guess.cancel.set()
+            return None
+        while not guess.done.wait(POLISH_POLL_SECONDS):
+            if cancel_event is not None and cancel_event.is_set():
+                guess.cancel.set()
+                return text, "skipped"
+        return guess.result if guess.result[1] in ("polished", "timeout") else None
 
     @staticmethod
     def _timeout_for(text: str) -> float:
@@ -986,8 +1043,14 @@ class MinutesPolisher:
             return text, "fallback"
         if cancel_event is not None and cancel_event.is_set():
             return text, "skipped"
+        return self._polished_ahead(text, cancel_event) or self._polish(text, cancel_event)
+
+    def _polish(
+        self, text: str, cancel_event: Optional[threading.Event], process: Any = None
+    ) -> tuple[str, str]:
         try:
-            process = self._take()
+            if process is None or process.poll() is not None:
+                process = self._start() if process is not None else self._take()
         except Exception:
             return text, "fallback"
         stdin = getattr(process, "stdin", None)
@@ -1632,6 +1695,13 @@ class DirectPipeline:
         get_ready = getattr(self._polisher, "get_ready", None)
         if callable(get_ready) and self._should_polish():
             get_ready()
+
+    def polish_ahead(self, text: str) -> None:
+        """The words so far, at a pause in a dictation."""
+
+        ahead = getattr(self._polisher, "polish_ahead", None)
+        if callable(ahead) and self._should_polish():
+            ahead(text)
 
     def expect_nothing(self) -> None:
         """The recording ended without words to work on."""
@@ -3916,6 +3986,8 @@ class DirectPipeline:
                     )
                     if "replace" in allowed:
                         how["selected"] = conversation.text
+                        if rewrites(words):
+                            how["rewrite"] = True
                     try:
                         result = asker.ask(
                             target,
@@ -4657,15 +4729,21 @@ class DirectSink:
             except Exception:
                 pass
 
-    def _new_session(self, on_text: Optional[Callable[[str], None]] = None) -> Any:
+    def _new_session(self, **hooks: Optional[Callable[[str], None]]) -> Any:
         if self._fast is None:
             return None
         try:
-            if on_text is None:
-                return self._fast.begin_session()
-            return self._fast.begin_session(on_text=on_text)
+            return self._fast.begin_session(**{k: v for k, v in hooks.items() if v is not None})
         except Exception:
             return None
+
+    def _pause_hook(self) -> Optional[Callable[[str], None]]:
+        """Only with polishing on: nothing else is worth starting at a pause."""
+
+        polishes = getattr(self._pipeline, "_should_polish", None)
+        if not callable(polishes) or polishes() is not True:
+            return None
+        return self._pipeline.polish_ahead
 
     def _task_active(self) -> bool:
         conversation = getattr(self._pipeline, "_on_conversation", None)
@@ -4731,9 +4809,9 @@ class DirectSink:
         self._session = None
         self._meter_active = False
         self._cancel_session(stale)
-        self._session = self._new_session()
-        self._start_recording(False)
         expect = getattr(self._pipeline, "expect_dictation", None)
+        self._session = self._new_session(on_pause=self._pause_hook())
+        self._start_recording(False)
         if callable(expect):
             expect()
 

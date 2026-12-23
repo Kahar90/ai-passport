@@ -59,6 +59,7 @@ class FakeHermesAsker:
         on_state=None,
         new_chat=False,
         selected="",
+        rewrite=False,
     ):
         self.calls.append(
             {

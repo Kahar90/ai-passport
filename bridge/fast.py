@@ -200,10 +200,13 @@ class FastSession:
         engine: "FastDictation",
         decoder: Any,
         on_text: Optional[Callable[[str], None]] = None,
+        on_pause: Optional[Callable[[str], None]] = None,
     ) -> None:
         self._engine = engine
         self._decoder = decoder
         self._on_text = on_text
+        # Gets the whole text so far when the user pauses: it is the final one if they let go now.
+        self._on_pause = on_pause
         self._lock = threading.Lock()
         self._state = "active" if decoder is not None else "failed"
         self._done = threading.Event()
@@ -317,6 +320,18 @@ class FastSession:
             except Exception:
                 pass
         return True
+
+    def tell_pause(self, newest: str = "") -> None:
+        if self._on_pause is None or self.ending or self._carry:
+            return
+        with self._lock:
+            parts = [*self._texts, newest]
+        text = " ".join(part.strip() for part in parts if part and part.strip())
+        if text:
+            try:
+                self._on_pause(text)
+            except Exception:
+                pass
 
     def discard_audio(self) -> None:
         with self._lock:
@@ -523,13 +538,15 @@ class FastDictation:
         thread.start()
 
     def begin_session(
-        self, on_text: Optional[Callable[[str], None]] = None
+        self,
+        on_text: Optional[Callable[[str], None]] = None,
+        on_pause: Optional[Callable[[str], None]] = None,
     ) -> FastSession:
         try:
             decoder = self._decoder_factory()
         except Exception:
             decoder = None
-        session = FastSession(self, decoder, on_text=on_text)
+        session = FastSession(self, decoder, on_text=on_text, on_pause=on_pause)
         if decoder is None:
             return session
         with self._lock:
@@ -870,7 +887,10 @@ class FastDictation:
         )
         samples = len(session._levels) * ENERGY_BLOCK_SAMPLES
         if samples >= self._min_samples and session._quiet_samples >= self._pause_samples:
-            return self._send_prefix(session, len(session._levels))
+            if not self._send_prefix(session, len(session._levels)):
+                return False
+            session.tell_pause()
+            return True
         # Not when the key is up or a pause may have begun: all of it is heard then anyway.
         waits = session.ending or level * 10 < session.loudest
         if samples >= self._max_samples + (SAMPLE_RATE if waits else 0):
@@ -886,6 +906,7 @@ class FastDictation:
                     return False
                 text = session._ahead[1]
             session._early = (len(session._levels), text)
+            session.tell_pause(text)
         elif self._talks_on(session):
             return self._hear_ahead(session)
         return True

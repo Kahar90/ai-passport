@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from bridge.ask import AskImage
 from bridge.explain import DRAW_NOW, DRAW_TEXT, FOLLOW_HINT
-from bridge.hermes_asker import WAITING_NOTE, HermesAsker, compose_prompt
+from bridge.hermes_asker import EDIT_AGAIN, EDIT_NOW, WAITING_NOTE, HermesAsker, compose_prompt
 from bridge.passport_mcp import Hands, HandsError
 
 
@@ -200,6 +200,68 @@ class HermesAskerTests(unittest.TestCase):
         self.assertEqual(shown, ["words"])
         self.assertEqual(call["then"]("words"), "")
 
+    def _edit(self, *replies, selected="Tom met Ann.", **more):
+        """One request to change ``selected``. Hermes gives ``replies``, one per prompt."""
+        gateway = _FakeGateway()
+        asker, _ = self._asker(gateway)
+        shown, asked = [], []
+
+        def ask(*_args, on_chunk, then, enough, hidden="", **_kwargs):
+            asked.append(hidden)
+            for reply in replies:
+                for at in range(0, len(reply), 3):
+                    on_chunk(reply[at:at + 3])
+                more = then(reply) if len(asked) == 1 else ""
+                if not more:
+                    break
+                asked.append(more)
+            return reply
+
+        gateway.ask = ask
+        result = asker.ask(
+            "sess", "change it", allowed=("replace",), selected=selected,
+            on_chunk=shown.append, **more
+        )
+        return result, "".join(shown), asked
+
+    def test_a_change_in_the_reply_replaces_the_text_and_is_not_shown_as_words(self):
+        for reply, text in [
+            ("<new_text>Bob met Ann.</new_text>", "Bob met Ann."),
+            ("\n<new_text>\nBob.\n\nAnn.\n</new_text>", "Bob.\n\nAnn."),
+            ('<changes>[{"find": "Tom", "replace": "Ann"}, {"find": "Ann", "replace": "Tom"}]</changes>',
+             "Ann met Tom."),
+        ]:
+            with self.subTest(reply):
+                result, shown, asked = self._edit(reply)
+                self.assertEqual((result.mode, result.text, shown), ("replace", text, ""))
+                self.assertEqual(asked, [""])
+
+    def test_a_plain_rewrite_is_asked_for_without_thinking(self):
+        _, _, asked = self._edit("<new_text>Hi.</new_text>", rewrite=True)
+        self.assertEqual(asked, [EDIT_NOW])
+
+    def test_words_about_the_text_stay_words(self):
+        for reply in ("It is about Tom.", "<b>Tom</b> met Ann.", "<"):
+            with self.subTest(reply):
+                result, shown, asked = self._edit(reply)
+                self.assertEqual((result.mode, result.text), ("answer", reply))
+                self.assertIn(shown, (reply, ""))
+                self.assertEqual(len(asked), 1)
+
+    def test_a_change_that_can_not_be_made_is_asked_for_once_more(self):
+        good = "<new_text>Bob met Ann.</new_text>"
+        for bad in (
+            '<changes>[{"find": "Zoe", "replace": "Bob"}]</changes>',
+            "<changes>[{oops]</changes>",
+            "<new_text>Bob met",
+        ):
+            with self.subTest(bad):
+                result, shown, asked = self._edit(bad, good)
+                self.assertEqual((result.mode, result.text, shown), ("replace", "Bob met Ann.", ""))
+                self.assertEqual(asked[1][0], EDIT_AGAIN)
+        result, _, asked = self._edit(bad, bad)
+        self.assertEqual((result.mode, result.text, len(asked)), ("answer", "Bob met", 2))
+
     def test_without_a_screen_to_draw_on_the_question_goes_alone(self):
         def broken():
             raise RuntimeError
@@ -286,7 +348,7 @@ class HermesAskerTests(unittest.TestCase):
         gateway = _FakeGateway(reply="ok")
         asker, _ = self._asker(gateway)
         asker.ask("sess", "hi", allowed=("replace",))
-        self.assertIn("replace_selection", gateway.calls[0]["note"])
+        self.assertIn("<new_text>", gateway.calls[0]["note"])
         self.assertNotIn("do_on_computer", gateway.calls[0]["note"])
         asker.ask("sess", "hi", allowed=("task", "walkthrough"))
         self.assertEqual([call["prompt"] for call in gateway.calls], ["hi", "hi"])

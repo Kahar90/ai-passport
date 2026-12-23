@@ -2,6 +2,7 @@ import json
 import os
 import queue
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -1039,6 +1040,52 @@ class DshRunnerTests(unittest.TestCase):
             set_calls,
             [{"sessionId": "s", "configId": "reasoning_effort", "value": "low"}],
         )
+
+    def test_only_plain_work_with_files_or_the_web_goes_without_thinking(self):
+        offers = [{"value": value} for value in ("off", "low", "high", "max")]
+        for goal, current, wanted in [
+            ("Make a CSV file with the eight planets", "high", ["off"]),
+            ("Search the web for the height of the Eiffel Tower", "off", []),
+            ("Rename every .txt file in the notes folder to .md", "low", ["off"]),
+            ("Open Notepad and type hello", "off", ["low"]),
+            ("Save this file as a PDF", "high", ["low"]),
+            ("Delete the files in the notes folder", "low", []),
+            ("Turn the volume down", "high", ["low"]),
+        ]:
+            with self.subTest(goal):
+                runner = de.DshTaskRunner(goal, on_update=lambda update: None)
+                sent = []
+                runner._request_wait = lambda method, params, limit: sent.append(params["value"])
+                runner._set_reasoning(
+                    "s", [{"id": "reasoning_effort", "currentValue": current, "options": offers}]
+                )
+                self.assertEqual(sent, wanted)
+
+    def test_the_screen_rules_come_from_the_app_and_a_broken_app_costs_nothing(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        runtime = SimpleNamespace(app=str(folder / "DeepSeek Harness.exe"))
+        self.assertEqual(de.screen_rules(runtime), "")
+        (folder / "resources").mkdir()
+        archive = folder / "resources" / "app.asar"
+        archive.write_bytes(b"broken")
+        self.assertEqual(de.screen_rules(runtime), "")
+        entry = {"size": 5, "offset": "3"}
+        for part in reversed(de._RULES_FILE):
+            entry = {"files": {part: entry}}
+        head = json.dumps(entry).encode()
+        archive.write_bytes(
+            struct.pack("<4I", 4, len(head) + 8, len(head) + 4, len(head)) + head + b"xxxRULES"
+        )
+        self.assertEqual(de.screen_rules(runtime), "RULES")
+        brief = de.task_brief("Open Notepad", rules="RULES")
+        self.assertIn("RULES", brief)
+        self.assertLess(brief.index("RULES"), brief.index("Open Notepad"))
+
+    def test_web_searches_are_one_request_unless_the_user_chose_another(self):
+        self.assertEqual(de._sanitized_env()["DSH_WEB_SEARCH_PROVIDER"], "deepseek-search-api")
+        with mock.patch.dict(os.environ, {"DSH_WEB_SEARCH_PROVIDER": "mine"}):
+            self.assertEqual(de._sanitized_env()["DSH_WEB_SEARCH_PROVIDER"], "mine")
 
     def test_reasoning_effort_already_low_is_not_reset(self):
         script, set_calls = self._reasoning_script(current="low", offer_low=True)
