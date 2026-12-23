@@ -73,6 +73,17 @@ hiddenimports = sorted(
     )
 )
 
+
+def _without_windows_runtime(binaries):
+    """Leave out the C runtime that Windows 10 and later have. Some build PCs keep copies that
+    PyInstaller would pack, and those copies are made for that PC's Windows."""
+    return [
+        entry
+        for entry in binaries
+        if not Path(entry[0]).name.lower().startswith(("api-ms-win-", "ucrtbase"))
+    ]
+
+
 # build.ps1 packs the speech engine here. Without it, Passport uses an installed Minutes.
 ENGINE = ROOT / "build" / "engine.zip"
 
@@ -100,6 +111,7 @@ a = Analysis(
 # pkgutil and reading source code, which Passport doesn't use.
 SLOW_HOOKS = ("pyi_rth_multiprocessing", "pyi_rth_pkgutil", "pyi_rth_inspect")
 a.scripts = [script for script in a.scripts if script[0] not in SLOW_HOOKS]
+a.binaries = _without_windows_runtime(a.binaries)
 pyz = PYZ(a.pure)
 
 # The download is a small program that carries this app and unpacks it where it belongs, once.
@@ -136,7 +148,7 @@ d = Analysis(
 exe = EXE(
     PYZ(d.pure),
     [script for script in d.scripts if script[0] not in SLOW_HOOKS],
-    d.binaries,
+    _without_windows_runtime(d.binaries),
     d.datas,
     [("app", str(PACKED), "PKG")],
     name="Passport",
