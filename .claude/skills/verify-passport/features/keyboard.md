@@ -11,6 +11,7 @@ request, and Esc drops what is being said.
 - `keys-cancel` drops a recording with Esc.
 - `keys-shortcut` leaves no trace when Right Ctrl is part of a shortcut.
 - `keys-setting` changes or turns off the dictation key.
+- `keys-own` lets the user press the key they want.
 - `keys-mic` says when the microphone is muted or missing.
 - `keys-both` works next to a connected handset.
 
@@ -18,6 +19,7 @@ request, and Esc drops what is being said.
 
 - Hold Right Ctrl, or hold or tap Ctrl+Alt+Space, in any app.
 - Tray menu, **Advanced**, **Dictation key**.
+- App window, **Change dictation key…**. Last setup step, **Use another key…**.
 
 ## Driving it with verify.py
 
@@ -32,6 +34,7 @@ Preconditions:
 - **Shortcut.** Run `v tap dictate --run NAME`. The log has no `event recording`.
 - **Ask aloud.** Run `v document "a text" --select --run NAME` and `v hold ask "Make it formal." --run NAME`. The prompt in `v sent hermes` has the words and the text.
 - **Setting.** Run `v menu Advanced "Dictation key" "Ctrl+Win" --run NAME`. The main window names Ctrl+Win, `v settings` has it, and `v hold dictate` works with it.
+- **Own key.** Run `v open --run NAME` and `v click "Change dictation key…" --run NAME`. `v tap d` is refused with a reason. `v tap 91+16+134` (Copilot, which Windows has already) is saved. The main window names it and `v hold dictate` works with it. `v tap 120` is F9.
 - **Microphone.** Run `v mic muted --run NAME` and `v hold dictate "x" --run NAME`. `v sent notifications` says that there is no sound. `v mic gone` gives the message with the Windows setting.
 - **Both.** In a run with a handset, dictate with `v speak`, then with `v hold dictate`. Both are typed. `v sent passport` has no `STATUS` for the second one.
 

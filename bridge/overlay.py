@@ -2247,6 +2247,7 @@ def preview() -> None:
         retry=lambda: None,
         recover=lambda: None,
         set_start_at_signin=lambda _enabled: None,
+        choose_key=lambda: None,
     )
 
     def update() -> None:

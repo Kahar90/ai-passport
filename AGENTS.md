@@ -14,7 +14,9 @@ change works, follow
 **Ask first whether the user has a FoloToy AI Passport.** Without one, Bluetooth, Python and
 the firmware file don't matter: do steps 1, 2 and 3, skip step 4, and in step 5 the user chooses
 **No, use my keyboard** and holds Right Ctrl instead of ▲. In step 6, the log ends with
-`event pasted` and there is no state line.
+`event pasted` and there is no state line. Many laptops have no Right Ctrl. Then the user selects
+**Use another key…** in the last setup step, or **Change dictation key…** in the app window, and
+presses the key they want.
 
 ## Rules
 
@@ -377,6 +379,12 @@ numbers, never the user's words. It's safe to read and quote.
   the PC records. `bridge/gestures.py` has the key rules and knows nothing about Windows.
 - A text that tells the user what to press goes through `bridge/controls.py`. It knows whether the
   Passport, a microphone and the keys are there.
+- `bridge/chord.py` says what a dictation key is and which keys are refused. Ctrl, Alt, Shift and
+  Windows are only watched. Any other key is a registered hotkey, or it would also reach the app in
+  front. Windows keeps some for itself (the Copilot key is Win+Shift+F23), and only for those
+  `bridge/keyboard.py` puts in a hook. Every key on the PC waits for a hook, so do nothing in it but
+  decide, and leave the work to `call()`.
+- Windows has no news about a key that a hook kept: `GetAsyncKeyState` says it is up.
 - Raw Input has one target window per process for the keyboard. A second `RegisterRawInputDevices`
   call for it takes the dictation key away from `bridge/keyboard.py`.
 - Run the tests with `python checks/run_all.py`: all of them in about 30 seconds. It runs a file

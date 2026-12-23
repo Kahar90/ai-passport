@@ -42,10 +42,10 @@ def read(target: "str | None" = None) -> dict:
 
 
 def dictation_key(raw: dict) -> str:
-    from .controls import DEFAULT_DICTATION_KEY, DICTATION_KEYS, NO_DICTATION_KEY
+    from .controls import DEFAULT_DICTATION_KEY, is_dictation_key
 
     saved = raw.get("dictation_key")
-    return saved if saved in (*DICTATION_KEYS, NO_DICTATION_KEY) else DEFAULT_DICTATION_KEY
+    return saved if is_dictation_key(saved) else DEFAULT_DICTATION_KEY
 
 
 def ask_on(raw: dict) -> bool:

@@ -24,7 +24,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, Optional, Tuple
 
-from bridge import cli, config, controls, install, lifecycle, protocol, single_instance
+from bridge import (
+    chord, cli, config, controls, install, lifecycle, protocol, raw_config, single_instance)
 
 if TYPE_CHECKING:
     import asyncio
@@ -1217,9 +1218,7 @@ def save_ask(enabled: bool) -> None:
 
 
 def load_dictation_key() -> str:
-    saved = config.read_raw().get("dictation_key")
-    known = (*controls.DICTATION_KEYS, controls.NO_DICTATION_KEY)
-    return saved if saved in known else controls.DEFAULT_DICTATION_KEY
+    return raw_config.dictation_key(config.read_raw())
 
 
 def save_dictation_key(key: str) -> None:
@@ -3942,6 +3941,7 @@ def run_tray(
             start_at_signin=sign_in.enabled() if sign_in.available() else None,
             breakdown=breakdown,
             keys=controls.help_rows(),
+            can_choose_key=can_choose_key(),
         )
 
     tray_changed = threading.Event()
@@ -4011,13 +4011,15 @@ def run_tray(
             setup_open.set()
             # The bridge would hold the Passport while it pairs with this computer.
             _in_thread(launcher.stop, "stop")
-        ui.post(lambda: ui.show_setup(on_paired, on_setup_closed))
+        ui.post(lambda: ui.show_setup(
+            on_paired, on_setup_closed, choose_key=choose_key))
 
     actions = HomeActions(
         set_up=open_setup,
         retry=lambda: _in_thread(launcher.retry, "retry"),
         recover=launcher.retry_last_dictation,
         set_start_at_signin=set_start_at_signin,
+        choose_key=lambda: choose_key(),
     )
 
     def open_home() -> None:
@@ -4038,6 +4040,19 @@ def run_tray(
             print(f"config_error {type(exc).__name__}", flush=True)
             notify("Could not save the dictation key. It is used until Passport restarts.")
         set_up_keyboard()
+
+    def can_choose_key() -> bool:
+        return launcher.mode == "direct" and keyboard is not None and keyboard.listening
+
+    def choose_key() -> None:
+        """Ask the user to press the keys."""
+        if can_choose_key():
+            ui.post(lambda: ui.show_key_picker(
+                dictation["key"], keyboard.record,
+                lambda key: _in_thread(lambda: choose_dictation_key(key), "key")))
+
+    def own_dictation_key() -> bool:
+        return dictation["key"] not in (*controls.DICTATION_KEYS, controls.NO_DICTATION_KEY)
 
     def toggle_polish() -> None:
         enabled = not launcher.polish
@@ -4332,7 +4347,12 @@ def run_tray(
                         item(label, lambda *_, chosen=key: choose_dictation_key(chosen),
                              checked=lambda _, chosen=key: dictation["key"] == chosen, radio=True)
                         for key, label in (*controls.DICTATION_KEYS.items(),
-                                           (controls.NO_DICTATION_KEY, "None"))]),
+                                           (controls.NO_DICTATION_KEY, "None"))],
+                        item(lambda _: chord.name_of(dictation["key"]), lambda *_: None,
+                             checked=lambda _: True, radio=True,
+                             visible=lambda _: own_dictation_key()),
+                        item("Choose another key\u2026", lambda *_: choose_key(),
+                             enabled=lambda _: can_choose_key())),
                          visible=lambda _: launcher.mode == "direct"),
                     item("Speak Ask answers", lambda *_: toggle_ask_speak(),
                          checked=lambda _: bool(speak_state["value"])),

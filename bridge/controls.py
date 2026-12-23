@@ -6,6 +6,7 @@ tells the user what to press asks this module.
 
 from __future__ import annotations
 
+from . import chord
 
 TYPE_CHECKING = False  # typing would take longer to import than this module
 if TYPE_CHECKING:
@@ -13,13 +14,17 @@ if TYPE_CHECKING:
 
 ASK_KEYS = "Ctrl+Alt+Space"
 AREA_KEYS = "Ctrl+Alt+/"
-DICTATION_KEYS = {"ctrl_right": "Right Ctrl", "ctrl_win": "Ctrl+Win"}
+DICTATION_KEYS = {key: chord.name_of(key) for key in ("ctrl_right", "ctrl_win")}  # in the menu
 DEFAULT_DICTATION_KEY = "ctrl_right"
 NO_DICTATION_KEY = "off"
 
 # device: the Passport is connected. voice: this PC has a microphone, and Passport types
-# directly. typing: the request keys work. dictation: the key to hold, or "off".
+# directly. typing: the request keys work. dictation: a setting for bridge.chord, or "off".
 _state = {"device": False, "voice": False, "typing": False, "dictation": DEFAULT_DICTATION_KEY}
+
+
+def is_dictation_key(saved: object) -> bool:
+    return saved == NO_DICTATION_KEY or not chord.problem(saved)
 
 
 def update(*, device: Any = None, voice: Any = None, typing: Any = None, dictation: Any = None) -> bool:
@@ -29,7 +34,7 @@ def update(*, device: Any = None, voice: Any = None, typing: Any = None, dictati
     for name, value in (("device", device), ("voice", voice), ("typing", typing)):
         if value is not None:
             _state[name] = bool(value)
-    if dictation in DICTATION_KEYS or dictation == NO_DICTATION_KEY:
+    if dictation is not None and is_dictation_key(dictation):
         _state["dictation"] = dictation
     return _state != before
 
@@ -51,7 +56,7 @@ def usable() -> bool:
 
 
 def _dictation_key() -> str:
-    return DICTATION_KEYS.get(_state["dictation"], "") if _state["voice"] else ""
+    return chord.name_of(_state["dictation"]) if _state["voice"] else ""
 
 
 def dictate() -> str:
@@ -146,6 +151,7 @@ __all__ = [
     "has_device",
     "has_voice",
     "in_words",
+    "is_dictation_key",
     "help_rows",
     "ready_text",
     "say_again",

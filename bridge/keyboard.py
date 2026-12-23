@@ -1,8 +1,10 @@
 """Listens for the dictation key and the request keys, wherever the user is working.
 
 Raw Input tells Passport about keys without standing between them and the app in
-front, unlike a keyboard hook, so typing never gets slower. Ctrl+Alt+Space is a
-registered hotkey because it must not reach that app.
+front, unlike a keyboard hook, so typing never gets slower. Ctrl+Alt+Space, and a
+dictation key that is more than Ctrl, Alt, Shift or Windows, is a registered hotkey
+because it must not reach that app. A hook is there only while the user picks a key, and
+for a dictation key that Windows has given away already, such as the Copilot key.
 """
 
 from __future__ import annotations
@@ -13,36 +15,47 @@ import threading
 import time
 from ctypes import wintypes
 
+from . import chord as chords
 from .gestures import ESCAPE, SPACE, Actions, Gestures
 
 TYPE_CHECKING = False  # typing would take longer to import than this module
 if TYPE_CHECKING:
-    from typing import Any, Callable, Dict, Optional, Set
+    from typing import Any, Callable, Dict, FrozenSet, Optional, Set
 
 VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN = 0xA2, 0xA3, 0x5B, 0x5C
 VK_LALT, VK_RALT = 0xA4, 0xA5
 MOUSE_BUTTONS = (0x01, 0x02, 0x04, 0x05, 0x06)
 # A key without a meaning. After it, Windows doesn't open Start when the Windows key goes up.
 VK_NOTHING = 0xE8
-MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 1, 2, 0x4000
+MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = chords.MOD_ALT, chords.MOD_CONTROL, 0x4000
 
 ASK_ID, ESCAPE_ID, SPACE_ID = 10, 11, 12  # SPACE_ID to SPACE_ID + 2
-ASK_CHORD = (MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, SPACE)
-# If Ctrl or Alt goes up first, a Space that is still down would type over the selection.
-SPACE_CHORDS = ((0, SPACE), (MOD_CONTROL, SPACE), (MOD_ALT, SPACE))
+DICTATION_ID, REST_ID = 20, 21  # REST_ID to REST_ID + 14
+ASK_MODIFIERS = MOD_ALT | MOD_CONTROL
+
+
+def fewer(modifiers: int) -> list:
+    """What is left of these modifiers when some have gone up.
+
+    If Ctrl or Alt goes up first, a Space that is still down would type over the selection.
+    """
+    return [some for some in range(modifiers) if some & modifiers == some]
+
 
 # Every character that some layout has on AltGr, as far as Latin alphabets go.
 ALTGR_CHARS = "@#[]{}|\\~\u20ac" + "".join(map(chr, range(0xA1, 0x180)))
 
 TICK_MS = 15
 LOCK_CHECK_SECONDS = 1.0
+# While somebody picks a key, no app gets one. It must end, whatever becomes of the window.
+RECORD_SECONDS = 30.0
 
 WM_INPUT, WM_HOTKEY, WM_TIMER, WM_QUIT = 0x00FF, 0x0312, 0x0113, 0x0012
 WM_CALL = 0x8000  # WM_APP: run what was put in line with call()
 
 
 class Keyboard:
-    """``dictation`` is "ctrl_right", "ctrl_win" or None for no dictation key."""
+    """``dictation`` is the setting that bridge.chord reads, or None for no dictation key."""
 
     def __init__(
         self,
@@ -55,6 +68,15 @@ class Keyboard:
         self._clock = clock
         self.gestures = Gestures(actions)
         self._dictation = dictation
+        self._chord = chords.parse(dictation)
+        self._holding = False  # the dictation key is down, and other apps must not see it
+        self._hooked = False  # only a hook can keep it from them
+        self._hook: Any = None
+        self._eaten: Set[int] = set()  # keys down that the hook kept
+        self._recorder: Optional[Callable[[FrozenSet[int], bool], None]] = None
+        self._recorded: Set[int] = set()
+        self._recorded_down: Set[int] = set()
+        self._recorded_at = 0.0
         self._ask = ask
         self.ask_failed = False  # another program has Ctrl+Alt+Space
         self._down: Set[int] = set()
@@ -109,6 +131,7 @@ class Keyboard:
             self.gestures.reset()
             if dictation != "":
                 self._dictation = dictation
+                self._claim_dictation()
             if ask is not None and ask != self._ask:
                 self._ask = ask
                 self._claim_ask()
@@ -120,6 +143,25 @@ class Keyboard:
             self.call(work)
             done.wait(2.0)
 
+    def record(self, heard: Optional[Callable[[FrozenSet[int], bool], None]]) -> None:
+        """Tell ``heard`` which keys the user presses together, and keep them from every app.
+
+        Its second argument is true once they are all up again. None ends it. After a long time
+        without a key it ends by itself, with no keys.
+        """
+
+        def work() -> None:
+            self.gestures.reset()
+            self._recorder = heard
+            self._recorded_at = self._clock()
+            self._recorded.clear()
+            self._recorded_down.clear()
+            self._down.clear()
+            self._eaten.clear()
+            self._run_hook()
+
+        self.call(work)
+
     def _post(self, message: int) -> None:
         ctypes.windll.user32.PostThreadMessageW(self._thread_id, message, 0, 0)
 
@@ -130,6 +172,13 @@ class Keyboard:
 
     def _unregister(self, key_id: int) -> None:
         ctypes.windll.user32.UnregisterHotKey(None, key_id)
+
+    def _set_hook(self, on: bool) -> Any:
+        """Put on_hooked() before every other program, or take it away."""
+        if on:
+            return _open_hook(self.on_hooked)
+        ctypes.WinDLL("user32").UnhookWindowsHookEx(ctypes.c_void_p(self._hook[0]))
+        return None
 
     def _is_down(self, vk: int) -> bool:
         return bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
@@ -185,35 +234,96 @@ class Keyboard:
         self._down.add(vk) if down else self._down.discard(vk)
         if repeated:
             return
-        if vk in self._dictation_keys():
+        if vk == SPACE and not down:
+            self.gestures.ask_up(now)
+        if vk in self._chord.keys:
             self._on_dictation_key(vk, down, now)
         elif vk == ESCAPE and down:
             self.gestures.escape(now)
-        elif vk == SPACE and not down:
-            self.gestures.ask_up(now)
-        elif down:
+        elif down and vk not in self._chord.along:
             self.gestures.other_key(now)
         self._settle()
 
-    def _dictation_keys(self) -> tuple:
-        if self._dictation == "ctrl_right":
-            return (VK_RCONTROL,)
-        if self._dictation == "ctrl_win":
-            return (VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN)
-        return ()
-
     def _on_dictation_key(self, vk: int, down: bool, now: float) -> None:
-        if self._dictation == "ctrl_right":
-            self.gestures.key_down(now, self._alone({vk})) if down else self.gestures.key_up(now)
-            return
-        both = self._down & {VK_LCONTROL, VK_RCONTROL} and self._down & {VK_LWIN, VK_RWIN}
-        if down and both:
-            self.gestures.key_down(now, self._alone(set(self._dictation_keys())))
-            self._press_nothing()
-        elif not down and not both:
+        chord = self._chord
+        complete = chord.complete(self._down)
+        if vk == chord.main:
+            self._holding = down and complete and not self._hooked
+        if down and complete:
+            self.gestures.key_down(now, self._alone(chord.keys | chord.along))
+            if chord.opens_menu:
+                self._press_nothing()
+        elif not down and not complete:
             self.gestures.key_up(now)
 
-    def _alone(self, mine: Set[int]) -> bool:
+    def _on_main_key(self) -> None:
+        """The dictation key went down, says Windows before it has told about Ctrl and the like."""
+        self._down |= {vk for vk in chords.SIDES if self._is_down(vk)}
+        self.on_key(self._chord.main, True)
+
+    def on_hooked(self, vk: int, down: bool) -> bool:
+        """A key on its way to the app in front. True keeps it from there.
+
+        That app waits for the answer, so the work is done afterwards.
+        """
+
+        if vk == VK_NOTHING:
+            return False
+        if self._recorder is None and vk != self._chord.main:
+            return False
+        if not down and vk not in self._eaten:
+            return False
+        if self._recorder is not None:
+            self._eaten.add(vk) if down else self._eaten.discard(vk)
+            self.call(lambda: self._record(vk, down))
+        elif not down:
+            self._eaten.discard(vk)
+            self.call(lambda: self.on_key(vk, False))
+        elif vk not in self._eaten:
+            if self._held_modifiers() != self._chord.modifiers:
+                return False
+            self._eaten.add(vk)
+            self.call(self._on_main_key)
+        return True
+
+    def _held_modifiers(self) -> int:
+        return sum(bit for _both, left, right, bit, _name in chords.MODIFIERS
+                   if self._is_down(left) or self._is_down(right))
+
+    def on_raw(self, vk: int, down: bool) -> None:
+        """Raw Input has news about a key. The hook tells about those that it keeps."""
+
+        if self._recorder is not None:
+            if not self._hook:
+                self._record(vk, down)
+            return
+        if self._hook and vk == self._chord.main:
+            # Windows takes a hook away without a word when the PC was too busy to answer in time.
+            missed = vk not in self._eaten and (self._is_down(vk) if down else vk in self._down)
+            if not missed:
+                return
+            if down and self._held_modifiers() == self._chord.modifiers:
+                print("keyboard_hook again", flush=True)
+                self._hook = self._set_hook(False)
+                self._run_hook()
+        self.on_key(vk, down)
+
+    def _record(self, vk: int, down: bool) -> None:
+        heard = self._recorder
+        if heard is None or down and vk in self._recorded_down:
+            return
+        self._recorded_at = self._clock()
+        if down:
+            if not self._recorded_down:
+                self._recorded.clear()
+            self._recorded_down.add(vk)
+            self._recorded.add(vk)
+        else:
+            self._recorded_down.discard(vk)
+        if self._recorded:
+            heard(frozenset(self._recorded), not self._recorded_down)
+
+    def _alone(self, mine: FrozenSet[int]) -> bool:
         # A key-up can be lost, on the lock screen for one, so ask Windows again.
         others = {vk for vk in self._down - mine if self._is_down(vk)}
         self._down = (self._down & mine) | others
@@ -227,12 +337,23 @@ class Keyboard:
                 return
             self._down.add(SPACE)
             self.gestures.ask_down(now)
+        elif key_id == DICTATION_ID:
+            # A quick tap can be over by now, and then its two halves came another way.
+            if self._chord.main not in self._down and self._is_down(self._chord.main):
+                self._on_main_key()
         elif key_id == ESCAPE_ID:
             self.gestures.escape(now)
         self._settle()
 
     def on_tick(self) -> None:
         now = self._clock()
+        if self._recorder is not None:
+            if now - self._recorded_at >= RECORD_SECONDS:
+                heard, self._recorder = self._recorder, None
+                self._run_hook()
+                heard(frozenset(), True)
+            self._settle()
+            return
         gestures = self.gestures
         pressed = any(self._is_down(vk) for vk in MOUSE_BUTTONS)
         if pressed and not self._mouse_was_down:
@@ -248,7 +369,8 @@ class Keyboard:
 
     def _notice_lost_keys(self, now: float) -> None:
         """End what a key holds when Windows says it is up but no key-up came."""
-        watched = {vk for vk in self._down if vk == SPACE or vk in self._dictation_keys()}
+        # Windows never heard of a key that the hook kept.
+        watched = {vk for vk in self._down - self._eaten if vk == SPACE or vk in self._chord.keys}
         self._gone = {vk: self._gone.get(vk, 0) + 1 for vk in watched if not self._is_down(vk)}
         for vk in [vk for vk, ticks in self._gone.items() if ticks >= 3]:
             self.on_key(vk, False)
@@ -258,9 +380,13 @@ class Keyboard:
         gestures = self.gestures
         self._claim(ESCAPE_ID, gestures.recording, MOD_NOREPEAT, ESCAPE)
         asking = SPACE in self._down and gestures.active
-        for index, (modifiers, vk) in enumerate(SPACE_CHORDS):
-            self._claim(SPACE_ID + index, asking, modifiers, vk)
-        self._run_timer(gestures.active or asking)
+        for index, modifiers in enumerate(fewer(ASK_MODIFIERS)):
+            self._claim(SPACE_ID + index, asking, modifiers, SPACE)
+        if self._chord.main is not None:
+            for index, modifiers in enumerate(fewer(self._chord.modifiers)):
+                self._claim(REST_ID + index, self._holding, modifiers, self._chord.main)
+        self._run_timer(
+            gestures.active or asking or self._holding or self._recorder is not None)
 
     def _claim(self, key_id: int, wanted: bool, modifiers: int, vk: int) -> None:
         if wanted == self._hotkeys.get(key_id, False):
@@ -275,8 +401,31 @@ class Keyboard:
     def _claim_ask(self) -> None:
         if self._hotkeys.get(ASK_ID):
             self._unregister(ASK_ID)
-        self._hotkeys[ASK_ID] = self._ask and self._register(ASK_ID, *ASK_CHORD)
+        self._hotkeys[ASK_ID] = self._ask and self._register(
+            ASK_ID, ASK_MODIFIERS | MOD_NOREPEAT, SPACE)
         self.ask_failed = self._ask and not self._hotkeys[ASK_ID]
+
+    def _claim_dictation(self) -> None:
+        """Keep the dictation key from other apps. Ctrl, Alt, Shift and Windows do no harm there."""
+        for key_id in [key_id for key_id in self._hotkeys if key_id >= DICTATION_ID]:
+            if self._hotkeys.pop(key_id):
+                self._unregister(key_id)
+        self._chord = chord = chords.parse(self._dictation)
+        self._holding = self._hooked = False
+        if chord.main is not None:
+            mine = self._register(DICTATION_ID, chord.modifiers | MOD_NOREPEAT, chord.main)
+            self._hotkeys[DICTATION_ID] = mine
+            self._hooked = not mine
+        self._run_hook()
+
+    def _run_hook(self) -> None:
+        wanted = self._hooked or self._recorder is not None
+        if wanted == bool(self._hook):
+            return
+        try:
+            self._hook = self._set_hook(wanted)
+        except OSError as exc:  # the keys still work, and other apps see them too
+            print(f"keyboard_error {type(exc).__name__} hook", flush=True)
 
     def _run_timer(self, on: bool) -> None:
         user32 = ctypes.windll.user32
@@ -293,6 +442,7 @@ class Keyboard:
         user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)  # makes the message queue
         if self._ask:
             self._claim_ask()
+        self._claim_dictation()
         try:
             self._window = _open_raw_keyboard()
         except OSError:
@@ -311,6 +461,8 @@ class Keyboard:
                 if on:
                     self._unregister(key_id)
             self._hotkeys.clear()
+            self._recorder, self._hooked = None, False
+            self._run_hook()
             self._run_timer(False)
             if self._window:
                 user32.DestroyWindow(wintypes.HWND(self._window))
@@ -320,7 +472,9 @@ class Keyboard:
         if message.message == WM_INPUT:
             key = _read_raw_key(message.lParam)
             if key is not None:
-                self.on_key(*key)
+                self.on_raw(*key)
+        elif self._recorder is not None and message.message == WM_HOTKEY:
+            pass
         elif message.message == WM_HOTKEY:
             self.on_hotkey(int(message.wParam))
         elif message.message == WM_TIMER:
@@ -424,4 +578,52 @@ def key_of(vk: int, scan: int, flags: int) -> Optional[tuple]:
     return vk, not flags & _RI_KEY_BREAK
 
 
-__all__ = ["ASK_ID", "Keyboard", "key_of"]
+# -- the hook ----------------------------------------------------------------------
+
+_WH_KEYBOARD_LL = 13
+_WM_KEYDOWN, _WM_SYSKEYDOWN = 0x0100, 0x0104
+_ALTGR_CTRL_SCAN = 0x21D  # the Left Ctrl that nobody pressed
+
+
+class _HookKey(ctypes.Structure):
+    _fields_ = [
+        ("vk", wintypes.DWORD), ("scan", wintypes.DWORD), ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD), ("extra", ctypes.c_size_t),
+    ]
+
+
+def _open_hook(on_key: Callable[[int, bool], bool]) -> tuple:
+    """(handle, callback). The callback must live as long as the hook. Windows calls it on this
+    thread, and every key on the PC waits for it."""
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32")
+    result = ctypes.c_ssize_t
+    kind = ctypes.WINFUNCTYPE(result, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+    user32.CallNextHookEx.restype = result
+    user32.CallNextHookEx.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SetWindowsHookExW.restype = ctypes.c_void_p
+    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, kind, ctypes.c_void_p, wintypes.DWORD]
+    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+
+    def on_event(code: int, message: int, data: int) -> int:
+        if code == 0:
+            key = _HookKey.from_address(data)
+            try:
+                if key.scan != _ALTGR_CTRL_SCAN and on_key(
+                        int(key.vk), message in (_WM_KEYDOWN, _WM_SYSKEYDOWN)):
+                    return 1
+            except Exception as exc:
+                print(f"keyboard_error {type(exc).__name__}", flush=True)
+        return user32.CallNextHookEx(None, code, message, data)
+
+    callback = kind(on_event)
+    handle = user32.SetWindowsHookExW(
+        _WH_KEYBOARD_LL, callback, kernel32.GetModuleHandleW(None), 0)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle, callback
+
+
+__all__ = ["ASK_ID", "DICTATION_ID", "Keyboard", "key_of"]

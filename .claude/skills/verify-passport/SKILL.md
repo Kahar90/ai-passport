@@ -83,7 +83,7 @@ Read the matching file in [features/](features/README.md) first. The main comman
 | `v type "words"`, `v key Return` | Sends real key events to the text box |
 | `v hotkey companion` | Ctrl+Alt+Space. `ask` is Ctrl+Alt+/, `escape` is Esc while Ask is open |
 | `v hold dictate "words"` | Holds Right Ctrl, says the words into the PC's microphone, lets go. `v hold ask` holds Ctrl+Alt+Space. `--hands-free` taps twice and once more at the end, `--cancel` presses Esc |
-| `v tap ask`, `v tap dictate --times 2` | Taps a key. Any letter works too, to prove that shortcuts still do |
+| `v tap ask`, `v tap dictate --times 2` | Taps a key. Any letter works too, to prove that shortcuts still do, and so do key codes: `v tap 91+16+134` is the Copilot key |
 | `v mic muted`, `v mic gone` | Takes the microphone away. `v mic on` brings it back |
 | `v speak "words"` | Holds ▲, says the words in real time, lets go. `--button down` for ▼ |
 | `v speak "words" --cut 20` | The Bluetooth link drops after 20 packets. `v passport on` brings the handset back. `--lose 5` loses every fifth packet once |

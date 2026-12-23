@@ -131,8 +131,9 @@ py -m esptool --chip esp32c3 --port COM5 write_flash 0x0 ai-passport-firmware.bi
 5. Try the first dictation in the box that the window shows. Hold Right Ctrl, or
    ▲ on the Passport, talk, and let go.
 
-If your keyboard has no Right Ctrl key, right-click the tray icon and choose
-**Advanced → Dictation key → Ctrl+Win**. You can pair a Passport at any time later
+If your keyboard has no Right Ctrl key, select **Use another key…** in that window and
+press the key you want, for example Copilot or Right Alt. To change it later, select
+**Change dictation key…** in the app window. You can pair a Passport at any time later
 with **Set up Passport…**.
 
 After setup, the app copies itself to `%LOCALAPPDATA%\Programs\Passport`,
@@ -302,7 +303,7 @@ see the [README](README.md#use-the-passport).
 | **Hermes is offline** on the Passport | Install and open Hermes Desktop, set a default model, and run the check in [Set up Hermes](#set-up-hermes). |
 | **Sign in to DeepSeek Harness first** | Open the DeepSeek Harness app, sign in or add your API key, and ask again. |
 | **Waiting for Passport** | Press any button on the Passport. Keep it within a few metres. |
-| Right Ctrl does nothing | Choose **Ctrl+Win** under **Advanced → Dictation key** in the tray menu. For a message about the microphone, see the [README](README.md#troubleshooting). |
+| Right Ctrl does nothing | Select **Change dictation key…** in the app window and press another key. For a message about the microphone, see the [README](README.md#troubleshooting). |
 | Setup says Windows still remembers an old pairing | Open **Settings > Bluetooth & devices**, remove **Passport Minutes**, and select **Try again**. |
 | **Select text first** with text selected | Click in the text field again, select the text, and retry. In a terminal, voice editing is off on purpose. |
 | ▼ answers don't show up, or the Passport shows **Hermes is offline** | Run the check in [Set up Hermes](#set-up-hermes) and fix the default model. |

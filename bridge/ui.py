@@ -87,6 +87,7 @@ class HomeView:
     breakdown: Optional[BreakdownView] = None
     # What to press: (keys, meaning). Empty shows the Passport's buttons.
     keys: Tuple[Tuple[Tuple[str, ...], str], ...] = ()
+    can_choose_key: bool = False
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,7 @@ class HomeActions:
     retry: Callable[[], None]
     recover: Callable[[], None]
     set_start_at_signin: Callable[[bool], None]
+    choose_key: Callable[[], None]
 
 
 class Ui:
@@ -118,6 +120,7 @@ class Ui:
         self._home: Optional[HomeWindow] = None
         self._home_base: Optional[HomeView] = None
         self._setup: Optional[SetupWindow] = None
+        self._key_picker: Any = None
         self._progress_source: Optional[Callable[[], Any]] = None
         self._progress_obj: Any = None
         self._live_snapshot: Any = None
@@ -214,6 +217,8 @@ class Ui:
         if self._setup is not None:
             # A pairing that waits for its code would keep the process alive.
             self._setup.stop()
+        if self._key_picker is not None:
+            self._key_picker.close()
         self._cleanup()
         self.root.quit()
 
@@ -297,6 +302,8 @@ class Ui:
         on_paired: Callable[[], None],
         on_closed: Callable[[bool], None],
         make_controller: Callable[..., SetupController] = SetupController,
+        *,
+        choose_key: Callable[[], None],
     ) -> None:
         if self._home is not None:
             self._home.close()
@@ -306,8 +313,22 @@ class Ui:
                 self._setup = None
                 on_closed(paired)
 
-            self._setup = SetupWindow(self, on_paired, closed, make_controller)
+            self._setup = SetupWindow(
+                self, on_paired, closed, make_controller, choose_key)
         self.present(self._setup.top)
+
+    def show_key_picker(self, current: str, record: Any, choose: Callable[[str], None]) -> None:
+        """Let the user press the keys for dictation. ``record`` is Keyboard.record."""
+
+        from .key_picker import KeyPicker
+
+        if self._key_picker is None:
+
+            def closed() -> None:
+                self._key_picker = None
+
+            self._key_picker = KeyPicker(self, current, record, choose, closed)
+        self.present(self._key_picker.top)
 
     def status_changed(self, view: HomeView) -> None:
         self._home_base = view
@@ -594,6 +615,7 @@ class HomeWindow:
         self._keys = kit.frame(frame)
         self._keys.grid(row=4, column=0, sticky="w")
         self._keys_shown: Any = None
+        self.choose_key = Button(frame, kit, "Change dictation key\u2026", actions.choose_key)
 
         kit.hairline(frame).grid(row=6, column=0, sticky="ew", pady=(px(24), px(18)))
         foot = kit.frame(frame)
@@ -632,6 +654,10 @@ class HomeWindow:
             self.detail.configure(text=view.detail)
             self.detail.grid()
         self._show_keys(view.keys)
+        if view.can_choose_key:
+            self.choose_key.grid(row=5, column=0, sticky="w", pady=(px(18), 0))
+        else:
+            self.choose_key.grid_remove()
         self._update_breakdown(view.breakdown)
         shown_any = False
         for column, (button, shown) in enumerate(
@@ -724,6 +750,7 @@ class Page:
     link: bool = False
     busy: str = ""
     try_it: bool = False
+    choose_key: bool = False
 
 
 def page_for(state: SetupState) -> Page:
@@ -787,6 +814,7 @@ def page_for(state: SetupState) -> Page:
                "need, or hold it and say it." if controls.has_voice() else ""),
             button="Finish",
             try_it=True,
+            choose_key=not controls.has_device(),
         )
     if step is Step.DONE:
         return Page(
@@ -806,6 +834,7 @@ class SetupWindow:
         on_paired: Callable[[], None],
         on_closed: Callable[[bool], None],
         make_controller: Callable[..., SetupController],
+        choose_key: Callable[[], None],
     ) -> None:
         self._ui = ui
         self._on_closed = on_closed
@@ -853,6 +882,7 @@ class SetupWindow:
         foot.columnconfigure(1, weight=1)
         self._bar = Spinner(foot, kit, 16)
         self._busy = kit.label(foot, role="body", color=k.MUTED)
+        self.choose_key = Button(foot, kit, "Use another key\u2026", choose_key)
         self.button = Button(foot, kit, "Continue", self._submit, "primary")
         self.top.bind("<Return>", self._on_return)
         typed = tk.StringVar(self.top)
@@ -902,6 +932,10 @@ class SetupWindow:
             self._bar.stop()
             self._bar.grid_remove()
             self._busy.grid_remove()
+        if page.choose_key:
+            self.choose_key.grid(row=0, column=0, sticky="w")
+        else:
+            self.choose_key.grid_remove()
         if page.button:
             self.button.set_text(page.button)
             self.button.grid(row=0, column=2, sticky="e")
@@ -938,6 +972,8 @@ class SetupWindow:
 
     def status_changed(self, view: HomeView) -> None:
         self._view = view
+        if self._step is Step.DONE:
+            self._render(self._controller.state)  # the page names the key, and that can change
         self._show_status()
 
     def _show_status(self) -> None:

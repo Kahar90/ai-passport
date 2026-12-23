@@ -79,8 +79,13 @@ you sign in. You can turn that off in the app window.
 | Esc | Drop what you are saying, or close the panel. |
 
 Right Ctrl still works in shortcuts. When you press another key or click with it, Passport
-drops the recording. To use Ctrl+Win instead, or no key at all, right-click the tray icon and
-choose **Advanced → Dictation key**.
+drops the recording.
+
+To dictate with another key, open the app window, select **Change dictation key…** and press the
+key you want. It can be a single key such as Copilot, Right Alt or F9, or several together such as
+Ctrl+Shift+D. Other apps don't get that key any more, except for Ctrl, Alt, Shift and Windows. Keys
+that you need for typing work only together with Ctrl, Alt or Windows. Caps Lock and Fn can't be
+used. For no key at all, right-click the tray icon and choose **Advanced → Dictation key → None**.
 
 Passport uses the microphone that Windows has as its default. It opens the microphone when you
 press the key and closes it when you let go. A recording stops by itself after 5 minutes, and
@@ -459,7 +464,7 @@ Terminals are unsupported.
 | You see | Do this |
 |---|---|
 | **Waiting for Passport** | Press any button on the Passport. Keep it within a few metres. To use the keyboard, right-click the tray icon, open **Advanced** and turn on **Type directly** and a **Dictation key**. |
-| Right Ctrl does nothing | Your keyboard may not have the key. Choose **Ctrl+Win** under **Advanced → Dictation key**. |
+| Right Ctrl does nothing | Your keyboard may not have the key. Select **Change dictation key…** in the app window and press another one. |
 | **This PC's microphone gives no sound** | Turn the microphone on in **Settings > System > Sound**, or with the key on your keyboard. |
 | **Passport can't use this PC's microphone** | Turn on **Let desktop apps access your microphone** in **Settings > Privacy & security > Microphone**. |
 | Ctrl+Alt+Space does nothing | Another program may use it. Passport says so when it starts. Close that program and start Passport again. |

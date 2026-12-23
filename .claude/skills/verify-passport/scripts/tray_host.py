@@ -587,15 +587,18 @@ class SpareHotkey(passport.AskHotkey):
 class SpareKeyboard(bridge_keyboard.Keyboard):
     """The real key rules on their own thread. Its keys come from verify.py, not from Windows."""
 
-    KEYS = {"ctrl_right": (0xA3,), "ctrl_win": (0xA2, 0x5B)}
+    TAKEN = ((0x400C, 0x86),)  # Windows itself has the Copilot key
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.held: set = set()
         HOLDER["keyboard"] = self
 
-    def _register(self, _key_id, _modifiers, _vk) -> bool:
-        return True  # never takes a shortcut from the user's own Passport
+    def _register(self, _key_id, modifiers, vk) -> bool:
+        return (modifiers, vk) not in self.TAKEN  # never takes a shortcut from the user's own Passport
+
+    def _set_hook(self, on) -> bool:
+        return on
 
     def _unregister(self, _key_id) -> None:
         pass
@@ -610,25 +613,33 @@ class SpareKeyboard(bridge_keyboard.Keyboard):
         record("keys", pressed="the key that keeps Start closed")
 
     def press(self, key: str, down: bool) -> None:
-        """key: dictate, ask, escape or a letter. Returns when the rules have seen it."""
+        """key: dictate, ask, escape, a letter, or codes like 91+16+134. Returns when the rules
+        have seen it."""
         done = threading.Event()
 
         def work() -> None:
             if key == "dictate":
-                for vk in self.KEYS.get(self._dictation, (0xA3,)):
-                    self.one(vk, down)
+                self.together([min(part) for part in self._chord.parts], down)
             elif key == "ask":
                 for vk in (0xA2, 0xA4, 0x20) if down else (0x20, 0xA4, 0xA2):
                     self.one(vk, down)
+            elif key.replace("+", "").isdigit():
+                self.together([int(code) for code in key.split("+")], down)
             else:
                 self.one(0x1B if key == "escape" else ord(key.upper()), down)
-            done.set()
+            self.call(done.set)  # after what the hook put in line
 
         self.call(work)
         if not done.wait(5):
             raise RuntimeError("the keyboard thread doesn't answer")
 
+    def together(self, codes: list, down: bool) -> None:
+        for vk in codes if down else codes[::-1]:
+            self.one(vk, down)
+
     def one(self, vk: int, down: bool) -> None:
+        if self._hook and self.on_hooked(vk, down):
+            return
         self.held.add(vk) if down else self.held.discard(vk)
         if down and vk == 0x20 and {0xA2, 0xA4} <= self.held:
             if self._hotkeys.get(bridge_keyboard.ASK_ID):

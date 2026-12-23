@@ -5,11 +5,11 @@ import time
 import unittest
 from unittest import mock
 
-from bridge import controls, pc_mic
+from bridge import chord, controls, pc_mic, raw_config
 from bridge.arrays import np
 from bridge.gestures import ESCAPE, SPACE, Gestures, State
 from bridge.keyboard import (
-    ASK_ID, VK_LCONTROL, VK_LWIN, VK_NOTHING, VK_RCONTROL, Keyboard, key_of,
+    ASK_ID, DICTATION_ID, VK_LCONTROL, VK_LWIN, VK_NOTHING, VK_RCONTROL, Keyboard, key_of,
 )
 from bridge.pc_voice import MUTED_TEXT, PcVoice
 
@@ -42,14 +42,26 @@ class FakeKeyboard(Keyboard):
         self.locked = False
         self.altgr = False
         self.timer = False
+        self.taken = ()
+        self.hooks = []
         super().__init__(self.actions, clock=lambda: self.now, **settings)
 
     def _register(self, key_id, modifiers, vk):
+        if (modifiers & 0xF, vk) in self.taken:
+            return False
         self.claimed[key_id] = (modifiers, vk)
         return True
 
     def _unregister(self, key_id):
         self.claimed.pop(key_id)
+
+    def _set_hook(self, on):
+        self.hooks.append(on)
+        return on
+
+    def call(self, work):
+        work()
+        self._settle()
 
     def _is_down(self, vk):
         return vk in self.held
@@ -70,10 +82,14 @@ class FakeKeyboard(Keyboard):
         self.timer = on
 
     def down(self, vk):
+        if self._hook and self.on_hooked(vk, True):
+            return
         self.held.add(vk)
         self.on_key(vk, True)
 
     def up(self, vk):
+        if self._hook and self.on_hooked(vk, False):
+            return
         self.held.discard(vk)
         self.on_key(vk, False)
 
@@ -309,6 +325,241 @@ class CtrlWin(unittest.TestCase):
         self.keys.on_key(VK_NOTHING, False)
         self.keys.wait(1)
         self.assertEqual(self.keys.did, ["arm", "no start menu", "dictate"])
+
+
+def keyboard_with(key, taken=()):
+    keys = FakeKeyboard(dictation=None)
+    keys.taken = taken
+    keys.configure(dictation=key)
+    return keys
+
+
+class OwnKey(unittest.TestCase):
+    """A dictation key that the user picked."""
+
+    F9, D, SHIFT, ALT, RIGHT_ALT, F23 = 0x78, 0x44, 0xA0, 0xA4, 0xA5, 0x86
+    COPILOT = (12, 0x86)
+
+    def test_a_single_key_dictates_and_reaches_no_other_app(self):
+        keys = keyboard_with("120")
+        self.assertIn((0x4000, self.F9), keys.claimed.values())
+        self.assertEqual(keys.hooks, [])
+        keys.down(self.F9)
+        keys.wait(1)
+        keys.up(self.F9)
+        self.assertEqual(keys.did, ["arm", "dictate", "finish"])
+        self.assertFalse(keys.timer)
+
+    def test_two_taps_of_it_are_hands_free(self):
+        keys = keyboard_with("120")
+        keys.tap(self.F9)
+        keys.tap(self.F9)
+        keys.wait(5)
+        self.assertEqual(keys.did, ["arm", "dictate"])
+        keys.tap(self.F9)
+        self.assertEqual(keys.did, ["finish"])
+
+    def test_a_key_that_only_the_hotkey_told_about(self):
+        keys = keyboard_with("17+16+68")
+        keys.held |= {VK_LCONTROL, self.SHIFT, self.D}  # the news about Ctrl and Shift comes late
+        keys.on_hotkey(DICTATION_ID)
+        keys.on_key(VK_LCONTROL, True)
+        keys.on_key(self.SHIFT, True)
+        keys.on_key(self.D, True)
+        keys.wait(1)
+        self.assertEqual(keys.did, ["arm", "dictate"])
+        keys.up(self.D)
+        self.assertEqual(keys.did, ["finish"])
+
+    def test_a_hotkey_that_comes_after_the_tap_starts_nothing(self):
+        keys = keyboard_with("120")
+        keys.tap(self.F9)
+        keys.on_hotkey(DICTATION_ID)
+        keys.wait(1)
+        self.assertEqual(keys.did, ["arm", "disarm"])
+
+    def test_letting_go_of_ctrl_first_types_no_letter(self):
+        keys = keyboard_with("17+16+68")
+        for key in (VK_LCONTROL, self.SHIFT, self.D):
+            keys.down(key)
+        keys.wait(1)
+        keys.up(VK_LCONTROL)
+        self.assertEqual(keys.did, ["arm", "dictate", "finish"])
+        self.assertIn((4, self.D), keys.claimed.values())
+        self.assertIn((0, self.D), keys.claimed.values())
+        keys.up(self.SHIFT)
+        keys.up(self.D)
+        self.assertEqual(set(keys.claimed), {DICTATION_ID})
+        self.assertFalse(keys.timer)
+
+    def test_a_lost_release_gives_the_letter_back(self):
+        keys = keyboard_with("17+16+68")
+        for key in (VK_LCONTROL, self.SHIFT, self.D):
+            keys.down(key)
+        keys.wait(1)
+        keys.held.clear()
+        keys.wait(0.2)
+        self.assertEqual(set(keys.claimed), {DICTATION_ID})
+        self.assertEqual(keys.did[-1], "finish")
+
+    def test_the_letter_alone_is_a_letter(self):
+        keys = keyboard_with("17+16+68")
+        keys.tap(self.D)
+        keys.wait(1)
+        self.assertEqual(keys.did, [])
+        self.assertEqual(set(keys.claimed), {DICTATION_ID})
+
+    def test_the_copilot_key_works_though_windows_has_it(self):
+        keys = keyboard_with("91+16+134", taken=[self.COPILOT])
+        self.assertEqual(keys.hooks, [True])
+        for key in (VK_LWIN, self.SHIFT, self.F23):
+            keys.down(key)
+        self.assertNotIn(self.F23, keys.held)  # Windows never hears of it
+        keys.wait(2)
+        self.assertEqual(keys.did, ["arm", "no start menu", "dictate"])
+        for key in (self.F23, self.SHIFT, VK_LWIN):
+            keys.up(key)
+        self.assertEqual(keys.did, ["finish"])
+
+    def test_two_taps_of_the_copilot_key_are_hands_free(self):
+        keys = keyboard_with("91+16+134", taken=[self.COPILOT])
+        for _ in range(2):
+            for key in (VK_LWIN, self.SHIFT, self.F23):
+                keys.down(key)
+            keys.wait(0.05)
+            for key in (self.F23, self.SHIFT, VK_LWIN):
+                keys.up(key)
+            keys.wait(0.05)
+        keys.wait(3)
+        self.assertEqual([did for did in keys.did if did != "no start menu"], ["arm", "dictate"])
+
+    def test_the_hook_leaves_every_other_key_alone(self):
+        keys = keyboard_with("91+16+134", taken=[self.COPILOT])
+        for key in (LETTER_C, VK_LWIN, self.SHIFT, ESCAPE):
+            self.assertFalse(keys.on_hooked(key, True))
+            self.assertFalse(keys.on_hooked(key, False))
+        self.assertFalse(keys.on_hooked(self.F23, True))  # without Windows and Shift
+
+    def test_a_hook_that_windows_took_away_comes_back_and_no_word_is_lost(self):
+        keys = keyboard_with("91+16+134", taken=[self.COPILOT])
+        for key in (VK_LWIN, self.SHIFT, self.F23):  # nothing asks the hook
+            keys.held.add(key)
+            keys.on_raw(key, True)
+        keys.wait(2)
+        for key in (self.F23, self.SHIFT, VK_LWIN):
+            keys.held.discard(key)
+            keys.on_raw(key, False)
+        self.assertEqual(keys.did, ["arm", "no start menu", "dictate", "finish"])
+        self.assertEqual(keys.hooks, [True, False, True])
+
+    def test_raw_input_does_not_repeat_what_the_hook_told(self):
+        keys = keyboard_with("91+16+134", taken=[self.COPILOT])
+        for key in (VK_LWIN, self.SHIFT, self.F23):
+            keys.down(key)
+        keys.on_raw(self.F23, True)
+        keys.wait(1)
+        keys.up(self.F23)
+        keys.on_raw(self.F23, True)  # late
+        keys.on_raw(self.F23, False)
+        keys.wait(1)
+        self.assertEqual(keys.did, ["arm", "no start menu", "dictate", "finish"])
+        self.assertEqual(keys.hooks, [True])
+
+    def test_another_choice_takes_the_hook_away(self):
+        keys = keyboard_with("91+16+134", taken=[self.COPILOT])
+        keys.configure(dictation="ctrl_win")
+        self.assertEqual(keys.hooks, [True, False])
+        self.assertEqual(keys.claimed, {})
+
+    def test_right_alt_works_where_it_is_altgr(self):
+        keys = keyboard_with("165")
+        for _ in range(2):
+            keys.down(VK_LCONTROL)  # Windows presses this one
+            keys.down(self.RIGHT_ALT)
+            keys.wait(0.05)
+            keys.up(VK_LCONTROL)
+            keys.up(self.RIGHT_ALT)
+        self.assertEqual([did for did in keys.did if did != "no start menu"], ["arm", "dictate"])
+
+    def test_the_request_keys_still_work_with_space_in_the_dictation_key(self):
+        keys = keyboard_with("17+32")
+        keys.configure(ask=False)
+        keys.configure(ask=True)
+        keys.chord()
+        keys.wait(0.05)
+        keys.up(SPACE)
+        self.assertEqual(keys.did, ["look", "open_box"])
+
+
+class Record(unittest.TestCase):
+    """The user presses the keys to pick them."""
+
+    def setUp(self):
+        self.keys = FakeKeyboard()
+        self.heard = []
+        self.keys.record(lambda pressed, up: self.heard.append((set(pressed), up)))
+
+    def test_keys_together_come_as_one_and_reach_no_app(self):
+        for key in (VK_LCONTROL, VK_LWIN, 0x78):
+            self.keys.down(key)
+        self.assertEqual(self.keys.held, set())
+        for key in (0x78, VK_LCONTROL, VK_LWIN):
+            self.keys.up(key)
+        self.assertEqual(self.heard[2], ({VK_LCONTROL, VK_LWIN, 0x78}, False))
+        self.assertEqual(self.heard[-1], ({VK_LCONTROL, VK_LWIN, 0x78}, True))
+        self.assertEqual(self.keys.did, [])
+
+    def test_the_next_press_starts_again(self):
+        self.keys.tap(LETTER_C)
+        self.keys.tap(0x78)
+        self.assertEqual(self.heard[-1], ({0x78}, True))
+
+    def test_the_old_key_does_not_dictate_meanwhile_and_does_afterwards(self):
+        self.keys.tap(VK_RCONTROL, 1)
+        self.assertEqual(self.keys.did, [])
+        self.keys.record(None)
+        self.assertEqual(self.keys.hooks, [True, False])
+        self.keys.down(VK_RCONTROL)
+        self.keys.wait(1)
+        self.assertEqual(self.keys.did, ["arm", "dictate"])
+
+    def test_it_ends_by_itself(self):
+        self.keys.wait(31)
+        self.assertEqual(self.heard, [(set(), True)])
+        self.assertEqual(self.keys.hooks, [True, False])
+        self.assertFalse(self.keys.timer)
+
+    def test_a_key_that_was_down_before_goes_up_for_its_app(self):
+        self.assertFalse(self.keys.on_hooked(0x0D, False))
+
+
+class Chords(unittest.TestCase):
+    def test_what_the_user_pressed_gets_the_name_on_the_key(self):
+        for pressed, spec, name in (
+            ({0xA3}, "ctrl_right", "Right Ctrl"),
+            ({0xA3, 0x5B}, "ctrl_win", "Ctrl+Win"),
+            ({0x5B, 0xA0, 0x86}, "91+16+134", "Copilot"),
+            ({0xA5}, "165", "Right Alt"),
+            ({0x78}, "120", "F9"),
+            ({0xA2, 0xA1, 0x44}, "17+16+68", "Ctrl+Shift+D"),
+        ):
+            with self.subTest(name):
+                self.assertEqual(chord.spec_of(pressed), spec)
+                self.assertEqual(chord.name_of(spec), name)
+                self.assertEqual(chord.problem(spec), "")
+                self.assertTrue(chord.parse(spec).complete(pressed))
+
+    def test_keys_that_would_get_in_the_way_are_refused(self):
+        for pressed in ({0x44}, {0xA0, 0x44}, {0x20}, {0x14}, {ESCAPE}, {0xA2, 0x56}, {0xA4, 0x09},
+                        {0xA2, 0xA4, 0x20}, {0x44, 0x46}):
+            with self.subTest(pressed):
+                self.assertTrue(chord.problem(chord.spec_of(pressed)))
+
+    def test_a_setting_nobody_can_use_is_the_default(self):
+        for saved in ("", "17+17", "0", "999", "x", "68", 5, None, ["120"]):
+            with self.subTest(saved):
+                self.assertEqual(raw_config.dictation_key({"dictation_key": saved}), "ctrl_right")
+        self.assertEqual(raw_config.dictation_key({"dictation_key": "120"}), "120")
 
 
 class RequestKeys(unittest.TestCase):

@@ -341,7 +341,7 @@ class FakeUi:
     def show_home(self, view, actions):
         self.homes.append((view, actions))
 
-    def show_setup(self, on_paired, on_closed):
+    def show_setup(self, on_paired, on_closed, *, choose_key=None):
         self.setups.append((on_paired, on_closed))
 
     def status_changed(self, view):
