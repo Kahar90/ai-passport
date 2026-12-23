@@ -119,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=False,
         help=(
-            "direct mode: reuse Minutes' worker while on AC power "
+            "direct mode: keep Minutes' worker loaded and work while the user talks "
             "(on by default in the tray app)"
         ),
     )

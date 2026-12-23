@@ -59,7 +59,7 @@ Passport and chooses **Pair a computer**.
 ```powershell
 $dir = Join-Path "$env:USERPROFILE\Downloads" ("ai-passport-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
-$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.19.0"
+$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.19.1"
 $files = "Passport.exe", "ai-passport-firmware.bin"
 foreach ($file in ($files + "SHA256SUMS.txt")) {
 	Invoke-WebRequest "$base/$file" -OutFile "$dir\$file"
@@ -182,11 +182,10 @@ The install is done when these three things are true:
 - The state line shows `screen=READY`, `radio=3`, and `hosts=1`. For a
   browser flash, confirm the ready screen and a successful paste instead.
 
-For fast dictation, plug in the computer, keep **Type directly** selected
-and ask the user to dictate for 20 seconds. Look for a new `fast_segments`
-event in the log. If you see `fast_fallback` or no fast event, recheck the
-model, GPU (Vulkan0), and language settings. Report standard dictation
-separately from fast dictation. Show the user **Remember spelling** in the
+For fast dictation, keep **Type directly** selected and ask the user to
+dictate for 20 seconds. Look for a new `fast_segments` event in the log. If you
+see `fast_fallback` or no fast event, recheck the model, GPU (Vulkan0), and
+language settings. Report standard dictation separately from fast dictation. Show the user **Remember spelling** in the
 tray menu for adding a selected word to Minutes' **Custom Words**.
 
 The setup copies the app to `%LOCALAPPDATA%\Programs\Passport`. The app adds a
@@ -385,6 +384,8 @@ numbers, never the user's words. It's safe to read and quote.
   `bridge/keyboard.py` puts in a hook. Every key on the PC waits for a hook, so do nothing in it but
   decide, and leave the work to `call()`.
 - Windows has no news about a key that a hook kept: `GetAsyncKeyState` says it is up.
+- A pressed Copilot key can open Search and take the focus although the hook kept the key. So the
+  key picker finishes a press that began in it, whatever is in front.
 - Raw Input has one target window per process for the keyboard. A second `RegisterRawInputDevices`
   call for it takes the dictation key away from `bridge/keyboard.py`.
 - Run the tests with `python checks/run_all.py`: all of them in about 30 seconds. It runs a file
@@ -432,6 +433,9 @@ numbers, never the user's words. It's safe to read and quote.
   save that: Windows then shows it in use, and Bluetooth headphones drop to call quality.
 - The graphics card slows its clock after a second without work, and speech then takes twice as
   long. `_keep_awake()` in `bridge/fast.py` gives it silence to work on, only while the user talks.
+- Fast dictation costs no more battery than the full pass, which loads the model anew each time:
+  about 66 J against 57 J for 9 s of speech (package power, one Intel laptop on mains). A loaded
+  model at rest used no CPU time. So don't turn it off on battery.
 - Reopening a Hermes chat (`session.resume`) takes Hermes 0.1 to 0.6 seconds, and longest right
   after an answer. A chat stays open on its connection, so `DesktopGateway` asks a follow-up
   without it, and `prepare()` makes the next new chat while the user still types. Hermes hides

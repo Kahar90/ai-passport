@@ -160,10 +160,9 @@ Minutes:
 
 ### Fast local dictation
 
-Leave **Type directly** selected. With external power, Minutes 0.9.11 and
-the [supported Qwen and GPU settings](SETUP.md#2-know-which-speech-model-you-want), the tray
-app starts processing ▲ audio during speech. It pastes once after release
-and keeps the speech model loaded for 30 idle minutes. On battery, with
+Leave **Type directly** selected. With Minutes 0.9.11 and the
+[supported Qwen and GPU settings](SETUP.md#2-know-which-speech-model-you-want), the tray app starts processing ▲ audio during speech. It pastes once after release
+and keeps the speech model loaded for 30 idle minutes, also on battery. With
 unsupported settings, or if the worker fails, Passport uses the complete
 recording. No API key is needed.
 

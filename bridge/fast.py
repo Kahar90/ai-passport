@@ -1,4 +1,4 @@
-"""Opt-in fast local dictation for direct mode on known AC power.
+"""Opt-in fast local dictation for direct mode.
 
 A single reusable Minutes worker is owned by :class:`FastDictation` and driven
 from one dedicated serial background thread, so BLE callbacks only append
@@ -10,11 +10,9 @@ the pipeline can retry the original full recording.
 
 from __future__ import annotations
 
-import ctypes
 import math
 import queue
 import re
-import sys
 import threading
 import time
 from typing import Any, Callable, List, Optional, Set, Tuple
@@ -32,7 +30,6 @@ from .worker import (
 
 # Loading the model takes over 2 seconds. It holds about 2 GB of the graphics card's memory.
 IDLE_EXPIRE_SECONDS = 1800.0
-POWER_CHECK_INTERVAL = 5.0
 # A graphics card that rests for over a second takes twice as long for the next text. So it
 # gets a moment of silence to work on now and then, only while the user talks.
 KEEP_AWAKE_SECONDS = 0.8
@@ -57,7 +54,7 @@ MAX_FAST_RESULT_CHARS = MAX_TEXT_CHARS
 
 # Why a session fell back to the full-file pass; logged as `fast_fallback <code>`.
 FAIL_UNKNOWN = 0
-FAIL_POWER = 1
+# 1 meant that the PC was not plugged in. Fast dictation needs that no more.
 FAIL_SETTINGS = 2
 FAIL_WORKER_LOAD = 3
 FAIL_DECODE = 4
@@ -69,45 +66,6 @@ FAIL_BAD_OUTPUT = 9
 FAIL_EMPTY_RESULT = 10
 FAIL_TIMEOUT = 11
 FAIL_INTERNAL = 12
-
-
-class _SystemPowerStatus(ctypes.Structure):
-    _fields_ = [
-        ("ACLineStatus", ctypes.c_ubyte),
-        ("BatteryFlag", ctypes.c_ubyte),
-        ("BatteryLifePercent", ctypes.c_ubyte),
-        ("SystemStatusFlag", ctypes.c_ubyte),
-        ("BatteryLifeTime", ctypes.c_ulong),
-        ("BatteryFullLifeTime", ctypes.c_ulong),
-    ]
-
-
-_POWER_API: Any = None
-
-
-def read_ac_power() -> Optional[bool]:
-    """Return True on known AC, False on battery, None when unknown."""
-
-    if sys.platform != "win32":
-        return None
-    global _POWER_API
-    try:
-        if _POWER_API is None:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            function = kernel32.GetSystemPowerStatus
-            function.argtypes = [ctypes.POINTER(_SystemPowerStatus)]
-            function.restype = ctypes.c_int
-            _POWER_API = function
-        status = _SystemPowerStatus()
-        if not _POWER_API(ctypes.byref(status)):
-            return None
-        if status.ACLineStatus == 1:
-            return True
-        if status.ACLineStatus == 0:
-            return False
-        return None
-    except Exception:
-        return None
 
 
 def _quietest_boundary(levels: List[float], minimum: int) -> int:
@@ -443,12 +401,10 @@ class FastDictation:
         *,
         decoder_factory: Optional[Callable[[], Any]] = None,
         settings_loader: Optional[Callable[[], Optional[WorkerSettings]]] = None,
-        power_check: Optional[Callable[[], Optional[bool]]] = None,
         worker_factory: Optional[Callable[[str], Any]] = None,
         clock: Optional[Callable[[], float]] = None,
         idle_seconds: Optional[float] = None,
         keep_awake_seconds: float = KEEP_AWAKE_SECONDS,
-        power_interval: Optional[float] = None,
         min_segment_seconds: Optional[float] = None,
         pause_seconds: Optional[float] = None,
         max_segment_seconds: Optional[float] = None,
@@ -458,8 +414,6 @@ class FastDictation:
             raise ValueError("exe must be a non-empty string")
         if idle_seconds is None:
             idle_seconds = IDLE_EXPIRE_SECONDS
-        if power_interval is None:
-            power_interval = POWER_CHECK_INTERVAL
         if min_segment_seconds is None:
             min_segment_seconds = MIN_SEGMENT_SECONDS
         if pause_seconds is None:
@@ -470,7 +424,6 @@ class FastDictation:
             quiet_rms = QUIET_RMS_THRESHOLD
         for name, value in (
             ("idle_seconds", idle_seconds),
-            ("power_interval", power_interval),
             ("min_segment_seconds", min_segment_seconds),
             ("pause_seconds", pause_seconds),
             ("max_segment_seconds", max_segment_seconds),
@@ -481,8 +434,8 @@ class FastDictation:
             number = float(value)
             if not math.isfinite(number) or number < 0.0:
                 raise ValueError(f"{name} must be non-negative")
-        if float(idle_seconds) == 0.0 or float(power_interval) == 0.0:
-            raise ValueError("intervals must be positive")
+        if float(idle_seconds) == 0.0:
+            raise ValueError("idle_seconds must be positive")
         if float(min_segment_seconds) <= 0.0 or float(pause_seconds) <= 0.0:
             raise ValueError("segment timings must be positive")
         if float(max_segment_seconds) < float(min_segment_seconds):
@@ -490,11 +443,9 @@ class FastDictation:
         self._exe = exe
         self._decoder_factory = decoder_factory or create_opus_decoder
         self._settings_loader = settings_loader or load_worker_settings
-        self._power_check = power_check or read_ac_power
         self._worker_factory = worker_factory or (lambda path: TranscriptWorker(path))
         self._clock = clock or time.monotonic
         self._idle_seconds = float(idle_seconds)
-        self._power_interval = float(power_interval)
         self._min_segment_seconds = float(min_segment_seconds)
         self._pause_seconds = float(pause_seconds)
         self._max_segment_seconds = float(max_segment_seconds)
@@ -515,7 +466,6 @@ class FastDictation:
         self._worker_loaded = False
         self._active_sessions: Set[FastSession] = set()
         self._last_used = 0.0
-        self._next_power_check = 0.0
 
     @property
     def warm(self) -> bool:
@@ -577,17 +527,6 @@ class FastDictation:
             self._active_sessions.discard(session)
             self._last_used = now
 
-    def _power_status(self) -> Optional[bool]:
-        try:
-            value = self._power_check()
-        except Exception:
-            return None
-        if value is True:
-            return True
-        if value is False:
-            return False
-        return None
-
     def _next_timeout(self) -> Optional[float]:
         now = self._clock()
         with self._lock:
@@ -596,12 +535,12 @@ class FastDictation:
             last_used = self._last_used
         if not warm:
             return None
-        deadlines = [self._next_power_check - now]
+        deadlines = []
         if active and self._worker_loaded and not self._ending():
             deadlines.append(self._last_run + self._keep_awake_seconds - now)
         if not active:
             deadlines.append(last_used + self._idle_seconds - now)
-        return max(0.0, min(deadlines))
+        return max(0.0, min(deadlines)) if deadlines else None
 
     def _loop(self) -> None:
         try:
@@ -619,9 +558,7 @@ class FastDictation:
                 session = item[1] if len(item) > 1 else None
                 try:
                     if kind == "warm":
-                        self._load_model(
-                            self._load_settings(), self._stop_loading, self._poll_power
-                        )
+                        self._load_model(self._load_settings(), self._stop_loading)
                     elif kind == "prepare" and isinstance(session, FastSession):
                         self._prepare_session(session)
                     elif kind == "drain" and isinstance(session, FastSession):
@@ -645,11 +582,6 @@ class FastDictation:
             last_used = self._last_used
         if not warm:
             return
-        if now >= self._next_power_check:
-            self._next_power_check = now + self._power_interval
-            if self._power_status() is not True:
-                self._lose_power()
-                return
         if active and now - self._last_run >= self._keep_awake_seconds and not self._ending():
             self._keep_awake()
         if not active and now - last_used >= self._idle_seconds:
@@ -667,43 +599,16 @@ class FastDictation:
         if worker is None:
             return
         try:
-            worker.transcribe(
-                SILENCE, audio_seconds=0.3, cancel_event=self._stop_loading, poll=self._poll_power
-            )
+            worker.transcribe(SILENCE, audio_seconds=0.3, cancel_event=self._stop_loading)
         except Exception:
             self._close_worker()
         self._last_run = self._clock()
-
-    def _mark_power_lost(self) -> None:
-        with self._lock:
-            sessions = list(self._active_sessions)
-        for session in sessions:
-            session.fail(FAIL_POWER)
-
-    def _lose_power(self) -> None:
-        self._close_worker()
-        self._mark_power_lost()
 
     def _fail_session(self, session: FastSession, reason: int) -> None:
         if session.is_terminal():
             return
         self._close_worker()
         session.fail(reason)
-
-    def _poll_worker_io(self, session: FastSession) -> None:
-        if not session.is_terminal():
-            self._poll_power()
-
-    def _poll_power(self) -> None:
-        now = self._clock()
-        with self._lock:
-            warm = self._worker is not None
-        if not warm:
-            return
-        if now >= self._next_power_check:
-            self._next_power_check = now + self._power_interval
-            if self._power_status() is not True:
-                self._lose_power()
 
     def _close_worker(self) -> None:
         with self._lock:
@@ -735,15 +640,10 @@ class FastDictation:
             return None
         return settings
 
-    def _load_model(
-        self,
-        settings: Any,
-        cancel_event: Optional[threading.Event],
-        poll: Optional[Callable[[], None]],
-    ) -> bool:
-        """Have the worker hold the model. False without mains power or settings."""
+    def _load_model(self, settings: Any, cancel_event: threading.Event) -> bool:
+        """Have the worker hold the model. False without settings, or when Passport quits."""
 
-        if settings is None or self._power_status() is not True:
+        if settings is None:
             return False
         model_path = settings.model_path
         gpu_device = getattr(settings, "gpu_device", None)
@@ -769,26 +669,16 @@ class FastDictation:
             if closing:
                 worker.close()
                 return False
-            worker.ensure_loaded(
-                model_path, gpu_device=gpu_device, cancel_event=cancel_event, poll=poll
-            )
-            if self._power_status() is not True:
-                self._close_worker()
-                return False
+            worker.ensure_loaded(model_path, gpu_device=gpu_device, cancel_event=cancel_event)
             with self._lock:
                 self._worker_loaded = True
         now = self._clock()
         with self._lock:
             self._last_used = now
-            self._next_power_check = now + self._power_interval
         return True
 
     def _prepare_session(self, session: FastSession) -> None:
         if session.is_terminal():
-            return
-        if self._power_status() is not True:
-            self._close_worker()
-            session.fail(FAIL_POWER)
             return
         settings = self._load_settings()
         if settings is None:
@@ -798,11 +688,8 @@ class FastDictation:
         if session.is_terminal():
             return
         try:
-            if not self._load_model(
-                settings, session.cancel_event, lambda: self._poll_worker_io(session)
-            ):
-                self._close_worker()
-                session.fail(FAIL_POWER)
+            if not self._load_model(settings, session.cancel_event):
+                session.fail(FAIL_INTERNAL)
                 return
             session.prepare_ready(settings.model_path, tuple(settings.vocabulary))
         except Exception:
@@ -814,12 +701,6 @@ class FastDictation:
         for frame in frames:
             if session.is_terminal():
                 return False
-            now = self._clock()
-            if now >= self._next_power_check:
-                self._next_power_check = now + self._power_interval
-                if self._power_status() is not True:
-                    self._lose_power()
-                    return False
             decoder = session._decoder
             if decoder is None:
                 self._fail_session(session, FAIL_DECODE)
@@ -1011,11 +892,6 @@ class FastDictation:
     def _recognize(self, session: FastSession, pcm_s16: bytes) -> Optional[str]:
         if session.is_terminal():
             return None
-        if self._power_status() is not True:
-            self._lose_power()
-            if not session.is_terminal():
-                session.fail(FAIL_POWER)
-            return None
         if not session.is_ready():
             self._fail_session(session, FAIL_WORKER)
             return None
@@ -1038,7 +914,6 @@ class FastDictation:
                 vocabulary=session._vocabulary,
                 audio_seconds=audio_seconds,
                 cancel_event=session.cancel_event,
-                poll=lambda: self._poll_worker_io(session),
             )
         except Exception:
             self._close_worker()
@@ -1161,7 +1036,5 @@ __all__ = [
     "MAX_SEGMENT_SECONDS",
     "MIN_SEGMENT_SECONDS",
     "PAUSE_SECONDS",
-    "POWER_CHECK_INTERVAL",
     "QUIET_RMS_THRESHOLD",
-    "read_ac_power",
 ]

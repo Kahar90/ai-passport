@@ -40,5 +40,5 @@ Preconditions:
 - The voice is the Windows default voice and the model is real. Compare the meaning or use a plain sentence. Names and numbers can come out differently. Pass `--wav FILE` for an exact recording.
 - `pasted` means the text reached the stand-in document. It doesn't prove Ctrl+V in another app.
 - To see `Recording`, run `v shot` from a second call while `speak` is still running. The `Typed` pill hides after a moment.
-- `event fast_segments` means the fast path ran, which needs mains power and a supported GPU. Without it, the result is the same but slower. Neither is a failure.
+- `event fast_segments` means the fast path ran, which needs a supported GPU. Without it, the result is the same but slower. Neither is a failure.
 - The first dictation after a restart loads the model and takes longer.

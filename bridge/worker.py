@@ -524,24 +524,12 @@ class TranscriptWorker:
         self,
         deadline: float,
         cancel_event: Optional[threading.Event],
-        poll: Optional[Callable[[], None]],
         timeout_message: str,
     ) -> None:
         if self._interrupt.is_set():
             self._kill_current()
             raise WorkerCancelled("worker interrupted")
         if cancel_event is not None and cancel_event.is_set():
-            self._kill_current()
-            raise WorkerCancelled("worker cancelled")
-        if poll is not None:
-            try:
-                poll()
-            except Exception as exc:
-                self._kill_current()
-                raise WorkerCancelled("worker cancelled") from exc
-        if self._interrupt.is_set() or (
-            cancel_event is not None and cancel_event.is_set()
-        ):
             self._kill_current()
             raise WorkerCancelled("worker cancelled")
         if time.monotonic() >= deadline:
@@ -555,7 +543,6 @@ class TranscriptWorker:
         *,
         timeout: float,
         cancel_event: Optional[threading.Event],
-        poll: Optional[Callable[[], None]],
     ) -> dict:
         if self._closed:
             raise WorkerError("worker is closed")
@@ -595,7 +582,7 @@ class TranscriptWorker:
         deadline = time.monotonic() + timeout
         while not write_done.is_set():
             self._check_controls(
-                deadline, cancel_event, poll, "worker write timed out"
+                deadline, cancel_event, "worker write timed out"
             )
             remaining = max(0.0, deadline - time.monotonic())
             write_done.wait(min(self._poll_interval, remaining) or 0.001)
@@ -604,7 +591,7 @@ class TranscriptWorker:
             raise WorkerError("worker write failed")
 
         while True:
-            self._check_controls(deadline, cancel_event, poll, "worker timed out")
+            self._check_controls(deadline, cancel_event, "worker timed out")
             remaining = deadline - time.monotonic()
             wait = min(self._poll_interval, max(remaining, 0.001))
             try:
@@ -632,7 +619,6 @@ class TranscriptWorker:
     def _ensure_started(
         self,
         cancel_event: Optional[threading.Event],
-        poll: Optional[Callable[[], None]],
     ) -> None:
         if self._process is None or not self.alive():
             if self._process is not None:
@@ -644,7 +630,6 @@ class TranscriptWorker:
                 b"",
                 timeout=self._hello_timeout,
                 cancel_event=cancel_event,
-                poll=poll,
             )
             self._check_error(response)
             hello = response.get("Hello")
@@ -663,7 +648,7 @@ class TranscriptWorker:
             self._hello_done = True
 
     def start(self) -> None:
-        self._ensure_started(None, None)
+        self._ensure_started(None)
 
     def ensure_loaded(
         self,
@@ -671,14 +656,13 @@ class TranscriptWorker:
         *,
         gpu_device: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
-        poll: Optional[Callable[[], None]] = None,
     ) -> None:
         if not isinstance(model_path, str) or not model_path:
             raise WorkerError("model path must be a non-empty string")
         if not os.path.isabs(model_path):
             raise WorkerError("model path must be absolute")
         absolute = os.path.abspath(model_path)
-        self._ensure_started(cancel_event, poll)
+        self._ensure_started(cancel_event)
         if gpu_device is not None and (
             not _gpu_device_ok(gpu_device)
             or json.loads(gpu_device) != json.loads(self._vulkan_key)
@@ -697,7 +681,6 @@ class TranscriptWorker:
             b"",
             timeout=self._load_timeout,
             cancel_event=cancel_event,
-            poll=poll,
         )
         self._check_error(response)
         loaded = response.get("Loaded")
@@ -728,7 +711,6 @@ class TranscriptWorker:
         audio_seconds: Optional[float] = None,
         timeout: Optional[float] = None,
         cancel_event: Optional[threading.Event] = None,
-        poll: Optional[Callable[[], None]] = None,
     ) -> str:
         if not isinstance(pcm_f32_le, (bytes, bytearray, memoryview)):
             raise ValueError("PCM must be bytes")
@@ -762,7 +744,6 @@ class TranscriptWorker:
             pcm,
             timeout=budget,
             cancel_event=cancel_event,
-            poll=poll,
         )
         self._check_error(response)
         transcript = response.get("Transcript")

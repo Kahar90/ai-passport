@@ -15,7 +15,7 @@ from bridge.audio import AudioError
 from bridge.direct import DirectControl, DirectPipeline, DirectSink
 from bridge.room import Room
 from bridge.fast import (
-    FAIL_EMPTY_RESULT, FAIL_POWER, FAIL_WORKER_LOAD, FastDictation, _join_tail,
+    FAIL_EMPTY_RESULT, FAIL_SETTINGS, FAIL_WORKER_LOAD, FastDictation, _join_tail,
 )
 from bridge.status import status_from_direct_event
 from bridge.worker import WorkerCancelled, WorkerError, WorkerSettings
@@ -64,11 +64,9 @@ class FakeWorker:
         self.run_started = threading.Event()
         self.closed_event = threading.Event()
 
-    def ensure_loaded(self, model_path, *, gpu_device=None, cancel_event=None, poll=None):
+    def ensure_loaded(self, model_path, *, gpu_device=None, cancel_event=None):
         self.gpu_device = gpu_device
         self.ensure_calls.append(model_path)
-        if poll is not None:
-            poll()
         if self.load_error is not None:
             raise self.load_error
 
@@ -80,7 +78,6 @@ class FakeWorker:
         audio_seconds=None,
         timeout=None,
         cancel_event=None,
-        poll=None,
     ):
         self.runs.append(
             {
@@ -92,20 +89,13 @@ class FakeWorker:
         )
         self.run_started.set()
         index = len(self.runs)
-        if poll is not None:
-            poll()
         if self.block:
             while not self.release.is_set():
                 if cancel_event is not None and cancel_event.is_set():
                     raise WorkerCancelled("cancelled")
-                if poll is not None:
-                    poll()
                 time.sleep(0.01)
             if cancel_event is not None and cancel_event.is_set():
                 raise WorkerCancelled("cancelled")
-        else:
-            if poll is not None:
-                poll()
         if self.error_on_run is not None and index == self.error_on_run:
             raise self.error or WorkerError("run failed")
         if self.responses is not None and index - 1 < len(self.responses):
@@ -210,7 +200,6 @@ class FastDictationTests(unittest.TestCase):
     def build_engine(
         self,
         *,
-        power_check=None,
         settings_loader=None,
         factory=None,
         **kwargs,
@@ -227,13 +216,11 @@ class FastDictationTests(unittest.TestCase):
         settings_loader = settings_loader or (
             lambda: WorkerSettings(MODEL_PATH, ("KPro",))
         )
-        power_check = power_check or (lambda: True)
-        kwargs.setdefault("keep_awake_seconds", 1e9)  # only its own test wants these runs
+        kwargs.setdefault("keep_awake_seconds", 3600.0)  # only its own test wants these runs
         engine = FastDictation(
             "C:/Apps/Minutes.exe",
             decoder_factory=make_decoder,
             settings_loader=settings_loader,
-            power_check=power_check,
             worker_factory=factory,
             **kwargs,
         )
@@ -300,20 +287,7 @@ class FastDictationTests(unittest.TestCase):
         self.assertGreaterEqual(factory.instances[0].closed, 1)
         self.assertEqual(factory.instances[1].gpu_device, key)
 
-    def test_only_known_ac_with_compatible_settings_uses_worker(self):
-        for power in (False, None):
-            with self.subTest(power=power):
-                factory = WorkerFactory()
-                engine = self.build_engine(
-                    factory=factory, power_check=lambda value=power: value
-                )
-                session, result = self.run_session(engine, speech(3))
-                self.assertIsNone(result)
-                self.assertEqual(factory.instances, [])
-                self.assertFalse(engine.warm)
-                self.assertTrue(session.is_terminal())
-                self.assertFalse(session.is_cancelled())
-
+    def test_only_compatible_settings_use_the_worker(self):
         for loader in (
             lambda: None,
             lambda: (_ for _ in ()).throw(RuntimeError("bad settings")),
@@ -333,9 +307,7 @@ class FastDictationTests(unittest.TestCase):
 
     def test_idle_expiry_closes_worker_and_next_press_reloads(self):
         factory = WorkerFactory()
-        engine = self.build_engine(
-            factory=factory, idle_seconds=0.15, power_interval=5.0
-        )
+        engine = self.build_engine(factory=factory, idle_seconds=0.15)
         _, result = self.run_session(engine, speech(2))
         self.assertEqual(result, "s1")
         worker = factory.instances[0]
@@ -345,86 +317,7 @@ class FastDictationTests(unittest.TestCase):
         self.assertEqual(result, "s1")
         self.assertEqual(len(factory.instances), 2)
 
-    def test_periodic_power_check_closes_worker_on_unplug_or_unknown(self):
-        for off_value in (False, None):
-            with self.subTest(off_value=off_value):
-                state = {"ac": True}
-                calls = []
-
-                def power():
-                    calls.append(state["ac"])
-                    return state["ac"]
-
-                factory = WorkerFactory()
-                engine = self.build_engine(
-                    factory=factory,
-                    power_check=power,
-                    power_interval=0.08,
-                    idle_seconds=10.0,
-                )
-                _, result = self.run_session(engine, speech(2))
-                self.assertEqual(result, "s1")
-                worker = factory.instances[0]
-                self.assertTrue(wait_until(lambda: len(calls) >= 2, 2.0))
-                self.assertEqual(worker.closed, 0)
-                state["ac"] = off_value
-                self.assertTrue(worker.closed_event.wait(2.0))
-                self.assertFalse(engine.warm)
-
-    def test_unplug_while_recording_cancels_active_session(self):
-        state = {"ac": True}
-        factory = WorkerFactory()
-        engine = self.build_engine(
-            factory=factory,
-            power_check=lambda: state["ac"],
-            power_interval=0.05,
-            idle_seconds=10.0,
-        )
-        session = engine.begin_session()
-        session.append(S)
-        self.assertTrue(wait_until(lambda: engine.warm, 2.0))
-        worker = factory.instances[0]
-        state["ac"] = False
-        self.assertTrue(wait_until(session.is_terminal, 2.0))
-        self.assertTrue(worker.closed_event.is_set())
-        session.finalize()
-        self.assertIsNone(session.wait_result(1.0))
-        self.assertTrue(worker.closed_event.wait(2.0))
-
-    def test_unplug_while_continuously_feeding_silence_closes_worker(self):
-        state = {"ac": True}
-        factory = WorkerFactory()
-        engine = self.build_engine(
-            factory=factory,
-            power_check=lambda: state["ac"],
-            power_interval=0.05,
-            idle_seconds=10.0,
-        )
-        session = engine.begin_session()
-        session.append(Z)
-        self.assertTrue(wait_until(lambda: engine.warm, 2.0))
-        worker = factory.instances[0]
-        stop = threading.Event()
-
-        def feed():
-            while not stop.is_set():
-                session.append(Z)
-
-        feeder = threading.Thread(target=feed, daemon=True)
-        feeder.start()
-        try:
-            state["ac"] = False
-            self.assertTrue(wait_until(session.is_terminal, 2.0))
-            self.assertTrue(worker.closed_event.is_set())
-        finally:
-            stop.set()
-            feeder.join(1.0)
-        session.finalize()
-        self.assertIsNone(session.wait_result(1.0))
-        self.assertTrue(worker.closed_event.wait(2.0))
-        self.assertFalse(engine.warm)
-
-    @mock.patch("bridge.fast.AHEAD_FROM_SECONDS", 1e9)
+    @mock.patch("bridge.fast.AHEAD_FROM_SECONDS", 1e9)  # only the cuts matter here
     def test_continuous_speech_runs_early_keeps_every_sample_and_reuses_worker(self):
         engine = self.build_engine()
         session = engine.begin_session()
@@ -715,12 +608,6 @@ class FastDictationTests(unittest.TestCase):
         self.run_session(engine, speech(4))
         worker, = self.factory.instances
         self.assertEqual(worker.ensure_calls, [MODEL_PATH])
-
-    def test_no_model_is_loaded_on_battery(self):
-        engine = self.build_engine(power_check=lambda: False)
-        engine.warm_up()
-        time.sleep(0.1)
-        self.assertEqual(self.factory.instances, [])
 
     def test_ambiguous_boundary_uses_joint_audio_instead_of_deleting_a_word(self):
         for combined in ("We did it before lunch.", "We did it before, before lunch."):
@@ -1109,11 +996,11 @@ class PipelineFastIntegrationTests(unittest.TestCase):
         self.assertEqual(paster.texts, ["POLISHED"])
         self.assertEqual(transcriber.paths, [])
 
-    def test_power_or_fast_failure_uses_original_full_file_path(self):
+    def test_fast_failure_uses_original_full_file_path(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         engine = FastDictationTests.build_engine(
-            self, power_check=lambda: False
+            self, settings_loader=lambda: None
         )
         transcriber = FakeTranscriber("fallback")
         paster = FakePaster()
@@ -1131,7 +1018,7 @@ class PipelineFastIntegrationTests(unittest.TestCase):
         self.assertEqual(paster.texts, ["fallback"])
         self.assertEqual(len(transcriber.paths), 1)
         self.assertEqual(transcriber.existed, [True])
-        self.assertIn(("fast_fallback", FAIL_POWER), statuses)
+        self.assertIn(("fast_fallback", FAIL_SETTINGS), statuses)
         self.assertIsNone(status_from_direct_event("fast_fallback", 0))
         self.assertIn(("pasted", len("fallback")), statuses)
 

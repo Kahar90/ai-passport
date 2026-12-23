@@ -64,11 +64,11 @@ To change any of this later, right-click the Passport tray icon and choose
 **Dictation settings…**. Close that window when you are done. Dictation
 doesn't need it to stay open.
 
-Leave Passport on **Advanced → Type directly**. On external power with the
-settings above and a compatible Vulkan0 device, Passport processes speech as
-you talk and keeps the speech model loaded for 30 idle minutes. On battery or
-with other models or devices, it transcribes after release. Both modes are
-local and need no API key.
+Leave Passport on **Advanced → Type directly**. With the settings above and
+a compatible Vulkan0 device, Passport processes speech as you talk and keeps
+the speech model loaded for 30 idle minutes, also on battery. With other
+models or devices, it transcribes after release. Both modes are local and need
+no API key.
 
 **Already paired with compatible firmware?** Quit the old Passport tray app
 and start the new download. It updates the installed copy by itself. Keep
@@ -308,7 +308,7 @@ see the [README](README.md#use-the-passport).
 | **Select text first** with text selected | Click in the text field again, select the text, and retry. In a terminal, voice editing is off on purpose. |
 | ▼ answers don't show up, or the Passport shows **Hermes is offline** | Run the check in [Set up Hermes](#set-up-hermes) and fix the default model. |
 | Dictation text doesn't appear | Check that there is a speech model. Right-click the tray icon, choose **Dictation settings…** and look under **Models**. |
-| Long sentences still take a while | Plug in, check step 2 and dictate for 20 seconds. Look for `fast_segments` in the log. `fast_fallback` means Passport used the complete recording. The worker requires Vulkan0 and the standard Hugging Face download cache. |
+| Long sentences still take a while | Check step 2 and dictate for 20 seconds. Look for `fast_segments` in the log. `fast_fallback` means Passport used the complete recording. The worker requires Vulkan0 and the standard Hugging Face download cache. |
 
 The app writes a log to `%LOCALAPPDATA%\Passport\bridge.log`. The log holds
 event names and numbers, never your words.
