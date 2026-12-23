@@ -24,7 +24,7 @@ __all__ = [
     "State",
 ]
 
-__version__ = "0.19.1"
+__version__ = "0.20.0"
 
 
 def __getattr__(name: str) -> object:
