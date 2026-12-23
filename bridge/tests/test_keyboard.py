@@ -529,6 +529,12 @@ class Record(unittest.TestCase):
         self.assertEqual(self.keys.hooks, [True, False])
         self.assertFalse(self.keys.timer)
 
+    def test_a_key_that_windows_let_through_goes_up_there_too(self):
+        self.keys.down(VK_LWIN)
+        self.keys.held.add(VK_LWIN)
+        self.assertFalse(self.keys.on_hooked(VK_LWIN, False))  # or Windows holds it for good
+        self.assertEqual(self.heard[-1], ({VK_LWIN}, True))
+
     def test_a_key_that_was_down_before_goes_up_for_its_app(self):
         self.assertFalse(self.keys.on_hooked(0x0D, False))
 

@@ -9,6 +9,9 @@ from . import chord, kit as k
 from .kit import Button, Card
 
 WIDTH = 396
+# The Copilot key can open its own window while it is pressed here. The news about the key and
+# about that window come in any order, so wait this long before the other window gets the keys.
+AWAY_MS = 150
 ASK = "Press the key you want to hold while you talk. Several keys together work too."
 LISTENING = "Listening. The Fn key can't be used. Esc closes this window."
 AWAY = "Click this window, then press the key."
@@ -28,6 +31,7 @@ class KeyPicker:
     ) -> None:
         self._ui, self._record, self._choose, self._on_closed = ui, record, choose, on_closed
         self._listening = False
+        self._pressing = False  # some keys are down, so the user is not done choosing
         self._done = False
         kit, px = ui.kit, ui.px
         width = px(WIDTH)
@@ -51,13 +55,13 @@ class KeyPicker:
         self.finish = Button(foot, kit, "Cancel", self.close)
         self.finish.grid(row=0, column=1)
         self.top.bind("<Escape>", lambda _event: self.close())
-        for event in ("<FocusIn>", "<FocusOut>"):
-            self.top.bind(event, lambda _event: self.top.after_idle(self._follow_focus))
+        self.top.bind("<FocusIn>", lambda _event: self.top.after_idle(self._follow_focus))
+        self.top.bind("<FocusOut>", lambda _event: ui.root.after(AWAY_MS, self._follow_focus))
         self._listen()
 
     def _follow_focus(self) -> None:
-        """Another app is in front: the keys are its own again."""
-        if self._done or not self.top.winfo_exists():
+        """Another app is in front: the keys are its own again, after a press that began here."""
+        if self._done or self._pressing or not self.top.winfo_exists():
             return
         focus = self.top.focus_displayof()
         here = focus is not None and focus.winfo_toplevel() is self.top
@@ -68,7 +72,7 @@ class KeyPicker:
             self.note.configure(text=AWAY, fg=k.MUTED)
 
     def _listen(self) -> None:
-        self._listening, self._done = True, False
+        self._listening, self._pressing, self._done = True, False, False
         self.again.grid_remove()
         self.finish.set_text("Cancel")
         self.note.configure(text=LISTENING, fg=k.MUTED)
@@ -82,6 +86,7 @@ class KeyPicker:
     def _heard(self, keys: FrozenSet[int], up: bool) -> None:
         if not self._listening:
             return
+        self._pressing = not up
         if not keys or keys == {chord.ESCAPE}:  # no key for a long time, or Esc
             if up:
                 self.close()
@@ -93,6 +98,7 @@ class KeyPicker:
             self.note.configure(text=LISTENING, fg=k.MUTED)
         elif problem:
             self.note.configure(text=problem, fg=k.ERROR)
+            self.top.after_idle(self._follow_focus)
         else:
             self._stop()
             self._done = True

@@ -69,6 +69,24 @@ class KeyPickerTests(unittest.TestCase):
         self.window._follow_focus()
         self.assertIsNotNone(self.listener)
 
+    def test_a_press_counts_when_the_key_opens_a_window_of_its_own(self):
+        copilot = frozenset((0x5B, 0xA0, 0x86))
+        self.listener(copilot, False)
+        self.window.top.focus_displayof = lambda: None  # Search is in front now
+        self.window._follow_focus()
+        self.listener(copilot, True)
+        self.assertEqual(self.chosen, ["91+16+134"])
+        self.assertIsNone(self.listener)
+        self.assertEqual(self.window.note.cget("text"), SAVED)
+
+    def test_the_other_window_gets_its_keys_after_a_press_that_was_refused(self):
+        self.listener(frozenset((LETTER_D,)), False)
+        self.window.top.focus_displayof = lambda: None
+        self.window._follow_focus()
+        self.listener(frozenset((LETTER_D,)), True)
+        self.window.top.update_idletasks()
+        self.assertIsNone(self.listener)
+
 
 if __name__ == "__main__":
     unittest.main()

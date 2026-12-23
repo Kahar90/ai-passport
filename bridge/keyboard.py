@@ -264,7 +264,8 @@ class Keyboard:
     def on_hooked(self, vk: int, down: bool) -> bool:
         """A key on its way to the app in front. True keeps it from there.
 
-        That app waits for the answer, so the work is done afterwards.
+        That app waits for the answer, so the work is done afterwards. Sometimes Windows doesn't
+        wait, and the app gets the key all the same. Then it must hear that the key went up too.
         """
 
         if vk == VK_NOTHING:
@@ -273,6 +274,7 @@ class Keyboard:
             return False
         if not down and vk not in self._eaten:
             return False
+        got_through = not down and self._is_down(vk)
         if self._recorder is not None:
             self._eaten.add(vk) if down else self._eaten.discard(vk)
             self.call(lambda: self._record(vk, down))
@@ -284,7 +286,7 @@ class Keyboard:
                 return False
             self._eaten.add(vk)
             self.call(self._on_main_key)
-        return True
+        return not got_through
 
     def _held_modifiers(self) -> int:
         return sum(bit for _both, left, right, bit, _name in chords.MODIFIERS
