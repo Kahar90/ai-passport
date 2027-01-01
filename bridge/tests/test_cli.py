@@ -133,13 +133,13 @@ class DiagnoseCliTests(unittest.TestCase):
             ["--diagnose", "--mode", "direct"],
             deps={
                 "decoder_factory": lambda: FakeDecoder(available=False),
-                "minutes_probe": lambda _exe: False,
+                "engine_probe": lambda _exe: False,
                 "bleak_probe": lambda: True,
             },
         )
         self.assertEqual(code, 1)
         self.assertIn("diagnose decoder 0", out)
-        self.assertIn("diagnose minutes_exe 0", out)
+        self.assertIn("diagnose engine 0", out)
         self.assertIn("diagnose failed 2", out)
 
 
@@ -532,14 +532,16 @@ class RuntimeTests(unittest.TestCase):
 
     def test_build_direct_runtime_wires_status_through_control(self):
         from bridge import direct as direct_module
+        from bridge import engine as engine_module
         from bridge import keys as keys_module
+        from bridge import transcribe as transcribe_module
 
         args = cli.build_parser().parse_args(["--mode", "direct"])
         outbound = FakeControl()
         with mock.patch.object(cli, "create_opus_decoder", lambda: SimpleNamespace(available=True)), \
                 mock.patch.object(cli, "_event_printer", lambda name, number: None), \
-                mock.patch.object(direct_module, "find_minutes_exe", lambda explicit: "C:/Minutes/Minutes.exe"), \
-                mock.patch.object(direct_module, "MinutesTranscriber", lambda exe, timeout: FakeDirectTranscriber()), \
+                mock.patch.object(engine_module, "find", lambda explicit: "C:/engine.exe"), \
+                mock.patch.object(transcribe_module, "FileTranscriber", lambda exe, timeout: FakeDirectTranscriber()), \
                 mock.patch.object(direct_module, "WindowsClipboardPaster", lambda sink: FakeDirectPaster()), \
                 mock.patch.object(direct_module, "WindowsForegroundTracker", lambda: FakeDirectFocus()), \
                 mock.patch.object(keys_module, "WindowsKeySink", lambda: object()):

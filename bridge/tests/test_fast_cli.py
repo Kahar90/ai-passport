@@ -8,8 +8,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from bridge import cli
 from bridge import direct as direct_module
+from bridge import engine as engine_module
 from bridge import fast as fast_module
 from bridge import keys as keys_module
+from bridge import polish as polish_module
+from bridge import transcribe as transcribe_module
 
 
 class FakeFast:
@@ -32,9 +35,9 @@ class FastCliTests(unittest.TestCase):
         with mock.patch.object(cli, "create_opus_decoder", lambda: SimpleNamespace(available=True)), \
                 mock.patch.object(cli, "_event_printer", lambda name, number: None), \
                 mock.patch.object(cli, "_load_selection_adapter", lambda: None), \
-                mock.patch.object(direct_module, "find_minutes_exe", lambda explicit: "C:/Minutes/Minutes.exe"), \
-                mock.patch.object(direct_module, "MinutesTranscriber", lambda exe, timeout: SimpleNamespace()), \
-                mock.patch.object(direct_module, "MinutesPolisher", lambda exe: SimpleNamespace()), \
+                mock.patch.object(engine_module, "find", lambda explicit: "C:/engine.exe"), \
+                mock.patch.object(transcribe_module, "FileTranscriber", lambda exe, timeout: SimpleNamespace()), \
+                mock.patch.object(polish_module, "Polisher", lambda: SimpleNamespace()), \
                 mock.patch.object(direct_module, "WindowsClipboardPaster", lambda sink: SimpleNamespace()), \
                 mock.patch.object(direct_module, "WindowsForegroundTracker", lambda: SimpleNamespace(current=lambda: 7)), \
                 mock.patch.object(fast_module, "FastDictation", FakeFast), \
@@ -57,7 +60,7 @@ class FastCliTests(unittest.TestCase):
         sink, control, close = self.build_direct(args)
         self.assertEqual(len(FakeFast.instances), 1)
         engine = FakeFast.instances[0]
-        self.assertEqual(engine.exe, "C:/Minutes/Minutes.exe")
+        self.assertEqual(engine.exe, "C:/engine.exe")
         self.assertIs(sink._fast, engine)
         self.assertTrue(engine.warmed)
         close()

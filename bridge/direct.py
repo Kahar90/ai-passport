@@ -1,4 +1,4 @@
-"""Direct output mode: transcribe a completed WAV with Minutes and paste text.
+"""Direct output mode: transcribe a completed WAV and paste text.
 
 The BLE callback path only snapshots completed Opus frames and hands them to a
 single background worker, so BLE and DONE acknowledgements are never blocked.
@@ -12,7 +12,6 @@ from __future__ import annotations
 import ctypes
 import inspect
 import io
-import json
 import os
 import re
 import subprocess
@@ -20,7 +19,6 @@ import sys
 import tempfile
 import threading
 import time
-import wave
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -38,17 +36,17 @@ from .ask import (
     plain_voice_question,
     rewrites,
     reads_cells,
+    supported,
 )
 from .audio import (
     AudioError,
     MAX_PCM_BYTES,
-    SAMPLE_RATE,
     create_opus_decoder,
     write_wav,
 )
-from . import install
 from . import screen as _screen
 from .config import app_dir
+from .engine import EngineMissing
 from .explain import wants_back, wants_change, wants_drawing
 from .guide import (
     GuideStep,
@@ -73,7 +71,10 @@ from .guide import (
 )
 from .hermes_asker import failure_text, is_offline
 from .protocol import (
+    FAILED_NO_ENGINE,
     FAILED_NO_SPEECH,
+    FAILED_OTHER,
+    FAILED_TIMEOUT,
     STATUS_FAILED,
     TYPE_DONE,
     DictationStatus,
@@ -90,10 +91,6 @@ MIN_KEPT_FRAMES = 8
 # keep the Passport busy for seconds.
 MIN_SPOKEN_FRAMES = 5
 MAX_TRANSCRIBE_TIMEOUT = 300.0
-MAX_WORKER_STDOUT_BYTES = 1_000_000
-MAX_WORKER_STDERR_BYTES = 65_536
-IO_CHUNK_BYTES = 4096
-IO_JOIN_SECONDS = 3.0
 CREATE_NO_WINDOW = 0x08000000
 FAILED_DIR_NAME = "failed"
 FAILED_WAV_KEEP = 5
@@ -174,12 +171,8 @@ class TaskStopPress(DirectError):
     task_stop = True
 
 
-class MinutesNotFoundError(DirectError):
-    """Minutes executable could not be located."""
-
-
 class TranscriptionError(DirectError):
-    """Minutes transcription failed or produced invalid output."""
+    """The speech engine failed."""
 
 
 class NoSpeechError(TranscriptionError):
@@ -552,96 +545,6 @@ class WindowsClipboardPaster:
             controller.release()
 
 
-def find_minutes_exe(
-    explicit: Optional[str] = None,
-    env: Optional[Dict[str, str]] = None,
-) -> str:
-    env_map = os.environ if env is None else env
-
-    def valid(candidate: Any) -> Optional[str]:
-        if not candidate:
-            return None
-        try:
-            path = Path(str(candidate)).expanduser()
-            if path.is_file() and path.suffix.lower() == ".exe":
-                return str(path)
-        except OSError:
-            return None
-        return None
-
-    if explicit is not None:
-        found = valid(explicit)
-        if not found:
-            raise MinutesNotFoundError("Minutes executable not found")
-        return found
-
-    found = valid(env_map.get("MINUTES_EXE"))
-    if found:
-        return found
-
-    # The app ships its own engine and unpacks it beside the installed Passport.exe. A copy
-    # that runs from another folder, or from source, uses that engine too.
-    folders = [install.install_dir(env_map)]
-    if getattr(sys, "frozen", False):
-        folders.insert(0, Path(sys.executable).parent)
-    for folder in folders:
-        found = valid(folder / "DictationEngine" / "minutes.exe")
-        if found:
-            return found
-    raise MinutesNotFoundError("Minutes executable not found")
-
-
-def _os_code(exc: OSError) -> int:
-    code = getattr(exc, "winerror", None)
-    if code is None:
-        code = getattr(exc, "errno", 0)
-    try:
-        return int(code or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _read_bounded(stream: Any, cap: int, buffer: bytearray, overflow: List[bool], index: int) -> None:
-    read = getattr(stream, "read1", stream.read)  # what is there, without waiting for more
-    try:
-        while True:
-            chunk = read(IO_CHUNK_BYTES)
-            if not chunk:
-                break
-            if isinstance(chunk, str):
-                chunk = chunk.encode("utf-8", errors="replace")
-            chunk = bytes(chunk)
-            remaining = cap - len(buffer)
-            if remaining > 0:
-                buffer.extend(chunk[:remaining])
-            if len(chunk) > remaining:
-                overflow[index] = True
-    except Exception:
-        return
-
-
-def _join_readers(threads: List[threading.Thread]) -> None:
-    deadline = time.monotonic() + IO_JOIN_SECONDS
-    for thread in threads:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            break
-        thread.join(remaining)
-
-
-def _kill_process(process: Any) -> None:
-    kill = getattr(process, "kill", None)
-    if kill is not None:
-        try:
-            kill()
-        except Exception:
-            pass
-    try:
-        process.wait(timeout=1.0)
-    except Exception:
-        pass
-
-
 def _terminate_process(process: Any) -> None:
     """Terminate a subprocess promptly without waiting for it to exit."""
 
@@ -654,127 +557,7 @@ def _terminate_process(process: Any) -> None:
                 pass
 
 
-class MinutesTranscriber:
-    """Run ``Minutes.exe --transcribe-file TEMP.wav --json`` without a shell."""
-
-    def __init__(
-        self,
-        exe: str,
-        *,
-        timeout: float = 30.0,
-        popen: Optional[Callable[..., Any]] = None,
-    ) -> None:
-        if not isinstance(exe, str) or not exe.strip():
-            raise MinutesNotFoundError("Minutes executable not configured")
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-            raise ValueError("timeout must be numeric")
-        timeout = float(timeout)
-        if not (0.0 < timeout <= MAX_TRANSCRIBE_TIMEOUT):
-            raise ValueError("timeout out of range")
-        self._exe = exe
-        self._timeout = timeout
-        self._popen = popen if popen is not None else subprocess.Popen
-
-    def _timeout_for(self, wav_path: str) -> float:
-        """Base budget plus one second per second of audio, so long dictation is not killed."""
-
-        try:
-            with wave.open(str(wav_path), "rb") as wav:
-                audio_s = wav.getnframes() / float(wav.getframerate() or SAMPLE_RATE)
-        except Exception:
-            audio_s = 0.0
-        return min(MAX_TRANSCRIBE_TIMEOUT, self._timeout + audio_s)
-
-    def transcribe(self, wav_path: str) -> str:
-        argv = [self._exe, "--transcribe-file", str(wav_path), "--json"]
-        kwargs: Dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "shell": False,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = CREATE_NO_WINDOW
-        try:
-            process = self._popen(argv, **kwargs)
-        except OSError as exc:
-            code = _os_code(exc)
-            raise TranscriptionError(
-                f"Minutes launch failed error={code}", code
-            ) from exc
-        except Exception as exc:
-            raise TranscriptionError("Minutes launch failed") from exc
-        stdout_buffer = bytearray()
-        stderr_buffer = bytearray()
-        overflow = [False, False]
-        threads: List[threading.Thread] = []
-        for index, (attr, cap, buffer) in enumerate(
-            (
-                ("stdout", MAX_WORKER_STDOUT_BYTES, stdout_buffer),
-                ("stderr", MAX_WORKER_STDERR_BYTES, stderr_buffer),
-            )
-        ):
-            stream = getattr(process, attr, None)
-            if stream is None:
-                continue
-            thread = threading.Thread(
-                target=_read_bounded,
-                args=(stream, cap, buffer, overflow, index),
-                daemon=True,
-                name=f"bridge-minutes-{attr}",
-            )
-            thread.start()
-            threads.append(thread)
-        failure: Optional[TranscriptionError] = None
-        returncode: Any = None
-        try:
-            returncode = process.wait(timeout=self._timeout_for(wav_path))
-        except subprocess.TimeoutExpired:
-            failure = TranscriptionError("Minutes transcription timed out", 124)
-        except OSError as exc:
-            code = _os_code(exc)
-            failure = TranscriptionError(
-                f"Minutes wait failed error={code}", code
-            )
-        except Exception:
-            failure = TranscriptionError("Minutes wait failed")
-        if failure is not None:
-            _kill_process(process)
-            _join_readers(threads)
-            raise failure
-        _join_readers(threads)
-        if overflow[0]:
-            raise TranscriptionError("Minutes output exceeded limit")
-        if returncode is None:
-            returncode = getattr(process, "returncode", None)
-        if returncode != 0:
-            if isinstance(returncode, int) and not isinstance(returncode, bool):
-                code = int(returncode)
-            else:
-                code = -1
-            raise TranscriptionError(f"Minutes exited with code {code}", code)
-        stdout = bytes(stdout_buffer).decode("utf-8", errors="replace")
-        if not stdout:
-            raise TranscriptionError("Minutes produced no JSON output")
-        try:
-            payload = json.loads(stdout)
-        except (ValueError, TypeError) as exc:
-            raise TranscriptionError("Minutes produced invalid JSON") from exc
-        if not isinstance(payload, dict) or "text" not in payload:
-            raise TranscriptionError("Minutes JSON missing text field")
-        text = payload["text"]
-        if not isinstance(text, str):
-            raise TranscriptionError("Minutes JSON text is not a string")
-        if len(text) > MAX_TEXT_CHARS:
-            raise TranscriptionError("Minutes text too large")
-        return text
-
-
-POLISH_MIN_TIMEOUT = 8.0
-POLISH_MAX_TIMEOUT = 30.0
-POLISH_CHARS_PER_SECOND = 200.0
 POLISH_POLL_SECONDS = 0.005
-MAX_POLISH_STDOUT_BYTES = 1_000_000
 
 
 def _accepts_keyword(func: Any, name: str) -> bool:
@@ -790,455 +573,12 @@ def _accepts_keyword(func: Any, name: str) -> bool:
     )
 
 
-def _is_supported_text(text: str) -> bool:
-    """True for text Minutes can accept: no NUL and no lone surrogates."""
-
-    if not isinstance(text, str) or "\x00" in text:
-        return False
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
-def _is_whole_json(output: bytearray) -> bool:
-    """Minutes prints its answer as one line, and prints nothing at all when it fails."""
-
-    if not output.endswith(b"}\n"):
-        return False
-    try:
-        json.loads(bytes(output))
-    except ValueError:
-        return False
-    return True
-
-
-def _let_end(process: Any) -> None:
-    try:
-        process.wait(timeout=2.0)
-    except Exception:
-        _kill_process(process)
-
-
-class _Guess:
-    """A text that was sent for polishing before the user let go of the key."""
-
-    def __init__(self, text: str) -> None:
-        self.text = text
-        self.cancel = threading.Event()
-        self.done = threading.Event()
-        self.result: tuple[str, str] = (text, "fallback")
-
-
-class MinutesPolisher:
-    """Polish text with ``Minutes.exe --post-process --json`` and raw UTF-8 on stdin.
-
-    Every failure (launch, timeout, non-zero exit, malformed or oversized output,
-    blank result, unsupported text) returns the exact original text so a dictation
-    is never lost to polishing.
-    """
-
-    def __init__(
-        self,
-        exe: str,
-        *,
-        popen: Optional[Callable[..., Any]] = None,
-    ) -> None:
-        if not isinstance(exe, str) or not exe.strip():
-            raise MinutesNotFoundError("Minutes executable not configured")
-        self._exe = exe
-        self._popen = popen if popen is not None else subprocess.Popen
-        self._lock = threading.Lock()
-        self._waiting: Any = None  # a Minutes that has started and waits for its text
-        self._wanted = False
-        self._guess: Optional[_Guess] = None
-
-    def _start(self) -> Any:
-        kwargs: Dict[str, Any] = {
-            "stdin": subprocess.PIPE,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.DEVNULL,
-            "shell": False,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = CREATE_NO_WINDOW
-        return self._popen([self._exe, "--post-process", "--json"], **kwargs)
-
-    def get_ready(self) -> None:
-        """Start Minutes now, while the user still talks. Returns at once.
-
-        Minutes takes about 90 ms to start, then waits for the text. It sends nothing
-        without one, and it ends by itself when Passport does.
-        """
-
-        def work() -> None:
-            try:
-                process = self._start()
-            except Exception:
-                return
-            with self._lock:
-                if self._wanted:
-                    process, self._waiting = self._waiting, process
-            if process is not None:
-                self._cleanup(process, [])
-
-        with self._lock:
-            self._wanted = True
-        threading.Thread(target=work, daemon=True, name="bridge-polish-start").start()
-
-    def _take(self) -> Any:
-        with self._lock:
-            process, self._waiting, self._wanted = self._waiting, None, False
-        if process is not None and process.poll() is None:
-            return process
-        return self._start()
-
-    def let_go(self) -> None:
-        """End the Minutes that waits: there will be no text for it."""
-
-        with self._lock:
-            process, self._waiting, self._wanted = self._waiting, None, False
-            guess, self._guess = self._guess, None
-        if guess is not None:
-            guess.cancel.set()
-        if process is not None:
-            self._cleanup(process, [])
-
-    def polish_ahead(self, text: str) -> None:
-        """The user pauses, so this may be all of it: polish it now. Returns at once.
-
-        People stop talking before they let go of the key. When they say more after all,
-        this one is dropped and the whole text is polished as usual.
-        """
-
-        guess = _Guess(text)
-        with self._lock:
-            old = self._guess
-            if not self._wanted or (old is not None and old.text == text):
-                return
-            self._guess = guess
-            process, self._waiting = self._waiting, None
-        if old is not None:
-            old.cancel.set()
-
-        def work() -> None:
-            try:
-                guess.result = self._polish(text, guess.cancel, process)
-            finally:
-                guess.done.set()
-
-        threading.Thread(target=work, daemon=True, name="bridge-polish-ahead").start()
-        self.get_ready()  # for the whole text, if the user goes on
-
-    def _polished_ahead(
-        self, text: str, cancel_event: Optional[threading.Event]
-    ) -> Optional[tuple[str, str]]:
-        with self._lock:
-            guess, self._guess = self._guess, None
-        if guess is None:
-            return None
-        if guess.text != text:
-            guess.cancel.set()
-            return None
-        while not guess.done.wait(POLISH_POLL_SECONDS):
-            if cancel_event is not None and cancel_event.is_set():
-                guess.cancel.set()
-                return text, "skipped"
-        return guess.result if guess.result[1] in ("polished", "timeout") else None
-
-    @staticmethod
-    def _timeout_for(text: str) -> float:
-        """Minutes budget: 8 seconds plus one per 200 characters, capped at 30."""
-
-        budget = POLISH_MIN_TIMEOUT + len(text) / POLISH_CHARS_PER_SECOND
-        return max(POLISH_MIN_TIMEOUT, min(POLISH_MAX_TIMEOUT, budget))
-
-    def polish(self, text: str) -> str:
-        result, _outcome = self.polish_outcome(text)
-        return result
-
-    def polish_outcome(
-        self,
-        text: str,
-        *,
-        cancel_event: Optional[threading.Event] = None,
-    ) -> tuple[str, str]:
-        """Return ``(text, outcome)`` where outcome is polished/timeout/fallback/skipped.
-
-        ``polish()`` keeps returning only the text for compatibility.  The
-        original text is always returned on any failure, timeout or skip so a
-        dictation is never lost.
-        """
-
-        if not isinstance(text, str) or not text:
-            return text, "fallback"
-        if len(text) > MAX_TEXT_CHARS:
-            return text, "fallback"
-        if not _is_supported_text(text):
-            return text, "fallback"
-        if cancel_event is not None and cancel_event.is_set():
-            return text, "skipped"
-        return self._polished_ahead(text, cancel_event) or self._polish(text, cancel_event)
-
-    def _polish(
-        self, text: str, cancel_event: Optional[threading.Event], process: Any = None
-    ) -> tuple[str, str]:
-        try:
-            if process is None or process.poll() is not None:
-                process = self._start() if process is not None else self._take()
-        except Exception:
-            return text, "fallback"
-        stdin = getattr(process, "stdin", None)
-        stdout = getattr(process, "stdout", None)
-        if stdin is None or stdout is None:
-            self._cleanup(process, [])
-            return text, "fallback"
-        stdout_buffer = bytearray()
-        overflow = [False]
-        reader = threading.Thread(
-            target=_read_bounded,
-            args=(stdout, MAX_POLISH_STDOUT_BYTES, stdout_buffer, overflow, 0),
-            daemon=True,
-            name="bridge-polish-stdout",
-        )
-        try:
-            reader.start()
-        except Exception:
-            self._cleanup(process, [])
-            return text, "fallback"
-        write_failed = [False]
-
-        def write_stdin() -> None:
-            try:
-                stdin.write(text.encode("utf-8"))
-                stdin.close()
-            except Exception:
-                write_failed[0] = True
-
-        writer = threading.Thread(
-            target=write_stdin, daemon=True, name="bridge-polish-stdin"
-        )
-        try:
-            writer.start()
-        except Exception:
-            self._cleanup(process, [reader])
-            return text, "fallback"
-        timed_out = False
-        cancelled = False
-        wait_failed = False
-        returncode: Any = None
-        timeout_budget = self._timeout_for(text)
-        deadline = time.monotonic() + timeout_budget
-        poll = getattr(process, "poll", None)
-        if callable(poll):
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                    break
-                try:
-                    returncode = poll()
-                except Exception:
-                    wait_failed = True
-                    break
-                if returncode is not None:
-                    break
-                if _is_whole_json(stdout_buffer):
-                    # Minutes needs about 80 ms more to close, and nobody has to wait for that.
-                    returncode = 0
-                    threading.Thread(
-                        target=_let_end, args=(process,), daemon=True, name="bridge-polish-end"
-                    ).start()
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    timed_out = True
-                    break
-                step = min(POLISH_POLL_SECONDS, remaining)
-                if cancel_event is not None:
-                    cancel_event.wait(step)
-                else:
-                    time.sleep(step)
-        else:
-            try:
-                returncode = process.wait(timeout=timeout_budget)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-            except Exception:
-                wait_failed = True
-        if cancelled:
-            self._cleanup(process, [reader, writer])
-            return text, "skipped"
-        if timed_out:
-            self._cleanup(process, [reader, writer])
-            return text, "timeout"
-        if wait_failed:
-            self._cleanup(process, [reader, writer])
-            return text, "fallback"
-        if not _is_whole_json(stdout_buffer):
-            reader.join(IO_JOIN_SECONDS)
-        writer.join(IO_JOIN_SECONDS)
-        if cancel_event is not None and cancel_event.is_set():
-            return text, "skipped"
-        if write_failed[0] or overflow[0]:
-            return text, "fallback"
-        if returncode != 0:
-            return text, "fallback"
-        try:
-            raw = bytes(stdout_buffer).decode("utf-8", errors="strict")
-        except UnicodeDecodeError:
-            return text, "fallback"
-        if not raw:
-            return text, "fallback"
-        try:
-            payload = json.loads(raw)
-        except (ValueError, TypeError):
-            return text, "fallback"
-        if not isinstance(payload, dict):
-            return text, "fallback"
-        polished = payload.get("text")
-        if not isinstance(polished, str):
-            return text, "fallback"
-        if not polished.strip():
-            return text, "fallback"
-        if len(polished) > MAX_TEXT_CHARS:
-            return text, "fallback"
-        if not _is_supported_text(polished):
-            return text, "fallback"
-        return polished, "polished"
-
-    @staticmethod
-    def _cleanup(process: Any, threads: List[threading.Thread]) -> None:
-        """Kill the child and reap readers; never raise, so paste is never blocked."""
-
-        try:
-            _kill_process(process)
-        except Exception:
-            pass
-        try:
-            _join_readers(threads)
-        except Exception:
-            pass
-
-
-# Web search and screen images can take several DeepSeek round trips, each
-# capped at 30 s inside Minutes, so a short question must not time out at 8 s.
 # How long a press in guidance gets to show its effect before the next picture.
 STREAM_SECONDS = 0.06  # between two times that the words of an answer are shown
 PRESS_POLL_SECONDS = 0.25
 PRESS_QUIET_SECONDS = 1.5
 PRESS_LIMIT_SECONDS = 4.0
 GUIDE_IDLE_PRESSES = 2
-HELP_TIMEOUT = 5.0
-MAX_HELP_OUTPUT_BYTES = 65_536
-
-
-_HELP_OUTPUT_CACHE: Dict[tuple, str] = {}
-_HELP_OUTPUT_CACHE_LOCK = threading.Lock()
-
-
-def _help_cache_key(exe: str) -> Optional[tuple]:
-    try:
-        stat = os.stat(exe)
-    except OSError:
-        return None
-    return (
-        os.path.normcase(os.path.abspath(exe)),
-        stat.st_mtime_ns,
-        stat.st_size,
-    )
-
-
-def _run_minutes_help(
-    exe: str,
-    timeout: float,
-    popen: Optional[Callable[..., Any]],
-) -> Optional[str]:
-    """Run ``Minutes.exe --help`` once and return its stdout, or None on failure."""
-
-    argv = [exe, "--help"]
-    kwargs: Dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.STDOUT,
-        "shell": False,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = CREATE_NO_WINDOW
-    launcher = popen if popen is not None else subprocess.Popen
-    try:
-        process = launcher(argv, **kwargs)
-    except Exception:
-        return None
-    stdout = getattr(process, "stdout", None)
-    buffer = bytearray()
-    overflow = [False]
-    threads: List[threading.Thread] = []
-    if stdout is not None:
-        reader = threading.Thread(
-            target=_read_bounded,
-            args=(stdout, MAX_HELP_OUTPUT_BYTES, buffer, overflow, 0),
-            daemon=True,
-            name="bridge-minutes-help",
-        )
-        try:
-            reader.start()
-            threads.append(reader)
-        except Exception:
-            _kill_process(process)
-            return None
-    try:
-        returncode = process.wait(timeout=timeout)
-    except Exception:
-        _kill_process(process)
-        _join_readers(threads)
-        return None
-    _join_readers(threads)
-    if overflow[0] or returncode != 0:
-        return None
-    try:
-        return bytes(buffer).decode("utf-8", errors="replace")
-    except Exception:
-        return None
-
-
-def minutes_supports(
-    exe: str,
-    flag: str,
-    *,
-    timeout: float = HELP_TIMEOUT,
-    popen: Optional[Callable[..., Any]] = None,
-) -> bool:
-    """Return True only when ``Minutes.exe --help`` advertises ``flag``.
-
-    Bounded and fail-closed: launch errors, timeouts, oversized output and
-    non-zero exits all return False. With the default runner the help output is
-    cached per executable version so probing several flags spawns it once.
-    """
-
-    if not isinstance(exe, str) or not exe.strip():
-        return False
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        return False
-    timeout = float(timeout)
-    if not (0.0 < timeout <= 30.0):
-        return False
-    if popen is not None:
-        output = _run_minutes_help(exe, timeout, popen)
-        return output is not None and flag in output
-    key = _help_cache_key(exe)
-    if key is not None:
-        with _HELP_OUTPUT_CACHE_LOCK:
-            cached = _HELP_OUTPUT_CACHE.get(key)
-        if cached is not None:
-            return flag in cached
-    output = _run_minutes_help(exe, timeout, None)
-    if output is None:
-        return False
-    if key is not None:
-        with _HELP_OUTPUT_CACHE_LOCK:
-            _HELP_OUTPUT_CACHE[key] = output
-    return flag in output
 
 
 _COPY_TRANSFORM_WORDS = (
@@ -1623,7 +963,7 @@ class DirectPipeline:
         self._let_go_unused()
 
     def _let_go_unused(self) -> None:
-        """End a Minutes that waits for a text, once no text can come for it any more.
+        """End a connection that waits for a text, once no text can come for it any more.
 
         Polishing can be turned off while the user talks, so an ordinary end counts too.
         """
@@ -1742,7 +1082,7 @@ class DirectPipeline:
             isinstance(text, str)
             and bool(text)
             and len(text) <= MAX_TEXT_CHARS
-            and _is_supported_text(text)
+            and supported(text)
         )
 
     def _polish_text(
@@ -2290,7 +1630,7 @@ class DirectPipeline:
             not isinstance(selected, str)
             or not selected
             or len(selected) > MAX_TEXT_CHARS
-            or not _is_supported_text(selected)
+            or not supported(selected)
         ):
             return False
         try:
@@ -2462,7 +1802,7 @@ class DirectPipeline:
                 not isinstance(text, str)
                 or not text
                 or len(text) > MAX_TEXT_CHARS
-                or not _is_supported_text(text)
+                or not supported(text)
             ):
                 return False
             self._busy = True
@@ -2514,7 +1854,7 @@ class DirectPipeline:
         if (
             not isinstance(text, str)
             or len(text) > MAX_TEXT_CHARS
-            or not _is_supported_text(text)
+            or not supported(text)
         ):
             return ""
         text = text.strip()
@@ -2557,7 +1897,7 @@ class DirectPipeline:
             not isinstance(text, str)
             or not text
             or len(text) > MAX_TEXT_CHARS
-            or not _is_supported_text(text)
+            or not supported(text)
         ):
             return False
         if voice:
@@ -3273,7 +2613,7 @@ class DirectPipeline:
             if (
                 not isinstance(raw_text, str)
                 or len(raw_text) > MAX_TEXT_CHARS
-                or not _is_supported_text(raw_text)
+                or not supported(raw_text)
             ):
                 raw_text = ""
             if may_decline and declines_guide(raw_text):
@@ -3295,7 +2635,7 @@ class DirectPipeline:
                 not isinstance(plain, str)
                 or not plain.strip()
                 or len(plain) > MAX_TEXT_CHARS
-                or not _is_supported_text(plain)
+                or not supported(plain)
             ):
                 plain = fallback_text(language)
                 step = GuideStep(
@@ -3414,7 +2754,7 @@ class DirectPipeline:
                         latest = getattr(snapshot, "text", None)
                         if isinstance(latest, str) and latest:
                             if (
-                                not _is_supported_text(latest)
+                                not supported(latest)
                                 or len(latest) > MAX_TEXT_CHARS
                             ):
                                 fail()
@@ -3436,7 +2776,7 @@ class DirectPipeline:
                                 return
                         else:
                             if (
-                                not _is_supported_text(selected)
+                                not supported(selected)
                                 or len(selected) > MAX_TEXT_CHARS
                             ):
                                 fail()
@@ -3449,7 +2789,7 @@ class DirectPipeline:
                     if (
                         not isinstance(selected, str)
                         or len(selected) > MAX_TEXT_CHARS
-                        or not _is_supported_text(selected)
+                        or not supported(selected)
                         or (
                             not selected
                             and conversation.image is None
@@ -3465,7 +2805,7 @@ class DirectPipeline:
                 if not isinstance(selected, str) or not selected:
                     emit("select_text", 0)
                     return
-                if not _is_supported_text(selected) or len(selected) > MAX_TEXT_CHARS:
+                if not supported(selected) or len(selected) > MAX_TEXT_CHARS:
                     fail()
                     return
                 self._notify_edit_recovery(selected, None)
@@ -3541,7 +2881,7 @@ class DirectPipeline:
             if (
                 not isinstance(instruction, str)
                 or len(instruction) > MAX_TEXT_CHARS
-                or not _is_supported_text(instruction)
+                or not supported(instruction)
             ):
                 fail()
                 return
@@ -3990,7 +3330,7 @@ class DirectPipeline:
                     or not isinstance(text, str)
                     or not text.strip()
                     or len(text) > MAX_TEXT_CHARS
-                    or not _is_supported_text(text)
+                    or not supported(text)
                 ):
                     fail()
                     return
@@ -4121,7 +3461,7 @@ class DirectPipeline:
             not isinstance(text, str)
             or not text.strip()
             or len(text) > MAX_TEXT_CHARS
-            or not _is_supported_text(text)
+            or not supported(text)
         ):
             if getattr(session, "silent", False) is True:
                 return ""
@@ -4260,7 +3600,7 @@ class DirectPipeline:
                     not isinstance(text, str)
                     or not text
                     or len(text) > MAX_TEXT_CHARS
-                    or not _is_supported_text(text)
+                    or not supported(text)
                 ):
                     text = None
                 if text is None and getattr(session, "silent", False) is True:
@@ -4311,11 +3651,11 @@ class DirectPipeline:
             if text is None:
                 try:
                     text = self._transcriber.transcribe(temp_path)
-                except MinutesNotFoundError:
+                except EngineMissing:
                     if validator is not None and not validator(token):
                         emit("cancelled", 0)
                     else:
-                        emit("minutes_not_found", 0)
+                        emit("engine_missing", 0)
                     return
                 except TranscriptionError as exc:
                     if validator is not None and not validator(token):
@@ -5203,6 +4543,9 @@ class DirectControl:
             session = self._session
         if session is None:
             return
+        if status.code == STATUS_FAILED and status.value in (FAILED_TIMEOUT, FAILED_NO_ENGINE):
+            # The Passport's own words for these name an app that is not used any more.
+            status = DictationStatus.FAILED(FAILED_OTHER)
         self._outbound.send(status_packet(session, status))
 
 
@@ -5214,31 +4557,21 @@ __all__ = [
     "FAILED_WAV_KEEP",
     "FailedWavError",
     "NoSpeechError",
-    "MAX_POLISH_STDOUT_BYTES",
-    "MAX_WORKER_STDOUT_BYTES",
     "DirectSink",
     "MAX_FAILED_WAV_BYTES",
     "MAX_OPUS_BYTES",
     "MAX_OPUS_FRAMES",
     "MAX_TEXT_CHARS",
-    "MinutesNotFoundError",
-    "MinutesPolisher",
-    "MinutesTranscriber",
     "OverlapError",
     "TaskStopPress",
-    "POLISH_CHARS_PER_SECOND",
-    "POLISH_MAX_TIMEOUT",
-    "POLISH_MIN_TIMEOUT",
     "PasteError",
     "TranscriptionError",
     "WindowsClipboard",
     "WindowsClipboardPaster",
     "WindowsForegroundTracker",
     "failed_wav_dir",
-    "find_minutes_exe",
     "latest_failed_wav",
     "list_failed_wavs",
-    "minutes_supports",
     "retry_latest_failed_wav",
     "save_failed_wav",
 ]

@@ -1,17 +1,16 @@
-import json
 import os
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from bridge import speech
 from bridge.vocabulary import (
     Outcome,
     message_for,
     parse_term,
-    read_custom_words,
     remember_spelling,
 )
 
@@ -68,69 +67,26 @@ class FakeSelection:
         return type("Snap", (), {"text": self.text})()
 
 
-class Clock:
-    """Fake time so polling never really sleeps."""
-
-    def __init__(self):
-        self.now = 0.0
-
-    def monotonic(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.now += seconds
-
-
 class RememberSpellingTests(unittest.TestCase):
-    def go(
-        self,
-        *,
-        tracker=None,
-        selection=None,
-        exe="C:/M/minutes.exe",
-        supported=True,
-        words=lambda polls: [],
-        run_error=None,
-    ):
-        clock = Clock()
-        calls = []
-        polls = [0]
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        patch = mock.patch.dict(os.environ, LOCALAPPDATA=folder.name)
+        patch.start()
+        self.addCleanup(patch.stop)
 
-        def run(argv):
-            calls.append(argv)
-            if run_error:
-                raise run_error
+    def go(self, tracker=None, selection=None):
+        return remember_spelling(tracker or FakeTracker(), selection or FakeSelection("KPro"))
 
-        def read_words():
-            polls[0] += 1
-            return words(polls[0])
+    def test_the_word_is_saved_once(self):
+        speech.save_words(["Ali"])
+        for _ in range(2):
+            self.assertEqual(self.go(), (Outcome.SAVED, "KPro"))
+            self.assertEqual(speech.words(), ["Ali", "KPro"])
 
-        result = remember_spelling(
-            tracker or FakeTracker(),
-            selection or FakeSelection("KPro"),
-            exe,
-            run=run,
-            read_words=read_words,
-            supports=lambda path, flag: supported and flag == "--add-custom-word",
-            sleep=clock.sleep,
-            monotonic=clock.monotonic,
-        )
-        return result, calls, polls[0]
-
-    def test_saved_when_word_appears(self):
-        result, calls, _ = self.go(words=lambda n: ["KPro"])
-        self.assertEqual(result, (Outcome.SAVED, "KPro"))
-        self.assertEqual(calls, [["C:/M/minutes.exe", "--add-custom-word", "KPro"]])
-
-    def test_not_saved_when_word_never_appears(self):
-        result, calls, polls = self.go(words=lambda n: ["kpro", "KPro2"])
-        self.assertEqual(result, (Outcome.NOT_SAVED, "KPro"))
-        self.assertEqual(len(calls), 1)
-        self.assertGreater(polls, 2)
-
-    def test_not_saved_when_command_fails_to_run(self):
-        result, _, _ = self.go(run_error=OSError("gone"))
-        self.assertEqual(result, (Outcome.NOT_SAVED, "KPro"))
+    def test_a_word_that_could_not_be_saved(self):
+        with mock.patch.object(speech, "save_words", side_effect=PermissionError):
+            self.assertEqual(self.go(), (Outcome.NOT_SAVED, "KPro"))
 
     def test_no_selection_cases(self):
         for kwargs in (
@@ -140,53 +96,19 @@ class RememberSpellingTests(unittest.TestCase):
             {"selection": FakeSelection(fail=True)},
         ):
             with self.subTest(kwargs=kwargs):
-                result, calls, _ = self.go(**kwargs)
-                self.assertEqual(result, (Outcome.NO_SELECTION, None))
-                self.assertEqual(calls, [])
+                self.assertEqual(self.go(**kwargs), (Outcome.NO_SELECTION, None))
+                self.assertEqual(speech.words(), [])
 
     def test_not_a_term(self):
         for text in ("a" * 61, "line one\nline two"):
             with self.subTest(text=text):
-                result, calls, _ = self.go(selection=FakeSelection(text))
-                self.assertEqual(result, (Outcome.NOT_A_TERM, None))
-                self.assertEqual(calls, [])
-
-    def test_minutes_missing_and_too_old_do_not_run_anything(self):
-        result, calls, _ = self.go(exe=None)
-        self.assertEqual(result[0], Outcome.MINUTES_MISSING)
-        result, calls, _ = self.go(supported=False)
-        self.assertEqual(result[0], Outcome.MINUTES_TOO_OLD)
-        self.assertEqual(calls, [])
+                self.assertEqual(self.go(selection=FakeSelection(text)), (Outcome.NOT_A_TERM, None))
+                self.assertEqual(speech.words(), [])
 
     def test_every_outcome_has_a_message(self):
         for outcome in Outcome:
             self.assertTrue(message_for(outcome, "KPro"))
         self.assertIn('"KPro"', message_for(Outcome.SAVED, "KPro"))
-
-
-class ReadCustomWordsTests(unittest.TestCase):
-    def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.dir.cleanup)
-        self.path = Path(self.dir.name) / "settings_store.json"
-
-    def test_missing_file_gives_empty_list(self):
-        self.assertEqual(read_custom_words(self.path), [])
-
-    def test_malformed_content_gives_empty_list(self):
-        for text in (
-            "{not json",
-            "[]",
-            json.dumps({"settings": {}}),
-            json.dumps({"settings": {"custom_words": "KPro"}}),
-        ):
-            with self.subTest(text=text):
-                self.path.write_text(text)
-                self.assertEqual(read_custom_words(self.path), [])
-
-    def test_non_string_entries_are_dropped(self):
-        self.path.write_text(json.dumps({"settings": {"custom_words": ["KPro", 3, None]}}))
-        self.assertEqual(read_custom_words(self.path), ["KPro"])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 """Hermes is the only brain: offline state, no fallback, snips and Ask.
 
-Fakes only. No real gateway, Minutes, Hermes settings or network.
+Fakes only. No real gateway, engine, Hermes settings or network.
 """
 
 import os
@@ -99,7 +99,7 @@ class HermesOnlyTests(unittest.TestCase):
         )
         try:
             snapshot = SimpleNamespace(text="hello", editable=True)
-            # No other model and no Minutes subprocess may answer instead.
+            # No other model and no subprocess may answer instead.
             with mock.patch(
                 "subprocess.Popen", side_effect=AssertionError("no subprocess brain")
             ):

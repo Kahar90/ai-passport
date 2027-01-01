@@ -1,4 +1,4 @@
-"""Passport Minutes v2 packet codec.
+"""Packet codec of the Passport, version 2.
 
 Each characteristic value is a single packet with a little-endian ``<BHI>``
 header: ``type u8``, ``session u16`` (nonzero), ``sequence u32``. Only AUDIO
@@ -104,7 +104,7 @@ STATUS_SELECT_TEXT = STATUS_SELECT_TEXT_FIRST
 MAX_STATUS_VALUE = 0xFFFFFF
 
 FAILED_TIMEOUT = 1
-FAILED_MINUTES_NOT_FOUND = 2
+FAILED_NO_ENGINE = 2
 FAILED_FOCUS_CHANGED = 3
 FAILED_NO_SPEECH = 4
 FAILED_AUDIO_ERROR = 5
@@ -113,7 +113,7 @@ FAILED_OTHER = 7
 FAILED_REASONS = frozenset(
     {
         FAILED_TIMEOUT,
-        FAILED_MINUTES_NOT_FOUND,
+        FAILED_NO_ENGINE,
         FAILED_FOCUS_CHANGED,
         FAILED_NO_SPEECH,
         FAILED_AUDIO_ERROR,
@@ -394,7 +394,7 @@ __all__ = [
     "STATUS_CODES",
     "MAX_STATUS_VALUE",
     "FAILED_TIMEOUT",
-    "FAILED_MINUTES_NOT_FOUND",
+    "FAILED_NO_ENGINE",
     "FAILED_FOCUS_CHANGED",
     "FAILED_NO_SPEECH",
     "FAILED_AUDIO_ERROR",

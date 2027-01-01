@@ -1,5 +1,3 @@
-import contextlib
-import io
 import json
 import os
 import struct
@@ -8,20 +6,16 @@ import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from bridge.worker import (
-    MODEL_ALLOWLIST,
     TranscriptWorker,
     WorkerCancelled,
     WorkerError,
     encode_frame,
-    load_worker_settings,
     run_options,
     s16le_to_f32le,
-    settings_path,
 )
 
 WORKER_SCRIPT = r'''
@@ -72,18 +66,18 @@ while True:
         if hello_count > 1:
             fail("duplicate hello")
             continue
-        if request["Hello"] != {"list_devices": True}:
+        if request["Hello"] != {}:
             fail("bad hello")
             continue
-        key = ["vulkan","id","first"] if mode == "stable_id" else ["vulkan","name","Vulkan0"]
-        devices = [{"kind":"vulkan","name":"Vulkan0","device_type":"Igpu","key":json.dumps(key)}]
-        write_frame({"Hello": {"devices": [] if mode == "cpu_only" else devices}})
+        device_type = "Cpu" if mode == "cpu_only" else "Igpu"
+        device = {"kind":"vulkan","name":"Vulkan0","description":"GPU","device_type":device_type}
+        write_frame({"Hello": {"devices": [device]}})
     elif "Load" in request:
         payload = request["Load"]
-        if set(payload.keys()) != {"path", "backend", "device"}:
+        if set(payload.keys()) != {"path", "backend"}:
             fail("bad load")
             continue
-        if payload["backend"] != "Auto" or payload["device"] != "Auto":
+        if payload["backend"] != "Auto":
             fail("bad load options")
             continue
         if not isinstance(payload["path"], str) or not os.path.isabs(payload["path"]):
@@ -98,10 +92,6 @@ while True:
         elif mode == "not_gpu":
             write_frame(
                 {"Loaded": {"arch": "qwen3_asr", "on_gpu": False, "backend": "Vulkan0"}}
-            )
-        elif mode == "bad_backend":
-            write_frame(
-                {"Loaded": {"arch": "qwen3_asr", "on_gpu": True, "backend": "CPU"}}
             )
         else:
             write_frame(
@@ -195,7 +185,7 @@ class FrameTests(unittest.TestCase):
 
 class WorkerProtocolTests(unittest.TestCase):
     def make_worker(self, launcher, **kwargs):
-        worker = TranscriptWorker("C:/Apps/Minutes.exe", popen=launcher, **kwargs)
+        worker = TranscriptWorker("C:/Apps/engine.exe", popen=launcher, **kwargs)
         self.addCleanup(worker.close)
         return worker
 
@@ -213,7 +203,7 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(second, "8|Alpha|0.500")
         self.assertEqual(len(launcher.calls), 1)
         argv, kwargs = launcher.calls[0]
-        self.assertEqual(argv, ["C:/Apps/Minutes.exe", "--transcribe-worker"])
+        self.assertEqual(argv, ["C:/Apps/engine.exe"])
         self.assertIs(kwargs["shell"], False)
         self.assertIs(kwargs["stdin"], subprocess.PIPE)
         self.assertIs(kwargs["stdout"], subprocess.PIPE)
@@ -223,15 +213,12 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(worker.loaded_path, model)
         self.assertIsNone(launcher.processes[0].poll())
 
-    def test_auto_requires_vulkan_and_explicit_gpu_must_match_even_when_warm(self):
+    def test_need_gpu_refuses_a_computer_without_one_even_when_warm(self):
         model = os.path.abspath("model.gguf")
         cpu = self.make_worker(FakeLauncher("cpu_only"))
-        with self.assertRaisesRegex(WorkerError, "Vulkan0 unavailable"):
-            cpu.ensure_loaded(model)
-        gpu = self.make_worker(FakeLauncher("stable_id"))
-        gpu.ensure_loaded(model, gpu_device='["vulkan","id","first"]')
-        with self.assertRaisesRegex(WorkerError, "does not match"):
-            gpu.ensure_loaded(model, gpu_device='["vulkan","id","other"]')
+        cpu.ensure_loaded(model)
+        with self.assertRaisesRegex(WorkerError, "no graphics card"):
+            cpu.ensure_loaded(model, need_gpu=True)
 
     def test_load_requires_absolute_path(self):
         launcher = FakeLauncher("normal")
@@ -241,12 +228,12 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(launcher.calls, [])
 
     def test_bad_arch_and_error_response_fail(self):
-        for mode in ("bad_arch", "not_gpu", "bad_backend", "error_hello"):
+        for mode in ("bad_arch", "not_gpu", "error_hello"):
             with self.subTest(mode=mode):
                 launcher = FakeLauncher(mode)
                 worker = self.make_worker(launcher)
                 with self.assertRaises(WorkerError):
-                    worker.ensure_loaded(os.path.abspath("model.gguf"))
+                    worker.ensure_loaded(os.path.abspath("model.gguf"), need_gpu=True)
 
     def test_hung_run_times_out_and_kills_process(self):
         launcher = FakeLauncher("hang_run")
@@ -323,151 +310,6 @@ time.sleep(10)
         self.assertFalse(thread.is_alive())
         self.assertIsInstance(result.get("error"), WorkerCancelled)
         self.assertIsNotNone(launcher.processes[0].poll())
-
-
-class SettingsTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.home = Path(self.tmp.name) / "home"
-        self.hub = self.home / ".cache" / "huggingface" / "hub"
-        self.settings = Path(self.tmp.name) / "settings_store.json"
-
-    def add_model(self, model_id):
-        repo_dir, filename = MODEL_ALLOWLIST[model_id]
-        snapshot = self.hub / repo_dir / "snapshots" / "abc123"
-        snapshot.mkdir(parents=True, exist_ok=True)
-        path = snapshot / filename
-        path.write_bytes(b"model")
-        return path
-
-    def write_settings(self, settings):
-        self.settings.write_text(
-            json.dumps({"settings": settings}), encoding="utf-8"
-        )
-
-    def test_accepts_both_allowlisted_models_and_reads_only_needed_fields(self):
-        for model_id in MODEL_ALLOWLIST:
-            with self.subTest(model_id=model_id):
-                path = self.add_model(model_id)
-                self.write_settings(
-                    {
-                        "selected_model": model_id,
-                        "custom_words": ["KPro", "Ali"],
-                        "transcribe_accelerator": "gpu",
-                        "selected_language": "auto",
-                        "translate_to_english": False,
-                        "transcribe_gpu_device": '["vulkan","name","Vulkan0"]',
-                        "api_key": "SECRET-VALUE",
-                        "other": {"private": "SECRET"},
-                    }
-                )
-                captured = io.StringIO()
-                with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
-                    loaded = load_worker_settings(self.settings, home=self.home)
-                self.assertIsNotNone(loaded)
-                self.assertEqual(loaded.model_path, os.path.abspath(str(path)))
-                self.assertEqual(loaded.vocabulary, ("KPro", "Ali"))
-                self.assertNotIn("SECRET", repr(loaded))
-                self.assertEqual(captured.getvalue(), "")
-
-    def test_fresh_auto_settings_and_explicit_vulkan_id(self):
-        model_id = next(iter(MODEL_ALLOWLIST))
-        self.add_model(model_id)
-        for accelerator, device in [("auto", None), ("gpu", '["vulkan","id","first"]')]:
-            self.write_settings(dict(
-                selected_model=model_id, selected_language="auto", translate_to_english=False,
-                transcribe_accelerator=accelerator, transcribe_gpu_device=device,
-            ))
-            loaded = load_worker_settings(self.settings, home=self.home)
-            self.assertEqual(loaded.gpu_device, device)
-
-    def test_accepts_absolute_snapshot_path_selection(self):
-        model_id = next(iter(MODEL_ALLOWLIST))
-        path = self.add_model(model_id)
-        self.write_settings(
-            {
-                "selected_model": str(path),
-                "transcribe_accelerator": "gpu",
-                "selected_language": "auto",
-                "translate_to_english": False,
-                "transcribe_gpu_device": '["vulkan","name","Vulkan0"]',
-            }
-        )
-        loaded = load_worker_settings(self.settings, home=self.home)
-        self.assertIsNotNone(loaded)
-        self.assertEqual(loaded.model_path, os.path.abspath(str(path)))
-
-    def test_rejects_unlisted_models_and_paths_outside_cache(self):
-        self.add_model(next(iter(MODEL_ALLOWLIST)))
-        cases = [
-            {"selected_model": "handy-computer/Qwen3-ASR-1.7B-gguf/Qwen3-ASR-1.7B-Q8_0.gguf"},
-            {"selected_model": "handy-computer/Qwen3-ASR-0.6B-gguf/Qwen3-ASR-1.7B-Q5_K_M.gguf"},
-            {"selected_model": str(Path(self.tmp.name) / "Qwen3-ASR-1.7B-Q5_K_M.gguf")},
-            {"selected_model": "other/model.gguf"},
-            {"selected_model": 5},
-            {},
-        ]
-        for settings in cases:
-            with self.subTest(settings=settings):
-                self.write_settings(settings)
-                self.assertIsNone(load_worker_settings(self.settings, home=self.home))
-
-    def test_missing_snapshot_and_incompatible_language_gpu_vocab_rejected(self):
-        model_id = next(iter(MODEL_ALLOWLIST))
-        self.write_settings({"selected_model": model_id})
-        self.assertIsNone(load_worker_settings(self.settings, home=self.home))
-        self.add_model(model_id)
-        compatible = {
-            "selected_model": model_id,
-            "transcribe_accelerator": "gpu",
-            "selected_language": "auto",
-            "translate_to_english": False,
-            "transcribe_gpu_device": '["vulkan","name","Vulkan0"]',
-            "custom_words": ["KPro"],
-        }
-        incompatible = [
-            dict(compatible, transcribe_accelerator="cpu"),
-            {k: v for k, v in compatible.items() if k != "transcribe_accelerator"},
-            dict(compatible, selected_language="en"),
-            dict(compatible, selected_language=3),
-            {k: v for k, v in compatible.items() if k != "selected_language"},
-            dict(compatible, translate_to_english=True),
-            {k: v for k, v in compatible.items() if k != "translate_to_english"},
-            dict(compatible, transcribe_gpu_device='["vulkan","name","Vulkan1"]'),
-            dict(compatible, transcribe_gpu_device='["vulkan","name"]'),
-            dict(compatible, transcribe_gpu_device="not json"),
-            dict(compatible, transcribe_gpu_device=["vulkan", "name", "Vulkan0"]),
-            {k: v for k, v in compatible.items() if k != "transcribe_gpu_device"},
-            {
-                "selected_model": model_id,
-                "use_gpu": True,
-                "gpu_enabled": True,
-                "selected_language": "auto",
-            },
-            dict(
-                compatible,
-                custom_words="KPro",
-            ),
-            dict(compatible, custom_words=["KPro", 4]),
-        ]
-        for settings in incompatible:
-            with self.subTest(settings=settings):
-                self.write_settings(settings)
-                self.assertIsNone(load_worker_settings(self.settings, home=self.home))
-
-    def test_malformed_and_missing_settings_rejected(self):
-        self.assertIsNone(load_worker_settings(self.settings, home=self.home))
-        for text in ("{not json", "[]", json.dumps({"settings": []}), json.dumps({"other": {}})):
-            self.settings.write_text(text, encoding="utf-8")
-            self.assertIsNone(load_worker_settings(self.settings, home=self.home))
-
-    def test_settings_path_uses_appdata(self):
-        path = settings_path({"APPDATA": "C:/Users/Example/AppData/Roaming"})
-        self.assertEqual(
-            str(path),
-            str(Path("C:/Users/Example/AppData/Roaming") / "com.local.minutes" / "settings_store.json"),
-        )
 
 
 if __name__ == "__main__":

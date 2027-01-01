@@ -81,7 +81,7 @@ class LifecycleTests(unittest.TestCase):
         os.utime(old, (started - 100, started - 100))
         (self.wer / "AppCrash_Passport.exe_abc_123").mkdir()
         (self.wer / "AppHang_Passport.exe_def").mkdir()
-        (self.wer / "AppCrash_minutes.exe_xyz").mkdir()
+        (self.wer / "AppCrash_passport-engine.exe_xyz").mkdir()
         self.clock.now = time.time() + 10
         self.make(11).begin()
         self.assertIn("crash_reports=2", self.unclean()[0])

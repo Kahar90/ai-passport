@@ -100,7 +100,7 @@ def private_env(run: Run) -> dict:
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith(("HERMES_", "DEEPSEEK_", "OPENAI_", "ANTHROPIC_", "DSH_", "PYTHON"))}
     env.update({
-        "LOCALAPPDATA": str(run.state / "Local"),
+        "LOCALAPPDATA": str(run.state / "Local"), "APPDATA": str(run.state / "Roaming"),
         "TEMP": str(run.state / "tmp"), "TMP": str(run.state / "tmp"),
         "PATH": ";".join([str(run.state / "bin"), rf"{windows}\System32", windows,
                           rf"{windows}\System32\WindowsPowerShell\v1.0"]),
@@ -111,9 +111,9 @@ def private_env(run: Run) -> dict:
     return env
 
 
-def minutes_exe():
-    for candidate in (os.environ.get("MINUTES_EXE"),
-                      Path(os.environ["LOCALAPPDATA"]) / "Programs/Passport/DictationEngine/minutes.exe"):
+def engine_exe():
+    for candidate in (os.environ.get("PASSPORT_ENGINE"), REPO / "engine/dist/passport-engine.exe",
+                      Path(os.environ["LOCALAPPDATA"]) / "Programs/Passport/DictationEngine/passport-engine.exe"):
         if candidate and Path(candidate).is_file():
             return str(candidate)
     return None
@@ -168,9 +168,9 @@ def until(check, timeout: float, what: str):
 def cmd_start(run: Run, args) -> str:
     if run.alive():
         raise Problem(f"run {run.name!r} is already running; stop it or pass another --run")
-    minutes = minutes_exe()
-    if minutes is None:
-        raise Problem("no speech engine: install Passport, or set MINUTES_EXE to a minutes.exe")
+    engine = engine_exe()
+    if engine is None:
+        raise Problem("no speech engine: run engine\\build.ps1, or install Passport")
     if run.state.exists():
         shutil.rmtree(run.state)
     for folder in ("Local/Passport", "tmp", "bin", "hermes-stub"):
@@ -196,12 +196,15 @@ def cmd_start(run: Run, args) -> str:
     (run.state / "run-config.json").write_text(json.dumps({
         "repo": str(REPO), "token": secrets.token_hex(16), "hermes": args.hermes,
         "profile": str(Path(os.environ["LOCALAPPDATA"]) / "hermes"),
+        "models": str(Path.home() / ".cache/huggingface/hub"),
         "passport": mode, "scale": args.scale, "instance": "Local\\PassportVerify-" + run.name,
         "head": git("rev-parse", "--short", "HEAD"),
         "dirty": bool(git("status", "--porcelain", "--", "bridge", "passport.py")),
         "source_time": newest_source()}), "utf-8")
     env = private_env(run)
-    env["MINUTES_EXE"] = minutes
+    env["PASSPORT_ENGINE"] = engine
+    if args.no_model:  # the speech models are in the user's folder
+        env["USERPROFILE"] = str(run.state / "home")
     (run.state / "env.json").write_text(json.dumps(env), "utf-8")
     started = launch(run, [])
 
@@ -248,7 +251,7 @@ def cmd_doctor(run: Run, _args) -> str:
             ("hotkeys", status["hotkeys"].get("ask") and status["hotkeys"].get("companion"),
              json.dumps(status["hotkeys"])),
         ]
-        note = f"\nstand-in Passport: {status['passport']}, connected: {status['connected']}\nwindows: {status['windows']}"
+        note = f"\nstand-in Passport: {status['passport']}, connected: {status['connected']}\nstand-in AI service: {status['ai_service']}, key good-key\nwindows: {status['windows']}"
     else:
         note = ""
     text = "\n".join(f"{'ok  ' if ok else 'FAIL'} {name}: {detail}" for name, ok, detail in rows) + note
@@ -417,17 +420,20 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--passport", choices=("on", "off", "pairing"), help="default on; off with --first-run")
     one.add_argument("--hermes", choices=("stub", "absent", "real"), default="stub",
                      help="real: the user's own Hermes, which costs money and keeps the chats")
+    one.add_argument("--no-model", action="store_true", help="the computer has no speech model yet")
     one.add_argument("--settings", metavar="TEXT", help="write this into config.json instead, broken or not")
     one.add_argument("--scale", type=int, metavar="PERCENT", help="Windows display scale, such as 100, 150 or 200")
     add("doctor", cmd_doctor, "read-only: is this run worth driving?")
     add("tree", simple("tree"), "every visible window and its texts, buttons and boxes")
-    one = add("click", simple("click", "text", "window"), "click a button or switch by its text")
+    one = add("click", simple("click", "text", "window", "below"), "click a button or switch by its text")
     one.add_argument("text")
     one.add_argument("--window", default="")
-    one = add("type", simple("type", "text", "window", "clear", "paste"), "type into the visible text box")
+    one.add_argument("--below", default="", help="the first such button after the label with this text")
+    one = add("type", simple("type", "text", "window", "clear", "paste", "below"), "type into the visible text box")
     one.add_argument("text")
     one.add_argument("--window", default="")
     one.add_argument("--clear", action="store_true", help="empty the box first")
+    one.add_argument("--below", default="", metavar="LABEL", help="the box under this label, in a window with more than one")
     one.add_argument("--paste", action="store_true", help="put it in at once, as Ctrl+V does")
     one = add("scroll", simple("scroll", "notches", "window"), "turn the mouse wheel over the newest answer")
     one.add_argument("notches", type=int, help="down; start with - for up")
@@ -479,8 +485,8 @@ def parser() -> argparse.ArgumentParser:
                                     "fail", "delay", "restart", "starting", "approve"))
     one.add_argument("text", nargs="?", help="fail: error, drop, hang, deaf, busy, gone, stopped or approval; delay: seconds per word; starting: seconds until Hermes is up")
     one.add_argument("--after", type=int, default=0, help="fail after this many words")
-    one = add("sent", cmd_sent, "what left the app: passport, hermes, paste, replace, clipboard, opened, notifications")
-    one.add_argument("what", choices=("passport", "hermes", "paste", "replace", "clipboard", "opened", "notifications"))
+    one = add("sent", cmd_sent, "what left the app: passport, hermes, paste, replace, clipboard, opened, notifications, polish")
+    one.add_argument("what", choices=("passport", "hermes", "paste", "replace", "clipboard", "opened", "notifications", "polish"))
     one = add("wait", cmd_wait, "wait for a text on screen or a log line")
     one.add_argument("text", nargs="?", default="")
     one.add_argument("--log", help="regular expression to find in bridge.log")

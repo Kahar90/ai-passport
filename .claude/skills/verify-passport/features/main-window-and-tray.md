@@ -33,7 +33,7 @@ Preconditions:
 ## Gotchas
 
 - `v tree` right after opening can list the window without its texts. Wait for a text first.
-- `Remember spelling` and `Add skill…` are blocked because they write to the user's own files. `Dictation settings…` only records that it was opened: `v sent opened`.
+- `Add skill…` is blocked because it writes to the user's own files. `Remember spelling` and `Dictation settings…` work, see [dictation settings](./dictation-settings.md).
 - The `Skills` menu lists the user's installed skills. Leave their names out of reports.
 - `Start when I sign in` is hidden when Passport runs from source.
-- Don't turn on `Polish dictation with AI`. It sends text to the user's real provider, and `v speak` refuses while it is on.
+- `Polish dictation with AI` opens **Dictation settings** while no key is saved. Only the stand-in AI service can be reached.

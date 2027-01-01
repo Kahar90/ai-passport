@@ -128,8 +128,8 @@ WM_QUIT = 0x0012
 DEFAULT_ICON_COLOUR = (24, 94, 168, 255)
 TASKS_URL = "https://github.com/Kahar90/ai-passport/blob/main/SETUP.md#do-things-on-your-pc"
 FAILURE_MESSAGES = {
-    protocol.FAILED_TIMEOUT: "Minutes took too long",
-    protocol.FAILED_MINUTES_NOT_FOUND: "Minutes not found",
+    protocol.FAILED_TIMEOUT: "Turning your speech into text took too long",
+    protocol.FAILED_NO_ENGINE: "No speech model. Choose one in Dictation settings",
     protocol.FAILED_FOCUS_CHANGED: "Window changed",
     protocol.FAILED_NO_SPEECH: "No speech",
     protocol.FAILED_AUDIO_ERROR: "Audio error",
@@ -904,22 +904,22 @@ class TrayLauncher:
 
     def _run_default_retry(self) -> Any:
         from bridge.direct import (
-            MinutesPolisher,
-            MinutesTranscriber,
             WindowsClipboard,
-            find_minutes_exe,
             retry_latest_failed_wav,
         )
+        from bridge.engine import find
+        from bridge.polish import Polisher
+        from bridge.transcribe import FileTranscriber
 
         args = self._args
-        exe = find_minutes_exe(getattr(args, "minutes_exe", None))
+        exe = find(getattr(args, "engine", None))
         timeout = getattr(args, "timeout", None)
         if timeout is None:
-            transcriber = MinutesTranscriber(exe)
+            transcriber = FileTranscriber(exe)
         else:
-            transcriber = MinutesTranscriber(exe, timeout=timeout)
+            transcriber = FileTranscriber(exe, timeout=timeout)
         if self.polish:
-            transcriber = _PolishingTranscriber(transcriber, MinutesPolisher(exe))
+            transcriber = _PolishingTranscriber(transcriber, Polisher())
         return retry_latest_failed_wav(transcriber, WindowsClipboard())
 
     def _retry_worker(self) -> None:
@@ -1352,7 +1352,7 @@ def save_polish(enabled: bool) -> None:
 
 
 class _PolishingTranscriber:
-    """Transcribe with Minutes, then polish the text; polishing never loses text."""
+    """Transcribe, then polish the text; polishing never loses text."""
 
     def __init__(self, transcriber: Any, polisher: Any) -> None:
         self._transcriber = transcriber
@@ -1362,22 +1362,7 @@ class _PolishingTranscriber:
         text = self._transcriber.transcribe(wav_path)
         if not isinstance(text, str) or not text:
             return text
-        try:
-            polished = self._polisher.polish(text)
-        except Exception:
-            return text
-        try:
-            from bridge.direct import MAX_TEXT_CHARS, _is_supported_text
-        except Exception:
-            return text
-        if (
-            isinstance(polished, str)
-            and polished
-            and len(polished) <= MAX_TEXT_CHARS
-            and _is_supported_text(polished)
-        ):
-            return polished
-        return text
+        return self._polisher.polish(text)
 
 
 class SignIn:
@@ -3922,7 +3907,13 @@ def run_tray(
         return dictation["key"] not in (*controls.DICTATION_KEYS, controls.NO_DICTATION_KEY)
 
     def toggle_polish() -> None:
-        enabled = not launcher.polish
+        from bridge import speech
+
+        set_polish(not launcher.polish)
+        if launcher.polish and not speech.polishing().key:
+            open_dictation_settings()
+
+    def set_polish(enabled: bool) -> None:
         try:
             save_polish(enabled)
         except Exception as exc:
@@ -3934,8 +3925,6 @@ def run_tray(
             notify("Polish is off for this session. Restart restores the saved setting.")
             return
         launcher.set_polish(enabled)
-        if enabled:
-            notify("Minutes sends dictation text and saved Custom Words to your AI provider.")
 
     def hotkey_failed() -> bool:
         return bool(hotkey is not None and getattr(hotkey, "failed", False))
@@ -4196,7 +4185,7 @@ def run_tray(
                  visible=lambda _: launcher.needs_retry),
             item("Set up Passport\u2026", lambda *_: open_setup()),
             item("Dictation settings\u2026",
-                 lambda *_: _in_thread(open_dictation_settings, "dictation-settings")),
+                 lambda *_: open_dictation_settings()),
             item("Skills", pystray_module.Menu(*skill_items)),
             item(
                 "Advanced",
@@ -4240,25 +4229,14 @@ def run_tray(
     tracker.start()
 
     def remember_spelling() -> None:
-        from bridge import direct
         from bridge.copy_selection import AnySelection
 
-        try:
-            exe = direct.find_minutes_exe(getattr(args, "minutes_exe", None))
-        except direct.MinutesNotFoundError:
-            exe = None
-        outcome, term = vocabulary.remember_spelling(tracker, AnySelection(), exe)
+        outcome, term = vocabulary.remember_spelling(tracker, AnySelection())
         print(f"vocabulary {outcome.name}", flush=True)
         notify(vocabulary.message_for(outcome, term))
 
     def open_dictation_settings() -> None:
-        from bridge import direct, engine
-
-        try:
-            engine.open_settings(direct.find_minutes_exe(getattr(args, "minutes_exe", None)))
-        except Exception as exc:
-            print(f"engine_error {type(exc).__name__}", flush=True)
-            notify("Could not open the dictation settings. Install Passport again.")
+        ui.post(lambda: ui.show_dictation(launcher.polish, set_polish))
 
     def on_quit(icon: Any, item: Any) -> None:
         ui.quit()
@@ -4367,7 +4345,7 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli, early: Any 
     if instance is not None and not instance.first:
         instance.ask_first_to_show()
         return 0
-    from bridge import engine
+    from bridge import engine, speech
 
     sys.stdout = sys.stderr = _TimestampedLog(log_path())
     # A start line without a matching exit line means the process was killed.
@@ -4377,6 +4355,11 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli, early: Any 
         print(f"engine {engine.unpack()}", flush=True)
     except Exception as exc:
         print(f"engine_error {type(exc).__name__}", flush=True)
+    try:
+        if speech.take_over_from_minutes():
+            print("speech_settings taken over", flush=True)
+    except Exception as exc:
+        print(f"config_error {type(exc).__name__}", flush=True)
     run = lifecycle.Lifecycle(lifecycle.state_path(log_path()))
     try:
         run.begin()

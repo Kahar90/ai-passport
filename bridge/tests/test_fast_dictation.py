@@ -17,8 +17,9 @@ from bridge.room import Room
 from bridge.fast import (
     FAIL_EMPTY_RESULT, FAIL_SETTINGS, FAIL_WORKER_LOAD, FastDictation, _join_tail,
 )
+from bridge.speech import SpeechSettings
 from bridge.status import status_from_direct_event
-from bridge.worker import WorkerCancelled, WorkerError, WorkerSettings
+from bridge.worker import WorkerCancelled, WorkerError
 
 MODEL_PATH = os.path.abspath("model.gguf")
 SAMPLE_FRAMES = 960  # 60 ms at 16 kHz
@@ -64,8 +65,7 @@ class FakeWorker:
         self.run_started = threading.Event()
         self.closed_event = threading.Event()
 
-    def ensure_loaded(self, model_path, *, gpu_device=None, cancel_event=None):
-        self.gpu_device = gpu_device
+    def ensure_loaded(self, model_path, *, backend="Auto", need_gpu=False, cancel_event=None):
         self.ensure_calls.append(model_path)
         if self.load_error is not None:
             raise self.load_error
@@ -214,11 +214,11 @@ class FastDictationTests(unittest.TestCase):
         factory = factory if factory is not None else WorkerFactory()
         self.factory = factory
         settings_loader = settings_loader or (
-            lambda: WorkerSettings(MODEL_PATH, ("KPro",))
+            lambda: SpeechSettings(MODEL_PATH, ("KPro",))
         )
         kwargs.setdefault("keep_awake_seconds", 3600.0)  # only its own test wants these runs
         engine = FastDictation(
-            "C:/Apps/Minutes.exe",
+            "C:/Apps/engine.exe",
             decoder_factory=make_decoder,
             settings_loader=settings_loader,
             worker_factory=factory,
@@ -274,18 +274,6 @@ class FastDictationTests(unittest.TestCase):
         self.assertNotEqual(self.decoders[1].payloads, [])
         engine.close()
         self.assertGreaterEqual(worker.closed, 1)
-
-    def test_changing_gpu_rechecks_device_before_reusing_model(self):
-        settings = [WorkerSettings(MODEL_PATH)]
-        factory = WorkerFactory()
-        engine = self.build_engine(factory=factory, settings_loader=lambda: settings[0])
-        self.run_session(engine, speech(3))
-        key = '["vulkan","id","first"]'
-        settings[0] = WorkerSettings(MODEL_PATH, gpu_device=key)
-        self.run_session(engine, speech(3))
-        self.assertEqual(len(factory.instances), 2)
-        self.assertGreaterEqual(factory.instances[0].closed, 1)
-        self.assertEqual(factory.instances[1].gpu_device, key)
 
     def test_only_compatible_settings_use_the_worker(self):
         for loader in (
@@ -557,7 +545,7 @@ class FastDictationTests(unittest.TestCase):
         def slow_settings():
             asked.set()
             go.wait(3)
-            return WorkerSettings(MODEL_PATH, ())
+            return SpeechSettings(MODEL_PATH, ())
 
         engine = self.build_engine(settings_loader=slow_settings)
         engine.warm_up()
@@ -575,9 +563,9 @@ class FastDictationTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: self.factory.instances and engine._worker_loaded))
         worker, = self.factory.instances
         time.sleep(0.15)
-        self.assertEqual(worker.runs, [])
+        self.assertEqual(len(worker.runs), 1)  # the first silence after the load, then rest
         session = engine.begin_session()
-        self.assertTrue(wait_until(lambda: len(worker.runs) >= 3))
+        self.assertTrue(wait_until(lambda: len(worker.runs) >= 4))
         for frame in speech(4):
             session.append(frame)
         session.finalize()

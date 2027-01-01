@@ -1,4 +1,3 @@
-import json
 import sys
 import tempfile
 import unittest
@@ -7,13 +6,12 @@ from pathlib import Path
 from unittest import mock
 
 from bridge import engine
-from bridge.direct import find_minutes_exe
 
 
 def archive(path, version, content=b"engine"):
     with zipfile.ZipFile(path, "w") as bundle:
-        bundle.writestr("minutes.exe", content)
-        bundle.writestr("resources/default.json", b"{}")
+        bundle.writestr("passport-engine.exe", content)
+        bundle.writestr("ggml.dll", b"library")
         bundle.writestr(engine.VERSION_NAME, version)
     return path
 
@@ -26,13 +24,13 @@ class UnpackTests(unittest.TestCase):
         self.folder = self.root / "Passport" / engine.ENGINE_DIR
 
     def exe(self):
-        return (self.folder / "minutes.exe").read_bytes()
+        return (self.folder / "passport-engine.exe").read_bytes()
 
     def test_unpacks_once_and_again_only_for_a_new_version(self):
         first = archive(self.root / "a.zip", "one", b"first")
         self.assertEqual(engine.unpack(first, self.folder), "unpacked")
         self.assertEqual(self.exe(), b"first")
-        self.assertTrue((self.folder / "resources" / "default.json").is_file())
+        self.assertTrue((self.folder / "ggml.dll").is_file())
         self.assertEqual(engine.unpack(first, self.folder), "current")
         second = archive(self.root / "b.zip", "two", b"second")
         self.assertEqual(engine.unpack(second, self.folder), "unpacked")
@@ -41,7 +39,7 @@ class UnpackTests(unittest.TestCase):
 
     def test_a_folder_the_user_made_is_never_replaced(self):
         self.folder.mkdir(parents=True)
-        (self.folder / "minutes.exe").write_bytes(b"custom")
+        (self.folder / "passport-engine.exe").write_bytes(b"custom")
         self.assertEqual(engine.unpack(archive(self.root / "a.zip", "one"), self.folder), "kept")
         self.assertEqual(self.exe(), b"custom")
 
@@ -50,6 +48,14 @@ class UnpackTests(unittest.TestCase):
         self.assertEqual(
             engine.unpack(archive(self.root / "a.zip", "one"), self.folder), "unpacked"
         )
+
+    def test_the_engine_of_an_older_passport_is_replaced(self):
+        self.folder.mkdir(parents=True)
+        (self.folder / "minutes.exe").write_bytes(b"old")
+        (self.folder / engine.VERSION_NAME).write_text("zero", "ascii")
+        engine.unpack(archive(self.root / "a.zip", "one"), self.folder)
+        self.assertFalse((self.folder / "minutes.exe").exists())
+        self.assertEqual(self.exe(), b"engine")
 
     def test_an_update_while_the_engine_runs_is_tidied_later(self):
         engine.unpack(archive(self.root / "a.zip", "one"), self.folder)
@@ -93,46 +99,7 @@ class UnpackTests(unittest.TestCase):
         with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(
             sys, "executable", str(self.root / "Downloads" / "Passport.exe")
         ):
-            self.assertEqual(find_minutes_exe(env=env), str(folder / "minutes.exe"))
-
-
-class SettingsTests(unittest.TestCase):
-    def test_speech_model_is_there_once_one_is_selected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "settings_store.json"
-            self.assertFalse(engine.has_speech_model(path))
-            for content, expected in (
-                ({}, False),
-                ({"settings": {"selected_model": ""}}, False),
-                ({"settings": {"selected_model": "qwen"}}, True),
-            ):
-                path.write_text(json.dumps(content), encoding="utf-8")
-                self.assertEqual(engine.has_speech_model(path), expected)
-
-    def test_settings_window_leaves_start_at_login_as_it_was(self):
-        class Registry:
-            def get_run(self, name):
-                return self.values.get(name)
-
-            def set_run(self, name, value):
-                self.values[name] = value
-
-            def clear_run(self, name):
-                return self.values.pop(name, None) is not None
-
-        for before in ({}, {"Minutes": "C:/Minutes/minutes.exe"}):
-            registry = Registry()
-            registry.values = dict(before)
-            calls = []
-
-            def popen(argv, **kwargs):
-                calls.append(argv)
-                registry.values["Minutes"] = argv[0]
-                return mock.Mock()
-
-            engine.open_settings("C:/E/minutes.exe", popen=popen, registry=registry)
-            self.assertEqual(calls, [["C:/E/minutes.exe", "--no-tray"]])
-            self.assertEqual(registry.values, before)
+            self.assertEqual(engine.find(env=env), str(folder / "passport-engine.exe"))
 
 
 if __name__ == "__main__":

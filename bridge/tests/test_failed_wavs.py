@@ -14,12 +14,12 @@ from unittest import mock
 
 from bridge import direct as direct_module
 from bridge.audio import write_wav
+from bridge.engine import EngineMissing
 from bridge.direct import (
     CF_UNICODETEXT,
     DirectPipeline,
     FailedWavError,
     MAX_TEXT_CHARS,
-    MinutesNotFoundError,
     PasteError,
     TranscriptionError,
     WindowsClipboard,
@@ -340,7 +340,7 @@ class PipelineFailedWavTests(unittest.TestCase):
 
     def test_failed_events_keep_wav_but_cancel_and_success_do_not(self):
         cases = [
-            ("minutes_not_found", {"transcriber": FakeTranscriber(error=MinutesNotFoundError("m"))}, 1),
+            ("engine_missing", {"transcriber": FakeTranscriber(error=EngineMissing("m"))}, 1),
             ("empty_text", {"transcriber": FakeTranscriber(text="")}, 1),
             ("invalid_text", {"transcriber": FakeTranscriber(text="x" * (MAX_TEXT_CHARS + 1))}, 1),
             ("paste_error", {"paster": FakePaster(error=RuntimeError("no"))}, 1),

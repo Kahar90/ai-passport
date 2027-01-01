@@ -33,6 +33,18 @@ def _valid_source_url(url: Any) -> bool:
     return parts.scheme in ("http", "https") and bool(parts.netloc)
 
 
+def supported(text: Any) -> bool:
+    """True for text that can be sent and typed: no NUL and no half characters."""
+
+    if not isinstance(text, str) or "\x00" in text:
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class AskImage:
     mime: str

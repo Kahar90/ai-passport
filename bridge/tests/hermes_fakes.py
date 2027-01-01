@@ -2,7 +2,7 @@
 
 A fake Hermes asker records every call and returns a canned AskResult or
 raises a canned gateway error. A spy brain fails the test if anything other
-than Hermes is asked. No real gateway, Minutes or Hermes settings are touched.
+than Hermes is asked. No real gateway, engine or Hermes settings are touched.
 """
 
 from __future__ import annotations

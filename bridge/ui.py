@@ -29,8 +29,8 @@ from .overlay import (
     pill_view,
 )
 from .onboarding import (
-    MINUTES_URL,
-    CheckMinutesAgain,
+    DOWNLOAD_URL,
+    CheckEngineAgain,
     SetupController,
     SetupState,
     Step,
@@ -121,6 +121,7 @@ class Ui:
         self._home_base: Optional[HomeView] = None
         self._setup: Optional[SetupWindow] = None
         self._key_picker: Any = None
+        self._dictation: Any = None
         self._progress_source: Optional[Callable[[], Any]] = None
         self._progress_obj: Any = None
         self._live_snapshot: Any = None
@@ -219,6 +220,8 @@ class Ui:
             self._setup.stop()
         if self._key_picker is not None:
             self._key_picker.close()
+        if self._dictation is not None:
+            self._dictation.close()
         self._cleanup()
         self.root.quit()
 
@@ -329,6 +332,20 @@ class Ui:
 
             self._key_picker = KeyPicker(self, current, record, choose, closed)
         self.present(self._key_picker.top)
+
+    def show_dictation(self, polish: bool, set_polish: Callable[[bool], None]) -> None:
+        """The speech model, the user's spellings and AI polishing."""
+
+        from .dictation_window import DictationWindow
+        from .polish import Polisher
+
+        if self._dictation is None:
+
+            def closed() -> None:
+                self._dictation = None
+
+            self._dictation = DictationWindow(self, polish, set_polish, closed, Polisher().check)
+        self.present(self._dictation.top)
 
     def status_changed(self, view: HomeView) -> None:
         self._home_base = view
@@ -751,6 +768,7 @@ class Page:
     busy: str = ""
     try_it: bool = False
     choose_key: bool = False
+    models: bool = False
 
 
 def page_for(state: SetupState) -> Page:
@@ -765,8 +783,8 @@ def page_for(state: SetupState) -> Page:
             button="Continue",
             entry="name",
         )
-    if step is Step.MINUTES:
-        if state.minutes_missing:
+    if step is Step.ENGINE:
+        if state.engine_missing:
             return Page(
                 "Download Passport again",
                 "This Passport.exe came without the part that turns your speech into text. "
@@ -778,10 +796,8 @@ def page_for(state: SetupState) -> Page:
             return Page(
                 "Choose a speech model",
                 "Passport turns your speech into text on this computer, and needs a speech "
-                "model for that.\n\nSelect the button below. In the window that opens, choose "
-                "Qwen3-ASR 1.7B and wait for the download. Setup then continues by itself.",
-                button="Choose a model\u2026",
-                busy="Waiting for a speech model\u2026",
+                "model for that. It downloads the model once. Setup then continues by itself.",
+                models=True,
             )
         return Page("One moment", "", busy="Looking for the speech engine\u2026")
     if step is Step.FIND:
@@ -850,12 +866,14 @@ class SetupWindow:
         side = kit.frame(frame)
         side.grid(row=0, column=1, sticky="nsew")
         side.columnconfigure(0, weight=1)
+        self._side = side
+        self._models: Any = None  # made when the computer has no speech model yet
         self.heading = kit.label(side, role="title", color=k.TEXT)
         self.heading.grid(row=0, column=0, sticky="w")
         self.body = kit.label(side, role="body", color=k.BODY)
         self.body.grid(row=1, column=0, sticky="w", pady=(px(10), 0))
-        self._link = kit.label(side, MINUTES_URL, "link", k.LINK, cursor="hand2")
-        self._link.bind("<Button-1>", lambda event: webbrowser.open(MINUTES_URL))
+        self._link = kit.label(side, DOWNLOAD_URL, "link", k.LINK, cursor="hand2")
+        self._link.bind("<Button-1>", lambda event: webbrowser.open(DOWNLOAD_URL))
         self._link.bind("<Enter>", lambda event: self._link.configure(fg=k.LINK_HOVER))
         self._link.bind("<Leave>", lambda event: self._link.configure(fg=k.LINK))
         self._entry_well, self.entry = kit.field(
@@ -917,6 +935,12 @@ class SetupWindow:
         else:
             self._device.grid_remove()
         self._show(self._link, page.link, 2, sticky="w")
+        if page.models and self._models is None:
+            from .dictation_window import ModelList
+
+            self._models = ModelList(self._side, self._ui, text_width)
+        if self._models is not None:
+            self._show(self._models, page.models, 2, sticky="w", top=24)
         self._show(self._entry_well, bool(page.entry), 3, sticky="w", top=20)
         self._show(self._box_well, page.try_it, 4, sticky="ew", top=18)
         failed = state.step is Step.FAILED
@@ -1005,11 +1029,8 @@ class SetupWindow:
         step = self._controller.state.step
         if step is Step.NAME:
             self._controller.dispatch(SubmitName(self.entry.get()))
-        elif step is Step.MINUTES:
-            if self._controller.state.model_missing:
-                self._controller.choose_model()
-            else:
-                self._controller.dispatch(CheckMinutesAgain())
+        elif step is Step.ENGINE:
+            self._controller.dispatch(CheckEngineAgain())
         elif step is Step.CODE:
             self._controller.dispatch(SubmitCode(self.entry.get().replace(" ", "")))
         elif step is Step.FIND:

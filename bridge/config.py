@@ -7,7 +7,7 @@ import os
 import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from . import raw_config
 
@@ -81,8 +81,15 @@ def write_raw(data: dict, path: Optional[Path] = None) -> None:
 def set_key(key: str, value: Any) -> None:
     """Save one setting and keep the others."""
 
+    change_key(key, lambda _old: value)
+
+
+def change_key(key: str, change: Callable[[Any], Any]) -> None:
+    """Save what ``change`` makes of one setting, and keep the others."""
+
     with _saving:
-        write_raw({**asdict(Config(name=default_name())), **read_raw(), key: value})
+        raw = read_raw()
+        write_raw({**asdict(Config(name=default_name())), **raw, key: change(raw.get(key))})
 
 
 def keep_backup(path: Optional[Path] = None) -> None:

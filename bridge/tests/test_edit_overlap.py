@@ -87,7 +87,7 @@ class FakeEditAsker:
                 if not self.release.wait(5.0):
                     raise RuntimeError("edit was not released")
             if self.fail_first:
-                raise DirectError("Minutes edit failed")
+                raise DirectError("edit failed")
         return AskResult("replace", self.result)
 
     def cancel(self):
@@ -665,7 +665,7 @@ class CancellationStatusTests(unittest.TestCase):
         class CancellingAsker:
             def ask(self, target, prompt, **kwargs):
                 valid[0] = False
-                raise DirectError("Minutes edit failed")
+                raise DirectError("edit failed")
 
             def cancel(self):
                 pass

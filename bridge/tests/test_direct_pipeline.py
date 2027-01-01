@@ -18,16 +18,16 @@ from bridge.direct import (
     DirectError,
     DirectPipeline,
     DirectSink,
-    MinutesNotFoundError,
     OverlapError,
     TranscriptionError,
     needs_space,
 )
+from bridge.engine import EngineMissing
 from bridge.protocol import (
     DictationStatus,
     FAILED_AUDIO_ERROR,
     FAILED_FOCUS_CHANGED,
-    FAILED_MINUTES_NOT_FOUND,
+    FAILED_NO_ENGINE,
     FAILED_NO_SPEECH,
     FAILED_OTHER,
     FAILED_PASTE_ERROR,
@@ -329,8 +329,8 @@ class StatusMappingTests(unittest.TestCase):
         self.assertIsNone(status_from_direct_event("cancelled", 0))
         self.assertEqual(status_from_direct_event("pasted", 12), DictationStatus.TYPED(12))
         self.assertEqual(
-            status_from_direct_event("minutes_not_found"),
-            DictationStatus.FAILED(FAILED_MINUTES_NOT_FOUND),
+            status_from_direct_event("engine_missing"),
+            DictationStatus.FAILED(FAILED_NO_ENGINE),
         )
         self.assertEqual(
             status_from_direct_event("transcribe_error", 124),
@@ -420,8 +420,8 @@ class DictationStatusFlowTests(unittest.TestCase):
     def test_failure_events_emit_failed_statuses(self):
         cases = [
             (
-                {"transcriber": FakeTranscriber(error=MinutesNotFoundError("missing"))},
-                [DictationStatus.TRANSCRIBING, DictationStatus.FAILED(FAILED_MINUTES_NOT_FOUND)],
+                {"transcriber": FakeTranscriber(error=EngineMissing("missing"))},
+                [DictationStatus.TRANSCRIBING, DictationStatus.FAILED(FAILED_NO_ENGINE)],
             ),
             (
                 {"transcriber": FakeTranscriber(error=TranscriptionError("t", 124))},

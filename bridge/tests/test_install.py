@@ -194,7 +194,7 @@ class BuildTests(unittest.TestCase):
         return sorted(path.name for path in self.target.parent.iterdir())
 
     def test_an_update_leaves_only_the_new_files(self):
-        write_file(self.target.parent / "DictationEngine" / "minutes.exe")
+        write_file(self.target.parent / "DictationEngine" / "passport-engine.exe")
         self.installed("1")
         folder = self.installed("2")
         self.assertEqual(self.target.read_bytes(), b"small 2")

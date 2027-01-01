@@ -219,6 +219,10 @@ class DirectSinkRecordingTests(unittest.TestCase):
 
 class RecordingWiringTests(unittest.TestCase):
     def test_build_direct_runtime_wires_recording_progress_and_event(self):
+        from bridge import engine as engine_module
+        from bridge import polish as polish_module
+        from bridge import transcribe as transcribe_module
+
         events = []
         args = cli.build_parser().parse_args(["--mode", "direct"])
         with mock.patch.object(
@@ -226,15 +230,15 @@ class RecordingWiringTests(unittest.TestCase):
         ), mock.patch.object(cli, "_event_printer", lambda name, number: None), \
                 mock.patch.object(cli, "_load_selection_adapter", lambda: None), \
                 mock.patch.object(
-                    direct_module,
-                    "find_minutes_exe",
-                    lambda explicit: "C:/Minutes/Minutes.exe",
+                    engine_module,
+                    "find",
+                    lambda explicit: "C:/engine.exe",
                 ), mock.patch.object(
-                    direct_module,
-                    "MinutesTranscriber",
+                    transcribe_module,
+                    "FileTranscriber",
                     lambda exe, timeout: SimpleNamespace(),
                 ), mock.patch.object(
-                    direct_module, "MinutesPolisher", lambda exe: SimpleNamespace()
+                    polish_module, "Polisher", lambda: SimpleNamespace()
                 ), mock.patch.object(
                     direct_module,
                     "WindowsClipboardPaster",

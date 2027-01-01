@@ -8,7 +8,7 @@ from .protocol import (
     DictationStatus,
     FAILED_AUDIO_ERROR,
     FAILED_FOCUS_CHANGED,
-    FAILED_MINUTES_NOT_FOUND,
+    FAILED_NO_ENGINE,
     FAILED_NO_SPEECH,
     FAILED_OTHER,
     FAILED_PASTE_ERROR,
@@ -53,8 +53,8 @@ def status_from_direct_event(event: str, number: int = 0) -> Optional[DictationS
         return None
     if name == "pasted":
         return DictationStatus.TYPED(value)
-    if name == "minutes_not_found":
-        return DictationStatus.FAILED(FAILED_MINUTES_NOT_FOUND)
+    if name == "engine_missing":
+        return DictationStatus.FAILED(FAILED_NO_ENGINE)
     if name == "transcribe_error" and value == 124:
         return DictationStatus.FAILED(FAILED_TIMEOUT)
     if name == "focus_changed":

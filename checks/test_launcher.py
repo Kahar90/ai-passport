@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -47,32 +47,6 @@ def setUpModule():
 
 def tearDownModule():
     passport.config.load = _ORIGINAL_CONFIG_LOAD
-
-
-@contextmanager
-def edit_support(
-    *, supported=True, selection=True, find_exe="C:/Minutes/Minutes.exe",
-    find_error=False,
-):
-    from bridge import direct
-
-    calls = {"find": [], "support": []}
-
-    def fake_find(explicit=None, env=None):
-        calls["find"].append(explicit)
-        if find_error:
-            raise RuntimeError("Minutes missing")
-        return find_exe
-
-    def fake_support(exe, flag=None, **kwargs):
-        calls["support"].append(exe)
-        return supported
-
-    adapter = object() if selection else None
-    with patch.object(direct, "find_minutes_exe", side_effect=fake_find), \
-            patch.object(direct, "minutes_supports", side_effect=fake_support), \
-            patch.object(cli, "_load_selection_adapter", lambda: adapter):
-        yield calls
 
 
 def wait_until(predicate, timeout=3.0):
@@ -325,6 +299,7 @@ class FakeUi:
         self.icon = None
         self.homes = []
         self.setups = []
+        self.dictation = []
         self.views = []
         self.quit_count = 0
         self.progress_source = None
@@ -343,6 +318,9 @@ class FakeUi:
 
     def show_setup(self, on_paired, on_closed, *, choose_key=None):
         self.setups.append((on_paired, on_closed))
+
+    def show_dictation(self, polish, set_polish):
+        self.dictation.append((polish, set_polish))
 
     def status_changed(self, view):
         self.views.append(view)
@@ -579,7 +557,7 @@ class ConfigPolishTests(unittest.TestCase):
             post=lambda work: None,
             on_change=lambda state: None,
             on_paired=lambda: None,
-            find_minutes=lambda: "minutes.exe",
+            find_engine=lambda: "engine.exe",
             load_config=lambda: passport.config.Config("Old", "cable", True),
             save_config=saved.append,
             default_name=lambda: "Laptop",
@@ -820,16 +798,16 @@ class TrayStatusTests(unittest.TestCase):
         self.assertIn("recording was kept", launcher.detail)
         saved["exists"] = False
         self.assertIn("say it again", launcher.detail)
-        self.assertEqual(launcher.status, "Failed: Minutes took too long")
+        self.assertEqual(launcher.status, "Failed: Turning your speech into text took too long")
         self.assertEqual(launcher.state, "failed")
         self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["failed"])
         self.assertEqual(len(notifications), 1)
         message, title = notifications[0]
-        self.assertIn("Minutes took too long", message)
+        self.assertIn("Turning your speech into text took too long", message)
         self.assertIn("audio was kept", message)
         self.assertEqual(title, "Passport")
         fake.on_event("connected", 64)
-        self.assertEqual(launcher.status, "Failed: Minutes took too long")
+        self.assertEqual(launcher.status, "Failed: Turning your speech into text took too long")
         self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["failed"])
         status_cb(protocol.DictationStatus.TRANSCRIBING)
         self.assertEqual(launcher.status, "Transcribing\u2026")
@@ -1014,7 +992,7 @@ class RetryLastDictationTests(unittest.TestCase):
         notifications = []
 
         def runner():
-            raise RuntimeError("Minutes missing")
+            raise RuntimeError("no engine")
 
         _fake, launcher = self.make_launcher(
             failed_wav_exists=lambda: True,
@@ -1026,7 +1004,7 @@ class RetryLastDictationTests(unittest.TestCase):
         self.assertEqual(notifications, [(passport.NOT_RECOVERED_TEXT, "Passport")])
         self.assertTrue(launcher.can_retry_last)
 
-    def test_default_retry_uses_minutes_and_clipboard(self):
+    def test_default_retry_uses_the_engine_and_clipboard(self):
         from pathlib import Path
 
         calls = {}
@@ -1046,8 +1024,8 @@ class RetryLastDictationTests(unittest.TestCase):
 
         with patch(
             "bridge.direct.latest_failed_wav", return_value=Path("saved.wav")
-        ), patch("bridge.direct.find_minutes_exe", return_value="minutes.exe"), patch(
-            "bridge.direct.MinutesTranscriber", FakeTranscriber
+        ), patch("bridge.engine.find", return_value="engine.exe"), patch(
+            "bridge.transcribe.FileTranscriber", FakeTranscriber
         ), patch("bridge.direct.WindowsClipboard", FakeClipboard), patch(
             "bridge.direct.retry_latest_failed_wav", side_effect=fake_retry
         ):
@@ -1068,7 +1046,7 @@ class RetryLastDictationTests(unittest.TestCase):
             self.assertTrue(launcher.retry_last_dictation())
             self.assertTrue(done.wait(3.0))
         self.assertIn("transcriber", calls)
-        self.assertEqual(calls["transcriber"][0], "minutes.exe")
+        self.assertEqual(calls["transcriber"][0], "engine.exe")
         self.assertIsInstance(calls["retry"][0], FakeTranscriber)
         self.assertIsInstance(calls["retry"][1], FakeClipboard)
         self.assertEqual(
@@ -1089,8 +1067,8 @@ class RetryLastDictationTests(unittest.TestCase):
                 return "bonjour Kubernetes"
 
         class FakePolisher:
-            def __init__(self, exe):
-                calls["polisher"] = exe
+            def __init__(self):
+                calls["polisher"] = True
 
             def polish(self, text):
                 return "Bonjour, Kubernetes."
@@ -1101,9 +1079,9 @@ class RetryLastDictationTests(unittest.TestCase):
 
         with patch(
             "bridge.direct.latest_failed_wav", return_value=Path("saved.wav")
-        ), patch("bridge.direct.find_minutes_exe", return_value="minutes.exe"), patch(
-            "bridge.direct.MinutesTranscriber", FakeTranscriber
-        ), patch("bridge.direct.MinutesPolisher", FakePolisher), patch(
+        ), patch("bridge.engine.find", return_value="engine.exe"), patch(
+            "bridge.transcribe.FileTranscriber", FakeTranscriber
+        ), patch("bridge.polish.Polisher", FakePolisher), patch(
             "bridge.direct.WindowsClipboard", lambda: object()
         ), patch(
             "bridge.direct.retry_latest_failed_wav", side_effect=fake_retry
@@ -1122,7 +1100,7 @@ class RetryLastDictationTests(unittest.TestCase):
             self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
             self.assertTrue(launcher.retry_last_dictation())
             self.assertTrue(done.wait(3.0))
-        self.assertEqual(calls["polisher"], "minutes.exe")
+        self.assertTrue(calls["polisher"])
         self.assertEqual(calls["text"], "Bonjour, Kubernetes.")
 
     def test_default_retry_respects_live_polish_toggle_off(self):
@@ -1144,10 +1122,10 @@ class RetryLastDictationTests(unittest.TestCase):
 
         with patch(
             "bridge.direct.latest_failed_wav", return_value=Path("saved.wav")
-        ), patch("bridge.direct.find_minutes_exe", return_value="minutes.exe"), patch(
-            "bridge.direct.MinutesTranscriber", FakeTranscriber
+        ), patch("bridge.engine.find", return_value="engine.exe"), patch(
+            "bridge.transcribe.FileTranscriber", FakeTranscriber
         ), patch(
-            "bridge.direct.MinutesPolisher", lambda exe: object()
+            "bridge.polish.Polisher", lambda: object()
         ), patch(
             "bridge.direct.WindowsClipboard", lambda: object()
         ), patch(
@@ -1356,12 +1334,12 @@ class RunTrayTests(unittest.TestCase):
             observed["image_transcribing"], passport.ICON_COLOURS["transcribing"]
         )
         self.assertEqual(observed["title_typed"], "Typed 1,196 characters")
-        self.assertEqual(observed["title_failed"], "Failed: Minutes took too long")
-        self.assertEqual(observed["menu_failed"], "Failed: Minutes took too long")
+        self.assertEqual(observed["title_failed"], "Failed: Turning your speech into text took too long")
+        self.assertEqual(observed["menu_failed"], "Failed: Turning your speech into text took too long")
         self.assertEqual(observed["image_failed"], passport.ICON_COLOURS["failed"])
         self.assertTrue(observed["window_failed"].can_recover)
         message, title = observed["failed_notifications"][0]
-        self.assertIn("Minutes took too long", message)
+        self.assertIn("Turning your speech into text took too long", message)
         self.assertIn("audio was kept", message)
         self.assertEqual(title, "Passport")
         self.assertTrue(observed["retry_off_thread"])
@@ -1754,23 +1732,26 @@ class SetupTests(unittest.TestCase):
             self.assertTrue(Path(workbench.work_dir).is_dir())
             self.assertIn(dsh_engine.dsh_workspace(), Path(workbench.work_dir).resolve().parents)
 
-    def test_dictation_settings_opens_the_engine_window(self):
+    def test_dictation_settings_opens_the_window_with_the_polish_setting(self):
         fake = FakeBridge()
         launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
         self.addCleanup(launcher.stop)
-        opened = []
+        saved = []
 
         def play(icon, ui):
             item = icon.menu.find("Dictation settings\u2026")
             item.action(icon, item)
-            self.assertTrue(wait_until(lambda: opened))
+            polish, set_polish = ui.dictation[-1]
+            self.assertFalse(polish)
+            set_polish(True)  # the switch in the window
+            self.assertTrue(launcher.polish)
 
-        with patch("bridge.direct.find_minutes_exe", return_value="C:/E/minutes.exe"), \
-                patch.object(passport.engine, "open_settings", opened.append):
-            run_fake_tray(
-                passport.parse_tray_args(cli, []), play, bridge_cli=fake, launcher=launcher
-            )
-        self.assertEqual(opened, ["C:/E/minutes.exe"])
+        code, _pystray, _ui = run_fake_tray(
+            passport.parse_tray_args(cli, []), play, bridge_cli=fake, launcher=launcher,
+            save_polish=saved.append,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(saved, [True])
 
     def test_closing_setup_without_pairing_reconnects(self):
         fake = FakeBridge()
@@ -1863,7 +1844,7 @@ class VoiceEditConfigTests(unittest.TestCase):
             post=lambda work: None,
             on_change=lambda state: None,
             on_paired=lambda: None,
-            find_minutes=lambda: "minutes.exe",
+            find_engine=lambda: "engine.exe",
             load_config=lambda: passport.config.Config("Old", "direct", True, True),
             save_config=saved.append,
             default_name=lambda: "Laptop",
@@ -1879,7 +1860,7 @@ class VoiceEditConfigTests(unittest.TestCase):
 
 class RememberSpellingTrayTests(unittest.TestCase):
     def run_item(self, outcome, term):
-        from bridge import direct, vocabulary
+        from bridge import vocabulary
 
         fake = FakeBridge()
         launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
@@ -1898,13 +1879,11 @@ class RememberSpellingTrayTests(unittest.TestCase):
             seen["notified"] = wait_until(lambda: icon.notifications)
             seen["notifications"] = list(icon.notifications)
 
-        def fake_remember(tracker_arg, selection, exe, **kwargs):
+        def fake_remember(tracker_arg, selection):
             seen["tracker"] = tracker_arg
-            seen["exe"] = exe
             return outcome, term
 
-        with patch.object(direct, "find_minutes_exe", return_value="C:/M/minutes.exe"), \
-                patch.object(vocabulary, "remember_spelling", fake_remember), \
+        with patch.object(vocabulary, "remember_spelling", fake_remember), \
                 patch("bridge.copy_selection.AnySelection", lambda: object()):
             code, _pystray, _ui = run_fake_tray(
                 passport.parse_tray_args(cli, []),
@@ -1917,7 +1896,6 @@ class RememberSpellingTrayTests(unittest.TestCase):
         self.assertTrue(tracker.started)
         self.assertTrue(tracker.stopped)
         self.assertIs(seen["tracker"], tracker)
-        self.assertEqual(seen["exe"], "C:/M/minutes.exe")
         self.assertTrue(seen["after_edit"])
         self.assertTrue(seen["visible"])
         return seen["notifications"]
@@ -3568,9 +3546,6 @@ class ComputerUseTrayTests(unittest.TestCase):
         with patch(
             "bridge.dsh_engine.find_dsh_runtime",
             return_value="runtime",
-        ), patch(
-            "bridge.direct.find_minutes_exe",
-            return_value="C:/Minutes/minutes.exe",
         ), patch.object(task_controller_module, "DshTaskRunner", FakeRunner):
             code, _pystray, _ui = run_fake_tray(
                 passport.parse_tray_args(cli, []),
@@ -3631,9 +3606,6 @@ class ComputerUseTrayTests(unittest.TestCase):
         with patch(
             "bridge.dsh_engine.find_dsh_runtime",
             return_value="runtime",
-        ), patch(
-            "bridge.direct.find_minutes_exe",
-            return_value="C:/Minutes/minutes.exe",
         ), patch.object(task_controller_module, "DshTaskRunner", FakeRunner):
             code, _pystray, _ui = run_fake_tray(
                 passport.parse_tray_args(cli, []),
@@ -3689,9 +3661,6 @@ class ComputerUseTrayTests(unittest.TestCase):
         with patch(
             "bridge.dsh_engine.find_dsh_runtime",
             return_value="runtime",
-        ), patch(
-            "bridge.direct.find_minutes_exe",
-            return_value="C:/Minutes/minutes.exe",
         ), patch.object(task_controller_module, "DshTaskRunner", FakeRunner):
             run_fake_tray(
                 passport.parse_tray_args(cli, []),
@@ -3733,9 +3702,6 @@ class ComputerUseTrayTests(unittest.TestCase):
         with patch(
             "bridge.dsh_engine.find_dsh_runtime",
             return_value="runtime",
-        ), patch(
-            "bridge.direct.find_minutes_exe",
-            return_value="C:/Minutes/minutes.exe",
         ), patch.object(task_controller_module, "DshTaskRunner", FakeRunner):
             run_fake_tray(
                 passport.parse_tray_args(cli, []),
@@ -3791,9 +3757,6 @@ class ComputerUseTrayTests(unittest.TestCase):
         with patch(
             "bridge.dsh_engine.find_dsh_runtime",
             return_value="runtime",
-        ), patch(
-            "bridge.direct.find_minutes_exe",
-            return_value="C:/Minutes/minutes.exe",
         ), patch.object(task_controller_module, "DshTaskRunner", FakeRunner):
             run_fake_tray(
                 passport.parse_tray_args(cli, []),

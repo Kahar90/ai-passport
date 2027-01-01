@@ -1,6 +1,6 @@
 """Opt-in fast local dictation for direct mode.
 
-A single reusable Minutes worker is owned by :class:`FastDictation` and driven
+A single reusable speech engine is owned by :class:`FastDictation` and driven
 from one dedicated serial background thread, so BLE callbacks only append
 Opus frames and never wait on decoding or process IO.  Each press gets its own
 decoder and accumulates non-overlapping audio segments, which are transcribed
@@ -17,16 +17,12 @@ import threading
 import time
 from typing import Any, Callable, List, Optional, Set, Tuple
 
+from . import speech
+from .ask import MAX_TEXT_CHARS, supported
 from .audio import MAX_PCM_BYTES, SAMPLE_RATE, SAMPLE_WIDTH, create_opus_decoder
-from .direct import MAX_TEXT_CHARS, _is_supported_text
 from .room import BLOCKS as EARLY_BLOCKS
 from .room import Room
-from .worker import (
-    TranscriptWorker,
-    WorkerSettings,
-    load_worker_settings,
-    s16le_to_f32le,
-)
+from .worker import TranscriptWorker, s16le_to_f32le
 
 # Loading the model takes over 2 seconds. It holds about 2 GB of the graphics card's memory.
 IDLE_EXPIRE_SECONDS = 1800.0
@@ -34,6 +30,9 @@ IDLE_EXPIRE_SECONDS = 1800.0
 # gets a moment of silence to work on now and then, only while the user talks.
 KEEP_AWAKE_SECONDS = 0.8
 SILENCE = bytes(4 * SAMPLE_RATE * 3 // 10)
+# The graphics driver prepares itself for 10 seconds when it first sees a new engine. This much
+# silence right after the model is loaded makes it do that before the first dictation.
+FIRST_SILENCE = bytes(4 * SAMPLE_RATE * 5)
 MIN_SEGMENT_SECONDS = 4.0
 PAUSE_SECONDS = 0.24
 MAX_SEGMENT_SECONDS = 8.0
@@ -400,7 +399,7 @@ class FastDictation:
         exe: str,
         *,
         decoder_factory: Optional[Callable[[], Any]] = None,
-        settings_loader: Optional[Callable[[], Optional[WorkerSettings]]] = None,
+        settings_loader: Callable[[], Optional[speech.SpeechSettings]] = speech.load_settings,
         worker_factory: Optional[Callable[[str], Any]] = None,
         clock: Optional[Callable[[], float]] = None,
         idle_seconds: Optional[float] = None,
@@ -442,7 +441,7 @@ class FastDictation:
             raise ValueError("max segment must be >= min segment")
         self._exe = exe
         self._decoder_factory = decoder_factory or create_opus_decoder
-        self._settings_loader = settings_loader or load_worker_settings
+        self._settings_loader = settings_loader
         self._worker_factory = worker_factory or (lambda path: TranscriptWorker(path))
         self._clock = clock or time.monotonic
         self._idle_seconds = float(idle_seconds)
@@ -462,7 +461,6 @@ class FastDictation:
         self._stop_loading = threading.Event()
         self._worker: Optional[Any] = None
         self._worker_model: Optional[str] = None
-        self._worker_device: Optional[str] = None
         self._worker_loaded = False
         self._active_sessions: Set[FastSession] = set()
         self._last_used = 0.0
@@ -558,7 +556,8 @@ class FastDictation:
                 session = item[1] if len(item) > 1 else None
                 try:
                     if kind == "warm":
-                        self._load_model(self._load_settings(), self._stop_loading)
+                        if self._load_model(self._load_settings(), self._stop_loading):
+                            self._keep_awake(FIRST_SILENCE)
                     elif kind == "prepare" and isinstance(session, FastSession):
                         self._prepare_session(session)
                     elif kind == "drain" and isinstance(session, FastSession):
@@ -593,13 +592,13 @@ class FastDictation:
         with self._lock:
             return any(session.ending for session in self._active_sessions)
 
-    def _keep_awake(self) -> None:
+    def _keep_awake(self, sound: bytes = SILENCE) -> None:
         with self._lock:
             worker = self._worker if self._worker_loaded else None
         if worker is None:
             return
         try:
-            worker.transcribe(SILENCE, audio_seconds=0.3, cancel_event=self._stop_loading)
+            worker.transcribe(sound, cancel_event=self._stop_loading)
         except Exception:
             self._close_worker()
         self._last_run = self._clock()
@@ -646,14 +645,12 @@ class FastDictation:
         if settings is None:
             return False
         model_path = settings.model_path
-        gpu_device = getattr(settings, "gpu_device", None)
         with self._lock:
             worker = self._worker
             ready = (
                 worker is not None
                 and self._worker_loaded
                 and self._worker_model == model_path
-                and self._worker_device == gpu_device
             )
         if not ready:
             if worker is not None:
@@ -664,12 +661,11 @@ class FastDictation:
                 if not closing:
                     self._worker = worker
                     self._worker_model = model_path
-                    self._worker_device = gpu_device
                     self._worker_loaded = False
             if closing:
                 worker.close()
                 return False
-            worker.ensure_loaded(model_path, gpu_device=gpu_device, cancel_event=cancel_event)
+            worker.ensure_loaded(model_path, need_gpu=True, cancel_event=cancel_event)
             with self._lock:
                 self._worker_loaded = True
         now = self._clock()
@@ -692,7 +688,8 @@ class FastDictation:
                 session.fail(FAIL_INTERNAL)
                 return
             session.prepare_ready(settings.model_path, tuple(settings.vocabulary))
-        except Exception:
+        except Exception as exc:
+            print(f"fast_error {type(exc).__name__} {exc}", flush=True)
             self._close_worker()
             session.fail(FAIL_WORKER_LOAD)
             return
@@ -925,7 +922,7 @@ class FastDictation:
         if (
             not isinstance(text, str)
             or len(text) > MAX_FAST_RESULT_CHARS
-            or not _is_supported_text(text)
+            or not supported(text)
         ):
             self._fail_session(session, FAIL_BAD_OUTPUT)
             return None
@@ -987,7 +984,7 @@ class FastDictation:
         if (
             not text
             or len(text) > MAX_FAST_RESULT_CHARS
-            or not _is_supported_text(text)
+            or not supported(text)
         ):
             session.silent = not text and session.loudest <= self._quiet_rms
             self._fail_session(session, FAIL_EMPTY_RESULT)

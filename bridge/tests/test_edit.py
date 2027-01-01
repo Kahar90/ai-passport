@@ -6,7 +6,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import asyncio
 import contextlib
 import io
-import subprocess
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -20,7 +19,6 @@ from bridge.direct import (
     DirectPipeline,
     DirectSink,
     OverlapError,
-    minutes_supports,
 )
 from bridge.protocol import (
     DictationStatus,
@@ -45,66 +43,6 @@ from bridge.protocol import (
 from bridge.runner import BridgeRunner
 from bridge.session import Receiver
 from bridge.status import status_from_direct_event
-
-
-class FakeStdin:
-    def __init__(self):
-        self.data = b""
-        self.closed = False
-        self.error = None
-
-    def write(self, chunk):
-        if self.error is not None:
-            raise self.error
-        self.data += chunk
-
-    def close(self):
-        self.closed = True
-
-
-class FakeStdout:
-    def __init__(self, data=b""):
-        self._stream = io.BytesIO(data)
-
-    def read(self, size=-1):
-        return self._stream.read(size)
-
-
-class FakeProcess:
-    def __init__(self, stdout=b"", returncode=0, wait_exc=None, write_error=None):
-        self.stdin = FakeStdin()
-        if write_error is not None:
-            self.stdin.error = write_error
-        self.stdout = FakeStdout(stdout)
-        self.returncode = returncode
-        self.wait_exc = wait_exc
-        self.killed = False
-        self.waits = []
-
-    def wait(self, timeout=None):
-        self.waits.append(timeout)
-        if self.wait_exc is not None:
-            exc = self.wait_exc
-            self.wait_exc = None
-            raise exc
-        return self.returncode
-
-    def kill(self):
-        self.killed = True
-        self.returncode = -9
-
-
-class FakePopen:
-    def __init__(self, process=None, launch_exc=None):
-        self.process = process
-        self.launch_exc = launch_exc
-        self.calls = []
-
-    def __call__(self, argv, **kwargs):
-        self.calls.append((argv, kwargs))
-        if self.launch_exc is not None:
-            raise self.launch_exc
-        return self.process
 
 
 class ProtocolEditTests(unittest.TestCase):
@@ -158,35 +96,6 @@ class ProtocolEditTests(unittest.TestCase):
         self.assertEqual(status_from_direct_event("edit_failed", 7), DictationStatus.EDIT_FAILED(7))
         self.assertEqual(status_from_direct_event("edit_failed", 99), DictationStatus.EDIT_FAILED(0))
         self.assertIsNone(status_from_direct_event("edit_cancelled"))
-
-
-class SupportsEditTests(unittest.TestCase):
-    def test_detects_edit_selection_in_help(self):
-        process = FakeProcess(stdout=b"usage: Minutes.exe --edit-selection --json")
-        fake = FakePopen(process)
-        self.assertTrue(minutes_supports("C:/Minutes/Minutes.exe", "--edit-selection", popen=fake))
-        argv, kwargs = fake.calls[0]
-        self.assertEqual(argv, ["C:/Minutes/Minutes.exe", "--help"])
-        self.assertIs(kwargs["shell"], False)
-
-    def test_missing_flag_errors_and_timeout_fail_closed(self):
-        for process in (
-            FakeProcess(stdout=b"usage: Minutes.exe --post-process"),
-            FakeProcess(stdout=b"--edit-selection", returncode=2),
-            FakeProcess(wait_exc=subprocess.TimeoutExpired(["Minutes.exe"], 1.0)),
-            FakeProcess(stdout=b"x" * 100000),
-        ):
-            with self.subTest(process=process):
-                fake = FakePopen(process)
-                self.assertFalse(
-                    minutes_supports("C:/Minutes/Minutes.exe", "--edit-selection", timeout=1.0, popen=fake)
-                )
-        self.assertFalse(minutes_supports("", "--edit-selection", popen=FakePopen()))
-        self.assertFalse(
-            minutes_supports(
-                "C:/missing.exe", "--edit-selection", popen=FakePopen(launch_exc=OSError(2, "missing"))
-            )
-        )
 
 
 class FakeDecoder:
@@ -390,7 +299,7 @@ class PipelineEditTests(unittest.TestCase):
         self.assertEqual(pipeline.last_edit_original, "hello")
         self.assertEqual(pipeline.last_edit_result, "Hello.")
 
-    def test_missing_selection_reports_select_text_first_without_minutes(self):
+    def test_missing_selection_reports_select_text_first_without_the_engine(self):
         for snapshot in (None, SimpleNamespace(text=None), SimpleNamespace(text="")):
             with self.subTest(snapshot=snapshot):
                 pipeline = self.make()
@@ -468,7 +377,7 @@ class PipelineEditTests(unittest.TestCase):
         self.assertEqual(pipeline.last_edit_result, "Hello.")
         self.assertIn(("hello", "Hello."), recovery)
 
-    def test_invalid_selection_text_does_not_call_minutes(self):
+    def test_invalid_selection_text_does_not_call_the_engine(self):
         pipeline = self.make()
         try:
             self.run_edit(pipeline, SimpleNamespace(text="bad\x00text"))

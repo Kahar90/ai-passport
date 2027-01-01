@@ -1,13 +1,8 @@
-"""Persistent Minutes ``--transcribe-worker`` client and settings resolver.
+"""Runs the speech engine (``engine/``) and talks to it over its stdin and stdout.
 
-The worker speaks a length-prefixed binary protocol over stdin/stdout.  Every
-request and response is framed as::
+Every request gets one response. Each is framed as::
 
     u32 LE json byte count, UTF-8 JSON, u32 LE PCM byte count, PCM float32 LE
-
-Only the fields Passport needs from Minutes' settings store are read.  Bad or
-unsupported settings make the fast path unavailable; the caller then uses the
-original full-file transcription path.
 """
 
 from __future__ import annotations
@@ -20,17 +15,13 @@ import struct
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Callable, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Iterable, List, Optional
 
 from .audio import MAX_PCM_BYTES, SAMPLE_RATE
 from .direct import CREATE_NO_WINDOW, MAX_TEXT_CHARS
 
-WORKER_FLAG = "--transcribe-worker"
 MAX_WORKER_JSON_BYTES = 4_000_000
 MAX_WORKER_PCM_BYTES = MAX_PCM_BYTES * 2
-MAX_SETTINGS_BYTES = 1_000_000
 MAX_VOCABULARY_WORDS = 1000
 MAX_VOCABULARY_WORD_CHARS = 500
 
@@ -41,20 +32,6 @@ RUN_MAX_TIMEOUT = 180.0
 POLL_INTERVAL = 0.05
 CLOSE_JOIN_SECONDS = 2.0
 
-MODEL_ALLOWLIST: dict[str, Tuple[str, str]] = {
-    "handy-computer/Qwen3-ASR-1.7B-gguf/Qwen3-ASR-1.7B-Q5_K_M.gguf": (
-        "models--handy-computer--Qwen3-ASR-1.7B-gguf",
-        "Qwen3-ASR-1.7B-Q5_K_M.gguf",
-    ),
-    "handy-computer/Qwen3-ASR-0.6B-gguf/Qwen3-ASR-0.6B-Q8_0.gguf": (
-        "models--handy-computer--Qwen3-ASR-0.6B-gguf",
-        "Qwen3-ASR-0.6B-Q8_0.gguf",
-    ),
-}
-
-EXPECTED_GPU_DEVICE = ["vulkan", "name", "Vulkan0"]
-EXPECTED_GPU_BACKEND = "Vulkan0"
-
 
 class WorkerError(RuntimeError):
     """The worker could not complete a request safely."""
@@ -62,15 +39,6 @@ class WorkerError(RuntimeError):
 
 class WorkerCancelled(WorkerError):
     """The worker request was cancelled by the caller."""
-
-
-@dataclass(frozen=True)
-class WorkerSettings:
-    """The small subset of Minutes settings needed by the fast path."""
-
-    model_path: str
-    vocabulary: Tuple[str, ...] = ()
-    gpu_device: Optional[str] = None
 
 
 def encode_frame(payload: Any, pcm: bytes = b"") -> bytes:
@@ -139,168 +107,6 @@ def run_options(vocabulary: Iterable[str] = ()) -> dict:
     }
 
 
-def settings_path(env: Optional[dict] = None) -> Path:
-    env_map = os.environ if env is None else env
-    base = env_map.get("APPDATA")
-    if not base:
-        base = str(Path.home() / "AppData" / "Roaming")
-    return Path(base) / "com.local.minutes" / "settings_store.json"
-
-
-def _snapshot_path_ok(
-    candidate: Path, hub_root: Path, repo_dir: str, filename: str
-) -> Optional[str]:
-    try:
-        path = Path(os.path.abspath(str(candidate)))
-    except (OSError, ValueError):
-        return None
-    if path.name != filename:
-        return None
-    try:
-        if path.parent.parent.name != "snapshots":
-            return None
-        if path.parent.parent.parent.name != repo_dir:
-            return None
-        if os.path.normcase(str(path.parent.parent.parent.parent)) != os.path.normcase(
-            str(hub_root)
-        ):
-            return None
-        snapshot_dir = path.parent
-        if not snapshot_dir.is_dir():
-            return None
-        if not path.is_file():
-            return None
-    except OSError:
-        return None
-    return str(path)
-
-
-def resolve_model_path(
-    selected_model: Any, *, home: Optional[Any] = None
-) -> Optional[str]:
-    """Resolve an allowlisted model id or snapshot path to an absolute file."""
-
-    if not isinstance(selected_model, str) or not selected_model:
-        return None
-    try:
-        base_home = Path(home) if home is not None else Path.home()
-    except Exception:
-        return None
-    hub_root = Path(os.path.abspath(str(base_home / ".cache" / "huggingface" / "hub")))
-
-    mapping = MODEL_ALLOWLIST.get(selected_model)
-    if mapping is not None:
-        repo_dir, filename = mapping
-        snapshots = hub_root / repo_dir / "snapshots"
-        try:
-            entries = sorted(snapshots.iterdir(), key=lambda item: item.name)
-        except OSError:
-            return None
-        for entry in entries:
-            try:
-                if not entry.is_dir():
-                    continue
-            except OSError:
-                continue
-            candidate = entry / filename
-            try:
-                if candidate.is_file():
-                    return os.path.abspath(str(candidate))
-            except OSError:
-                continue
-        return None
-
-    # Also accept an already resolved absolute snapshot path, but only when it
-    # is inside the expected HuggingFace cache for an allowlisted model.
-    try:
-        candidate = Path(selected_model).expanduser()
-    except (OSError, ValueError):
-        return None
-    for repo_dir, filename in MODEL_ALLOWLIST.values():
-        if candidate.name == filename:
-            found = _snapshot_path_ok(candidate, hub_root, repo_dir, filename)
-            if found is not None:
-                return found
-    return None
-
-
-def _gpu_device_ok(value: Any) -> bool:
-    if not isinstance(value, str):
-        return False
-    try:
-        device = json.loads(value)
-    except (ValueError, TypeError):
-        return False
-    return device == EXPECTED_GPU_DEVICE or (
-        isinstance(device, list)
-        and len(device) == 3
-        and device[:2] == ["vulkan", "id"]
-        and isinstance(device[2], str)
-        and bool(device[2])
-    )
-
-
-def _settings_compatible(settings: dict) -> bool:
-    if settings.get("selected_language") != "auto":
-        return False
-    if settings.get("translate_to_english") is not False:
-        return False
-    accelerator = settings.get("transcribe_accelerator")
-    device = settings.get("transcribe_gpu_device")
-    if accelerator == "auto":
-        return device is None
-    return accelerator == "gpu" and _gpu_device_ok(device)
-
-
-def _read_vocabulary(raw: Any) -> Optional[Tuple[str, ...]]:
-    if raw is None:
-        return ()
-    if not isinstance(raw, list) or len(raw) > MAX_VOCABULARY_WORDS:
-        return None
-    words: List[str] = []
-    for word in raw:
-        if not isinstance(word, str) or len(word) > MAX_VOCABULARY_WORD_CHARS:
-            return None
-        words.append(word)
-    return tuple(words)
-
-
-def load_worker_settings(
-    path: Optional[Any] = None, *, home: Optional[Any] = None
-) -> Optional[WorkerSettings]:
-    """Read only the fast-path fields; return None when unsupported."""
-
-    target = Path(path) if path is not None else settings_path()
-    try:
-        with open(target, "r", encoding="utf-8") as handle:
-            raw = handle.read(MAX_SETTINGS_BYTES + 1)
-    except (OSError, ValueError):
-        return None
-    if len(raw) > MAX_SETTINGS_BYTES:
-        return None
-    try:
-        document = json.loads(raw)
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(document, dict):
-        return None
-    settings = document.get("settings")
-    if not isinstance(settings, dict):
-        return None
-    if not _settings_compatible(settings):
-        return None
-    model_path = resolve_model_path(settings.get("selected_model"), home=home)
-    if model_path is None:
-        return None
-    vocabulary = _read_vocabulary(settings.get("custom_words"))
-    if vocabulary is None:
-        return None
-    return WorkerSettings(
-        model_path=model_path, vocabulary=vocabulary,
-        gpu_device=settings.get("transcribe_gpu_device"),
-    )
-
-
 def _kill_process(process: Any) -> None:
     kill = getattr(process, "kill", None)
     if callable(kill):
@@ -330,7 +136,7 @@ def _close_streams(process: Any) -> None:
 
 
 class TranscriptWorker:
-    """One reusable ``Minutes --transcribe-worker`` subprocess."""
+    """One speech engine that runs, and the model that it holds."""
 
     def __init__(
         self,
@@ -393,7 +199,7 @@ class TranscriptWorker:
         self._responses: Optional[queue.Queue] = None
         self._closed = False
         self._hello_done = False
-        self._vulkan_key: Optional[str] = None
+        self._has_gpu = False
         self._loaded_path: Optional[str] = None
         self._interrupt = threading.Event()
 
@@ -420,7 +226,7 @@ class TranscriptWorker:
     def _launch(self) -> None:
         if self._closed:
             raise WorkerError("worker is closed")
-        argv = [self._exe, WORKER_FLAG]
+        argv = [self._exe]
         kwargs: dict = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
@@ -626,7 +432,7 @@ class TranscriptWorker:
             self._launch()
         if not self._hello_done:
             response = self._request(
-                {"Hello": {"list_devices": True}},
+                {"Hello": {}},
                 b"",
                 timeout=self._hello_timeout,
                 cancel_event=cancel_event,
@@ -636,15 +442,10 @@ class TranscriptWorker:
             devices = hello.get("devices") if isinstance(hello, dict) else None
             if not isinstance(devices, list):
                 raise WorkerError("worker device list unavailable")
-            # Reject CPU-only systems before loading a second copy of the model.
-            self._vulkan_key = next((
-                d.get("key") for d in devices
-                if isinstance(d, dict) and d.get("kind") == "vulkan"
-                and d.get("name") == EXPECTED_GPU_BACKEND
-                and d.get("device_type") in ("Gpu", "Igpu")
-            ), None)
-            if not _gpu_device_ok(self._vulkan_key):
-                raise WorkerError("Vulkan0 unavailable")
+            self._has_gpu = any(
+                isinstance(device, dict) and device.get("device_type") in ("Gpu", "Igpu")
+                for device in devices
+            )
             self._hello_done = True
 
     def start(self) -> None:
@@ -654,7 +455,8 @@ class TranscriptWorker:
         self,
         model_path: str,
         *,
-        gpu_device: Optional[str] = None,
+        backend: str = "Auto",
+        need_gpu: bool = False,
         cancel_event: Optional[threading.Event] = None,
     ) -> None:
         if not isinstance(model_path, str) or not model_path:
@@ -663,21 +465,12 @@ class TranscriptWorker:
             raise WorkerError("model path must be absolute")
         absolute = os.path.abspath(model_path)
         self._ensure_started(cancel_event)
-        if gpu_device is not None and (
-            not _gpu_device_ok(gpu_device)
-            or json.loads(gpu_device) != json.loads(self._vulkan_key)
-        ):
-            raise WorkerError("selected GPU does not match Vulkan0")
+        if need_gpu and not self._has_gpu:
+            raise WorkerError("no graphics card")  # said before gigabytes are read
         if self._loaded_path == absolute:
             return
         response = self._request(
-            {
-                "Load": {
-                    "path": absolute,
-                    "backend": "Auto",
-                    "device": "Auto",
-                }
-            },
+            {"Load": {"path": absolute, "backend": backend}},
             b"",
             timeout=self._load_timeout,
             cancel_event=cancel_event,
@@ -687,10 +480,9 @@ class TranscriptWorker:
         if (
             not isinstance(loaded, dict)
             or loaded.get("arch") != "qwen3_asr"
-            or loaded.get("on_gpu") is not True
-            or loaded.get("backend") != EXPECTED_GPU_BACKEND
+            or (need_gpu and loaded.get("on_gpu") is not True)
         ):
-            raise WorkerError("worker did not load qwen3_asr on Vulkan0")
+            raise WorkerError("worker did not load the model")
         self._loaded_path = absolute
 
     def run_timeout_for(self, audio_seconds: float) -> float:
@@ -817,18 +609,13 @@ __all__ = [
     "LOAD_TIMEOUT",
     "MAX_WORKER_JSON_BYTES",
     "MAX_WORKER_PCM_BYTES",
-    "MODEL_ALLOWLIST",
     "POLL_INTERVAL",
     "RUN_BASE_TIMEOUT",
     "RUN_MAX_TIMEOUT",
     "TranscriptWorker",
-    "WORKER_FLAG",
     "WorkerCancelled",
     "WorkerError",
-    "WorkerSettings",
     "encode_frame",
-    "load_worker_settings",
     "run_options",
     "s16le_to_f32le",
-    "settings_path",
 ]

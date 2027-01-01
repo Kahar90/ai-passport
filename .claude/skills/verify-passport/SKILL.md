@@ -16,7 +16,8 @@ running. Only the outside world is replaced:
 | Real | Stand-in |
 |---|---|
 | `passport.py`, `bridge/`, every window, the tray menu, the settings code | Bluetooth radio and handset: same packets, real Opus audio |
-| Minutes, the speech engine, with the user's model | Hermes: a `hermes.cmd` and a local WebSocket gateway |
+| The speech engine from `engine\dist`, with the user's model | Hermes: a `hermes.cmd` and a local WebSocket gateway |
+| Dictation settings, the encrypted key and the request to the AI service | The AI service, which puts `[tidy]` in front, and the model download, which copies the user's own model |
 | Passport's own MCP server, called over HTTP | The app in front: a window called `Document (stand-in)` |
 | Quit and second start, through the app's own signals | Clipboard, Ctrl+V, browser, global shortcut keys |
 | The key rules, on their own thread | The keys themselves, and the microphone: a quiet room until `v hold` speaks |
@@ -41,9 +42,10 @@ C:\Python314\python.exe -m venv .venv
 ```
 
 Any python.org Python 3.12 or later works. Don't use one from the Python install manager
-(`AppData\Local\Python\pythoncore-*`): programs it starts can't write to AppData, and
-Minutes crashes. `home` in `.venv\pyvenv.cfg` says which one a `.venv` uses. Minutes must
-be installed with a speech model downloaded.
+(`AppData\Local\Python\pythoncore-*`): programs it starts can't write to AppData. `home` in
+`.venv\pyvenv.cfg` says which one a `.venv` uses. Build the speech engine once with
+`engine\build.ps1`, or the run uses the one of the installed Passport. The user needs a downloaded
+speech model.
 
 ```powershell
 v start --run myfix               # settings saved, handset connected, Hermes ready
@@ -54,7 +56,8 @@ v start --run myfix --first-run   # nothing saved: opens Set up Passport
 and has been greeted, the shortcuts are registered and Hermes knows Passport's tools. With
 `--first-run`, it returns when the setup window is visible. It starts from an empty settings folder
 each time. Other options: `--passport off|pairing`, `--hermes absent|real`,
-`--scale 100|150|200` for the size of everything on such a display.
+`--scale 100|150|200` for the size of everything on such a display, `--no-model` for a computer
+without a speech model.
 `--settings TEXT` writes that text into `config.json`, broken or not.
 
 Pick a new `--run` name for each proof. Runs with different names can go at the same time,
@@ -80,6 +83,7 @@ Read the matching file in [features/](features/README.md) first. The main comman
 |---|---|
 | `v tree` | Lists visible windows with their texts, buttons, switches and text boxes |
 | `v click "Continue"` | Clicks a button or switch by the text `tree` shows |
+| `v click "Download" --below "Qwen3-ASR 0.6B"` | The first such button after that label. `v type` has `--below` too |
 | `v type "words"`, `v key Return` | Sends real key events to the text box |
 | `v hotkey companion` | Ctrl+Alt+Space. `ask` is Ctrl+Alt+/, `escape` is Esc while Ask is open |
 | `v hold dictate "words"` | Holds Right Ctrl, says the words into the PC's microphone, lets go. `v hold ask` holds Ctrl+Alt+Space. `--hands-free` taps twice and once more at the end, `--cancel` presses Esc |
@@ -108,7 +112,7 @@ every command with its output and exit code.
 
 - `v shot NAME` saves a picture and the text of every visible window. Take one before the
   action and one after. Look at the pictures. A line that ends in `BLANK` isn't proof.
-- `v sent hermes|passport|paste|replace|clipboard|opened|notifications` shows what left the
+- `v sent hermes|passport|paste|replace|clipboard|opened|notifications|polish` shows what left the
   app: prompts sent, handset packets, typed text. `v log` shows `bridge.log`. `v settings`
   shows the saved settings.
 - A proof has the user's action, the visible result and the matching side effect. For
@@ -128,7 +132,7 @@ the `sent` records into `evidence` and deletes the private state. It usually tak
 seconds. `FORCED` in the output means the app didn't quit by itself, which is a finding.
 Speech workers end with the app. Evidence is never deleted.
 
-Never stop `Passport.exe`, `minutes.exe` or `python.exe` by name, and don't run
+Never stop `Passport.exe`, `passport-engine.exe` or `python.exe` by name, and don't run
 `packaging\quit_passport.ps1`. Those are the user's.
 
 ## Not covered here
@@ -145,7 +149,7 @@ Say so when a change touches one of these. Don't count a run of this skill as pr
 | Computer tasks | DeepSeek Harness is hidden from the run. `python checks/render_motion.py out` films the card |
 | Real Hermes answers | `v start --hermes real`, only if the user agrees: it costs money, leaves its chats in the user's Hermes, and Hermes can run commands on the PC. Quit the installed Passport first and start it again afterwards, because Hermes calls Passport's tools at one fixed address |
 | Packaged `Passport.exe`, install, start at sign-in | `packaging\build.ps1`, then `dist\Passport.exe --version` |
-| Polishing with AI, VB-Cable mode | Polish uses the user's paid key, so `speak` refuses while it is on |
+| The user's real AI service, the real model download, VB-Cable mode | The user's **Test** button. `curl -r 0-99 -L` on the address in `bridge/speech.py` |
 
 ## Helpers
 

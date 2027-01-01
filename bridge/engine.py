@@ -1,28 +1,28 @@
 """The speech engine that ships inside Passport.exe.
 
-Passport.exe carries Minutes' program files as one archive, so there is one app to
+Passport.exe carries the program files of ``engine/`` as one archive, so there is one app to
 install. The files are unpacked next to the installed Passport.exe, once per version.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
-import subprocess
 import sys
 import zipfile
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Mapping, Optional
 
 from . import install
-from .worker import settings_path
 
 ENGINE_DIR = "DictationEngine"
-ENGINE_EXE = "minutes.exe"
+ENGINE_EXE = "passport-engine.exe"
 ARCHIVE_NAME = "engine.zip"
 VERSION_NAME = "engine.version"
-LOGIN_NAME = "Minutes"
+
+
+class EngineMissing(RuntimeError):
+    """There is no speech engine, or no speech model for it."""
 
 
 def bundled_archive() -> Optional[Path]:
@@ -79,39 +79,24 @@ def unpack(archive: Optional[Path] = None, folder: Optional[Path] = None) -> str
     return "unpacked"
 
 
-def has_speech_model(path: Optional[Path] = None) -> bool:
-    """Minutes saves a selected model only after that model is downloaded."""
+def find(explicit: Optional[str] = None, env: Optional[Mapping[str, str]] = None) -> str:
+    """The engine to start: the named one, or the installed Passport's own.
 
-    try:
-        with open(path or settings_path(), "r", encoding="utf-8") as handle:
-            return bool(json.load(handle)["settings"]["selected_model"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-
-
-def open_settings(
-    exe: str, *, popen: Callable[..., Any] = subprocess.Popen, registry: Any = None
-) -> None:
-    """Show Minutes' window and return once it is closed. Call this off the UI thread.
-
-    Without a tray icon, closing the window also quits Minutes. Its start-at-login setting
-    applies to whichever copy runs, so the entry goes back to what it was before.
+    A copy that runs from another folder, or from source, uses the installed engine too.
     """
 
-    registry = registry if registry is not None else install.Registry()
-    before = registry.get_run(LOGIN_NAME)
-    process = popen(
-        [exe, "--no-tray"],
-        cwd=str(Path.home()),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-    )
-    process.wait()
-    if registry.get_run(LOGIN_NAME) == before:
-        return
-    if before is None:
-        registry.clear_run(LOGIN_NAME)
+    env = os.environ if env is None else env
+    if explicit is not None:
+        places = [Path(explicit)]
     else:
-        registry.set_run(LOGIN_NAME, before)
+        places = [install.install_dir(env) / ENGINE_DIR / ENGINE_EXE]
+        if getattr(sys, "frozen", False):
+            places.insert(0, Path(sys.executable).parent / ENGINE_DIR / ENGINE_EXE)
+        else:
+            places.insert(0, Path(__file__).resolve().parents[1] / "engine" / "dist" / ENGINE_EXE)
+        if env.get("PASSPORT_ENGINE"):
+            places.insert(0, Path(env["PASSPORT_ENGINE"]))
+    for place in places:
+        if place.is_file():
+            return str(place)
+    raise EngineMissing("no speech engine")

@@ -447,7 +447,7 @@ def may_be_ordinary(text: str) -> bool:
 def asks_to_show(text: str) -> bool:
     """True when the user clearly wants to be shown a control in an app.
 
-    Otherwise Minutes judges from the words alone whether the screen is needed,
+    Otherwise Hermes judges from the words alone whether the screen is needed,
     so a screenshot isn't sent for "show me how to cook rendang".
     """
 

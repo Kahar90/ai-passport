@@ -508,7 +508,7 @@ class GuidePipelineTests(unittest.TestCase):
         )
 
     def test_guide_turn_sends_screen_web_off_no_task_and_frame(self):
-        # Minutes doesn't report used_screen for a picture it had to look at.
+        # Hermes doesn't report used_screen for a picture it had to look at.
         asker = FakeAsker([guide_reply(used_screen=False)])
         self.make(asker)
         capture, rect = self.capture_patch()

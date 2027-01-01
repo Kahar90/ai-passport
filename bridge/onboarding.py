@@ -13,16 +13,16 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Callable, Optional, Tuple, Union
 
-from . import config, direct, engine, pairing
+from . import config, engine, pairing, speech
 from .config import Config, clean_name
 from .pairing import PairOutcome, clean_pin
 
-MINUTES_URL = "https://github.com/Kahar90/ai-passport/releases/latest"
+DOWNLOAD_URL = "https://github.com/Kahar90/ai-passport/releases/latest"
 
 
 class Step(str, Enum):
     NAME = "name"
-    MINUTES = "minutes"
+    ENGINE = "engine"
     FIND = "find"
     LINK = "link"
     CODE = "code"
@@ -38,7 +38,7 @@ PAIRING_STEPS = (Step.LINK, Step.CODE, Step.FINISH)
 class SetupState:
     step: Step = Step.NAME
     name: str = ""
-    minutes_missing: bool = False
+    engine_missing: bool = False
     model_missing: bool = False
     address: str = ""
     error: str = ""
@@ -50,13 +50,13 @@ class SubmitName:
 
 
 @dataclass(frozen=True)
-class MinutesChecked:
+class EngineChecked:
     found: bool
     has_model: bool = True
 
 
 @dataclass(frozen=True)
-class CheckMinutesAgain:
+class CheckEngineAgain:
     pass
 
 
@@ -93,8 +93,8 @@ class UseKeyboard:
 
 Event = Union[
     SubmitName,
-    MinutesChecked,
-    CheckMinutesAgain,
+    EngineChecked,
+    CheckEngineAgain,
     ScanFinished,
     CodeRequested,
     SubmitCode,
@@ -123,15 +123,15 @@ def transition(state: SetupState, event: Event) -> SetupState:
         name = clean_name(event.name)
         if not name:
             return replace(state, error="Enter a name for this computer.")
-        return replace(state, step=Step.MINUTES, name=name, minutes_missing=False, error="")
-    if isinstance(event, MinutesChecked) and step is Step.MINUTES:
+        return replace(state, step=Step.ENGINE, name=name, engine_missing=False, error="")
+    if isinstance(event, EngineChecked) and step is Step.ENGINE:
         if not event.found:
-            return replace(state, minutes_missing=True, model_missing=False)
+            return replace(state, engine_missing=True, model_missing=False)
         if not event.has_model:
-            return replace(state, minutes_missing=False, model_missing=True)
-        return replace(state, step=Step.FIND, minutes_missing=False, model_missing=False, error="")
-    if isinstance(event, CheckMinutesAgain) and step is Step.MINUTES:
-        return replace(state, minutes_missing=False)
+            return replace(state, engine_missing=False, model_missing=True)
+        return replace(state, step=Step.FIND, engine_missing=False, model_missing=False, error="")
+    if isinstance(event, CheckEngineAgain) and step is Step.ENGINE:
+        return replace(state, engine_missing=False)
     if isinstance(event, ScanFinished) and step is Step.FIND:
         if event.address:
             return replace(state, step=Step.LINK, address=event.address, error="")
@@ -171,9 +171,8 @@ class SetupController:
         post: Callable[[Callable[[], None]], None],
         on_change: Callable[[SetupState], None],
         on_paired: Callable[[], None],
-        find_minutes: Callable[[], Any] = direct.find_minutes_exe,
-        has_model: Callable[[], bool] = engine.has_speech_model,
-        open_engine: Callable[[str], None] = engine.open_settings,
+        find_engine: Callable[[], Any] = engine.find,
+        has_model: Callable[[], bool] = lambda: speech.chosen() is not None,
         scan: Callable[[], Any] = _find_nearest,
         pair: Callable[[str, Callable[[], Optional[str]]], Any] = pairing.pair,
         load_config: Callable[[], Optional[Config]] = config.load,
@@ -184,9 +183,8 @@ class SetupController:
         self._post = post
         self._on_change = on_change
         self._on_paired = on_paired
-        self._find_minutes = find_minutes
+        self._find_engine = find_engine
         self._has_model = has_model
-        self._open_engine = open_engine
         self._scan = scan
         self._pair = pair
         self._load_config = load_config
@@ -205,7 +203,7 @@ class SetupController:
         current = transition(previous, event)
         if current is previous:
             return
-        if current.step is Step.MINUTES and previous.step is Step.NAME:
+        if current.step is Step.ENGINE and previous.step is Step.NAME:
             try:
                 self._save_name(current.name)
             except OSError:
@@ -229,20 +227,9 @@ class SetupController:
         self._code = None
         self._code_ready.set()
 
-    def _check_minutes(self) -> MinutesChecked:
-        self._find_minutes()
-        return MinutesChecked(True, self._has_model())
-
-    def choose_model(self) -> None:
-        """Open the window where the user downloads a speech model."""
-
-        def run() -> None:
-            try:
-                self._open_engine(self._find_minutes())
-            except Exception as exc:
-                print(f"engine_error {type(exc).__name__}", flush=True)
-
-        self._spawn(run)
+    def _check_engine(self) -> EngineChecked:
+        self._find_engine()
+        return EngineChecked(True, self._has_model())
 
     def _save_name(self, name: str) -> None:
         saved = self._load_config()
@@ -253,10 +240,10 @@ class SetupController:
 
     def _start_work(self, previous: SetupState, event: Event) -> None:
         current = self.state
-        if current.step is Step.MINUTES and not current.minutes_missing:
+        if current.step is Step.ENGINE and not current.engine_missing:
             # While the user downloads a speech model, look again until it is there.
-            self._work(self._check_minutes, lambda event: event,
-                       lambda exc: MinutesChecked(False),
+            self._work(self._check_engine, lambda event: event,
+                       lambda exc: EngineChecked(False),
                        delay=2.0 if current.model_missing else 0.0)
         elif current.step is Step.FIND:
             # Scan until the Passport appears, so the user acts only on the Passport.
@@ -309,11 +296,11 @@ async def _await(value: Any) -> Any:
 
 
 __all__: Tuple[str, ...] = (
-    "CheckMinutesAgain",
+    "CheckEngineAgain",
     "CodeRequested",
     "FAILURES",
-    "MINUTES_URL",
-    "MinutesChecked",
+    "DOWNLOAD_URL",
+    "EngineChecked",
     "PAIRING_STEPS",
     "PairFinished",
     "ScanFinished",

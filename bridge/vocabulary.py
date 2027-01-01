@@ -1,25 +1,18 @@
-"""Save a spelling the user selected in another app to Minutes' Custom Words."""
+"""Save a spelling that the user selected in another app."""
 
 from __future__ import annotations
 
-import json
 import os
-import subprocess
 import sys
 import threading
 import time
 import unicodedata
 from enum import Enum
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
-from .direct import CREATE_NO_WINDOW, minutes_supports
+from . import speech
 
 MAX_TERM_CHARS = 60
-ADD_FLAG = "--add-custom-word"
-ADD_TIMEOUT = 10.0
-CONFIRM_TIMEOUT = 3.0
-CONFIRM_INTERVAL = 0.1
 FOREGROUND_TIMEOUT = 1.0
 SETTLE_SECONDS = 0.05
 
@@ -46,8 +39,6 @@ class Outcome(Enum):
     SAVED = "saved"
     NO_SELECTION = "no selection"
     NOT_A_TERM = "not a term"
-    MINUTES_MISSING = "minutes missing"
-    MINUTES_TOO_OLD = "minutes too old"
     NOT_SAVED = "not saved"
 
 
@@ -55,9 +46,7 @@ MESSAGES: Dict[Outcome, str] = {
     Outcome.SAVED: 'Remembered "{term}". Dictation and AI polishing will use this spelling.',
     Outcome.NO_SELECTION: "Select a word or name in an app first, then choose Remember spelling.",
     Outcome.NOT_A_TERM: "Select one word or a short name, up to 60 characters.",
-    Outcome.MINUTES_MISSING: "Download Passport again. Its speech engine is missing.",
-    Outcome.MINUTES_TOO_OLD: "Update Minutes to remember spellings.",
-    Outcome.NOT_SAVED: "Minutes did not save the spelling. Add it in Minutes under Custom Words.",
+    Outcome.NOT_SAVED: "Could not save the spelling. Try again.",
 }
 
 
@@ -79,48 +68,7 @@ def parse_term(text: Any) -> Optional[str]:
     return term
 
 
-def settings_path() -> Path:
-    base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
-    return Path(base) / "com.local.minutes" / "settings_store.json"
-
-
-def read_custom_words(path: Optional[Path] = None) -> List[str]:
-    """Return Minutes' Custom Words. Any problem reading them gives an empty list."""
-
-    try:
-        with open(path or settings_path(), "r", encoding="utf-8") as handle:
-            words = json.load(handle)["settings"]["custom_words"]
-    except Exception:
-        return []
-    if not isinstance(words, list):
-        return []
-    return [word for word in words if isinstance(word, str)]
-
-
-def _run_add(argv: List[str]) -> Any:
-    kwargs: Dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "shell": False,
-        "timeout": ADD_TIMEOUT,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = CREATE_NO_WINDOW
-    return subprocess.run(argv, **kwargs)
-
-
-def remember_spelling(
-    tracker: Any,
-    selection: Any,
-    minutes_exe: Optional[str],
-    *,
-    run: Callable[[List[str]], Any] = _run_add,
-    read_words: Callable[[], List[str]] = read_custom_words,
-    supports: Callable[[str, str], bool] = minutes_supports,
-    sleep: Callable[[float], None] = time.sleep,
-    monotonic: Callable[[], float] = time.monotonic,
-) -> Tuple[Outcome, Optional[str]]:
+def remember_spelling(tracker: Any, selection: Any) -> Tuple[Outcome, Optional[str]]:
     if not tracker.bring_back():
         return Outcome.NO_SELECTION, None
     try:
@@ -133,22 +81,13 @@ def remember_spelling(
     term = parse_term(raw)
     if term is None:
         return Outcome.NOT_A_TERM, None
-    if not minutes_exe:
-        return Outcome.MINUTES_MISSING, term
-    if not supports(minutes_exe, ADD_FLAG):
-        return Outcome.MINUTES_TOO_OLD, term
     try:
-        run([minutes_exe, ADD_FLAG, term])
-    except Exception:
+        words = speech.words()
+        if term not in words:
+            speech.save_words([*words, term])
+    except OSError:
         return Outcome.NOT_SAVED, term
-    # The running Minutes app saves asynchronously, so poll the file.
-    deadline = monotonic() + CONFIRM_TIMEOUT
-    while True:
-        if term in read_words():
-            return Outcome.SAVED, term
-        if monotonic() >= deadline:
-            return Outcome.NOT_SAVED, term
-        sleep(CONFIRM_INTERVAL)
+    return Outcome.SAVED, term
 
 
 class LastAppWindow:
@@ -278,6 +217,5 @@ __all__ = [
     "Outcome",
     "message_for",
     "parse_term",
-    "read_custom_words",
     "remember_spelling",
 ]

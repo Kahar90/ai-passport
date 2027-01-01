@@ -166,6 +166,7 @@ class SetupEndsTests(unittest.TestCase):
         ui = Ui.__new__(Ui)
         ui._setup = setup
         ui._key_picker = None
+        ui._dictation = None
         ui._cleanup = lambda: None
         ui.root = SimpleNamespace(quit=lambda: ended.append("quit"))
         ui._quit()

@@ -1,335 +1,226 @@
-import os
-import sys
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-
-import io
 import json
-import subprocess
+import os
+import socket
+import sys
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
-from bridge.direct import (
-    DirectControl,
-    DirectPipeline,
-    DirectSink,
-    MAX_POLISH_STDOUT_BYTES,
-    MAX_TEXT_CHARS,
-    MinutesNotFoundError,
-    MinutesPolisher,
-)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from bridge.ask import MAX_TEXT_CHARS
+from bridge.direct import DirectControl, DirectPipeline, DirectSink
+from bridge.polish import Polisher
 from bridge.protocol import DictationStatus
+from bridge.speech import Polishing
 from bridge.status import status_from_direct_event
 
 
-class FakeStdin:
-    def __init__(self):
-        self.data = b""
-        self.closed = False
-
-    def write(self, chunk):
-        self.data += chunk
-
-    def close(self):
-        self.closed = True
-
-
-class FakeStdout:
-    def __init__(self, data=b""):
-        self._buffer = io.BytesIO(data)
-
-    def read(self, size=-1):
-        return self._buffer.read(size)
-
-
-class FakeProcess:
-    def __init__(self, stdout=b"", returncode=0, wait_exc=None):
-        self.stdin = FakeStdin()
-        self.stdout = FakeStdout(stdout)
-        self.returncode = returncode
-        self.wait_exc = wait_exc
-        self.killed = False
-        self.waits = []
-
-    def wait(self, timeout=None):
-        self.waits.append(timeout)
-        if self.wait_exc is not None:
-            exc = self.wait_exc
-            self.wait_exc = None
-            raise exc
-        return self.returncode
-
-    def kill(self):
-        self.killed = True
-        self.returncode = -9
-
-
-class RunningProcess(FakeProcess):
-    """Has said all it has to say, but takes long to close."""
-
-    def __init__(self, stdout):
-        super().__init__(stdout, returncode=None)
-
-    def poll(self):
-        return self.returncode
-
-    def wait(self, timeout=None):
-        if self.returncode is None:
-            time.sleep(0.05)
-            self.returncode = 0
-        return self.returncode
-
-
-def wait_until(check, seconds=3.0):
+def wait_until(check, seconds=5.0):
     end = time.monotonic() + seconds
-    while not check() and time.monotonic() < end:
+    while time.monotonic() < end:
+        if check():
+            return True
         time.sleep(0.005)
-    return check()
+    return False
 
 
-class FakePopen:
-    def __init__(self, process=None, launch_exc=None):
-        self.process = process
-        self.launch_exc = launch_exc
-        self.calls = []
+class Service:
+    """A stand-in for the AI service, on this computer."""
 
-    def __call__(self, argv, **kwargs):
-        self.calls.append((argv, kwargs))
-        if self.launch_exc is not None:
-            raise self.launch_exc
-        return self.process
+    def __init__(self, test, reply=None):
+        self.reply = reply or (lambda request: f"Tidy {request['messages'][1]['content']}.")
+        self.status = 200
+        self.finish = "stop"
+        self.requests = []
+        self.opened = 0
+        self.closed = 0
+        self.hold = None  # an event that the answer waits for
+        service = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                service.opened += 1
+                super().setup()
+
+            def finish(self):
+                service.closed += 1
+                try:
+                    super().finish()
+                except OSError:
+                    pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                service.requests.append((self.path, self.headers["Authorization"], body))
+                if service.hold is not None:
+                    service.hold.wait(10)
+                answer = service.reply(body)
+                data = answer if isinstance(answer, bytes) else json.dumps({"choices": [
+                    {"finish_reason": service.finish, "message": {"content": answer}}]}).encode()
+                try:
+                    self.send_response(service.status)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    pass
+
+            def log_message(self, *_):
+                pass
+
+        class Server(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def handle_error(self, *_):
+                pass
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.address = f"http://127.0.0.1:{self.server.server_port}/v1"
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
+        test.addCleanup(self.server.server_close)
+        test.addCleanup(self.server.shutdown)
+
+    def texts(self):
+        return [body["messages"][1]["content"] for _path, _key, body in self.requests]
+
+    def polisher(self, words=(), key="sk-1"):
+        return Polisher(lambda: Polishing(self.address, "fast", key), lambda: list(words))
 
 
-class MinutesPolisherTests(unittest.TestCase):
-    def make(self, process, exe="C:/Apps/Minutes.exe"):
-        fake = FakePopen(process)
-        return fake, MinutesPolisher(exe, popen=fake)
+class PolisherTests(unittest.TestCase):
+    def setUp(self):
+        self.service = Service(self)
+        self.polisher = self.service.polisher()
 
-    def test_success_returns_polished_text(self):
-        fake, polisher = self.make(FakeProcess(stdout=b'{"text": "Hello there."}'))
-        self.assertEqual(polisher.polish("hello there"), "Hello there.")
-        argv, kwargs = fake.calls[0]
-        self.assertEqual(argv, ["C:/Apps/Minutes.exe", "--post-process", "--json"])
-        self.assertIs(kwargs["shell"], False)
-        self.assertIs(kwargs["stdin"], subprocess.PIPE)
-        self.assertIs(kwargs["stdout"], subprocess.PIPE)
-        self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
+    def test_the_text_goes_to_the_service_and_comes_back_tidy(self):
+        self.assertEqual(self.polisher.polish_outcome("hello"), ("Tidy hello.", "polished"))
+        path, key, body = self.service.requests[0]
+        self.assertEqual((path, key, body["model"]), ("/v1/chat/completions", "Bearer sk-1", "fast"))
 
-    def test_the_program_that_started_during_the_talk_gets_the_text(self):
-        process = RunningProcess(b'{"text": "Hello."}\n')
-        fake, polisher = self.make(process)
-        polisher.get_ready()
-        self.assertTrue(wait_until(lambda: polisher._waiting is process))
-        self.assertEqual(polisher.polish("hello"), "Hello.")
-        self.assertEqual(process.stdin.data, b"hello")
-        self.assertEqual(len(fake.calls), 1)
+    def test_words_of_the_user_go_along(self):
+        self.service.polisher(["KPro", "Caf\u00e9"]).polish("hello")
+        self.assertIn('["KPro","Caf\u00e9"]', self.service.requests[0][2]["messages"][0]["content"])
 
-    def test_the_answer_counts_before_the_program_has_closed(self):
-        process = RunningProcess(b'{"text": "Hello."}\n')
-        _, polisher = self.make(process)
-        self.assertEqual(polisher.polish_outcome("hello"), ("Hello.", "polished"))
-        self.assertFalse(process.killed)
+    def test_whatever_goes_wrong_the_original_comes_back(self):
+        cases = {
+            "no words": lambda: setattr(self.service, "reply", lambda _: "  \u200b "),
+            "broken answer": lambda: setattr(self.service, "reply", lambda _: b"{broken"),
+            "no text": lambda: setattr(self.service, "reply", lambda _: b'{"choices": []}'),
+            "half a character": lambda: setattr(self.service, "reply", lambda _: "bad\ud800"),
+            "much too long": lambda: setattr(self.service, "reply", lambda _: "x" * (MAX_TEXT_CHARS + 1)),
+            "cut off": lambda: (setattr(self.service, "reply", lambda _: "Hel"),
+                                setattr(self.service, "finish", "length")),
+            "refused": lambda: setattr(self.service, "status", 401),
+        }
+        for name, prepare in cases.items():
+            with self.subTest(name):
+                self.service.finish, self.service.status = "stop", 200
+                prepare()
+                self.assertEqual(self.polisher.polish_outcome("Exact \u539f\u6587"),
+                                 ("Exact \u539f\u6587", "fallback"))
 
-    def test_a_waiting_program_that_has_ended_is_replaced(self):
-        gone = RunningProcess(b"")
-        fake, polisher = self.make(gone)
-        polisher.get_ready()
-        self.assertTrue(wait_until(lambda: polisher._waiting is gone))
-        gone.returncode = 1
-        fake.process = RunningProcess(b'{"text": "Hello."}\n')
-        self.assertEqual(polisher.polish("hello"), "Hello.")
+    def test_nothing_is_sent_without_a_key_or_without_words(self):
+        self.assertEqual(self.service.polisher(key="").polish("hello"), "hello")
+        for text in ("", "  ", "bad\x00", "bad\ud800", "x" * (MAX_TEXT_CHARS + 1)):
+            self.assertEqual(self.polisher.polish_outcome(text), (text, "fallback"))
+        self.assertEqual(self.service.requests, [])
 
-    def test_a_program_that_was_never_needed_is_ended(self):
-        first, second, late = (RunningProcess(b"") for _ in range(3))
-        fake, polisher = self.make(first)
-        polisher.get_ready()
-        self.assertTrue(wait_until(lambda: polisher._waiting is first))
-        fake.process = second
-        polisher.get_ready()
-        self.assertTrue(wait_until(lambda: first.killed))
-        self.assertTrue(wait_until(lambda: polisher._waiting is second))
-        polisher.let_go()
-        self.assertTrue(second.killed)
-        fake.process = late
-        with polisher._lock:  # let go while it is still starting
-            threading.Thread(target=polisher.get_ready).start()
-            time.sleep(0.05)
-        polisher.let_go()
-        self.assertTrue(wait_until(lambda: late.killed or polisher._waiting is None))
+    def test_no_service_there(self):
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            address = f"http://127.0.0.1:{free.getsockname()[1]}"
+        for address in (address, "nonsense", "ftp://x"):
+            polisher = Polisher(lambda: Polishing(address, "fast", "sk-1"), list)
+            self.assertEqual(polisher.polish_outcome("hello"), ("hello", "fallback"))
+            self.assertIsNotNone(polisher.check(Polishing(address, "fast", "sk-1")))
 
-    def _ahead(self, answer=b'{"text": "Hello."}\n'):
-        """A polisher that has sent "hello" at a pause, and the next program it starts."""
-        first, second = RunningProcess(answer), RunningProcess(b'{"text": "Hello you."}\n')
-        fake, polisher = self.make(first)
-        polisher.get_ready()
-        self.assertTrue(wait_until(lambda: polisher._waiting is first))
-        fake.process = second
-        polisher.polish_ahead("hello")
-        return fake, polisher, first, second
+    def test_thoughts_of_the_model_are_left_out(self):
+        self.service.reply = lambda _: "<think>The user said hello.</think>\n\nHello."
+        self.assertEqual(self.polisher.polish("hello"), "Hello.")
+
+    def test_a_service_that_refuses_the_effort_setting_is_asked_without_it(self):
+        def reply(request):
+            self.service.status = 400 if "reasoning_effort" in request else 200
+            return "Hello."
+
+        self.service.reply = reply
+        self.assertEqual(self.polisher.polish("hello"), "Hello.")
+        self.assertEqual(self.polisher.polish("hello"), "Hello.")
+        self.assertEqual(len(self.service.requests), 3)
+
+    def test_a_slow_service_does_not_hold_up_the_text(self):
+        self.service.hold = threading.Event()
+        self.addCleanup(self.service.hold.set)
+        with mock.patch("bridge.polish.MIN_TIMEOUT", 0.2):
+            self.assertEqual(self.polisher.polish_outcome("hello"), ("hello", "timeout"))
+
+    def test_the_user_skips_polishing(self):
+        self.service.hold = threading.Event()
+        self.addCleanup(self.service.hold.set)
+        skip = threading.Event()
+        threading.Timer(0.1, skip.set).start()
+        start = time.monotonic()
+        self.assertEqual(self.polisher.polish_outcome("hello", cancel_event=skip), ("hello", "skipped"))
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_the_connection_opened_during_the_talk_is_used(self):
+        self.polisher.get_ready()
+        self.assertTrue(wait_until(lambda: self.polisher._waiting))
+        self.assertEqual(self.polisher.polish("hello"), "Tidy hello.")
+        self.assertEqual(self.service.opened, 1)
+
+    def test_a_connection_that_died_during_the_talk_is_replaced(self):
+        self.polisher.get_ready()
+        self.assertTrue(wait_until(lambda: self.polisher._waiting))
+        self.polisher._waiting[1].sock.shutdown(socket.SHUT_RDWR)
+        self.assertEqual(self.polisher.polish("hello"), "Tidy hello.")
 
     def test_a_text_polished_at_the_last_pause_is_not_sent_again(self):
-        fake, polisher, first, second = self._ahead()
-        self.assertTrue(wait_until(lambda: polisher._waiting is second))
-        polisher.polish_ahead("hello")  # the same pause, told twice
-        self.assertEqual(polisher.polish_outcome("hello"), ("Hello.", "polished"))
-        self.assertEqual((first.stdin.data, second.stdin.data), (b"hello", b""))
+        self.polisher.get_ready()
+        self.polisher.polish_ahead("hello")
+        self.assertEqual(self.polisher.polish("hello"), "Tidy hello.")
+        self.assertEqual(self.service.texts(), ["hello"])
 
     def test_more_words_after_the_pause_are_polished_as_a_whole(self):
-        _, polisher, first, second = self._ahead()
-        self.assertTrue(wait_until(lambda: polisher._waiting is second))
-        self.assertEqual(polisher.polish_outcome("hello you"), ("Hello you.", "polished"))
-        self.assertEqual(second.stdin.data, b"hello you")
+        self.polisher.get_ready()
+        self.polisher.polish_ahead("hello")
+        self.assertEqual(self.polisher.polish("hello there"), "Tidy hello there.")
 
     def test_a_failure_at_the_pause_is_tried_again(self):
-        _, polisher, first, second = self._ahead(answer=b"")
-        self.assertTrue(wait_until(lambda: first.stdin.closed))
-        first.returncode = 1
-        self.assertTrue(wait_until(lambda: polisher._waiting is second))
-        self.assertEqual(polisher.polish_outcome("hello"), ("Hello you.", "polished"))
+        self.service.status = 500
+        self.polisher.get_ready()
+        self.polisher.polish_ahead("hello")
+        self.assertTrue(wait_until(lambda: self.polisher._ahead._done.is_set()))
+        self.service.status = 200
+        self.assertEqual(self.polisher.polish("hello"), "Tidy hello.")
 
     def test_nothing_is_sent_at_a_pause_without_a_dictation(self):
-        fake, polisher = self.make(RunningProcess(b""))
-        polisher.polish_ahead("hello")
-        _, let_go, _, _ = self._ahead()
-        guess = let_go._guess
-        let_go.let_go()
-        self.assertTrue(guess.cancel.is_set())
-        let_go.polish_ahead("hello")
-        self.assertIsNone(let_go._guess)
-        self.assertEqual(fake.calls, [])
+        self.polisher.polish_ahead("hello")
+        self.polisher.get_ready()
+        self.polisher.let_go()
+        self.polisher.polish_ahead("hello")
+        time.sleep(0.05)
+        self.assertEqual(self.service.requests, [])
 
-    def test_bilingual_and_technical_terms_round_trip_as_exact_utf8(self):
-        source = "使用 Kubernetes 的 café — \u03b1\u03b2\u03b3"
-        polished = source + "."
-        process = FakeProcess(
-            stdout=json.dumps({"text": polished}, ensure_ascii=False).encode("utf-8")
-        )
-        _, polisher = self.make(process)
-        self.assertEqual(polisher.polish(source), polished)
-        self.assertEqual(process.stdin.data, source.encode("utf-8"))
-
-    def test_nonzero_exit_returns_original(self):
-        _, polisher = self.make(FakeProcess(stdout=b'{"text": "x"}', returncode=3))
-        self.assertEqual(polisher.polish("original"), "original")
-
-    def test_malformed_json_returns_original(self):
-        for stdout in (b"", b"not json", b"[]", b'{"other": "x"}', b'{"text": 5}'):
-            _, polisher = self.make(FakeProcess(stdout=stdout))
-            self.assertEqual(polisher.polish("original"), "original")
-
-    def test_invalid_utf8_nul_and_surrogate_output_fall_back_exactly(self):
-        outputs = (
-            b'{"text": "\xff"}',
-            b'{"text": "a\\u0000b"}',
-            b'{"text": "\\ud800"}',
-        )
-        source = "Exact \u539f\u6587 Kubernetes"
-        for stdout in outputs:
-            with self.subTest(stdout=stdout):
-                _, polisher = self.make(FakeProcess(stdout=stdout))
-                self.assertEqual(polisher.polish(source), source)
-        self.assertEqual(
-            polisher.polish(source + "\x00"), source + "\x00"
-        )
-        surrogate = source + "\ud800"
-        self.assertEqual(polisher.polish(surrogate), surrogate)
-
-    def test_blank_result_returns_original(self):
-        for output in (b'{"text": ""}', b'{"text": "   "}'):
-            _, polisher = self.make(FakeProcess(stdout=output))
-            self.assertEqual(polisher.polish("original"), "original")
-
-    def test_oversized_stdout_returns_original(self):
-        big = b"x" * (MAX_POLISH_STDOUT_BYTES + 100)
-        _, polisher = self.make(FakeProcess(stdout=big))
-        self.assertEqual(polisher.polish("original"), "original")
-
-    def test_timeout_returns_original_and_kills(self):
-        process = FakeProcess(wait_exc=subprocess.TimeoutExpired(["Minutes.exe"], 1.0))
-        _, polisher = self.make(process)
-        self.assertEqual(polisher.polish("original"), "original")
-        self.assertTrue(process.killed)
-
-    def test_launch_error_returns_original(self):
-        fake = FakePopen(launch_exc=OSError(2, "missing"))
-        polisher = MinutesPolisher("C:/missing.exe", popen=fake)
-        self.assertEqual(polisher.polish("original"), "original")
-
-    def test_unsupported_text_skips_call(self):
-        fake, polisher = self.make(FakeProcess(stdout=b'{"text": "x"}'))
-        self.assertEqual(polisher.polish("bad\x00text"), "bad\x00text")
-        self.assertEqual(polisher.polish("bad\ud800text"), "bad\ud800text")
-        self.assertEqual(fake.calls, [])
-
-    def test_empty_and_oversized_input_skipped(self):
-        fake, polisher = self.make(FakeProcess(stdout=b'{"text": "x"}'))
-        self.assertEqual(polisher.polish(""), "")
-        huge = "a" * (MAX_TEXT_CHARS + 1)
-        self.assertEqual(polisher.polish(huge), huge)
-        self.assertEqual(fake.calls, [])
-
-    def test_validation(self):
-        with self.assertRaises(MinutesNotFoundError):
-            MinutesPolisher("")
+    def test_the_test_of_new_settings_says_what_is_wrong(self):
+        service = Polishing(self.service.address, "fast", "sk-2")
+        self.assertIsNone(self.polisher.check(service))
+        self.service.status = 401
+        self.assertEqual(self.polisher.check(service).status, 401)
 
 
 class PolishingTranscriberTests(unittest.TestCase):
-    def test_polishes_after_transcription(self):
+    def test_a_recovered_dictation_is_polished_too(self):
         from passport import _PolishingTranscriber
 
-        class T:
-            def transcribe(self, path):
-                return "hello"
-
-        class P:
-            def polish(self, text):
-                return "Hello."
-
-        self.assertEqual(_PolishingTranscriber(T(), P()).transcribe("a.wav"), "Hello.")
-
-    def test_polish_error_keeps_text(self):
-        from passport import _PolishingTranscriber
-
-        class T:
-            def transcribe(self, path):
-                return "hello"
-
-        class P:
-            def polish(self, text):
-                raise RuntimeError("boom")
-
-        self.assertEqual(_PolishingTranscriber(T(), P()).transcribe("a.wav"), "hello")
-
-    def test_blank_polish_keeps_text(self):
-        from passport import _PolishingTranscriber
-
-        class T:
-            def transcribe(self, path):
-                return "hello"
-
-        class P:
-            def polish(self, text):
-                return ""
-
-        self.assertEqual(_PolishingTranscriber(T(), P()).transcribe("a.wav"), "hello")
-
-    def test_invalid_polish_keeps_exact_original(self):
-        from passport import _PolishingTranscriber
-
-        class T:
-            def transcribe(self, path):
-                return "Exact \u539f\u6587"
-
-        for result in ("bad\x00", "bad\ud800"):
-            class P:
-                def polish(self, text, result=result):
-                    return result
-
-            self.assertEqual(
-                _PolishingTranscriber(T(), P()).transcribe("a.wav"),
-                "Exact \u539f\u6587",
-            )
+        heard = mock.Mock(transcribe=lambda path: "hello")
+        polisher = Service(self).polisher()
+        self.assertEqual(_PolishingTranscriber(heard, polisher).transcribe("a.wav"), "Tidy hello.")
 
 
 class FakeDecoder:
@@ -444,7 +335,7 @@ class PipelinePolishTests(unittest.TestCase):
         self.assertEqual(paster.texts, ["raw text"])
         self.assertNotIn(("polishing", 0), events)
 
-    def test_a_program_started_ahead_is_let_go_however_the_recording_ends(self):
+    def test_a_connection_opened_ahead_is_closed_however_the_recording_ends(self):
         def talk(sink, control):
             control.press()
             for _ in range(8):
@@ -474,8 +365,8 @@ class PipelinePolishTests(unittest.TestCase):
 
         for end in (turned_off, cancelled, link_lost, too_long, another_window, no_words):
             with self.subTest(end=end.__name__):
-                waiting = RunningProcess(b"")
-                polisher = MinutesPolisher("C:/Apps/Minutes.exe", popen=FakePopen(waiting))
+                service = Service(self)
+                polisher = service.polisher()
                 state = {"on": True, "focus": FakeFocus(7), "transcriber": FakeTranscriber("raw")}
                 paster = FakePaster()
                 pipeline = DirectPipeline(
@@ -485,17 +376,17 @@ class PipelinePolishTests(unittest.TestCase):
                 control = DirectControl(sink, state["focus"], None, pipeline=pipeline)
                 try:
                     talk(sink, control)
-                    self.assertTrue(wait_until(lambda: polisher._waiting is waiting))
+                    self.assertTrue(wait_until(lambda: service.opened == 1 and polisher._waiting))
                     end(sink, control, state)
                     self.assertTrue(pipeline.wait_idle(5))
-                    self.assertTrue(wait_until(lambda: waiting.killed))
+                    self.assertTrue(wait_until(lambda: service.closed == service.opened))
                     self.assertEqual(paster.texts, ["raw"] if end is turned_off else [])
                 finally:
                     pipeline.close()
 
-    def test_a_program_that_the_next_dictation_waits_for_stays(self):
-        waiting = RunningProcess(b"")
-        polisher = MinutesPolisher("C:/Apps/Minutes.exe", popen=FakePopen(waiting))
+    def test_a_connection_that_the_next_dictation_waits_for_stays(self):
+        service = Service(self)
+        polisher = service.polisher()
         on = [False]
         pipeline = DirectPipeline(
             FakeDecoder(), FakeTranscriber("raw"), FakePaster(), FakeFocus(7),
@@ -505,13 +396,13 @@ class PipelinePolishTests(unittest.TestCase):
         def next_one_begins(_text):
             on[0] = True
             pipeline.expect_dictation()
-            self.assertTrue(wait_until(lambda: polisher._waiting is waiting))
+            self.assertTrue(wait_until(lambda: service.opened == 1 and polisher._waiting))
             on[0] = False
 
         pipeline._paster.paste = next_one_begins
         self.run_job(pipeline)
         time.sleep(0.05)
-        self.assertFalse(waiting.killed)
+        self.assertEqual(service.closed, 0)
 
     def test_polish_error_or_invalid_result_falls_back_to_exact_original(self):
         for polisher in (

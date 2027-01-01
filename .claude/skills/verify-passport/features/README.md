@@ -41,7 +41,8 @@ code works.
 - [Drawing](./drawing.md): an answer drawn on the screen, follow-ups, save, replay, failures.
 - [Voice request](./voice-request.md): hold ▼ to ask or to change selected text.
 - [First-run setup](./first-run-setup.md): name, pairing code, wrong code, use without a Passport.
+- [Dictation settings](./dictation-settings.md): speech model, own words, polishing with AI.
 - [Main window and tray](./main-window-and-tray.md): status, reconnect, menu settings, quit.
 
-Not mapped yet: snips, walkthroughs, computer tasks, skills, polish, VB-Cable mode. See
+Not mapped yet: snips, walkthroughs, computer tasks, skills, VB-Cable mode. See
 [what this skill can't cover](../SKILL.md#not-covered-here).

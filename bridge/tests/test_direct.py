@@ -3,8 +3,6 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import io
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,197 +10,116 @@ from types import SimpleNamespace
 from unittest import mock
 
 import bridge.direct as direct_mod
+from bridge import engine, speech
 from bridge.audio import write_wav
 from bridge.direct import (
     MAX_TRANSCRIBE_TIMEOUT,
-    MAX_WORKER_STDOUT_BYTES,
     DirectSink,
-    MinutesNotFoundError,
-    MinutesTranscriber,
     TranscriptionError,
     _numeric_code,
-    find_minutes_exe,
 )
+from bridge.engine import EngineMissing
+from bridge.transcribe import FileTranscriber
+from bridge.worker import WorkerError
 from bridge.voice_level import VoiceMeter
 
 
-class FakeProcess:
-    def __init__(self, stdout=b"", stderr=b"", returncode=0, wait_exc=None):
-        self.stdout = io.BytesIO(stdout)
-        self.stderr = io.BytesIO(stderr)
-        self.returncode = returncode
-        self.wait_exc = wait_exc
-        self.killed = False
-        self.waits = []
+class FakeWorker:
+    def __init__(self, error=None):
+        self.error = error
+        self.timeouts = []
+        self.closed = 0
 
-    def wait(self, timeout=None):
-        self.waits.append(timeout)
-        if self.wait_exc is not None:
-            exc = self.wait_exc
-            self.wait_exc = None
-            raise exc
-        return self.returncode
+    def ensure_loaded(self, model_path, **_kwargs):
+        pass
 
-    def kill(self):
-        self.killed = True
-        self.returncode = -9
+    def transcribe(self, pcm, *, vocabulary=(), timeout=None):
+        self.timeouts.append(timeout)
+        if self.error is not None:
+            raise self.error
+        return "hello"
+
+    def close(self):
+        self.closed += 1
 
 
-class FakePopen:
-    def __init__(self, process=None, launch_exc=None):
-        self.process = process
-        self.launch_exc = launch_exc
-        self.calls = []
+class FileTranscriberTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
 
-    def __call__(self, argv, **kwargs):
-        self.calls.append((argv, kwargs))
-        if self.launch_exc is not None:
-            raise self.launch_exc
-        return self.process
+    def wav(self, seconds):
+        path = os.path.join(self.tmp, "%d.wav" % seconds)
+        write_wav(path, b"\x00\x00" * 16000 * seconds)
+        return path
 
-
-class MinutesTranscriberTests(unittest.TestCase):
-    def transcribe(self, process, timeout=5.0):
-        fake = FakePopen(process)
-        transcriber = MinutesTranscriber("C:/Apps/Minutes.exe", timeout=timeout, popen=fake)
-        return fake, transcriber
-
-    def test_success_json_and_no_shell(self):
-        fake, transcriber = self.transcribe(FakeProcess(stdout=b'{"text": "hello"}'))
-        self.assertEqual(transcriber.transcribe("C:/tmp/a.wav"), "hello")
-        argv, kwargs = fake.calls[0]
-        self.assertEqual(argv, ["C:/Apps/Minutes.exe", "--transcribe-file", "C:/tmp/a.wav", "--json"])
-        self.assertIs(kwargs["shell"], False)
-        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
-        self.assertIs(kwargs["stdout"], subprocess.PIPE)
-        self.assertIs(kwargs["stderr"], subprocess.PIPE)
-
-    def test_nonzero_exit_carries_numeric_code(self):
-        _, transcriber = self.transcribe(FakeProcess(returncode=5))
-        with self.assertRaises(TranscriptionError) as caught:
-            transcriber.transcribe("a.wav")
-        self.assertEqual(caught.exception.args[-1], 5)
-        self.assertEqual(_numeric_code(caught.exception), 5)
-
-    def test_invalid_outputs_rejected(self):
-        cases = [
-            (b"", "no JSON"),
-            (b"not json", "invalid JSON"),
-            (b"[]", "missing text"),
-            (b'{"other": "x"}', "missing text"),
-            (b'{"text": 5}', "not a string"),
-        ]
-        for stdout, marker in cases:
-            fake, transcriber = self.transcribe(FakeProcess(stdout=stdout))
-            with self.assertRaises(TranscriptionError) as caught:
-                transcriber.transcribe("a.wav")
-            self.assertIn(marker, str(caught.exception))
-
-    def test_stdout_overflow_rejected(self):
-        big = b"x" * (MAX_WORKER_STDOUT_BYTES + 100)
-        _, transcriber = self.transcribe(FakeProcess(stdout=big))
-        with self.assertRaises(TranscriptionError) as caught:
-            transcriber.transcribe("a.wav")
-        self.assertIn("exceeded limit", str(caught.exception))
-
-    def test_large_stderr_capped_but_not_fatal(self):
-        big = b"e" * 100000
-        _, transcriber = self.transcribe(FakeProcess(stdout=b'{"text": "ok"}', stderr=big))
-        self.assertEqual(transcriber.transcribe("a.wav"), "ok")
-
-    def test_timeout_kills_process(self):
-        process = FakeProcess(
-            wait_exc=subprocess.TimeoutExpired(["Minutes.exe"], 1.0)
+    def transcriber(self, worker, timeout=30.0):
+        settings = speech.SpeechSettings("C:/model.gguf")
+        return FileTranscriber(
+            "engine.exe", timeout=timeout, settings=lambda: settings, worker=lambda exe: worker
         )
-        _, transcriber = self.transcribe(process, timeout=1.0)
+
+    def test_returns_the_text_and_ends_the_engine(self):
+        worker = FakeWorker()
+        self.assertEqual(self.transcriber(worker).transcribe(self.wav(2)), "hello")
+        self.assertEqual(worker.closed, 1)
+
+    def test_timeout_carries_the_numeric_code(self):
+        worker = FakeWorker(WorkerError("worker timed out"))
         with self.assertRaises(TranscriptionError) as caught:
-            transcriber.transcribe("a.wav")
-        self.assertTrue(process.killed)
-        self.assertEqual(caught.exception.args[-1], 124)
-        self.assertEqual(process.waits, [1.0, 1.0])
+            self.transcriber(worker).transcribe(self.wav(1))
+        self.assertEqual(_numeric_code(caught.exception), 124)
 
     def test_timeout_grows_with_recording_length(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            short_wav = os.path.join(tmp, "short.wav")
-            long_wav = os.path.join(tmp, "long.wav")
-            huge_wav = os.path.join(tmp, "huge.wav")
-            write_wav(short_wav, b"\x00\x00" * 16000 * 2)
-            write_wav(long_wav, b"\x00\x00" * 16000 * 120)
-            write_wav(huge_wav, b"\x00\x00" * 16000 * 300)
-            waits = []
-            for path in (short_wav, long_wav, huge_wav):
-                process = FakeProcess(stdout=b'{"text": "ok"}')
-                _, transcriber = self.transcribe(process, timeout=30.0)
-                transcriber.transcribe(path)
-                waits.append(process.waits[0])
-        self.assertLess(waits[0], 40.0)
-        self.assertGreaterEqual(waits[1], 30.0 + 120.0)
-        self.assertEqual(waits[2], MAX_TRANSCRIBE_TIMEOUT)
-
-    def test_launch_oserror_numeric(self):
-        fake = FakePopen(launch_exc=OSError(2, "missing"))
-        transcriber = MinutesTranscriber("C:/missing.exe", popen=fake)
-        with self.assertRaises(TranscriptionError) as caught:
-            transcriber.transcribe("a.wav")
-        self.assertEqual(caught.exception.args[-1], 2)
+        waits = []
+        for seconds in (2, 25):
+            worker = FakeWorker()
+            self.transcriber(worker).transcribe(self.wav(seconds))
+            waits.append(worker.timeouts[0])
+        self.assertGreaterEqual(waits[1], 30.0 + 25.0)
+        self.assertLess(waits[0], waits[1])
+        self.assertLessEqual(waits[1], MAX_TRANSCRIBE_TIMEOUT)
 
     def test_validation(self):
-        with self.assertRaises(MinutesNotFoundError):
-            MinutesTranscriber("")
         with self.assertRaises(ValueError):
-            MinutesTranscriber("x.exe", timeout=0)
+            FileTranscriber("engine.exe", timeout=0)
         with self.assertRaises(ValueError):
-            MinutesTranscriber("x.exe", timeout=9999)
+            FileTranscriber("engine.exe", timeout=9999)
 
 
-class FindMinutesExeTests(unittest.TestCase):
+class FindEngineTests(unittest.TestCase):
     def test_explicit_valid_and_invalid(self):
         with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp) / "Minutes.exe"
+            exe = Path(tmp) / "engine.exe"
             exe.write_bytes(b"")
-            self.assertEqual(find_minutes_exe(str(exe), env={}), str(exe))
-            other = Path(tmp) / "Minutes.txt"
-            other.write_bytes(b"")
-            with self.assertRaises(MinutesNotFoundError):
-                find_minutes_exe(str(other), env={})
-            with self.assertRaises(MinutesNotFoundError):
-                find_minutes_exe(str(Path(tmp) / "missing.exe"), env={})
+            self.assertEqual(engine.find(str(exe), env={}), str(exe))
+            with self.assertRaises(EngineMissing):
+                engine.find(str(Path(tmp) / "missing.exe"), env={})
 
-    def test_env_var_then_the_installed_engine(self):
+    def test_env_var_comes_first(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "custom.exe"
             exe.write_bytes(b"")
-            self.assertEqual(find_minutes_exe(env={"MINUTES_EXE": str(exe)}), str(exe))
-            local = Path(tmp) / "Local"
-            separate = local / "Minutes" / "Minutes.exe"
-            separate.parent.mkdir(parents=True)
-            separate.write_bytes(b"")
-            env = {"LOCALAPPDATA": str(local)}
-            with self.assertRaises(MinutesNotFoundError):  # only Passport's own engine counts
-                find_minutes_exe(env=env)
-            engine = local / "Programs" / "Passport" / "DictationEngine" / "minutes.exe"
-            engine.parent.mkdir(parents=True)
-            engine.write_bytes(b"")
-            self.assertEqual(find_minutes_exe(env=env), str(engine))
+            self.assertEqual(engine.find(env={"PASSPORT_ENGINE": str(exe)}), str(exe))
 
     def test_installed_app_prefers_engine_shipped_beside_it(self):
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp) / "Passport.exe"
-            engine = Path(tmp) / "DictationEngine" / "minutes.exe"
-            engine.parent.mkdir()
-            engine.write_bytes(b"")
+            beside = Path(tmp) / engine.ENGINE_DIR / engine.ENGINE_EXE
+            beside.parent.mkdir()
+            beside.write_bytes(b"")
             local = Path(tmp) / "Local"
-            installed = local / "Programs" / "Passport" / "DictationEngine" / "minutes.exe"
+            installed = local / "Programs" / "Passport" / engine.ENGINE_DIR / engine.ENGINE_EXE
             installed.parent.mkdir(parents=True)
             installed.write_bytes(b"")
             env = {"LOCALAPPDATA": str(local)}
             with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(
                 sys, "executable", str(app)
             ):
-                self.assertEqual(find_minutes_exe(env=env), str(engine))
-            self.assertEqual(find_minutes_exe(env=env), str(installed))
+                self.assertEqual(engine.find(env=env), str(beside))
+                beside.unlink()
+                self.assertEqual(engine.find(env=env), str(installed))
 
 
 class _LevelClock:
@@ -378,47 +295,6 @@ class DirectSinkLevelTests(unittest.TestCase):
                 [1.0, 0.0, 0.0, 0.0],
             )
 
-
-class MinutesSupportsCacheTests(unittest.TestCase):
-    def setUp(self):
-        direct_mod._HELP_OUTPUT_CACHE.clear()
-        self.addCleanup(direct_mod._HELP_OUTPUT_CACHE.clear)
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.exe = os.path.join(self.tmp.name, "Minutes.exe")
-        with open(self.exe, "wb") as handle:
-            handle.write(b"MZ")
-
-    def _popen(self, output):
-        calls = []
-
-        def launcher(argv, **kwargs):
-            calls.append(list(argv))
-            return FakeProcess(stdout=output)
-
-        return launcher, calls
-
-    def test_default_runner_spawns_help_once_for_many_flags(self):
-        launcher, calls = self._popen(b"--edit-selection --ask-selection task-router")
-        with mock.patch.object(direct_mod.subprocess, "Popen", launcher):
-            self.assertTrue(direct_mod.minutes_supports(self.exe, "--edit-selection"))
-            self.assertTrue(direct_mod.minutes_supports(self.exe, "--ask-selection"))
-            self.assertTrue(direct_mod.minutes_supports(self.exe, "task-router"))
-            self.assertFalse(direct_mod.minutes_supports(self.exe, "screen-router"))
-        self.assertEqual(len(calls), 1)
-
-    def test_failure_is_not_cached(self):
-        calls = []
-        responses = [FakeProcess(stdout=b"", returncode=1), FakeProcess(stdout=b"--edit-selection")]
-
-        def launcher(argv, **kwargs):
-            calls.append(list(argv))
-            return responses[len(calls) - 1]
-
-        with mock.patch.object(direct_mod.subprocess, "Popen", launcher):
-            self.assertFalse(direct_mod.minutes_supports(self.exe, "--edit-selection"))
-            self.assertTrue(direct_mod.minutes_supports(self.exe, "--edit-selection"))
-        self.assertEqual(len(calls), 2)
 
 if __name__ == "__main__":
     unittest.main()

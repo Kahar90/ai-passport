@@ -13,12 +13,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from bridge import cli
 from bridge import direct as direct_module
+from bridge import engine as engine_module
 from bridge import keys as keys_module
+from bridge import polish as polish_module
+from bridge import transcribe as transcribe_module
 from bridge.direct import (
     DirectControl,
     DirectPipeline,
     DirectSink,
-    MinutesPolisher,
     TranscriptionError,
 )
 from bridge.overlay import pill_view
@@ -433,7 +435,7 @@ class PipelineProgressTests(unittest.TestCase):
             source, on_transcribe=lambda: clock.advance(1.0)
         )
         polisher = FakePolisher(
-            error=subprocess.TimeoutExpired(["Minutes.exe"], 8.0),
+            error=subprocess.TimeoutExpired(["engine.exe"], 8.0),
             on_polish=lambda: clock.advance(8.0),
         )
         pipeline, _, _ = self.make(
@@ -832,127 +834,15 @@ class PipelineProgressTests(unittest.TestCase):
             self.assertEqual(progress.snapshot(), completed, action)
 
 
-class MinutesPolisherOutcomeTests(unittest.TestCase):
-    class _Stdin:
-        def write(self, chunk):
-            pass
-
-        def close(self):
-            pass
-
-    class _Stdout:
-        def __init__(self, data=b""):
-            self.data = data
-
-        def read(self, size=-1):
-            chunk = self.data[:size] if size >= 0 else self.data
-            self.data = self.data[len(chunk):]
-            return chunk
-
-    def make_process(self, stdout=b"", returncode=0, wait_exc=None, poll_fn=None, kill_event=None):
-        process = SimpleNamespace()
-        process.stdin = self._Stdin()
-        process.stdout = self._Stdout(stdout)
-        process.returncode = returncode
-        process.killed = False
-        process.kill_event = kill_event
-        process.wait_calls = 0
-
-        def wait(timeout=None):
-            process.wait_calls += 1
-            if process.poll_fn is not None:
-                if process.killed:
-                    return process.returncode
-                if process.kill_event is not None:
-                    process.kill_event.wait(timeout)
-                if process.killed:
-                    return process.returncode
-                raise subprocess.TimeoutExpired(["Minutes.exe"], timeout)
-            if process.wait_exc is not None:
-                exc = process.wait_exc
-                process.wait_exc = None
-                raise exc
-            return process.returncode
-
-        def kill():
-            process.killed = True
-            process.returncode = -9
-            if process.kill_event is not None:
-                process.kill_event.set()
-
-        process.poll_fn = poll_fn
-        process.wait_exc = wait_exc
-        process.wait = wait
-        process.kill = kill
-        if poll_fn is not None:
-            process.poll = lambda: process.returncode if process.killed else poll_fn()
-        return process
-
-    class _Popen:
-        def __init__(self, process, launched=None):
-            self.process = process
-            self.launched = launched
-
-        def __call__(self, argv, **kwargs):
-            if self.launched is not None:
-                self.launched.set()
-            return self.process
-
-    def test_outcomes_for_success_fallback_and_timeout(self):
-        success = self.make_process(stdout=b'{"text": "Hello."}')
-        polisher = MinutesPolisher("C:/Minutes.exe", popen=self._Popen(success))
-        self.assertEqual(polisher.polish_outcome("hello"), ("Hello.", "polished"))
-
-        failed = self.make_process(stdout=b'{"text": "x"}', returncode=3)
-        polisher = MinutesPolisher("C:/Minutes.exe", popen=self._Popen(failed))
-        self.assertEqual(polisher.polish_outcome("hello"), ("hello", "fallback"))
-
-        timeout = self.make_process(
-            wait_exc=subprocess.TimeoutExpired(["Minutes.exe"], 1.0)
-        )
-        polisher = MinutesPolisher("C:/Minutes.exe", popen=self._Popen(timeout))
-        self.assertEqual(polisher.polish_outcome("original"), ("original", "timeout"))
-        self.assertTrue(timeout.killed)
-
-    def test_cancellation_kills_slow_subprocess_promptly(self):
-        launched = threading.Event()
-        release = threading.Event()
-        process = self.make_process(
-            stdout=b'{"text": "late"}',
-            returncode=None,
-            poll_fn=lambda: None,
-            kill_event=release,
-        )
-        polisher = MinutesPolisher(
-            "C:/Minutes.exe", popen=self._Popen(process, launched)
-        )
-        cancel = threading.Event()
-        result = []
-
-        def run():
-            result.append(polisher.polish_outcome("original", cancel_event=cancel))
-
-        thread = threading.Thread(target=run)
-        thread.start()
-        self.assertTrue(launched.wait(2.0))
-        started = time.monotonic()
-        cancel.set()
-        thread.join(1.0)
-        self.assertFalse(thread.is_alive())
-        self.assertLess(time.monotonic() - started, 1.0)
-        self.assertEqual(result, [("original", "skipped")])
-        self.assertTrue(process.killed)
-
-
 class CliProgressWiringTests(unittest.TestCase):
     def test_build_direct_runtime_passes_progress_to_pipeline(self):
         args = cli.build_parser().parse_args(["--mode", "direct"])
         with mock.patch.object(cli, "create_opus_decoder", lambda: SimpleNamespace(available=True)), \
                 mock.patch.object(cli, "_event_printer", lambda name, number: None), \
                 mock.patch.object(cli, "_load_selection_adapter", lambda: None), \
-                mock.patch.object(direct_module, "find_minutes_exe", lambda explicit: "C:/Minutes/Minutes.exe"), \
-                mock.patch.object(direct_module, "MinutesTranscriber", lambda exe, timeout: SimpleNamespace()), \
-                mock.patch.object(direct_module, "MinutesPolisher", lambda exe: SimpleNamespace()), \
+                mock.patch.object(engine_module, "find", lambda explicit: "C:/engine.exe"), \
+                mock.patch.object(transcribe_module, "FileTranscriber", lambda exe, timeout: SimpleNamespace()), \
+                mock.patch.object(polish_module, "Polisher", lambda: SimpleNamespace()), \
                 mock.patch.object(direct_module, "WindowsClipboardPaster", lambda sink: SimpleNamespace()), \
                 mock.patch.object(direct_module, "WindowsForegroundTracker", lambda: SimpleNamespace(current=lambda: 7)), \
                 mock.patch.object(keys_module, "WindowsKeySink", lambda: object()):

@@ -9,6 +9,7 @@ loopback control port that reads the windows and sends them Tk events.
 from __future__ import annotations
 
 import ctypes
+import http.server
 import json
 import os
 import queue
@@ -32,10 +33,10 @@ import tkinter as tk  # noqa: E402
 
 import passport  # noqa: E402
 from bridge import (  # noqa: E402
-    ask_panel, ble, cli, direct, engine, focus, office_com, onboarding, pairing, passport_mcp, protocol,
-    single_instance,
+    ask_panel, ble, cli, direct, focus, office_com, onboarding, pairing, passport_mcp, polish, protocol,
+    single_instance, speech,
 )
-from bridge import keyboard as bridge_keyboard, pc_mic  # noqa: E402
+from bridge import copy_selection, keyboard as bridge_keyboard, pc_mic, vocabulary  # noqa: E402
 from bridge import keys as bridge_keys  # noqa: E402
 from bridge import ui as bridge_ui  # noqa: E402
 
@@ -160,6 +161,19 @@ class StandInFocus:
     def untouched_since(self, moment: int) -> bool:
         """Only what the run does to the document counts, not the real keyboard."""
         return HOLDER.get("touched", 0) <= moment
+
+
+class StandInLastApp:
+    """The app before the tray menu is always the stand-in document."""
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+    def bring_back(self) -> bool:
+        return True
 
 
 class StandInSelection:
@@ -779,7 +793,7 @@ def describe(widget):
     if isinstance(widget, tk.Entry):
         note = "disabled" if str(widget.cget("state")) != "normal" else (
             "focused" if widget.focus_get() is widget else "")
-        return "textbox", widget.get(), note
+        return "textbox", str(widget.cget("show")) * len(widget.get()) or widget.get(), note
     if isinstance(widget, tk.Text):
         text, normal = widget.get("1.0", "end-1c"), widget.cget("state") == "normal"
         if isinstance(widget, AskBox):
@@ -835,10 +849,10 @@ def find(text: str, window: str = "", kinds=("button", "switch")):
     return hits[0][0]
 
 
-def click(text: str, window: str) -> str:
+def click(text: str, window: str, below: str = "") -> str:
     from bridge.kit import Switch
 
-    widget = find(text, window)
+    widget = under(below, "button", text) if below else find(text, window)
     if isinstance(widget, Switch):
         widget = next(c for c in widget.winfo_children() if isinstance(c, tk.Label))
     x, y = widget.winfo_width() // 2, widget.winfo_height() // 2
@@ -848,7 +862,19 @@ def click(text: str, window: str) -> str:
     return f"clicked {text!r}"
 
 
-def text_target(window: str):
+def under(label: str, kind: str, name: str = ""):
+    """The first button or text box that comes after the label with this text."""
+    for top in windows():
+        shown = [(w, k, t) for w, k, t, _n in items(top)]
+        for at, (_w, _k, text) in enumerate(shown):
+            if text.startswith(label):
+                return next(w for w, k, t in shown[at:] if k == kind and name in t)
+    raise RuntimeError(f"nothing says {label!r}")
+
+
+def text_target(window: str, below: str = ""):
+    if below:
+        return under(below, "textbox")
     boxes = [(w, top) for top in windows() if not window or window in window_name(top)
              if window or top is not document().top
              for w, k, _t, _n in items(top) if k == "textbox"]
@@ -857,8 +883,8 @@ def text_target(window: str):
     return boxes[0][0]
 
 
-def type_text(text: str, window: str, clear: bool, paste: bool = False) -> str:
-    box = text_target(window)
+def type_text(text: str, window: str, clear: bool, paste: bool = False, below: str = "") -> str:
+    box = text_target(window, below)
     if str(box.cget("state")) != "normal":
         raise RuntimeError("the text box is disabled right now, so a user could not type")
     box.focus_force()
@@ -983,10 +1009,62 @@ def drawing(request: dict) -> dict:
     return found
 
 
+# -- speech model and polishing ------------------------------------------------
+
+
+class StandInService(http.server.BaseHTTPRequestHandler):
+    """The AI service for polishing: writes words with a capital and a full stop."""
+
+    def do_POST(self) -> None:
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        text = request["messages"][-1]["content"]
+        good = self.headers["Authorization"] == "Bearer good-key"
+        record("polish", text=text, model=request["model"], accepted=good,
+               words="Personal vocabulary" in request["messages"][0]["content"])
+        answer = "[tidy] " + text[:1].upper() + text[1:]
+        data = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": answer}}]}).encode()
+        self.send_response(200 if good else 401)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_args) -> None:
+        pass
+
+
+def start_service() -> str:
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StandInService)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_port}"
+
+
+class StandInDownload:
+    """A speech model that comes from the user's own copy, at the speed of a good connection."""
+
+    def __init__(self, url: str, start: int) -> None:
+        model = next(m for m in speech.MODELS if m.url == url)
+        shared = Path(RUN["models"]) / ("models--" + model.repo.replace("/", "--"))
+        found = list(shared.glob(f"snapshots/*/{model.file}"))
+        if not found:
+            raise OSError("the user has no copy of this model")
+        self.file, self.status = open(found[0], "rb"), 206 if start else 200
+        self.file.seek(start)
+        record("opened", what=url, start=start)
+
+    def read(self, size: int) -> bytes:
+        time.sleep(size / 150e6)
+        return self.file.read(size)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args) -> None:
+        self.file.close()
+
+
 # -- tray menu -----------------------------------------------------------------
 
 BLOCKED_MENU = {
-    "Remember spelling": "it writes to the user's own Minutes settings",
     "Add skill\u2026": "it writes to the user's own skills folder",
 }
 
@@ -1033,7 +1111,7 @@ def command(request: dict):
         return {"pid": os.getpid(), "passport_file": passport.__file__,
                 "version": sys.modules["bridge"].__version__,
                 "localappdata": os.environ["LOCALAPPDATA"], "path": os.environ["PATH"],
-                "passport": PASSPORT.mode, "connected": PASSPORT.link is not None,
+                "ai_service": HOLDER["service"], "passport": PASSPORT.mode, "connected": PASSPORT.link is not None,
                 "hermes_command": passport.hermes_desktop_installed(),
                 "hermes_offline": (STATE / "hermes-stub" / "offline").exists(),
                 "hotkeys": {**{k: h.registered for k, h in HOLDER["hotkeys"].items()}, "companion": bool(
@@ -1042,9 +1120,10 @@ def command(request: dict):
     if name == "tree":
         return on_tk(tree)
     if name == "click":
-        return on_tk(lambda: click(request["text"], window))
+        return on_tk(lambda: click(request["text"], window, request.get("below", "")))
     if name == "type":
-        return on_tk(lambda: type_text(request["text"], window, request.get("clear", False), request.get("paste", False)))
+        return on_tk(lambda: type_text(request["text"], window, request.get("clear", False), request.get("paste", False),
+                                       request.get("below", "")))
     if name == "key":
         return on_tk(lambda: press_key(request["key"], window))
     if name == "scroll":
@@ -1072,9 +1151,6 @@ def command(request: dict):
     if name == "menu":
         return menu(request.get("path") or [])
     if name == "hold":
-        saved = passport.config.load()
-        if saved is not None and saved.polish:
-            raise RuntimeError("polish is on: it would send the text to the user's real AI provider")
         return hold(request)
     if name == "tap":
         for _ in range(request.get("times") or 1):
@@ -1092,9 +1168,6 @@ def command(request: dict):
         HOLDER["hotkeys"][request["key"]].fire()
         return "fired " + request["key"]
     if name == "speak":
-        saved = passport.config.load()
-        if saved is not None and saved.polish:
-            raise RuntimeError("polish is on: it would send the text to the user's real AI provider")
         frames = PASSPORT.talk(request["wav"], request["button"], request["cancel"],
                                request.get("lose") or 0, request.get("cut") or 0,
                                request.get("fast", False))
@@ -1201,14 +1274,23 @@ def install_stand_ins() -> None:
     pairing.scan_for_pairing = scan_for_pairing
     setup_defaults = onboarding.SetupController.__init__.__kwdefaults__
     setup_defaults["pair"] = pair
-    setup_defaults["open_engine"] = lambda exe: record("opened", what="dictation settings")
-    engine.open_settings = lambda exe, **_k: record("opened", what="dictation settings")
+    speech.download.__defaults__ = (StandInDownload,)
+    HOLDER["service"] = start_service()
+    real_connect = polish._connect
+
+    def connect(address: str, timeout: float):
+        if not address.startswith("http://127.0.0.1:"):
+            raise OSError("only the stand-in service can be reached in verification")
+        return real_connect(address, timeout)
+
+    polish._connect = connect
 
     direct.WindowsClipboardPaster = StandInPaster
     direct.WindowsClipboard = StandInClipboard
     direct.WindowsForegroundTracker = StandInFocus
     bridge_keys.WindowsKeySink = BlockedKeySink
-    cli._load_selection_adapter = StandInSelection
+    cli._load_selection_adapter = copy_selection.AnySelection = StandInSelection
+    vocabulary.LastAppWindow = StandInLastApp
 
     real_give = focus.give_focus
     # bridge.early and bridge.pc_voice take the second one when they are loaded, after this.

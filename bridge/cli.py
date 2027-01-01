@@ -37,13 +37,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bridge",
         description=(
-            "AI Passport Bluetooth push-to-talk bridge for Minutes. "
+            "AI Passport Bluetooth push-to-talk bridge. "
             "Receives Opus audio over BLE and feeds an explicitly selected "
-            "virtual cable while holding a configureable Minutes shortcut."
+            "virtual cable while holding a configurable shortcut of another dictation app."
         ),
         epilog=(
             "The device (Passport) owns capture; this bridge owns ordered "
-            "playback and the single held shortcut. Minutes owns transcription."
+            "playback and the single held shortcut. The other app owns transcription."
         ),
     )
     parser.add_argument(
@@ -70,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=("cable", "direct"),
         default="cable",
-        help="cable: stream to CABLE Input while holding a key; direct: paste via Minutes",
+        help="cable: stream to CABLE Input while holding a key; direct: type the text",
     )
     parser.add_argument(
         "--name",
@@ -105,21 +105,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="cable mode peak limiter in (0, 1]",
     )
     parser.add_argument(
-        "--minutes-exe",
+        "--engine",
         default=None,
-        help="explicit path to Minutes.exe for direct mode",
+        help="path of the speech engine for direct mode",
     )
     parser.add_argument(
         "--polish",
         action="store_true",
-        help="direct mode: send text and Custom Words to the Minutes AI provider",
+        help="direct mode: tidy the text with the AI service from Dictation settings",
     )
     parser.add_argument(
         "--fast-ac",
         action=argparse.BooleanOptionalAction,
         default=False,
         help=(
-            "direct mode: keep Minutes' worker loaded and work while the user talks "
+            "direct mode: keep the speech engine loaded and work while the user talks "
             "(on by default in the tray app)"
         ),
     )
@@ -313,10 +313,10 @@ def _default_cable_probe(audio_device: Optional[str]) -> bool:
     return True
 
 
-def _default_minutes_probe(exe: Optional[str]) -> bool:
-    from .direct import find_minutes_exe
+def _default_engine_probe(exe: Optional[str]) -> bool:
+    from . import engine
 
-    find_minutes_exe(exe)
+    engine.find(exe)
     return True
 
 
@@ -325,7 +325,7 @@ def run_diagnose(
     *,
     decoder_factory: Callable[[], Any] = create_opus_decoder,
     cable_probe: Optional[Callable[[Optional[str]], bool]] = None,
-    minutes_probe: Optional[Callable[[Optional[str]], bool]] = None,
+    engine_probe: Optional[Callable[[Optional[str]], bool]] = None,
     bleak_probe: Optional[Callable[[], bool]] = None,
 ) -> int:
     failures = 0
@@ -354,11 +354,11 @@ def run_diagnose(
         failures += 1
     if args.mode == "direct":
         try:
-            minutes_ok = bool((minutes_probe or _default_minutes_probe)(args.minutes_exe))
+            engine_ok = bool((engine_probe or _default_engine_probe)(args.engine))
         except Exception:
-            minutes_ok = False
-        print(f"diagnose minutes_exe {1 if minutes_ok else 0}", flush=True)
-        if not minutes_ok:
+            engine_ok = False
+        print(f"diagnose engine {1 if engine_ok else 0}", flush=True)
+        if not engine_ok:
             failures += 1
     else:
         try:
@@ -546,21 +546,21 @@ def _build_direct_runtime(
         DirectControl,
         DirectPipeline,
         DirectSink,
-        MinutesPolisher,
-        MinutesTranscriber,
         WindowsClipboardPaster,
         WindowsForegroundTracker,
         failed_wav_dir,
-        find_minutes_exe,
     )
+    from .engine import find
     from .keys import WindowsKeySink
+    from .polish import Polisher
+    from .transcribe import FileTranscriber
 
     decoder = create_opus_decoder()
     if not decoder.available:
         raise DecoderUnavailable("Opus decoder is unavailable")
-    exe = find_minutes_exe(args.minutes_exe)
-    transcriber = MinutesTranscriber(exe, timeout=args.timeout)
-    polisher = MinutesPolisher(exe)
+    exe = find(args.engine)
+    transcriber = FileTranscriber(exe, timeout=args.timeout)
+    polisher = Polisher()
     selection = _load_selection_adapter()
     # Hermes is the only brain. Ask and walkthroughs are available whenever a
     # selection adapter exists; Hermes decides whether a request is a task.
@@ -615,10 +615,12 @@ def _build_direct_runtime(
     fast = None
     if bool(getattr(args, "fast_ac", False)):
         try:
+            from . import speech
             from .fast import FastDictation
 
             fast = FastDictation(exe)
             fast.warm_up()
+            speech.on_choice = fast.warm_up
         except Exception:
             fast = None
     sink = DirectSink(pipeline, fast=fast, progress=progress)
@@ -900,7 +902,7 @@ def main(argv: Optional[List[str]] = None, *, deps: Optional[dict] = None) -> in
     if args.diagnose:
         kwargs = {
             key: deps[key]
-            for key in ("decoder_factory", "cable_probe", "minutes_probe", "bleak_probe")
+            for key in ("decoder_factory", "cable_probe", "engine_probe", "bleak_probe")
             if key in deps
         }
         return run_diagnose(args, **kwargs)
