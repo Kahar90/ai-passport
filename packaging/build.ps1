@@ -1,6 +1,7 @@
 param(
-    # A Minutes install or unpacked build. Its program files ship inside Passport.exe.
-    [string]$Engine = (Join-Path $env:LOCALAPPDATA 'Minutes')
+    # The speech engine that ships inside Passport.exe: the installed Passport's own copy, or
+    # the folder of a Minutes build.
+    [string]$Engine = (Join-Path $env:LOCALAPPDATA 'Programs\Passport\DictationEngine')
 )
 
 $ErrorActionPreference = 'Stop'

@@ -29,7 +29,8 @@ Bluetooth.
 
 You need Python 3.12,
 [ESP-IDF 5.5](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32c3/get-started/),
-and an installed or built copy of Minutes 0.9.11.
+and the speech engine, Minutes 0.9.11: an installed Passport has it, or build it
+yourself.
 
 ### 1. Flash the firmware
 
@@ -52,9 +53,9 @@ The Passport restarts and shows **Welcome**. It is now waiting for a computer.
 ```
 
 `build.ps1` creates `.venv`, installs the requirements, packs the Minutes
-program files and builds `dist\Passport.exe`. It takes Minutes from
-`%LOCALAPPDATA%\Minutes`. To use another folder, pass
-`-Engine <folder>`. To run from source instead, see
+program files and builds `dist\Passport.exe`. It takes them from the installed
+Passport, `%LOCALAPPDATA%\Programs\Passport\DictationEngine`. To use a new build of
+Minutes, pass `-Engine <folder>`. To run from source instead, see
 [Run from source](#run-from-source).
 
 ### 3. Follow the setup window
@@ -507,8 +508,7 @@ python checks/contract.py
 ```
 
 `contract.py` compiles and runs the firmware logic tests in C on your computer
-(it needs a C compiler: `zig cc`, or `cc` set in `CC`) and runs the bridge
-tests.
+(it needs a C compiler: `zig cc`, or `cc` set in `CC`).
 
 `run_all.py` runs every test in about 30 seconds, several files at a time. Add words to run
 only the files with those words in their name, for example `run_all.py polish keyboard`. It

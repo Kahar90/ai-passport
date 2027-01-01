@@ -82,7 +82,8 @@ def _without_windows_runtime(binaries):
     ]
 
 
-# build.ps1 packs the speech engine here. Without it, Passport uses an installed Minutes.
+# build.ps1 packs the speech engine here. Without it, Passport uses the engine that an
+# earlier Passport unpacked.
 ENGINE = ROOT / "build" / "engine.zip"
 
 a = Analysis(

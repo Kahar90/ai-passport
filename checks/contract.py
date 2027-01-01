@@ -7,11 +7,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 os.chdir(root)
-for task in sys.argv[1:] or ["radio", "handset", "bridge"]:
-    if task == "bridge":
-        subprocess.run([sys.executable, "-m", "bridge", "--help"], check=True)
-        subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "bridge/tests"], check=True)
-        continue
+for task in sys.argv[1:] or ["radio", "handset"]:
     assert task in {"radio", "handset"}
     src = Path("firmware/main")
     assert (src / ("radio.c" if task == "radio" else "device.c")).is_file(), f"Missing {task} implementation"

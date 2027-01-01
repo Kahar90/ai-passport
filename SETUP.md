@@ -74,8 +74,9 @@ no API key.
 and start the new download. It updates the installed copy by itself. Keep
 your existing pairing and skip steps 3 and 4. Passport
 uses the speech model, Custom Words and API key you already set in Minutes.
-If you installed Minutes only for Passport, quit it from its tray icon and
-turn off its start at login. If you have a custom `DictationEngine` folder
+You can uninstall the separate Minutes app: Passport has its own copy. Leave
+**Delete the application data** unchecked in its uninstaller, because Passport
+keeps its speech model choice, Custom Words and API key there. If you have a custom `DictationEngine` folder
 next to Passport, Passport keeps using it.
 
 To update the firmware of a Passport that runs 0.2.0 or later without
@@ -299,7 +300,7 @@ see the [README](README.md#use-the-passport).
 | You see | Do this |
 |---|---|
 | The web flasher lists no port | Use a data cable. Try another USB port. |
-| **Install Minutes first** in the setup window | Your Passport.exe was built without Minutes. Download it again from the release page. |
+| **Download Passport again** in the setup window | Your Passport.exe was built without the speech engine. Download it from the release page. |
 | **Hermes is offline** on the Passport | Install and open Hermes Desktop, set a default model, and run the check in [Set up Hermes](#set-up-hermes). |
 | **Sign in to DeepSeek Harness first** | Open the DeepSeek Harness app, sign in or add your API key, and ask again. |
 | **Waiting for Passport** | Press any button on the Passport. Keep it within a few metres. |

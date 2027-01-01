@@ -55,7 +55,7 @@ MESSAGES: Dict[Outcome, str] = {
     Outcome.SAVED: 'Remembered "{term}". Dictation and AI polishing will use this spelling.',
     Outcome.NO_SELECTION: "Select a word or name in an app first, then choose Remember spelling.",
     Outcome.NOT_A_TERM: "Select one word or a short name, up to 60 characters.",
-    Outcome.MINUTES_MISSING: "Install Minutes first.",
+    Outcome.MINUTES_MISSING: "Download Passport again. Its speech engine is missing.",
     Outcome.MINUTES_TOO_OLD: "Update Minutes to remember spellings.",
     Outcome.NOT_SAVED: "Minutes did not save the spelling. Add it in Minutes under Custom Words.",
 }

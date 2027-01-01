@@ -768,10 +768,10 @@ def page_for(state: SetupState) -> Page:
     if step is Step.MINUTES:
         if state.minutes_missing:
             return Page(
-                "Install Minutes first",
-                "Minutes is the free app that turns your speech into text, on this computer. "
-                "Install it, then come back here.",
-                button="I installed it",
+                "Download Passport again",
+                "This Passport.exe came without the part that turns your speech into text. "
+                "Get the full download from this page and start that one.",
+                button="Try again",
                 link=True,
             )
         if state.model_missing:
@@ -783,7 +783,7 @@ def page_for(state: SetupState) -> Page:
                 button="Choose a model\u2026",
                 busy="Waiting for a speech model\u2026",
             )
-        return Page("One moment", "", busy="Looking for Minutes\u2026")
+        return Page("One moment", "", busy="Looking for the speech engine\u2026")
     if step is Step.FIND:
         return Page(
             "Do you have a FoloToy Passport?",

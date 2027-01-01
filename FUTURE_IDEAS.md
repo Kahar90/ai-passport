@@ -2,14 +2,6 @@
 
 Revisit these after voice editing, personal vocabulary, and dictation history.
 
-## Reduce the wait after you release the button
-
-Direct mode starts Minutes for each recording. Explore reusing the model in the running Minutes app so short dictations avoid repeated startup costs.
-
-Measure the time between button release and paste. Separate Bluetooth transfer, model loading, transcription, and optional AI polishing. Compare cold and repeated runs on the same recordings.
-
-Try a warm model only if loading accounts for much of the wait. Compare idle memory, battery use, and transcript accuracy. Keep the file path available if Minutes exits.
-
 ## Adapt polishing to the app
 
 Use the foreground app name locally to choose a writing style. Keep the current default for unknown apps. Let users override the choice or disable it.

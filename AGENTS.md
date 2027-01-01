@@ -160,7 +160,7 @@ The **Set up Passport** window opens. Tell the user to do these steps in it:
 During pairing, the state line shows the code as `code=` with 6 digits. Read
 it to the user if the Passport screen is hard to see.
 
-If the window shows **Install Minutes first**, the download is not a release
+If the window shows **Download Passport again**, the download is not a release
 build. Go back to step 2. If no words appear at the end, ask the user to
 right-click the Passport tray icon, choose **Dictation settings…** and check
 under **Models** that a model is downloaded.

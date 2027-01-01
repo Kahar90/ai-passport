@@ -113,9 +113,7 @@ def private_env(run: Run) -> dict:
 
 def minutes_exe():
     for candidate in (os.environ.get("MINUTES_EXE"),
-                      Path(os.environ["LOCALAPPDATA"]) / "Programs/Passport/DictationEngine/minutes.exe",
-                      Path(os.environ["LOCALAPPDATA"]) / "Minutes/minutes.exe",
-                      Path(os.environ["LOCALAPPDATA"]) / "Programs/Minutes/Minutes.exe"):
+                      Path(os.environ["LOCALAPPDATA"]) / "Programs/Passport/DictationEngine/minutes.exe"):
         if candidate and Path(candidate).is_file():
             return str(candidate)
     return None
@@ -172,7 +170,7 @@ def cmd_start(run: Run, args) -> str:
         raise Problem(f"run {run.name!r} is already running; stop it or pass another --run")
     minutes = minutes_exe()
     if minutes is None:
-        raise Problem("Minutes is not installed; set MINUTES_EXE to a minutes.exe")
+        raise Problem("no speech engine: install Passport, or set MINUTES_EXE to a minutes.exe")
     if run.state.exists():
         shutil.rmtree(run.state)
     for folder in ("Local/Passport", "tmp", "bin", "hermes-stub"):
