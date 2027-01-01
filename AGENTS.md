@@ -22,7 +22,7 @@ presses the key they want.
 
 - Run every command in PowerShell on the user's computer.
 - Never ask the user to paste an API key into the chat. The user types the
-  key into the **Dictation settings…** window.
+  key into the **Dictation settings…** window, which stores it encrypted.
 - Before you flash a Passport that has already been used, tell the user that
   flashing erases its paired computers. Flash only after they agree.
 - The user types the computer name and the pairing code in the **Set up
@@ -59,7 +59,7 @@ Passport and chooses **Pair a computer**.
 ```powershell
 $dir = Join-Path "$env:USERPROFILE\Downloads" ("ai-passport-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
-$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.20.0"
+$base = "https://github.com/Kahar90/ai-passport/releases/download/v0.21.0"
 $files = "Passport.exe", "ai-passport-firmware.bin"
 foreach ($file in ($files + "SHA256SUMS.txt")) {
 	Invoke-WebRequest "$base/$file" -OutFile "$dir\$file"
@@ -76,15 +76,10 @@ Continue when both files print `ok`.
 
 ## 3. Know about the speech model
 
-Passport.exe includes Minutes, which turns speech into text on the computer.
-There is nothing to install in this step. If the computer has no speech
-model yet, the setup window in step 5 asks for one. Tell the user to choose
-**Qwen3-ASR 1.7B** (about 1.5 GB), or **Qwen3-ASR 0.6B** on a computer with
-little memory, using **Show all** or **Models** if necessary. They leave
-hardware acceleration on **Auto**, the language automatic and translation off.
-
-Do not print the Minutes settings store, which can contain secrets. Standard
-dictation works without Vulkan.
+Passport.exe turns speech into text by itself. There is nothing to install in this step. If the
+computer has no speech model yet, the setup window in step 5 offers two. Tell the user to
+download **Qwen3-ASR 1.7B** (1.5 GB), or **Qwen3-ASR 0.6B** (0.9 GB) on a computer with little
+memory. Dictation also works without a graphics card, only slower.
 
 ## 4. Flash the Passport
 
@@ -149,8 +144,8 @@ Start-Process "$dir\Passport.exe"
 The **Set up Passport** window opens. Tell the user to do these steps in it:
 
 1. Type a name for this computer, up to 20 characters.
-2. If the window asks for a speech model, select **Choose a model…**, pick one
-   in the Minutes window and wait for the download. Setup continues by itself.
+2. If the window asks for a speech model, select **Download** next to one and wait.
+   Setup continues by itself.
 3. Wait for the window to find the Passport. The Passport then shows a 6-digit
    code.
 4. Type the code in the window.
@@ -163,7 +158,7 @@ it to the user if the Passport screen is hard to see.
 If the window shows **Download Passport again**, the download is not a release
 build. Go back to step 2. If no words appear at the end, ask the user to
 right-click the Passport tray icon, choose **Dictation settings…** and check
-under **Models** that a model is downloaded.
+that one **Speech model** is **In use**.
 
 ## 6. Confirm the install
 
@@ -176,7 +171,7 @@ if (Test-Path "$dir\passport_state.py") { & $python "$dir\passport_state.py" $po
 The install is done when these three things are true:
 
 - The installed `Passport.exe` exists, and so does
-  `DictationEngine\minutes.exe` in the same folder.
+  `DictationEngine\passport-engine.exe` in the same folder.
 - The log ends with `event connected`, or a later dictation event such as
   `event pasted`.
 - The state line shows `screen=READY`, `radio=3`, and `hosts=1`. For a
@@ -184,9 +179,10 @@ The install is done when these three things are true:
 
 For fast dictation, keep **Type directly** selected and ask the user to
 dictate for 20 seconds. Look for a new `fast_segments` event in the log. If you
-see `fast_fallback` or no fast event, recheck the model, GPU (Vulkan0), and
-language settings. Report standard dictation separately from fast dictation. Show the user **Remember spelling** in the
-tray menu for adding a selected word to Minutes' **Custom Words**.
+see `fast_fallback` or no fast event, the computer has no graphics card that supports Vulkan, or
+its driver is old. Report standard dictation separately from fast dictation. Show the user
+**Remember spelling** in the tray menu, which adds a selected word to **Your words** in
+**Dictation settings…**.
 
 The setup copies the app to `%LOCALAPPDATA%\Programs\Passport`. The app adds a
 Start menu shortcut and starts when the user signs in. Quit the downloaded
@@ -205,22 +201,13 @@ if ((Split-Path -Parent $dir) -eq "$env:USERPROFILE\Downloads" -and
 Do this step only when the user asks for AI polishing. It needs a DeepSeek
 API key.
 
-Explain that Custom Words may be sent with each AI request. Ask the user
-to right-click the Passport tray icon, choose **Dictation settings…**, enable **Settings → Advanced → Experimental Features**, turn on
-**Post Processing** and open the **Post Process** sidebar tab in Minutes.
+Explain that the user's own words are sent with each AI request. Ask the user to right-click the
+Passport tray icon and choose **Dictation settings…**. Under **Polish with AI** they paste their
+DeepSeek key into **Key**, select **Test** and wait for **It works.** Then they turn on **Polish my
+dictation**. The address `https://api.deepseek.com` and the model are filled in. Another service
+works when it speaks the OpenAI chat format.
 
-| Setting | Value |
-|---|---|
-| **Post Processing** | On |
-| **Provider** | **Custom** |
-| **Format** | **OpenAI Compatible (Chat Completions)** |
-| **Base URL** | `https://api.deepseek.com` |
-| **Model** | A chat model available on the user's DeepSeek account |
-| **API Key** | The user's DeepSeek key, typed by the user |
-
-Then ask the user to right-click the Passport tray icon, open **Advanced**,
-and check **Polish dictation with AI**. Polishing sends each transcript to
-DeepSeek. Audio never leaves the computer.
+Polishing sends each transcript to DeepSeek. Audio never leaves the computer.
 
 Ask, ▼ requests, screen snips and walkthroughs need Hermes Desktop installed,
 running, with a model set up (see [Set up Hermes](#set-up-hermes)). Without it
@@ -388,10 +375,22 @@ numbers, never the user's words. It's safe to read and quote.
   key picker finishes a press that began in it, whatever is in front.
 - Raw Input has one target window per process for the keyboard. A second `RegisterRawInputDevices`
   call for it takes the dictation key away from `bridge/keyboard.py`.
-- The speech engine is Passport's own copy of Minutes, in `DictationEngine` next to the installed
-  Passport.exe. `build.ps1` packs that copy and nothing looks for a separate Minutes app. The source
-  is the private repository `Kahar90/minutes`, tag `v0.9.11-minutes.1`. Its settings are still in
-  `%APPDATA%\com.local.minutes`, and the speech models in `%USERPROFILE%\.cache\huggingface`.
+- The speech engine is `engine/`, a small Rust program over transcribe.cpp. `engine\build.ps1` makes
+  `engine\dist`, and `-Test` runs its tests too. `packaging\build.ps1` packs that folder and builds
+  it only when it is missing, so run `engine\build.ps1` yourself after a change there.
+- Passport needs nothing of the Minutes app since 0.21. Settings are in Passport's `config.json`, with
+  the AI key locked by Windows (`bridge/secret.py`), and new models go to
+  `%LOCALAPPDATA%\Passport\models`. Models that Minutes or Handy downloaded are used from
+  `%USERPROFILE%\.cache\huggingface`. The Bluetooth name is still **Passport Minutes**: changing it
+  breaks the pairings.
+- The graphics driver prepares itself for 10 to 15 seconds the first time it sees a new engine file. So the
+  engine works on 5 seconds of silence right after it loads (`FIRST_SILENCE`). Time a dictation only
+  after that, and expect it again after every engine build.
+- Programs that start from a folder with a **Low** integrity label find no graphics card on a hidden
+  desktop (`icacls` shows the label). A sandbox once labelled this repository. `engine\build.ps1`
+  gives its output the normal label.
+- C++ writes its source paths into the engine. `engine\build.ps1` cuts the user's folder off them,
+  and `packaging/engine_archive.py` refuses an engine that still names it.
 - Before you delete a method that looks unused, run the tests. `DirectPipeline` calls
   `_enter_polishing` and `_enter_thinking` by name, and hides the error when one is missing.
 - A test earns its place when it fails for a bug that the user would notice. Don't test constants,
@@ -454,16 +453,15 @@ numbers, never the user's words. It's safe to read and quote.
   `LOCALAPPDATA` in a temporary folder, a `config.yaml` with `provider: custom` and a local
   stand-in for the model, and `hermes_cli.main gateway run --sessions-only --listen 127.0.0.1:PORT`.
   Hermes writes where the time went as `Turn timing` in its `agent.log`.
-- When polishing fails, the engine gives back the original text and exit code 0. A very quick
-  `polished` in the log can be a request that failed.
+- When polishing fails, the original text is typed and `polish_error` in the log says why.
 - Polishing 30 letters takes DeepSeek 0.8 seconds. The connection is 0.05 of that and the way there
   and back 0.11, so nearly all of it is time inside DeepSeek. The length of the text hardly matters.
 - Polishing starts at a pause, before the key is up (`polish_ahead`), so the words so far go to
   DeepSeek then, also when the user talks on or cancels. When the user lets go 0.6 seconds after
   the last word, the text is there after 0.3 seconds instead of 0.8. Within 0.3 seconds it gains
   nothing.
-- To time polishing without paying for it, start `minutes.exe --post-process --json` with
-  `HTTPS_PROXY` set to a local server that refuses. Without text on stdin it sends nothing.
+- To try polishing without paying for it, use the stand-in AI service of verify-passport. `v doctor`
+  prints its address and key.
 - Screens refresh at up to 165 Hz, so a page or window that animates needs its own limit.
 - A tool of Passport costs Hermes three calls to its model: it looks the tool up, calls it and ends
   the answer. So a change to the selected text comes in the reply itself, as `<new_text>` or

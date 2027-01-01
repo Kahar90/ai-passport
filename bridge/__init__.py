@@ -1,4 +1,4 @@
-"""AI Passport Bluetooth push-to-talk bridge for Minutes.
+"""AI Passport Bluetooth push-to-talk bridge.
 
 Dependency-free package: the protocol codec and the receiver session state
 machine use only the Python standard library so they can be imported and
@@ -24,7 +24,7 @@ __all__ = [
     "State",
 ]
 
-__version__ = "0.20.0"
+__version__ = "0.21.0"
 
 
 def __getattr__(name: str) -> object:
