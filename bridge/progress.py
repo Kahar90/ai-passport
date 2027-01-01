@@ -290,11 +290,9 @@ class DictationProgress:
                 return None
             return self._skip_event
 
+    # DirectPipeline._progress_enter_polishing calls these two by name.
     def _enter_polishing(self, job_id: int) -> bool:
         return self._enter_second_stage(job_id, "transcribing", "polishing")
-
-    def _enter_applying(self, job_id: int) -> bool:
-        return self._enter_second_stage(job_id, "edit_transcribing", "applying")
 
     def _enter_thinking(self, job_id: int) -> bool:
         return self._enter_second_stage(job_id, "edit_transcribing", "thinking")

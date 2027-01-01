@@ -310,35 +310,6 @@ def import_skill_archive(
     return SkillInfo(name=slug, description=description, path=target)
 
 
-def read_skill_file(
-    skill_name: str,
-    rel_path: str = "SKILL.md",
-    *,
-    root: Optional[Path] = None,
-    max_chars: int = MAX_SKILL_FILE_CHARS,
-) -> str:
-    if (
-        not isinstance(skill_name, str)
-        or not _SLUG_RE.fullmatch(skill_name)
-        or skill_name in (".", "..")
-    ):
-        raise PermissionError("invalid skill name")
-    skill_dir = (root or skills_dir()) / skill_name
-    rel = rel_path or "SKILL.md"
-    target = skill_dir / rel
-    real_skill = os.path.realpath(skill_dir)
-    real_target = os.path.realpath(target)
-    if real_target != real_skill and not real_target.startswith(real_skill + os.sep):
-        raise PermissionError("path escapes skill directory")
-    if not os.path.isfile(real_target):
-        raise FileNotFoundError(str(target))
-    with open(real_target, "r", encoding="utf-8", errors="replace") as handle:
-        text = handle.read()
-    if max_chars is not None and max_chars >= 0 and len(text) > max_chars:
-        return text[:max_chars] + f"\n\n[truncated at {max_chars} characters]"
-    return text
-
-
 def _app_from_goal(goal: str) -> Optional[str]:
     lowered = goal.lower()
     for app, keywords in _APP_KEYWORDS:
@@ -409,7 +380,6 @@ __all__ = [
     "infer_target_app",
     "list_skills",
     "parse_frontmatter",
-    "read_skill_file",
     "resolve_skills",
     "sanitize_skill_name",
     "skills_dir",

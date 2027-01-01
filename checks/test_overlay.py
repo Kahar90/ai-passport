@@ -893,13 +893,12 @@ class UiOverlayTests(unittest.TestCase):
     def test_spinner_rotation_is_time_based_smooth_and_stops_on_hide(self):
         self.assertEqual(overlay.SPIN_FPS, 60)
         self.assertAlmostEqual(overlay.SPIN_MS, 1000.0 / 60.0, places=6)
-        self.assertAlmostEqual(overlay.SPIN_PERIOD_S, 1.0)
         self.assertEqual(overlay.SPIN_FRAMES, 60)
         self.assertAlmostEqual(overlay.SPIN_FRAME_STEP_DEG, 6.0)
         self.assertAlmostEqual(overlay._spin_angle(0.0), 0.0)
-        self.assertAlmostEqual(overlay._spin_angle(overlay.SPIN_PERIOD_S), 0.0, places=6)
+        self.assertAlmostEqual(overlay._spin_angle(1.0), 0.0, places=6)
         self.assertAlmostEqual(
-            overlay._spin_angle(overlay.SPIN_PERIOD_S / 4.0), 90.0
+            overlay._spin_angle(0.25), 90.0
         )
         angles = [
             overlay._spin_angle(i / overlay.SPIN_FPS) for i in range(overlay.SPIN_FRAMES)
@@ -909,7 +908,7 @@ class UiOverlayTests(unittest.TestCase):
             angles,
             [i * overlay.SPIN_FRAME_STEP_DEG for i in range(overlay.SPIN_FRAMES)],
         )
-        frame_s = overlay.SPIN_PERIOD_S / overlay.SPIN_FRAMES
+        frame_s = 1.0 / overlay.SPIN_FRAMES
         for i in range(overlay.SPIN_FRAMES):
             self.assertEqual(overlay._spin_frame_index(i * frame_s - 0.004), i)
             self.assertEqual(overlay._spin_frame_index(i * frame_s + 0.004), i)
@@ -934,7 +933,7 @@ class UiOverlayTests(unittest.TestCase):
         window._spin_start = 100.0
         window._refresh_spinner(100.0)
         first = canvas.itemcget(window._spin_item, "image")
-        window._refresh_spinner(100.0 + overlay.SPIN_PERIOD_S / 8.0)
+        window._refresh_spinner(100.0 + 0.125)
         second = canvas.itemcget(window._spin_item, "image")
         self.assertNotEqual(first, second)
         window._refresh_spinner(100.001)
@@ -1056,7 +1055,6 @@ class UiOverlayTests(unittest.TestCase):
         self.assertIsNotNone(window._transition_after)
         self.assertGreater(window._width, old_width)
         self.assertEqual(overlay.TRANSITION_MS, 150)
-        self.assertEqual(overlay.REVEAL_MS, 150)
         self.assertAlmostEqual(
             overlay.TRANSITION_FRAME_MS, 1000.0 / 60.0, places=6
         )

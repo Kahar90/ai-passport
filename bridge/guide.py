@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 GUIDE_STYLES = ("ring", "underline", "arrow")
 MAX_GUIDE_LABEL = 120
@@ -1112,21 +1112,6 @@ def _parse_guide_json(
     if not isinstance(typing, str) or not _supported_text(typing):
         typing = ""
     return caption, label, style, more, _parse_spot(obj.get("at")), picked, typing.strip()
-
-
-def _clean_plain_candidate(raw: str) -> Optional[str]:
-    text = raw.strip()
-    if not text:
-        return None
-    if text.startswith(("```", "{", "[", "<")):
-        return None
-    if any(mark in text for mark in ("{", "}", '":')):
-        return None
-    text = re.sub(r"^[#>*\-\u2022\d.)\s]+", "", text).strip()
-    text = " ".join(text.split())
-    if not text or len(text) > MAX_GUIDE_CAPTION or not _supported_text(text):
-        return None
-    return text
 
 
 def readable_reply(raw: Any) -> bool:

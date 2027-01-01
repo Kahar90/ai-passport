@@ -10,7 +10,7 @@ question and answer text are only ever drawn, never logged.
 from __future__ import annotations
 
 import sys
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from .orb import Orb, OrbView
 from .screen import window_rect

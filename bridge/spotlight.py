@@ -184,21 +184,6 @@ def hole_for(rect: Rect, monitor: Rect) -> Optional[Rect]:
     )
 
 
-def covers_monitor(rect: Rect, monitor: Rect, slack: int = 2) -> bool:
-    if not _valid_rect(rect) or not _valid_rect(monitor):
-        return False
-    try:
-        tolerance = max(0, slack)
-    except TypeError:
-        return False
-    return (
-        rect[0] <= monitor[0] + tolerance
-        and rect[1] <= monitor[1] + tolerance
-        and rect[2] >= monitor[2] - tolerance
-        and rect[3] >= monitor[3] - tolerance
-    )
-
-
 def ring_rect(rect: Rect, monitors: Iterable[Rect], width: int = 3) -> Rect:
     if not _valid_rect(rect):
         return rect
@@ -430,8 +415,6 @@ class _SpotWindow:
             left, top, right, bottom = self._rect
         except Exception:
             return
-        width = max(1, right - left)
-        height = max(1, bottom - top)
 
         def _local(rect: Rect) -> Rect:
             return (

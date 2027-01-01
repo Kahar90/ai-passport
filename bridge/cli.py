@@ -376,18 +376,6 @@ def _event_printer(name: str, number: int) -> None:
     print(f"event {name} {int(number)}", flush=True)
 
 
-async def _resolve_address(args: argparse.Namespace, *, discover=None, select=None) -> str:
-    raw = args.device
-    if isinstance(raw, str) and _ADDRESS_RE.match(raw.strip()):
-        return raw.strip()
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("explicit --device address or unique name is required")
-    from .ble import discover_devices, select_device
-
-    devices = await (discover or discover_devices)(args.scan_timeout)
-    return (select or select_device)(devices, raw).address
-
-
 async def _wait_or_stop(stop: asyncio.Event, timeout: float) -> None:
     if timeout <= 0:
         return

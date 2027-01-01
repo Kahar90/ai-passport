@@ -365,11 +365,6 @@ class Button(tk.Canvas):
         self.itemconfigure(self._text_item, text=text)
         self._paint()
 
-    def set_enabled(self, enabled: bool) -> None:
-        self._enabled = bool(enabled)
-        self.configure(takefocus=1 if enabled else 0)
-        self._paint()
-
     def invoke(self) -> Optional[str]:
         if self._enabled:
             self._command()
@@ -715,4 +710,3 @@ class Device(tk.Canvas):
 
     def show(self, image: Any) -> None:
         self.itemconfigure(self._screen, image=image)
-

@@ -7,7 +7,7 @@ import asyncio
 import unittest
 
 from bridge.ble import BleNotConnected, BleSender
-from bridge.protocol import Packet, decode_packet, encode_packet, TYPE_AUDIO
+from bridge.protocol import Packet, encode_packet, TYPE_AUDIO
 
 
 class FakeTransport:

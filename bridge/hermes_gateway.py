@@ -42,7 +42,6 @@ PROTOCOL = "hermes-gateway-v1"
 TICKET_PROTOCOL_PREFIX = "hermes-gateway-ticket."
 RUNTIME_PROTOCOL = 1
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
-MAX_SESSIONS = 64
 DISCOVERY_TIMEOUT = 30.0
 CONNECT_TIMEOUT = 15.0
 # A question waits while Hermes starts: this many tries, unless one fails so fast
@@ -57,7 +56,6 @@ START_TIMEOUT = 25
 # and ping_timeout=None because its event loop stalls during heavy work. The
 # connection is loopback, so a dead gateway shows up as a closed socket.
 RESUME_TIMEOUT = 20.0
-SUBMIT_TIMEOUT = 20.0
 PING_TIMEOUT = 3.0
 # A chat made ahead has the model that was set in Hermes then.
 SPARE_CHAT_SECONDS = 600.0

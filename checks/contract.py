@@ -1,7 +1,6 @@
 """Run the same lane checks in a clone or the merged tree."""
 from pathlib import Path
 import os
-import shutil
 import subprocess
 import sys
 import tempfile

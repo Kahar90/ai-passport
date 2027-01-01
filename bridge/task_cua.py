@@ -1,7 +1,7 @@
 """Reads and raises windows on the desktop."""
 
 import os
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 
 
 def front_window() -> Optional[Dict[str, int]]:
@@ -58,34 +58,6 @@ def window_program(window: int) -> str:
     except (ImportError, AttributeError, OSError):
         return ""
     return os.path.splitext(os.path.basename(buffer.value))[0].lower()
-
-
-def top_windows() -> Dict[int, Tuple[int, str]]:
-    """Visible windows with a title, as window id to (pid, title)."""
-    found: Dict[int, Tuple[int, str]] = {}
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = _user32()
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        def each(window: int, _: int) -> bool:
-            if window and user32.IsWindowVisible(window):
-                size = user32.GetWindowTextLengthW(window)
-                if size:
-                    buffer = ctypes.create_unicode_buffer(size + 1)
-                    user32.GetWindowTextW(window, buffer, size + 1)
-                    pid = wintypes.DWORD()
-                    user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
-                    found[int(window)] = (pid.value, buffer.value)
-            return True
-
-        user32.EnumWindows(each, 0)
-    except (ImportError, AttributeError, OSError):
-        return {}
-    return found
 
 
 def show_window(window: int) -> bool:

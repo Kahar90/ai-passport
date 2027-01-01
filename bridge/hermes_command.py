@@ -50,13 +50,6 @@ def _launcher_candidates() -> List[str]:
     return found
 
 
-def _find_launcher() -> Optional[str]:
-    """Locate the official ``hermes`` launcher, on PATH or in LOCALAPPDATA."""
-
-    candidates = _launcher_candidates()
-    return candidates[0] if candidates else None
-
-
 def _find_package_venv(launcher: str) -> Optional[str]:
     """Find the newest package venv python beside a launcher's ``bin`` folder.
 

@@ -9,7 +9,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 from typing import Any, Callable, Optional, Tuple
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageGrab, ImageTk
+from PIL import Image, ImageDraw, ImageGrab, ImageTk
 
 from .ask import AskImage
 from .overlay import SUPERSAMPLE, _rgb

@@ -15,12 +15,8 @@ from bridge.ask import (
     AskSource,
     AskTurn,
     MAX_IMAGE_BYTES,
-    MAX_TEXT_CHARS,
 )
 from bridge.direct import (
-    EDIT_MIN_TIMEOUT,
-    MAX_EDIT_STDOUT_BYTES,
-    MAX_TEXT_CHARS as DIRECT_MAX_TEXT_CHARS,
     DirectPipeline,
     DirectSink,
     resolve_direct_copy,
@@ -28,7 +24,6 @@ from bridge.direct import (
 from bridge.protocol import (
     STATUS_ANSWERED,
     DictationStatus,
-    STATUS_UPDATED,
 )
 from bridge.status import status_from_direct_event
 from bridge.tests.hermes_fakes import FakeHermesAsker

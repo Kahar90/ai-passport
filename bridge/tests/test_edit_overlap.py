@@ -14,7 +14,7 @@ from bridge.direct import (
     DirectControl,
     DirectPipeline,
     DirectSink,
-    EditError,
+    DirectError,
 )
 from bridge.protocol import (
     DictationStatus,
@@ -22,13 +22,11 @@ from bridge.protocol import (
     TYPE_AUDIO,
     TYPE_CANCEL,
     TYPE_DONE,
-    TYPE_EDIT_ENABLE,
     TYPE_EDIT_START,
     TYPE_END,
     TYPE_START,
     TYPE_STATUS,
     encode_packet,
-    hello_packet,
     status_packet,
     TASK_STOPPED,
 )
@@ -89,7 +87,7 @@ class FakeEditAsker:
                 if not self.release.wait(5.0):
                     raise RuntimeError("edit was not released")
             if self.fail_first:
-                raise EditError("Minutes edit failed")
+                raise DirectError("Minutes edit failed")
         return AskResult("replace", self.result)
 
     def cancel(self):
@@ -667,7 +665,7 @@ class CancellationStatusTests(unittest.TestCase):
         class CancellingAsker:
             def ask(self, target, prompt, **kwargs):
                 valid[0] = False
-                raise EditError("Minutes edit failed")
+                raise DirectError("Minutes edit failed")
 
             def cancel(self):
                 pass

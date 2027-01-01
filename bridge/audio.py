@@ -6,11 +6,8 @@ usable without dependencies installed.
 
 from __future__ import annotations
 
-import io
 import math
-import struct
 import wave
-from array import array
 from typing import Any, Callable, Optional, Protocol
 
 SAMPLE_RATE = 16000
@@ -249,17 +246,6 @@ def validate_pcm(pcm: bytes) -> bytes:
     return pcm
 
 
-def pcm_to_wav_bytes(pcm: bytes) -> bytes:
-    pcm = validate_pcm(pcm)
-    buffer = io.BytesIO()
-    with wave.open(buffer, "wb") as wav:
-        wav.setnchannels(CHANNELS)
-        wav.setsampwidth(SAMPLE_WIDTH)
-        wav.setframerate(SAMPLE_RATE)
-        wav.writeframes(pcm)
-    return buffer.getvalue()
-
-
 def write_wav(path: str, pcm: bytes) -> None:
     pcm = validate_pcm(pcm)
     with wave.open(path, "wb") as wav:
@@ -282,7 +268,6 @@ __all__ = [
     "create_opus_decoder",
     "normalize_gain",
     "normalize_limit",
-    "pcm_to_wav_bytes",
     "validate_pcm",
     "write_wav",
 ]

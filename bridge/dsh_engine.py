@@ -48,7 +48,6 @@ from bridge.task_session import (
 
 
 CREATE_NO_WINDOW = 0x08000000
-CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 REQUEST_TIMEOUT = 30.0
 PROMPT_TIMEOUT = 600.0
@@ -836,15 +835,6 @@ class DshWarmHost:
     def running(self) -> bool:
         with self._lock:
             return self._process is not None and self._initialized
-
-    def _matches(self, runtime: DshRuntime, workspace: str) -> bool:
-        with self._lock:
-            return (
-                self._process is not None
-                and self._initialized
-                and self._runtime == runtime
-                and self._workspace == workspace
-            )
 
     def _cancel_idle(self) -> None:
         with self._lock:

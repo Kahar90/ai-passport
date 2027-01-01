@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .explain import FOLDER, Canvas, Rect
+from .explain import FOLDER, Canvas
 
 IDLE_MS = 120_000  # a browser nobody draws with is closed after this long
 READY_MS = 12_000

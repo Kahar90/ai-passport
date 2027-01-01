@@ -295,24 +295,6 @@ class FakeDirectFocus:
 
 
 class RuntimeTests(unittest.TestCase):
-    def test_resolve_address_passthrough_and_name(self):
-        args = cli.build_parser().parse_args(["--device", "aa:bb:cc:dd:ee:ff"])
-        self.assertEqual(
-            asyncio.run(cli._resolve_address(args)), "aa:bb:cc:dd:ee:ff"
-        )
-
-        async def discover(timeout):
-            return [DeviceInfo(name="Passport", address="11:22:33:44:55:66", rssi=-40)]
-
-        args = cli.build_parser().parse_args(["--device", "Passport"])
-        resolved = asyncio.run(cli._resolve_address(args, discover=discover))
-        self.assertEqual(resolved, "11:22:33:44:55:66")
-
-    def test_resolve_address_requires_device(self):
-        args = cli.build_parser().parse_args([])
-        with self.assertRaises(ValueError):
-            asyncio.run(cli._resolve_address(args))
-
     def test_list_devices_numeric_output(self):
         async def discover(timeout):
             return [DeviceInfo(name="Passport", address="11:22:33:44:55:66", rssi=-40)]

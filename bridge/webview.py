@@ -38,7 +38,6 @@ TYPES = {
     ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
 }
-START_SECONDS = 20.0
 
 _IS_WINDOWS = sys.platform == "win32"
 

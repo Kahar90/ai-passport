@@ -1008,54 +1008,5 @@ class TaskControllerObserverTests(unittest.TestCase):
         self.assertEqual(runner.approvals, [True, False])
         self.assertFalse(controller.active)
 
-    def test_show_panel_false_consent_flow_allow(self):
-        harness = ControllerHarness(consent=None)
-        seen = []
-        controller = self._build(harness, observer=seen.append, show_panel=False)
-        controller.start("Open Notepad", False)
-        self.assertEqual(harness.panel.calls, [])
-        self.assertEqual(harness.runners, [])
-        consent = [e for e in seen if e.get("event") == "consent"]
-        self.assertEqual(len(consent), 1)
-        self.assertEqual(consent[0]["goal"], "Open Notepad")
-        controller.grant_consent(True)
-        self.assertEqual(harness.saved, [True])
-        self.assertEqual(len(harness.runners), 1)
-        self.assertTrue(controller.active)
-
-    def test_show_panel_false_consent_keeps_context(self):
-        harness = ControllerHarness(consent=None)
-        controller = self._build(harness, show_panel=False)
-        controller.start("write a list", False, context="custom context text")
-        controller.grant_consent(True)
-        self.assertEqual(len(harness.runners), 1)
-        self.assertEqual(harness.runners[0].goal, "custom context text")
-
-    def test_show_panel_false_consent_flow_deny(self):
-        harness = ControllerHarness(consent=None)
-        seen = []
-        controller = self._build(harness, observer=seen.append, show_panel=False)
-        controller.start("Open Notepad", False)
-        controller.grant_consent(False)
-        self.assertEqual(harness.saved, [False])
-        self.assertEqual(harness.runners, [])
-        self.assertFalse(controller.enabled())
-
-    def test_show_panel_false_never_shows_panel(self):
-        harness = ControllerHarness(consent=True)
-        controller = self._build(harness, show_panel=False)
-        controller.start("Open Notepad", False)
-        harness.runners[0].on_update(TaskUpdate("working", "Typing", ()))
-        self.assertEqual(harness.panel.calls, [])
-
-    def test_stray_grant_consent_does_not_persist(self):
-        harness = ControllerHarness(consent=None)
-        controller = self._build(harness, show_panel=False)
-        controller.grant_consent(True)
-        controller.grant_consent(False)
-        self.assertEqual(harness.saved, [])
-        self.assertEqual(harness.runners, [])
-
-
 if __name__ == "__main__":
     unittest.main()

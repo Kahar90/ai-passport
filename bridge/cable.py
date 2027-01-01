@@ -9,7 +9,6 @@ from typing import Any, Dict, List, Optional, Protocol, Sequence
 from .protocol import TYPE_DONE, DictationStatus, status_packet
 
 from .audio import (
-    AudioError,
     AudioProcessor,
     FRAME_BYTES,
     SAMPLE_RATE,

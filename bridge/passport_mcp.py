@@ -30,7 +30,6 @@ BIND_RETRY_SECONDS = 10.0
 SPARE_PORTS = 9  # the ports after DEFAULT_PORT, for when another program keeps it
 _WINDOWS_ADDR_IN_USE = 10048
 
-KINDS = ("replace", "task", "walkthrough")
 TOOLS_VERSION = 4  # raise it when the tools change, so Hermes loads them again
 MAX_GOAL = 20000
 MAX_BODY = 2 * 1024 * 1024  # the longest selection, with every letter as \\uXXXX
@@ -273,13 +272,6 @@ def _tool_defs() -> list:
             },
         },
     ]
-
-
-class _BadRequest(Exception):
-    def __init__(self, code: int, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
 
 
 def _rpc_error(msg_id, code: int, message: str) -> dict:

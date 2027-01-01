@@ -30,7 +30,6 @@ from bridge.guide_live import (
     MIC_ERROR_HINT,
     REJECTED_HINT,
     SPEAKING_TEXT,
-    STATUS_TEXT,
     THINKING_TEXT,
     TIMEOUT_HINT,
     UNAVAILABLE_HINT,

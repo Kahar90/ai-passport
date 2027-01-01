@@ -6,7 +6,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import base64
 import itertools
 import json
-import time
 import threading
 import unittest
 from concurrent.futures import Future
@@ -17,8 +16,8 @@ from unittest import mock
 from PIL import Image
 
 from bridge.cells import Cells
-from bridge.ask import AskConversation, AskImage, AskResult, AskSource, AskTurn
-from bridge.direct import DirectPipeline, EditError
+from bridge.ask import AskConversation, AskImage, AskResult, AskTurn
+from bridge.direct import DirectPipeline, DirectError
 from bridge.snip import encode_area
 from bridge.guide_find import Control
 from bridge.guide import (
@@ -93,7 +92,7 @@ class FakeAsker:
         if self.on_ask is not None:
             self.on_ask(payload)
         if not self.results:
-            raise EditError("missing fake result")
+            raise DirectError("missing fake result")
         item = self.results.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -861,7 +860,7 @@ class GuidePipelineTests(unittest.TestCase):
                 self.assertEqual((step.spot, pointing), (spot, spot is not None))
 
     def test_model_without_pictures_still_answers_in_words(self):
-        asker = FakeAsker([EditError("no pictures"), AskResult("answer", "Use View, Freeze Panes.")])
+        asker = FakeAsker([DirectError("no pictures"), AskResult("answer", "Use View, Freeze Panes.")])
         self.make(asker)
         capture, rect = self.capture_patch()
         with capture, rect:

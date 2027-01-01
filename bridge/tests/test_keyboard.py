@@ -7,7 +7,7 @@ from unittest import mock
 
 from bridge import chord, controls, pc_mic, raw_config
 from bridge.arrays import np
-from bridge.gestures import ESCAPE, SPACE, Gestures, State
+from bridge.gestures import ESCAPE, SPACE, State
 from bridge.keyboard import (
     ASK_ID, DICTATION_ID, VK_LCONTROL, VK_LWIN, VK_NOTHING, VK_RCONTROL, Keyboard, key_of,
 )

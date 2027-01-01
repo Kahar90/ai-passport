@@ -28,7 +28,6 @@ from bridge import (
     chord, cli, config, controls, install, lifecycle, protocol, raw_config, single_instance)
 
 if TYPE_CHECKING:
-    import asyncio
 
     from bridge.press import Look
     from bridge.progress import DictationProgress
@@ -424,10 +423,6 @@ class TrayLauncher:
     @property
     def icon_colour(self) -> Tuple[int, int, int, int]:
         return ICON_COLOURS.get(self.state, ICON_COLOURS["disconnected"])
-
-    @property
-    def icon_color(self) -> Tuple[int, int, int, int]:
-        return self.icon_colour
 
     @property
     def detail(self) -> str:
@@ -1065,7 +1060,7 @@ class TrayLauncher:
             self._session = session
         try:
             session.start()
-        except Exception as exc:
+        except Exception:
             with self._state_lock:
                 if self._session is session:
                     self._session = None
@@ -1108,11 +1103,6 @@ class TrayLauncher:
             if self._args is None:
                 return False
             return self._launch(self._args, mode)
-
-    def toggle_mode(self) -> bool:
-        with self._op_lock:
-            target = "cable" if self._mode == "direct" else "direct"
-            return self.switch_mode(target)
 
     def set_polish(self, enabled: bool) -> bool:
         """Update the shared args so the running session sees it on the next dictation.
@@ -1628,7 +1618,6 @@ class AskPanelController:
             Callable[[Callable[[str], str]], Any]
         ] = None,
         hands_free_clock: Optional[Callable[[], float]] = None,
-        scope_registry: Any = None,
         local_pipeline_factory: Optional[Callable[[], Any]] = None,
         hands: Any = None,
         drawing_factory: Optional[Callable[[Any], Any]] = None,
@@ -1679,10 +1668,8 @@ class AskPanelController:
         self.voice: Any = None  # this PC's microphone (bridge.pc_voice)
         self._voice_parts: Tuple[Any, Any] = (None, None)
         self._replacing = False
-        self._scope_registry = scope_registry
         self._local_pipeline_factory = local_pipeline_factory
         self._desktop_gateway: Any = None
-        self._task_router: Any = None
         self._hands = hands
         self._asker: Any = None
 
@@ -2142,115 +2129,17 @@ class AskPanelController:
         except Exception:
             pass
 
-    def _build_task_controller(self) -> Any:
-        from bridge.task_controller import TaskController
-
-        return TaskController(
-            self._root,
-            self._scale,
-            post=self._schedule,
-            load_consent=load_computer_use,
-            save_consent=save_computer_use,
-            on_event=self.task_event,
-            find_runtime=_task_runtime,
-            origin=self.wave_origin,
-            workbench_factory=build_task_workbench,
-        )
-
     def _ensure_task_controller(self) -> Any:
         if self._task_controller is not None:
             return self._task_controller
         try:
             factory = self._task_controller_factory
-            if callable(factory) and self._factory_takes_scope(factory):
-                from bridge.scope import ScopedTaskRouter
-
-                router = ScopedTaskRouter(factory, self.active_scope)
-                self._task_router = router
-                controller = router
-            elif callable(factory):
-                controller = factory()
-            else:
-                from bridge.scope import ScopedTaskRouter
-
-                router = ScopedTaskRouter(
-                    self._build_scoped_task_controller, self.active_scope
-                )
-                self._task_router = router
-                controller = router
+            controller = factory() if callable(factory) else None
         except Exception:
             controller = None
         if controller is not None:
             self._task_controller = controller
         return controller
-
-    @staticmethod
-    def _factory_takes_scope(factory: Any) -> bool:
-        try:
-            parameters = inspect.signature(factory).parameters
-        except (TypeError, ValueError):
-            return False
-        return "scope_id" in parameters
-
-    def _build_scoped_task_controller(self, scope_id: str) -> Any:
-        from bridge.task_controller import TaskController
-
-        return TaskController(
-            self._root,
-            self._scale,
-            post=self._schedule,
-            load_consent=load_computer_use,
-            save_consent=save_computer_use,
-            on_event=self.task_event,
-            find_runtime=_task_runtime,
-            origin=self.wave_origin,
-            workbench_factory=build_task_workbench,
-            scope_id=scope_id,
-        )
-
-    def active_scope(self) -> str:
-        registry = self._scope_registry
-        if registry is None:
-            try:
-                from bridge.scope import ScopeRegistry
-
-                registry = ScopeRegistry()
-                self._scope_registry = registry
-            except Exception:
-                return "personal"
-        try:
-            return registry.active().id
-        except Exception:
-            return "personal"
-
-    def set_scope(self, scope_id: str) -> None:
-        previous = None
-        try:
-            previous = self.active_scope()
-        except Exception:
-            previous = None
-        registry = self._scope_registry
-        if registry is None:
-            try:
-                from bridge.scope import ScopeRegistry
-
-                registry = ScopeRegistry()
-                self._scope_registry = registry
-            except Exception:
-                return
-        try:
-            registry.select(scope_id)
-        except Exception:
-            return
-        router = self._task_router
-        if router is not None:
-            try:
-                router.switch_scope(scope_id)
-            except Exception:
-                pass
-        if previous != scope_id:
-            self._schedule(self._close_conversation)
-            self._close_desktop_gateway()
 
     def task_enabled(self) -> bool:
         controller = self._ensure_task_controller()
@@ -3185,18 +3074,6 @@ class AskPanelController:
             self.interrupt()
             self._schedule(lambda: self._apply(("failed", None), False))
 
-    def _scope_persistent(self, scope_id: str) -> bool:
-        persistent = True
-        registry = self._scope_registry
-        if registry is not None:
-            try:
-                scope = registry.get(scope_id)
-                if scope is not None:
-                    persistent = bool(scope.persistent)
-            except Exception:
-                pass
-        return persistent
-
     def _desktop_enabled(self) -> bool:
         try:
             return bool(hermes_desktop_installed())
@@ -3473,13 +3350,6 @@ class AskPanelController:
         self.close_windows()
         self.stop_task()
         self._close_desktop_gateway()
-        router = self._task_router
-        self._task_router = None
-        if router is not None:
-            try:
-                router.stop_all()
-            except Exception:
-                pass
 
     def close_windows(self) -> None:
         """Close everything that touches Tk. Call it on the Tk thread.
@@ -3675,7 +3545,6 @@ def run_tray(
     load_dictation_key: Callable[[], str] = load_dictation_key,
     save_passport_known: Callable[[], None] = save_passport_known,
     load_passport_known: Callable[[], bool] = load_passport_known,
-    scope_registry: Any = None,
     on_session_end: Optional[Callable[[], None]] = None,
     early: Any = None,
 ) -> int:
@@ -3731,7 +3600,7 @@ def run_tray(
         save_computer_use(value)
         consent["value"] = value
 
-    def build_task_controller(scope_id: str = "personal") -> Any:
+    def build_task_controller() -> Any:
         from bridge.task_controller import TaskController
 
         return TaskController(
@@ -3744,7 +3613,6 @@ def run_tray(
             find_runtime=_task_runtime,
             origin=getattr(ask_holder["controller"], "wave_origin", None),
             workbench_factory=build_task_workbench,
-            scope_id=scope_id,
         )
 
     hands = None
@@ -3800,7 +3668,6 @@ def run_tray(
             escape_factory=lambda trigger: AskHotkey(
                 trigger, ESCAPE_HOTKEY_ID, HOTKEY_MOD_NOREPEAT, ESCAPE_VK
             ),
-            scope_registry=scope_registry,
             hands=hands,
         )
     ask_holder["controller"] = ask_controller
@@ -4268,7 +4135,6 @@ def run_tray(
             return []
 
     def _app_default_items(app: str) -> List[Any]:
-        from bridge import skills
 
         installed = _installed_skills()
         names = [info.name for info in installed]
@@ -4521,20 +4387,12 @@ def main(argv: Optional[List[str]] = None, *, bridge_cli: Any = cli, early: Any 
     session_handler = install_session_end_handler(run)
     code = 1
     try:
-        scope_registry = None
-        try:
-            from bridge.scope import ScopeRegistry
-
-            scope_registry = ScopeRegistry()
-        except Exception as exc:
-            print(f"scope_error {type(exc).__name__}", flush=True)
         code = run_tray(
             args,
             reload_args=lambda: parse_tray_args(bridge_cli, routed),
             bridge_cli=bridge_cli,
             instance=instance,
             first_run=needs_setup(),
-            scope_registry=scope_registry,
             on_session_end=lambda: handle_session_end(run),
             early=early,
         )

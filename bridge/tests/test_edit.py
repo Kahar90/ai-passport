@@ -6,7 +6,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 import asyncio
 import contextlib
 import io
-import json
 import subprocess
 import unittest
 from types import SimpleNamespace
@@ -15,16 +14,11 @@ from unittest import mock
 from bridge import cli
 from bridge.ask import AskResult
 from bridge.audio import AudioError
-from bridge.config import Config, default_name
+from bridge.config import default_name
 from bridge.direct import (
     DirectControl,
     DirectPipeline,
     DirectSink,
-    EDIT_MAX_TIMEOUT,
-    EDIT_MIN_TIMEOUT,
-    EditError,
-    MAX_EDIT_STDOUT_BYTES,
-    MAX_TEXT_CHARS,
     OverlapError,
     minutes_supports,
 )
@@ -47,7 +41,6 @@ from bridge.protocol import (
     edit_enable_packet,
     encode_packet,
     hello_packet,
-    status_packet,
 )
 from bridge.runner import BridgeRunner
 from bridge.session import Receiver

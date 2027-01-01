@@ -749,7 +749,7 @@ class LauncherTests(unittest.TestCase):
         first = fake.wait_call(0)
         self.assertEqual(first.args.mode, "direct")
         self.assertEqual(first.args.device, "Passport Minutes")
-        self.assertTrue(launcher.toggle_mode())
+        self.assertTrue(launcher.switch_mode("cable"))
         second = fake.wait_call(1)
         self.assertTrue(first.stopped.wait(3.0))
         self.assertTrue(first.stop_event.is_set())
@@ -760,7 +760,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(len(calls_to_sd), 1)
         self.assertEqual(launcher.mode, "cable")
         self.assertEqual(fake.max_active, 1)
-        self.assertTrue(launcher.toggle_mode())
+        self.assertTrue(launcher.switch_mode("direct"))
         third = fake.wait_call(2)
         self.assertTrue(second.stopped.wait(3.0))
         self.assertTrue(second.stop_event.is_set())
@@ -874,7 +874,6 @@ class TrayStatusTests(unittest.TestCase):
         launcher, notifications = self.start_ready(fake)
         self.assertEqual(launcher.state, "ready")
         self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["ready"])
-        self.assertEqual(launcher.icon_color, launcher.icon_colour)
         status_cb = fake.on_dictation_status
         status_cb(protocol.DictationStatus.TRANSCRIBING)
         self.assertEqual(launcher.status, "Transcribing\u2026")
@@ -2746,7 +2745,7 @@ class AskTrayTests(unittest.TestCase):
         self.assertEqual(edited_state["panels"], [])
 
     def test_callbacks_are_fed_through_root_after(self):
-        from bridge.ask import AskConversation, AskResult
+        from bridge.ask import AskResult
 
         root = FakeRoot()
         selection = FakeSelectionSource(SimpleNamespace(text="hello", editable=True))
@@ -2974,7 +2973,7 @@ class AskTrayTests(unittest.TestCase):
         )
 
     def test_panel_actions_submit_copy_replace_retry_and_close(self):
-        from bridge.ask import AskConversation, AskResult
+        from bridge.ask import AskResult
 
         clipboard = FakeClipboard()
         snapshot = SimpleNamespace(text="hello", editable=True)

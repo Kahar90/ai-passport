@@ -4,16 +4,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import passport
 from bridge import config
-from bridge import scope as sc
 from bridge.ask import AskConversation
-from bridge.tests.test_launcher_skills import run_fake_tray, wait_until
 
 
 class _ConfigSandbox:
@@ -85,114 +82,6 @@ class TriggerCompanionTests(unittest.TestCase):
             self.assertIsNotNone(controller._view_state().conversation)
         finally:
             controller.close()
-
-
-class _FakeTaskController:
-    def __init__(self, scope_id):
-        self.scope_id = scope_id
-        self.started = []
-        self.reset = 0
-
-    def start(self, *args, **kwargs):
-        self.started.append(args)
-
-    def reset_context(self):
-        self.reset += 1
-
-    def stop(self):
-        pass
-
-    def enabled(self):
-        return True
-
-    def available(self):
-        return True
-
-    def active(self):
-        return False
-
-    def takes_notes(self):
-        return False
-
-    def prepare(self):
-        pass
-
-    def add_note(self, *a, **k):
-        pass
-
-    def put_away_result(self):
-        pass
-
-
-class ScopedRoutingTests(unittest.TestCase):
-    def test_isolated_controllers_and_temporary_reset(self):
-        with _ConfigSandbox() as sandbox:
-            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
-            built = {}
-
-            def build(scope_id):
-                controller = _FakeTaskController(scope_id)
-                built[scope_id] = controller
-                return controller
-
-            controller = _controller(scope_registry=registry)
-            controller._build_scoped_task_controller = build
-            try:
-                controller.set_scope("personal")
-                router = controller._ensure_task_controller()
-                self.assertIsInstance(router, sc.ScopedTaskRouter)
-                router.start("goal personal")
-                self.assertEqual(built["personal"].started, [("goal personal",)])
-
-                controller.set_scope("temporary")
-                router.start("goal temp")
-                self.assertEqual(built["temporary"].started, [("goal temp",)])
-
-                controller.set_scope("personal")
-                self.assertEqual(built["temporary"].reset, 1)
-                self.assertIsNot(built["temporary"], built["personal"])
-            finally:
-                controller.close()
-
-    def test_custom_factory_accepting_scope_id_is_wrapped_in_router(self):
-        with _ConfigSandbox() as sandbox:
-            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
-            seen = []
-
-            def factory(scope_id):
-                seen.append(scope_id)
-                return _FakeTaskController(scope_id)
-
-            controller = _controller(
-                scope_registry=registry, task_controller_factory=factory
-            )
-            try:
-                controller.set_scope("temporary")
-                router = controller._ensure_task_controller()
-                self.assertIsInstance(router, sc.ScopedTaskRouter)
-                router.start("goal")
-                self.assertEqual(seen, ["temporary"])
-            finally:
-                controller.close()
-
-    def test_plain_factory_without_scope_id_used_directly(self):
-        with _ConfigSandbox() as sandbox:
-            registry = sc.ScopeRegistry(path=sandbox.path.parent / "scopes.json")
-            built = []
-
-            def factory():
-                built.append(1)
-                return _FakeTaskController("personal")
-
-            controller = _controller(
-                scope_registry=registry, task_controller_factory=factory
-            )
-            try:
-                controller.set_scope("temporary")
-                controller._ensure_task_controller()
-                self.assertEqual(built, [1])
-            finally:
-                controller.close()
 
 
 if __name__ == "__main__":

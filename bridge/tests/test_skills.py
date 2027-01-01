@@ -18,7 +18,6 @@ from bridge.skills import (
     infer_target_app,
     list_skills,
     parse_frontmatter,
-    read_skill_file,
     resolve_skills,
     sanitize_skill_name,
     share_with_tasks,
@@ -215,51 +214,6 @@ class ListSkillsTests(TempDirMixin, unittest.TestCase):
 
     def test_missing_root(self):
         self.assertEqual(list_skills(self.root / "none"), ())
-
-
-class ReadSkillFileTests(TempDirMixin, unittest.TestCase):
-    def setUp(self):
-        super().setUp()
-        self.skill = self.root / "skills" / "demo"
-        self.skill.mkdir(parents=True)
-        (self.skill / "SKILL.md").write_text("hello world", encoding="utf-8")
-        (self.skill / "refs").mkdir()
-        (self.skill / "refs" / "more.md").write_text("more", encoding="utf-8")
-
-    def test_normal_read(self):
-        self.assertEqual(read_skill_file("demo", root=self.root / "skills"), "hello world")
-
-    def test_nested_read(self):
-        self.assertEqual(
-            read_skill_file("demo", "refs/more.md", root=self.root / "skills"), "more"
-        )
-
-    def test_truncation(self):
-        text = read_skill_file("demo", root=self.root / "skills", max_chars=5)
-        self.assertTrue(text.startswith("hello"))
-        self.assertIn("truncated", text)
-
-    def test_traversal(self):
-        (self.root / "skills" / "other").mkdir()
-        (self.root / "skills" / "other" / "SKILL.md").write_text("secret", encoding="utf-8")
-        with self.assertRaises(PermissionError):
-            read_skill_file("demo", "../other/SKILL.md", root=self.root / "skills")
-
-    def test_absolute_rejected(self):
-        outside = self.root / "secret.md"
-        outside.write_text("secret", encoding="utf-8")
-        with self.assertRaises(PermissionError):
-            read_skill_file("demo", str(outside), root=self.root / "skills")
-
-    def test_missing_file(self):
-        with self.assertRaises(FileNotFoundError):
-            read_skill_file("demo", "nope.md", root=self.root / "skills")
-
-    def test_drive_letter_skill_name_rejected(self):
-        for name in ("C:", "D:", "c:/x", "..", "."):
-            with self.subTest(name=name):
-                with self.assertRaises(PermissionError):
-                    read_skill_file(name, root=self.root / "skills")
 
 
 class InferTargetAppTests(unittest.TestCase):

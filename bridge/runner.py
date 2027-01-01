@@ -15,14 +15,6 @@ DEFAULT_TICK_INTERVAL = 0.05
 DEFAULT_NOTIFY_QUEUE = 1024
 
 
-def _numeric_error(exc: BaseException) -> int:
-    for name in ("code", "winerror", "errno"):
-        value = getattr(exc, name, None)
-        if isinstance(value, int) and not isinstance(value, bool):
-            return int(value) if value >= 0 else -int(value)
-    return 1
-
-
 _ERROR_TYPE_CODES = {
     "OverlapError": 2,
     "TimeoutError": 3,

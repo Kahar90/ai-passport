@@ -9,8 +9,6 @@ clipboard without replaying the microphone.
 
 from __future__ import annotations
 
-import base64
-import binascii
 import ctypes
 import inspect
 import io
@@ -33,10 +31,6 @@ from .ask import (
     AskConversation,
     AskImage,
     AskResult,
-    AskSource,
-    IMAGE_MIMES,
-    MAX_ASK_SOURCES,
-    MAX_IMAGE_BYTES,
     MAX_TEXT_CHARS,
     about_selection,
     makes_file,
@@ -368,6 +362,8 @@ def retry_latest_failed_wav(
 
 class FocusTracker(Protocol):
     def current(self) -> int: ...
+
+
 class Paster(Protocol):
     def paste(self, text: str) -> None: ...
 
@@ -583,30 +579,13 @@ def find_minutes_exe(
     if found:
         return found
 
-    # The app ships its own engine and unpacks it beside the installed Passport.exe. A
-    # copy of Passport that runs from another folder uses that engine too.
+    # The app ships its own engine and unpacks it beside the installed Passport.exe. A copy
+    # that runs from another folder, or from source, uses that engine too.
+    folders = [install.install_dir(env_map)]
     if getattr(sys, "frozen", False):
-        for folder in (Path(sys.executable).parent, install.install_dir(env_map)):
-            found = valid(folder / "DictationEngine" / "minutes.exe")
-            if found:
-                return found
-
-    roots = []
-    for key in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "ProgramFiles", "ProgramFiles(x86)"):
-        value = env_map.get(key)
-        if value and value not in roots:
-            roots.append(value)
-    candidates: List[Path] = []
-    for root in roots:
-        base = Path(root)
-        candidates.extend(
-            [
-                base / "Programs" / "Minutes" / "Minutes.exe",
-                base / "Minutes" / "Minutes.exe",
-            ]
-        )
-    for candidate in candidates:
-        found = valid(candidate)
+        folders.insert(0, Path(sys.executable).parent)
+    for folder in folders:
+        found = valid(folder / "DictationEngine" / "minutes.exe")
         if found:
             return found
     raise MinutesNotFoundError("Minutes executable not found")
@@ -637,49 +616,6 @@ def _read_bounded(stream: Any, cap: int, buffer: bytearray, overflow: List[bool]
                 buffer.extend(chunk[:remaining])
             if len(chunk) > remaining:
                 overflow[index] = True
-    except Exception:
-        return
-
-
-def _read_bounded_lines(
-    stream: Any,
-    cap: int,
-    buffer: bytearray,
-    overflow: List[bool],
-    index: int,
-    on_progress: Callable[[str], None],
-) -> None:
-    try:
-        pending = bytearray()
-        while True:
-            chunk = stream.read(IO_CHUNK_BYTES)
-            if not chunk:
-                break
-            if isinstance(chunk, str):
-                chunk = chunk.encode("utf-8", errors="replace")
-            chunk = bytes(chunk)
-            remaining = cap - len(buffer)
-            if remaining > 0:
-                buffer.extend(chunk[:remaining])
-            if len(chunk) > remaining:
-                overflow[index] = True
-            pending.extend(chunk)
-            if len(pending) > cap:
-                del pending[: len(pending) - cap]
-            while True:
-                newline = pending.find(b"\n")
-                if newline < 0:
-                    break
-                line = bytes(pending[:newline])
-                del pending[: newline + 1]
-                word = _parse_progress_line(
-                    line.decode("utf-8", errors="replace").strip()
-                )
-                if word is not None:
-                    try:
-                        on_progress(word)
-                    except Exception:
-                        pass
     except Exception:
         return
 
@@ -1185,25 +1121,16 @@ class MinutesPolisher:
             pass
 
 
-EDIT_MIN_TIMEOUT = 8.0
-EDIT_MAX_TIMEOUT = 30.0
-EDIT_CHARS_PER_SECOND = 200.0
 # Web search and screen images can take several DeepSeek round trips, each
 # capped at 30 s inside Minutes, so a short question must not time out at 8 s.
-ASK_ONLINE_TIMEOUT = 65.0
 # How long a press in guidance gets to show its effect before the next picture.
 STREAM_SECONDS = 0.06  # between two times that the words of an answer are shown
 PRESS_POLL_SECONDS = 0.25
 PRESS_QUIET_SECONDS = 1.5
 PRESS_LIMIT_SECONDS = 4.0
 GUIDE_IDLE_PRESSES = 2
-MAX_EDIT_STDOUT_BYTES = 1_000_000
 HELP_TIMEOUT = 5.0
 MAX_HELP_OUTPUT_BYTES = 65_536
-
-
-class EditError(DirectError):
-    """A voice edit could not be produced safely; selection stays unchanged."""
 
 
 _HELP_OUTPUT_CACHE: Dict[tuple, str] = {}
@@ -1312,21 +1239,6 @@ def minutes_supports(
         with _HELP_OUTPUT_CACHE_LOCK:
             _HELP_OUTPUT_CACHE[key] = output
     return flag in output
-
-
-def _parse_progress_line(line: str) -> Optional[str]:
-    """Return ``"screen"`` or ``"no_screen"`` for a progress line, else None."""
-
-    try:
-        obj = json.loads(line)
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(obj, dict):
-        return None
-    word = obj.get("progress")
-    if word in ("screen", "no_screen"):
-        return word
-    return None
 
 
 _COPY_TRANSFORM_WORDS = (
@@ -4537,7 +4449,6 @@ class DirectPipeline:
             self._closed = True
             executor = self._executor
             dictation_executor = self._dictation_executor
-            edit_active = self._edit_active
         detach = getattr(self._on_conversation, "detach_pipeline", None)
         if callable(detach):
             try:
@@ -5299,15 +5210,10 @@ __all__ = [
     "DirectControl",
     "DirectError",
     "DirectPipeline",
-    "EDIT_CHARS_PER_SECOND",
-    "EDIT_MAX_TIMEOUT",
-    "EDIT_MIN_TIMEOUT",
-    "EditError",
     "FAILED_DIR_NAME",
     "FAILED_WAV_KEEP",
     "FailedWavError",
     "NoSpeechError",
-    "MAX_EDIT_STDOUT_BYTES",
     "MAX_POLISH_STDOUT_BYTES",
     "MAX_WORKER_STDOUT_BYTES",
     "DirectSink",

@@ -17,7 +17,6 @@ from bridge.cable import (
 from bridge.protocol import (
     DictationStatus,
     Packet,
-    STATUS_SENT,
     TYPE_DONE,
     TYPE_END,
     TYPE_STATUS,

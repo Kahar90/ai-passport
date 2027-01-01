@@ -12,7 +12,6 @@ clearing newer speech.
 from __future__ import annotations
 
 import base64
-import json
 import os
 import re
 import shutil
@@ -44,26 +43,6 @@ finally {
 }
 """
 
-_SAPI_WAV_SCRIPT = r"""
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Speech
-$utf8 = New-Object System.Text.UTF8Encoding($false)
-$stdin = [Console]::OpenStandardInput()
-$reader = New-Object System.IO.StreamReader($stdin, $utf8)
-$payload = $reader.ReadToEnd() | ConvertFrom-Json
-$reader.Dispose()
-$text = [string]$payload.text
-$path = [string]$payload.path
-if ([string]::IsNullOrWhiteSpace($text) -or [string]::IsNullOrWhiteSpace($path)) { exit 2 }
-$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
-try {
-    $synth.SetOutputToWaveFile($path)
-    $synth.Speak($text)
-}
-finally {
-    $synth.Dispose()
-}
-"""
 
 _FENCE = re.compile(r"^(?:```+|~~~+)")
 _INLINE_CODE = re.compile(r"(`+)([^`\n]+?)\1")
@@ -357,57 +336,10 @@ class GuideVoice:
             return self._speaking
 
 
-def synthesize_wav(text: str, path: str) -> bool:
-    """Self-test helper: synthesize synthetic text to WAV without playback."""
-
-    if not isinstance(text, str) or not isinstance(path, str) or not path:
-        return False
-    cleaned = clean_text(text)
-    if not cleaned:
-        return False
-    try:
-        executable = _find_powershell()
-    except Exception:
-        return False
-    if not executable:
-        return False
-    existed = os.path.exists(path)
-    payload = json.dumps({"text": cleaned, "path": path}).encode("utf-8")
-    try:
-        completed = subprocess.run(
-            _powershell_command(executable, _SAPI_WAV_SCRIPT),
-            input=payload,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-            creationflags=CREATE_NO_WINDOW,
-            check=False,
-        )
-    except Exception:
-        if not existed:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-        return False
-    ok = (
-        completed.returncode == 0
-        and os.path.isfile(path)
-        and os.path.getsize(path) > 44
-    )
-    if not ok and not existed:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-    return ok
-
-
 __all__ = [
     "CREATE_NO_WINDOW",
     "GuideVoice",
     "MAX_SPEECH_CHARS",
     "MAX_SPEECH_SECONDS",
     "clean_text",
-    "synthesize_wav",
 ]

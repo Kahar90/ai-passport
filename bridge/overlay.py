@@ -20,7 +20,7 @@ from . import controls
 from .progress import OUTCOMES
 
 if TYPE_CHECKING:
-    from .progress import DictationProgress
+    pass
 
 # A2 stage-timer design colors.
 BACKGROUND = "#142036"
@@ -47,7 +47,6 @@ TYPED_MS = 2000
 RECOVERY_MS = 4500
 SPIN_FPS = 60
 SPIN_MS = 1000.0 / SPIN_FPS
-SPIN_PERIOD_S = 1.0
 SPIN_FRAMES = 60
 SPIN_FRAME_STEP_DEG = 360.0 / SPIN_FRAMES
 FADE_MS = 140
@@ -56,8 +55,6 @@ FADE_FROM = 0.35
 TRANSITION_MS = 150
 TRANSITION_FRAME_MS = 1000.0 / SPIN_FPS
 # Aliases used by callers that describe the transcribing -> polishing motion.
-REVEAL_MS = TRANSITION_MS
-REVEAL_FRAME_MS = TRANSITION_FRAME_MS
 PROGRESS_TICK_MS = 100
 SUPERSAMPLE = 4
 
@@ -932,14 +929,6 @@ class OverlayWindow:
             and self._view.show_skip
             and self._button_box is not None
         )
-
-    @property
-    def transition_active(self) -> bool:
-        return self._transition_active
-
-    @property
-    def reveal_active(self) -> bool:
-        return self._transition_active
 
     @property
     def _reveal_after(self) -> Optional[str]:

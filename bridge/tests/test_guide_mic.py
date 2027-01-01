@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from bridge.ask import AskConversation, AskImage, AskResult, AskTurn, MAX_TEXT_CHARS
-from bridge.direct import DirectPipeline, EditError
+from bridge.direct import DirectPipeline, DirectError
 from bridge.guide import (
     GuideStep,
     augment_instruction,
@@ -106,7 +106,7 @@ class FakeAsker:
         if self.on_ask is not None:
             self.on_ask(payload)
         if not self.results:
-            raise EditError("missing fake result")
+            raise DirectError("missing fake result")
         item = self.results.pop(0)
         if isinstance(item, BaseException):
             raise item

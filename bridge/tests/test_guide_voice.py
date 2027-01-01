@@ -1,13 +1,10 @@
 import base64
-import json
 import os
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import unittest
-import wave
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -18,7 +15,6 @@ from bridge.guide_voice import (
     MAX_SPEECH_SECONDS,
     GuideVoice,
     clean_text,
-    synthesize_wav,
 )
 
 
@@ -390,62 +386,6 @@ class GuideVoiceTests(unittest.TestCase):
             self.assertIsNone(guide_voice._find_powershell())
         self.assertEqual(calls, ["powershell.exe"])
 
-    def test_synthesize_wav_uses_hidden_helper_and_cleans_failed_output(self):
-        executable = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-        directory = os.path.dirname(os.path.abspath(__file__))
-        path = os.path.join(directory, f".guide-voice-mock-{os.getpid()}.wav")
-        failed = os.path.join(directory, f".guide-voice-failed-{os.getpid()}.wav")
-        try:
-            calls = []
-
-            def fake_run(argv, **kwargs):
-                calls.append((argv, kwargs))
-                with open(path, "wb") as output:
-                    output.write(b"RIFF" + b"\0" * 64)
-                return subprocess.CompletedProcess(argv, 0)
-
-            with (
-                mock.patch.object(
-                    guide_voice, "_find_powershell", return_value=executable
-                ),
-                mock.patch.object(guide_voice.subprocess, "run", side_effect=fake_run),
-            ):
-                self.assertTrue(synthesize_wav("Hello **guide**.", path))
-
-            self.assertEqual(len(calls), 1)
-            argv, kwargs = calls[0]
-            self.assertEqual(argv[0], executable)
-            self.assertIn("-EncodedCommand", argv)
-            self.assertNotIn("-ExecutionPolicy", argv)
-            self.assertNotIn("Bypass", argv)
-            self.assertNotIn("cwd", kwargs)
-            self.assertEqual(kwargs["timeout"], 30)
-            self.assertFalse(kwargs["check"])
-            self.assertTrue(kwargs["creationflags"] & 0x08000000)
-            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
-            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
-            sent = json.loads(kwargs["input"].decode("utf-8"))
-            self.assertEqual(sent, {"text": "Hello guide.", "path": path})
-
-            with (
-                mock.patch.object(
-                    guide_voice, "_find_powershell", return_value=executable
-                ),
-                mock.patch.object(
-                    guide_voice.subprocess,
-                    "run",
-                    return_value=subprocess.CompletedProcess([], 1),
-                ),
-            ):
-                self.assertFalse(synthesize_wav("Synthetic failure.", failed))
-            self.assertFalse(os.path.exists(failed))
-        finally:
-            for temporary in (path, failed):
-                try:
-                    os.remove(temporary)
-                except OSError:
-                    pass
-
     def test_stop_during_pending_launch_kills_late_process_and_writes_nothing(self):
         gate = threading.Event()
         popen = FakePopen(launch_gates=[gate])
@@ -495,38 +435,6 @@ class GuideVoiceTests(unittest.TestCase):
             first.finish()
             second.finish()
             voice.close()
-
-
-@unittest.skipUnless(os.name == "nt", "Windows SAPI synthesis only")
-class WindowsSynthesisTests(unittest.TestCase):
-    def test_sapi_synthesizes_synthetic_text_to_wav_without_playback(self):
-        fd, path = tempfile.mkstemp(
-            prefix=".guide-voice-self-test-",
-            suffix=".wav",
-            dir=os.path.dirname(os.path.abspath(__file__)),
-        )
-        os.close(fd)
-        os.remove(path)
-        try:
-            ok = synthesize_wav(
-                "Passport guide synthetic voice test. Keep <not-ssml> literal.",
-                path,
-            )
-            if not ok:
-                self.skipTest("Windows SAPI WAV synthesis is unavailable")
-            self.assertTrue(ok)
-            self.assertTrue(os.path.isfile(path))
-            self.assertGreater(os.path.getsize(path), 44)
-            with wave.open(path, "rb") as wav:
-                self.assertGreater(wav.getnframes(), 0)
-                self.assertGreater(wav.getframerate(), 0)
-                frames = wav.readframes(wav.getnframes())
-            self.assertTrue(any(frames))
-        finally:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
 
 
 if __name__ == "__main__":

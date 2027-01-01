@@ -10,7 +10,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from bridge.ask import AskConversation, AskImage, AskResult
+from bridge.ask import AskImage, AskResult
 from bridge.audio import AudioError
 from bridge.direct import (
     MAX_DICTATIONS,
@@ -1389,25 +1389,6 @@ class DrawnAnswerTests(unittest.TestCase):
     def test_no_drawing_is_offered_without_a_screen_for_it(self):
         self.ask("Plain words.", None)
         self.assertIsNone(self.guide)
-
-
-class BoundedLineReaderTests(unittest.TestCase):
-    def test_progress_after_long_unbroken_output(self):
-        from bridge import direct
-
-        chunks = [b"x" * 200 for _ in range(50)] + [b'\n{"progress":"screen"}\n', b""]
-
-        class Stream:
-            def read(self, size):
-                return chunks.pop(0)
-
-        words = []
-        buffer = bytearray()
-        overflow = [False]
-        direct._read_bounded_lines(Stream(), 256, buffer, overflow, 0, words.append)
-        self.assertEqual(words, ["screen"])
-        self.assertEqual(len(buffer), 256)
-        self.assertTrue(overflow[0])
 
 
 if __name__ == "__main__":

@@ -13,9 +13,9 @@ import sys
 import time
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageFont
 
 from .arrays import np
 
@@ -29,7 +29,6 @@ LABEL = "#d6d8ff"
 OPAL_1 = "#b0f4ff"
 OPAL_2 = "#968dff"
 OPAL_3 = "#513fd9"
-EDGE = "#ffffff1c"
 WARN = "#ffcf90"
 DANGER_TEXT = "#ffd4cf"
 DANGER_FILL = "#553337"
@@ -46,7 +45,6 @@ SILK_WIDTH = 180
 SILK_HEIGHT = 82
 SILK_CENTRE_Y = 41.0
 SILK_STRANDS = 17
-SILK_SUPERSAMPLE = 2
 
 _SPI_GETCLIENTAREAANIMATION = 0x1042
 

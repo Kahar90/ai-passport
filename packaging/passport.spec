@@ -44,12 +44,10 @@ BASE_HIDDEN_IMPORTS = [
     "PIL",
     "PIL.Image",
     "PIL.ImageDraw",
-    "PIL.ImageEnhance",
     "PIL.ImageGrab",
     "PIL.ImageTk",
     "bridge.ask_panel",
     "bridge.snip",
-    "bridge.scope",
     "bridge.hermes_command",
 ]
 

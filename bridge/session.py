@@ -19,7 +19,7 @@ Responsibilities mapped from PROTOCOL.md:
 from __future__ import annotations
 
 import enum
-from typing import Dict, Optional, Protocol, Set
+from typing import Dict, Optional, Protocol
 
 from .protocol import (
     Packet,

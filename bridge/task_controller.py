@@ -108,11 +108,8 @@ class TaskController:
         opener: Callable[[TaskOutput], bool] = open_output,
         workbench_factory: Optional[Callable[[str], Any]] = None,
         now: Optional[Callable[[], Any]] = None,
-        scope_id: str = "personal",
         observer: Optional[Callable[[dict], None]] = None,
-        show_panel: bool = True,
     ) -> None:
-        self.scope_id = scope_id
         self._root = root
         self._scale = scale
         self._post = post
@@ -120,7 +117,6 @@ class TaskController:
         self._save_consent = save_consent
         self._on_event = on_event
         self._observer = observer
-        self._show_panel = bool(show_panel)
         self._panel_factory = panel_factory
         self._runner_factory = runner_factory or DshTaskRunner
         self._uses_default_runner = runner_factory is None
@@ -154,9 +150,6 @@ class TaskController:
         self._chain_stopped = False
         self._session_id: Optional[str] = None
         self._run_id: Optional[str] = None
-        self._pending_consent_goal: Optional[str] = None
-        self._pending_consent_background = False
-        self._pending_consent_followup = False
         self._pending_consent_context: Optional[str] = None
 
     def available(self) -> bool:
@@ -203,13 +196,6 @@ class TaskController:
             and ended is not None
             and time.monotonic() - ended < CONTEXT_SECONDS
         )
-
-    def reset_context(self) -> None:
-        """Drop all follow-up history so the next task starts with a clean slate."""
-        with self._lock:
-            self._turns = []
-            self._current_turn = None
-            self._chain_stopped = True
 
     def put_away_result(self) -> None:
         """The user moved on to something new: a finished card stops taking ▼."""
@@ -297,8 +283,6 @@ class TaskController:
 
     def _show_view(self, view: TaskPanelView) -> None:
         self._panel_state = view.state
-        if not self._show_panel:
-            return
         panel = self._ensure_panel()
         if panel is None:
             return
@@ -358,16 +342,6 @@ class TaskController:
         if consent is False:
             return
         if consent is None:
-            if not self._show_panel:
-                self._pending_consent_goal = goal
-                self._pending_consent_background = background
-                self._pending_consent_followup = bool(followup)
-                self._pending_consent_context = context
-                self._pending_goal = goal
-                self._pending_background = background
-                self._pending_followup = bool(followup)
-                self._notify({"event": "consent", "goal": goal})
-                return
             self._pending_goal = goal
             self._pending_background = background
             self._pending_followup = bool(followup)
@@ -761,25 +735,6 @@ class TaskController:
             runner.resume()
         except Exception:
             pass
-
-    def grant_consent(self, allow: bool) -> None:
-        """Answer a consent request that arrived through the observer."""
-        goal = self._pending_consent_goal
-        if goal is None:
-            return
-        background = self._pending_consent_background
-        followup = self._pending_consent_followup
-        context = self._pending_consent_context
-        self._pending_consent_goal = None
-        self._pending_consent_background = False
-        self._pending_consent_followup = False
-        self._pending_consent_context = None
-        self._pending_goal = None
-        self._pending_background = False
-        self._pending_followup = False
-        self._persist_consent(bool(allow))
-        if allow:
-            self._run_task(goal, background, followup, context)
 
     def _close_warm_host(self) -> None:
         host = self._warm_host

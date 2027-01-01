@@ -12,7 +12,7 @@ import json
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Optional, Sequence, Tuple
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from .ask import AskImage, AskResult
 from .explain import DRAW_NOW, DRAW_TEXT, FOLLOW_HINT, read_reply, spoken_lines

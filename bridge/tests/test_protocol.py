@@ -7,12 +7,7 @@ import unittest
 
 from bridge.protocol import (
     DictationStatus,
-    FAILED_AUDIO_ERROR,
-    FAILED_FOCUS_CHANGED,
-    FAILED_MINUTES_NOT_FOUND,
-    FAILED_NO_SPEECH,
     FAILED_OTHER,
-    FAILED_PASTE_ERROR,
     FAILED_TIMEOUT,
     HELLO_SEQUENCE,
     HELLO_SESSION,

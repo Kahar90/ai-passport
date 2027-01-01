@@ -16,12 +16,10 @@ from bridge.audio import (
     AudioProcessor,
     DecoderUnavailable,
     MAX_PCM_BYTES,
-    SAMPLE_RATE,
     _OpusDecoder,
     create_opus_decoder,
     normalize_gain,
     normalize_limit,
-    pcm_to_wav_bytes,
     validate_pcm,
     write_wav,
 )
@@ -245,18 +243,6 @@ class AudioProcessorTests(unittest.TestCase):
 
 
 class WavTests(unittest.TestCase):
-    def test_pcm_to_wav_bytes_header(self):
-        data = pcm_to_wav_bytes(b"\x01\x00" * 10)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "test.wav")
-            with open(path, "wb") as handle:
-                handle.write(data)
-            with wave.open(path, "rb") as wav:
-                self.assertEqual(wav.getnchannels(), 1)
-                self.assertEqual(wav.getsampwidth(), 2)
-                self.assertEqual(wav.getframerate(), SAMPLE_RATE)
-                self.assertEqual(wav.readframes(10), b"\x01\x00" * 10)
-
     def test_write_wav_and_validate(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "out.wav")

@@ -7,7 +7,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from bridge.spotlight import (
     Spotlight,
     clip,
-    covers_monitor,
     hole_for,
     ring_inner_rect,
     ring_rect,
@@ -46,14 +45,6 @@ class SpotlightGeometryTests(unittest.TestCase):
     def test_hole_for_off_every_monitor(self):
         self.assertIsNone(hole_for((3000, 3000, 3100, 3100), LEFT))
         self.assertIsNone(hole_for((3000, 3000, 3100, 3100), PRIMARY))
-
-    def test_covers_monitor(self):
-        self.assertTrue(covers_monitor(PRIMARY, PRIMARY))
-        self.assertTrue(covers_monitor((-5, -5, 1925, 1085), PRIMARY))
-        self.assertTrue(covers_monitor((1, 1, 1919, 1079), PRIMARY))
-        self.assertFalse(covers_monitor((1, 1, 1919, 1079), PRIMARY, slack=0))
-        self.assertFalse(covers_monitor((10, 10, 100, 100), PRIMARY))
-        self.assertFalse(covers_monitor(None, PRIMARY))
 
     def test_ring_rect_inside_one_monitor(self):
         rect = (100, 100, 300, 200)

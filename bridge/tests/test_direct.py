@@ -4,10 +4,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import io
-import json
 import subprocess
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -170,18 +168,22 @@ class FindMinutesExeTests(unittest.TestCase):
             with self.assertRaises(MinutesNotFoundError):
                 find_minutes_exe(str(Path(tmp) / "missing.exe"), env={})
 
-    def test_env_var_and_install_roots(self):
+    def test_env_var_then_the_installed_engine(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "custom.exe"
             exe.write_bytes(b"")
             self.assertEqual(find_minutes_exe(env={"MINUTES_EXE": str(exe)}), str(exe))
             local = Path(tmp) / "Local"
-            installed = local / "Programs" / "Minutes" / "Minutes.exe"
-            installed.parent.mkdir(parents=True)
-            installed.write_bytes(b"")
-            self.assertEqual(find_minutes_exe(env={"LOCALAPPDATA": str(local)}), str(installed))
-        with self.assertRaises(MinutesNotFoundError):
-            find_minutes_exe(env={})
+            separate = local / "Minutes" / "Minutes.exe"
+            separate.parent.mkdir(parents=True)
+            separate.write_bytes(b"")
+            env = {"LOCALAPPDATA": str(local)}
+            with self.assertRaises(MinutesNotFoundError):  # only Passport's own engine counts
+                find_minutes_exe(env=env)
+            engine = local / "Programs" / "Passport" / "DictationEngine" / "minutes.exe"
+            engine.parent.mkdir(parents=True)
+            engine.write_bytes(b"")
+            self.assertEqual(find_minutes_exe(env=env), str(engine))
 
     def test_installed_app_prefers_engine_shipped_beside_it(self):
         from unittest import mock
@@ -192,15 +194,15 @@ class FindMinutesExeTests(unittest.TestCase):
             engine.parent.mkdir()
             engine.write_bytes(b"")
             local = Path(tmp) / "Local"
-            minutes_app = local / "Minutes" / "Minutes.exe"
-            minutes_app.parent.mkdir(parents=True)
-            minutes_app.write_bytes(b"")
+            installed = local / "Programs" / "Passport" / "DictationEngine" / "minutes.exe"
+            installed.parent.mkdir(parents=True)
+            installed.write_bytes(b"")
             env = {"LOCALAPPDATA": str(local)}
             with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(
                 sys, "executable", str(app)
             ):
                 self.assertEqual(find_minutes_exe(env=env), str(engine))
-            self.assertEqual(find_minutes_exe(env=env), str(minutes_app))
+            self.assertEqual(find_minutes_exe(env=env), str(installed))
 
 
 class _LevelClock:

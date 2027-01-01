@@ -107,7 +107,6 @@ def parse_key_spec(spec: str) -> KeySpec:
         raise KeySpecError("key specification has an empty token")
     if len(tokens) > 4:
         raise KeySpecError("key specification has too many parts")
-    normalized: List[str] = []
     for token in tokens:
         if token in FORBIDDEN_KEYS:
             raise KeySpecError("Enter is not allowed in a shortcut")
@@ -358,13 +357,6 @@ def wait_for_modifiers(
             return False
         sleep(0.01)
     return True
-
-
-def send_key_chord(spec_text: str, sink: KeySink) -> Callable[[], None]:
-    spec = parse_key_spec(spec_text)
-    controller = HoldKeyController(spec, sink)
-    controller.press()
-    return controller.release
 
 
 __all__ = [

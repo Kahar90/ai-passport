@@ -11,7 +11,6 @@ from bridge.keys import (
     KeySpecError,
     VK_ESCAPE,
     parse_key_spec,
-    send_key_chord,
 )
 
 
@@ -128,13 +127,6 @@ class HoldKeyControllerTests(unittest.TestCase):
         self.assertFalse(controller.held)
         self.assertEqual(sink.tracked_calls, 1)
         self.assertEqual(sink.events, [("down", 0x77), ("up", 0x77)])
-
-    def test_send_key_chord_returns_release(self):
-        sink = FakeSink()
-        release = send_key_chord("ctrl_left+space", sink)
-        self.assertEqual(sink.events, [("down", 0xA2), ("down", 0x20)])
-        release()
-        self.assertEqual(sink.events[-1], ("up", 0xA2))
 
     def test_spec_type_validation(self):
         with self.assertRaises(KeySpecError):

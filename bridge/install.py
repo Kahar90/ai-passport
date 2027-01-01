@@ -693,7 +693,7 @@ def uninstall(
             path.unlink()
         except FileNotFoundError:
             pass
-        except OSError as exc:
+        except OSError:
             errors.append(InstallError("cannot remove installed file"))
 
     if not target.exists():  # an exe that is left needs its files

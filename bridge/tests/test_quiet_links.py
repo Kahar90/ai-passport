@@ -5,7 +5,6 @@ import json
 import os
 import sys
 import threading
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -15,7 +14,6 @@ from unittest import mock
 from bridge import ble, cli
 from bridge import hermes_gateway as hg
 from bridge.ble import DeviceInfo
-from bridge.protocol import TYPE_DONE
 from bridge.runner import BridgeRunner, _connect_reason_code
 from bridge.session import Receiver
 

@@ -560,13 +560,18 @@ class WindowsUiaMatchTests(unittest.TestCase):
         self.assertIsNone(results[2]["Rect"])
 
 
+def ocr(image, bounds, label):
+    """Look for the label with Windows OCR only."""
+    return guide_find._run_lookup("ocr", label, bounds, image, timeout=guide_find._HELPER_TIMEOUT)
+
+
 @unittest.skipUnless(os.name == "nt", "Windows OCR is required")
 class WindowsOcrTests(unittest.TestCase):
     def test_synthetic_pillow_png_is_found_and_scaled(self):
         image = _text_image("Save", fmt="PNG")
         # A 400x120 capture covers a 800x240 screen rectangle.
         bounds = (100, 200, 900, 440)
-        result = guide_find._ocr_only(image, bounds, "Save")
+        result = ocr(image, bounds, "Save")
         self.assertIsNotNone(result)
         left, top, right, bottom = result
         self.assertGreaterEqual(left, bounds[0])
@@ -585,7 +590,7 @@ class WindowsOcrTests(unittest.TestCase):
     def test_synthetic_pillow_jpeg_is_found_with_negative_bounds(self):
         image = _text_image("Save", fmt="JPEG")
         bounds = (-900, -440, -100, -200)
-        result = guide_find._ocr_only(image, bounds, "save")
+        result = ocr(image, bounds, "save")
         self.assertIsNotNone(result)
         left, top, right, bottom = result
         self.assertGreaterEqual(left, bounds[0])
@@ -605,7 +610,7 @@ class WindowsOcrTests(unittest.TestCase):
             with self.subTest(text=text, label=label):
                 image = _text_image(text, size=(600, 160), positions=((40, 40),))
                 bounds = (0, 0, 600, 160)
-                result = guide_find._ocr_only(image, bounds, label)
+                result = ocr(image, bounds, label)
                 self.assertIsNotNone(result)
                 left, top, right, bottom = result
                 self.assertGreaterEqual(left, bounds[0])
@@ -620,7 +625,7 @@ class WindowsOcrTests(unittest.TestCase):
             with self.subTest(text=text, label=label):
                 image = _text_image(text, size=(600, 160), positions=((40, 40),))
                 bounds = (0, 0, 600, 160)
-                self.assertIsNone(guide_find._ocr_only(image, bounds, label))
+                self.assertIsNone(ocr(image, bounds, label))
 
 
 if __name__ == "__main__":

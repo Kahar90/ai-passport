@@ -1716,14 +1716,4 @@ def locate(
     return _run_lookup("locate", label, bounds, image, extra=extra)
 
 
-def _ocr_only(
-    image: bytes,
-    bounds: tuple[int, int, int, int],
-    label: str,
-    timeout: float = _HELPER_TIMEOUT,
-) -> tuple[int, int, int, int] | None:
-    """Run only the OCR half of the helper; used to verify Windows OCR."""
-    return _run_lookup("ocr", label, bounds, image, timeout=timeout)
-
-
 __all__ = ["Control", "controls", "cool", "locate", "warm"]
