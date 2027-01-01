@@ -391,6 +391,8 @@ numbers, never the user's words. It's safe to read and quote.
   sandbox once labelled this repository. Both build scripts give their own folders the normal label.
 - C++ writes its source paths into the engine. `engine\build.ps1` cuts the user's folder off them,
   and `packaging/engine_archive.py` refuses an engine that still names it.
+- The workspace window (chat history, file versions, Compare) was removed in 0.14.0. To bring it back, start
+  from commit `5c5c52d` in the history of `main`. Its branch `parked/workspace` is gone.
 - Before you delete a method that looks unused, run the tests. `DirectPipeline` calls
   `_enter_polishing` and `_enter_thinking` by name, and hides the error when one is missing.
 - A test earns its place when it fails for a bug that the user would notice. Don't test constants,
