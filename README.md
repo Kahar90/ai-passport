@@ -1,14 +1,14 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# AI Passport dictation for Minutes
+# AI Passport dictation
 
 Talk and your words are typed on your Windows computer, wherever the cursor
 is. Hold a key and talk into the computer's microphone, or hold a button on a
 FoloToy AI Passport, which sends the audio over Bluetooth LE. The same small
-tray app does everything either way. Minutes turns the audio into text on your
-computer. On compatible laptops, Passport starts transcribing
+tray app does everything either way. Passport turns the audio into text on your
+computer, with no other app. On computers with a graphics card that supports Vulkan, it starts
 while you speak, even through long sentences. Audio stays local. Optional
-AI polishing and voice editing send text to the configured provider.
+AI polishing and voice editing send text to the AI service you chose.
 
 <img src="assets/screens/ready.png" width="160" alt="The Passport ready to talk">
 <img src="assets/screens/menu-pair.png" width="160" alt="The Passport menu with Pair a computer selected">
@@ -29,8 +29,8 @@ Bluetooth.
 
 You need Python 3.12,
 [ESP-IDF 5.5](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32c3/get-started/),
-and the speech engine, Minutes 0.9.11: an installed Passport has it, or build it
-yourself.
+and for the speech engine [Rust](https://rustup.rs), the Visual Studio C++ build tools and the
+[Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows).
 
 ### 1. Flash the firmware
 
@@ -52,10 +52,9 @@ The Passport restarts and shows **Welcome**. It is now waiting for a computer.
 .\dist\Passport.exe
 ```
 
-`build.ps1` creates `.venv`, installs the requirements, packs the Minutes
-program files and builds `dist\Passport.exe`. It takes them from the installed
-Passport, `%LOCALAPPDATA%\Programs\Passport\DictationEngine`. To use a new build of
-Minutes, pass `-Engine <folder>`. To run from source instead, see
+`build.ps1` creates `.venv`, installs the requirements and builds `dist\Passport.exe`. The
+first time, it also builds the speech engine into `engine\dist`, which takes some minutes. After a
+change in `engine\`, run `.\engine\build.ps1` yourself. To run from source instead, see
 [Run from source](#run-from-source).
 
 ### 3. Follow the setup window
@@ -151,20 +150,20 @@ window, so it follows you between monitors. It never takes focus.
 The app window keeps the times of the last dictation or edit.
 
 Right-click the icon for the menu. **Advanced** chooses how the text reaches
-Minutes:
+the app in front:
 
 | | Type directly (default) | Send audio to VB-Cable |
 |---|---|---|
 | Extra driver | None | [VB-CABLE](https://vb-audio.com/Cable/) |
-| How Minutes gets audio | Local chunks while speaking on supported setups, otherwise a finished recording | A live virtual microphone |
-| Minutes settings | See [fast dictation](SETUP.md#2-know-which-speech-model-you-want) | Microphone **CABLE Output**, push-to-talk shortcut **F8**, hold mode |
+| Who turns speech into text | Passport | Another dictation app of yours, which hears the Passport as a microphone |
+| What to set there | Nothing | Microphone **CABLE Output**, push-to-talk shortcut **F8**, hold mode |
 
 ### Fast local dictation
 
-Leave **Type directly** selected. With Minutes 0.9.11 and the
-[supported Qwen and GPU settings](SETUP.md#2-know-which-speech-model-you-want), the tray app starts processing ▲ audio during speech. It pastes once after release
-and keeps the speech model loaded for 30 idle minutes, also on battery. With
-unsupported settings, or if the worker fails, Passport uses the complete
+Leave **Type directly** selected. On a computer with a graphics card that supports
+Vulkan, the tray app works on the audio while you talk. It pastes once after release
+and keeps the speech model loaded for 30 idle minutes, also on battery. Without
+such a card, or if that fails, Passport uses the complete
 recording. No API key is needed.
 
 To disable this for one session, quit the tray app and run
@@ -173,33 +172,32 @@ To disable this for one session, quit the tray app and run
 
 ### Polish dictation with AI
 
-Right-click the tray icon and choose **Dictation settings…**. In the Minutes
-window, enable post-processing and configure a provider, model and API key. In
-Passport, select **Advanced** and **Type directly**. Then right-click the
-tray icon and check **Polish dictation with AI**. It starts off and takes
-effect on the next dictation without reconnecting Bluetooth.
+Right-click the tray icon and choose **Dictation settings…**. Under **Polish with AI**, type the key
+of your DeepSeek account and select **Test**. Another service works too if it speaks the OpenAI chat
+format: change its address and the model. Then turn on **Polish my dictation**, or later **Polish
+dictation with AI** in the tray menu. It starts off, and needs **Advanced → Type directly**. Passport
+stores the key encrypted, so that only your Windows account can read it.
 
-Minutes sends the transcript and saved Custom Words to your chosen provider, including when you
+Passport sends the transcript and your words to that service, including when you
 recover a recording. To save time, it sends the words so far when you pause, before you let go.
 So they are sent even if you then cancel. Leave polishing off for private dictation. The audio
 stays local either way.
 
-While the tray says **Polishing…**, Minutes asks the model to remove false
+While the tray says **Polishing…**, the model is asked to remove false
 starts and preserve your meaning, tone and language switches. For example,
 "ask cloud code to review the diff" can become "Ask Claude Code to review
 the diff." In "deploy to the cloud", the word "cloud" should stay. Check
 names, numbers and commands before using them.
 
 If the provider is offline, times out or returns an empty or incomplete
-response, Passport uses the original transcript. Older Minutes builds also
-give you the original. Changing windows still prevents a paste into the
+response, Passport uses the original transcript. Changing windows still prevents a paste into the
 wrong app.
 
 ### Edit selected text by voice
 
 This section says ▼. On the keyboard, hold Ctrl+Alt+Space instead, or tap it and type.
 
-Use the matching Passport firmware and Windows app, and Minutes from the
+Use the Passport firmware and Windows app from the
 [latest release](https://github.com/Kahar90/ai-passport/releases/latest). This
 needs Hermes Desktop installed, running, with a model set up (see
 [Set up Hermes](#set-up-hermes)). Without Hermes, Passport shows **Hermes is
@@ -223,7 +221,7 @@ replacement with its existing code. If Hermes Desktop is not running, the Ask
 panel opens with what you said and **Hermes is offline**. Start Hermes, then
 select **Retry**. You don't have to say it again.
 
-Minutes transcribes the instruction locally. Passport sends the selected text
+Passport transcribes the instruction locally. Passport sends the selected text
 and the instruction to Hermes Desktop. Avoid selecting sensitive material.
 Passport never presses Enter. The replacement is plain text and can lose
 formatting.
@@ -394,9 +392,7 @@ microphone cannot start a task.
 ### Do things on your PC
 
 Install the [DeepSeek Harness](https://www.deepseek.com/en/harness/) desktop
-app, sign in to it or add your DeepSeek key there, and keep Minutes set up with
-the Custom provider at
-`https://api.deepseek.com`. Passport can then carry out a task on your
+app, and sign in to it or add your DeepSeek key there. Passport can then carry out a task on your
 computer.
 
 Hold ▼ and say what to do, for example "open Notepad and write a shopping
@@ -457,7 +453,7 @@ Passport never overwrites a file there, and your original stays as it was.
 
 Select a correctly spelled word or short name (up to 60 characters) in
 an editor. Right-click the Passport tray icon and choose **Remember spelling**.
-Minutes saves it in **Custom Words** for dictation and optional AI polishing.
+Passport adds it to **Your words** in **Dictation settings…**, for dictation and optional AI polishing.
 Terminals are unsupported.
 
 ## Troubleshooting
@@ -495,6 +491,7 @@ terminal, for example `--list` and `--diagnose`.
 |---|---|
 | `firmware/` | ESP32-C3 firmware: recording, Opus encoding, BLE, the screens and the menu |
 | `bridge/` | Windows receiver, setup flow and app windows |
+| `engine/` | The speech engine: a small Rust program that holds the speech model |
 | `passport.py` | Tray app entry point |
 | `packaging/` | PyInstaller build of `Passport.exe` |
 | `checks/` | Tests and tools |
@@ -558,6 +555,9 @@ the tray's Quit and forces it only after 15 s.
 The drawings use the draw-stage engine of
 [OpenClicky](https://github.com/prasanthsasikumar/openclicky) and three.js, both under the
 MIT license, and Microsoft's WebView2 loader. See [bridge/drawing](bridge/drawing/README.md).
+
+The speech engine uses [transcribe.cpp](https://crates.io/crates/transcribe-cpp) and began as part of
+[Handy](https://github.com/cjpais/Handy), both under the MIT license. See `engine/LICENSE.txt`.
 
 `firmware/` includes the FoloToy board support code under the MIT license in
 `firmware/LICENSE`.

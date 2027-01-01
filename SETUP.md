@@ -34,7 +34,7 @@ download these two files:
 
 | File | What it is |
 |---|---|
-| `Passport.exe` | The Windows app. It includes Minutes, which turns speech into text on your computer |
+| `Passport.exe` | The Windows app. It turns your speech into text on your computer |
 | `ai-passport-firmware.bin` | The Passport firmware |
 
 The app is unsigned. Before opening it, compare the SHA-256 hashes
@@ -42,42 +42,28 @@ with `SHA256SUMS.txt` from the same release. In PowerShell, run
 `Get-FileHash .\Passport.exe, .\ai-passport-firmware.bin`
 in the download folder. Stop if a hash differs.
 
-<a id="2-install-minutes"></a>
-
 ## 2. Know which speech model you want
 
-Passport includes Minutes, which turns speech into text on your computer.
-You don't install it separately. Minutes needs a speech model, and the setup
-window in step 4 asks for one:
+Passport turns speech into text on your computer. It needs a speech model for that, and the setup
+window in step 4 offers two:
 
-- **Qwen3-ASR 1.7B** (about 1.5 GB) is the best choice for most computers.
-  Use **Show all** or open **Models** if you don't see it.
-- **Qwen3-ASR 0.6B** is a smaller alternative.
+- **Qwen3-ASR 1.7B** (1.5 GB) is the best choice for most computers.
+- **Qwen3-ASR 0.6B** (0.9 GB) is for a computer with little memory.
 
-Leave hardware acceleration and the recognition language on **Auto**. Keep
-translation to English off. To select a GPU explicitly, turn on
-**Settings → Advanced → Experimental Features**, then choose the first
-Vulkan GPU by name under **Hardware Acceleration**. Integrated Intel
-graphics can work. You can leave **Post Processing** off.
+If you already have one of them from the Minutes or Handy app, Passport uses it and downloads
+nothing. To change the model later, right-click the Passport tray icon and choose
+**Dictation settings…**.
 
-To change any of this later, right-click the Passport tray icon and choose
-**Dictation settings…**. Close that window when you are done. Dictation
-doesn't need it to stay open.
+Leave Passport on **Advanced → Type directly**. On a computer with a graphics card that supports
+Vulkan, Passport works on your speech as you talk and keeps the speech model loaded for 30 idle
+minutes, also on battery. Integrated Intel graphics can work. On other computers, it transcribes
+after release. Both are local and need no API key.
 
-Leave Passport on **Advanced → Type directly**. With the settings above and
-a compatible Vulkan0 device, Passport processes speech as you talk and keeps
-the speech model loaded for 30 idle minutes, also on battery. With other
-models or devices, it transcribes after release. Both modes are local and need
-no API key.
-
-**Already paired with compatible firmware?** Quit the old Passport tray app
-and start the new download. It updates the installed copy by itself. Keep
-your existing pairing and skip steps 3 and 4. Passport
-uses the speech model, Custom Words and API key you already set in Minutes.
-You can uninstall the separate Minutes app: Passport has its own copy. Leave
-**Delete the application data** unchecked in its uninstaller, because Passport
-keeps its speech model choice, Custom Words and API key there. If you have a custom `DictationEngine` folder
-next to Passport, Passport keeps using it.
+**Already have Passport?** Quit it in the tray and start the new download. It updates the
+installed copy by itself. Keep your existing pairing and skip steps 3 and 4. Up to 0.20, Passport
+used the settings of the Minutes app. The first start of a newer one copies the speech model
+choice, your words and the AI key from there. After that Passport needs nothing of Minutes except
+a speech model that Minutes downloaded, in `%USERPROFILE%\.cache\huggingface`.
 
 To update the firmware of a Passport that runs 0.2.0 or later without
 losing its paired computers, download `ai-passport-firmware-update.bin`
@@ -123,9 +109,8 @@ py -m esptool --chip esp32c3 --port COM5 write_flash 0x0 ai-passport-firmware.bi
 1. Run `Passport.exe`. The **Set up Passport** window opens.
 2. Type a name for this computer, up to 20 characters. The Passport shows it
    in its menu.
-3. If the window asks for a speech model, select **Choose a model…**, pick
-   one in the Minutes window and wait for the download. Setup continues by
-   itself.
+3. If the window asks for a speech model, select **Download** next to one and wait.
+   Setup continues by itself.
 4. **Without a Passport**, choose **No, use my keyboard**. **With one**, wait until
    the window finds it. The Passport then shows a 6-digit code. Type that code in
    the window.
@@ -162,7 +147,7 @@ To switch computers later, press **OK** on the Passport and pick one.
 
 ## 5. Optional: turn on the AI features
 
-AI polishing cleans up each dictation. It sends text and saved Custom Words to
+AI polishing cleans up each dictation. It sends the text and your saved words to
 DeepSeek with the settings below. Audio stays local. Leave polishing off to
 keep dictation local.
 
@@ -170,17 +155,14 @@ Ask, ▼ requests, screen snips and walkthroughs need Hermes Desktop installed,
 running, with a model set up (see [Set up Hermes](#set-up-hermes)). Without
 Hermes, Passport shows **Hermes is offline**. ▲ dictation works without Hermes.
 
-1. Right-click the Passport tray icon and choose **Dictation settings…**. In
-   the Minutes window, open **Settings → Advanced**, enable **Experimental Features**,
-   then turn on **Post Processing**.
-2. Open **Post Process** in the sidebar. Choose **Custom** and
-   **OpenAI Compatible (Chat Completions)**.
-3. Set the base URL to `https://api.deepseek.com`.
-4. Under **Model**, enter a chat model available to your DeepSeek account.
-5. Under **API Key**, paste your DeepSeek API key.
-6. Right-click the Passport tray icon and open **Advanced**. Check that
-   **Type directly** is selected.
-7. In the same menu, check **Polish dictation with AI**.
+1. Right-click the Passport tray icon and choose **Dictation settings…**.
+2. Under **Polish with AI**, paste your DeepSeek API key into **Key**. The address and the model
+   are filled in. Passport stores the key encrypted, so that only your Windows account can read it.
+3. Select **Test** and wait for **It works.**
+4. Turn on **Polish my dictation** and select **Done**.
+
+Polishing needs **Advanced → Type directly**. To turn it off and on later, use **Polish dictation
+with AI** in the tray menu.
 
 On the keyboard, tap Ctrl+Alt+Space to type a request or hold it to say one. It
 does everything that ▼ does. Ctrl+Alt+/ asks about the selected text, or about a
@@ -248,7 +230,7 @@ and confirm. Choose **Stop** to end listening. See the
 Passport can carry out a task on your computer, such as opening Notepad and
 writing a shopping list. To set it up on a computer:
 
-1. Finish step 5. Passport uses that key to understand what you ask for.
+1. Set up Hermes as in step 5. It understands what you ask for.
 2. Install the desktop app from
    [DeepSeek Harness](https://www.deepseek.com/en/harness/). Keep the folder
    that its installer suggests.
@@ -290,8 +272,8 @@ On the Passport:
 | OK | Open the menu. Use it to switch computers or pair another computer. |
 
 To save a spelling, select the correct word or name in an editor, then
-right-click the tray icon and choose **Remember spelling**. Check **Custom
-Words** in **Dictation settings…**. To undo a voice edit, use the editor's **Undo** command.
+right-click the tray icon and choose **Remember spelling**. It is then under **Your
+words** in **Dictation settings…**. To undo a voice edit, use the editor's **Undo** command.
 For everything else,
 see the [README](README.md#use-the-passport).
 
@@ -308,8 +290,8 @@ see the [README](README.md#use-the-passport).
 | Setup says Windows still remembers an old pairing | Open **Settings > Bluetooth & devices**, remove **Passport Minutes**, and select **Try again**. |
 | **Select text first** with text selected | Click in the text field again, select the text, and retry. In a terminal, voice editing is off on purpose. |
 | ▼ answers don't show up, or the Passport shows **Hermes is offline** | Run the check in [Set up Hermes](#set-up-hermes) and fix the default model. |
-| Dictation text doesn't appear | Check that there is a speech model. Right-click the tray icon, choose **Dictation settings…** and look under **Models**. |
-| Long sentences still take a while | Check step 2 and dictate for 20 seconds. Look for `fast_segments` in the log. `fast_fallback` means Passport used the complete recording. The worker requires Vulkan0 and the standard Hugging Face download cache. |
+| Dictation text doesn't appear | Check that there is a speech model. Right-click the tray icon, choose **Dictation settings…** and look under **Speech model**. |
+| Long sentences still take a while | Dictate for 20 seconds and look for `fast_segments` in the log. `fast_fallback` means Passport used the complete recording. Talking and transcribing at the same time needs a graphics card that supports Vulkan, so update its driver. |
 
 The app writes a log to `%LOCALAPPDATA%\Passport\bridge.log`. The log holds
 event names and numbers, never your words.

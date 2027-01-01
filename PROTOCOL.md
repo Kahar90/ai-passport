@@ -1,6 +1,6 @@
 # Passport Minutes v2
 
-The device owns capture, a short retransmit window and the list of paired computers. Windows owns ordered decoding, transcription through Minutes and paste. Neither side submits the text or presses Enter.
+The device owns capture, a short retransmit window and the list of paired computers. Windows owns ordered decoding, transcription and paste. Neither side submits the text or presses Enter.
 
 ## Link
 
@@ -52,7 +52,7 @@ The computer sends STATUS after DONE so the device can show what happens to the 
 |---|---|---|---|
 | 1 | TRANSCRIBING | 0 | Transcription started. |
 | 2 | TYPED | characters pasted | Text was pasted at the cursor. |
-| 3 | SENT | 0 | Cable mode: audio handed to Minutes, which pastes it itself. |
+| 3 | SENT | 0 | Cable mode: audio handed to another dictation app, which pastes it itself. |
 | 4 | FAILED | reason | Nothing was pasted. |
 | 6 | EDITING | 0 | Working on a voice edit, a question or a task request. |
 | 7 | UPDATED | characters updated | Edited text replaced the selected text. |
@@ -64,7 +64,7 @@ The computer sends STATUS after DONE so the device can show what happens to the 
 | 13 | TASK_WAITING | 0 | The task waits for the user on the computer. |
 | 14 | TASK_ENDED | ending | The task ended: 0 done, 1 partly done, 2 stopped, 3 failed. |
 
-FAILED reasons: 1 timed out, 2 Minutes not found, 3 window changed, 4 no speech, 5 audio error, 6 paste error, 7 other. After FAILED the computer keeps the audio so the dictation can be retried.
+FAILED reasons: 1 timed out, 2 speech engine not found, 3 window changed, 4 no speech, 5 audio error, 6 paste error, 7 other. The device's texts for 1 and 2 still name Minutes, so the computer sends 7 instead until they change. After FAILED the computer keeps the audio so the dictation can be retried.
 
 If no final STATUS arrives within 6 minutes of DONE, the device stops waiting and shows ready. The device also stops showing TASK_WORKING or TASK_WAITING 6 minutes after it arrives.
 
