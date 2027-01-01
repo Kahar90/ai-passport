@@ -54,6 +54,7 @@ $exe = Join-Path $dist 'Passport.exe'
 if (-not (Test-Path -LiteralPath $exe)) {
     throw 'Passport.exe was not built'
 }
+icacls $dist /setintegritylevel '(OI)(CI)M' /q | Out-Null  # or it can't unpack itself from here
 
 $size = (Get-Item -LiteralPath $exe).Length
 Write-Output "Passport.exe $size bytes"
