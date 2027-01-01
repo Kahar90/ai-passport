@@ -1,0 +1,20 @@
+[package]
+name = "passport-engine"
+version = "1.0.0"
+description = "Passport's speech engine: turns recorded speech into text for the app that started it"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+libc = "0.2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# One DLL for each kind of processor, and the graphics card through Vulkan.
+transcribe-cpp = { version = "=0.4.0", default-features = false, features = ["serde", "dynamic-backends", "vulkan"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,6 +1,6 @@
-"""Pack the Minutes program files that Passport.exe carries into one archive.
+"""Pack the speech engine that Passport.exe carries into one archive.
 
-Usage: python packaging/engine_archive.py <Minutes folder> <engine.zip>
+Usage: python packaging/engine_archive.py <engine folder> <engine.zip>
 """
 
 from __future__ import annotations
@@ -13,8 +13,8 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import List
 
-REQUIRED = ("minutes.exe", "transcribe.dll", "ggml.dll", "ggml-base.dll", "LICENSE.txt")
-PATTERNS = REQUIRED + ("ggml-*.dll", "msvcp140*.dll", "vcruntime140*.dll", "resources/*")
+REQUIRED = ("passport-engine.exe", "transcribe.dll", "ggml.dll", "ggml-base.dll", "LICENSE.txt")
+PATTERNS = REQUIRED + ("ggml-*.dll", "msvcp140*.dll", "vcruntime140*.dll")
 VERSION_NAME = "engine.version"
 # From Python 3.14 on. It unpacks more than four times as fast as LZMA and is 2 MB bigger.
 KIND = getattr(zipfile, "ZIP_ZSTANDARD", zipfile.ZIP_LZMA)
@@ -29,7 +29,7 @@ def engine_files(folder: Path) -> List[str]:
     found = {name.lower() for name in chosen}
     missing = [name for name in REQUIRED if name.lower() not in found]
     if missing:
-        raise SystemExit("Not a Minutes folder, missing: %s" % ", ".join(missing))
+        raise SystemExit("Not the speech engine, missing: %s" % ", ".join(missing))
     return chosen
 
 

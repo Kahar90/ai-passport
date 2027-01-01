@@ -1,7 +1,6 @@
 param(
-    # The speech engine that ships inside Passport.exe: the installed Passport's own copy, or
-    # the folder of a Minutes build.
-    [string]$Engine = (Join-Path $env:LOCALAPPDATA 'Programs\Passport\DictationEngine')
+    # The speech engine that ships inside Passport.exe. Without one it is built from engine\.
+    [string]$Engine = (Join-Path (Split-Path -Parent $PSScriptRoot) 'engine\dist')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +12,10 @@ $requirements = Join-Path $root 'bridge\requirements.txt'
 $spec = Join-Path $PSScriptRoot 'passport.spec'
 $dist = Join-Path $root 'dist'
 $work = Join-Path $root 'build'
+
+if (-not (Test-Path -LiteralPath (Join-Path $Engine 'passport-engine.exe'))) {
+    & (Join-Path $root 'engine\build.ps1')
+}
 
 if (-not (Test-Path -LiteralPath $python)) {
     python -m venv $venv
