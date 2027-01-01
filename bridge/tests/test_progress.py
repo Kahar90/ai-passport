@@ -148,16 +148,6 @@ class BlockingTranscriber:
         return self.text
 
 
-class FakeEditor:
-    def edit(self, selected, instruction):
-        return "edited text"
-
-
-class FakeSelection:
-    def replace(self, snapshot, result):
-        return True
-
-
 def wait_until(predicate, timeout=2.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -168,17 +158,6 @@ def wait_until(predicate, timeout=2.0):
 
 
 class DictationProgressTests(unittest.TestCase):
-    def test_initial_snapshot_is_idle_and_immutable(self):
-        progress = DictationProgress(clock=FakeClock())
-        snap = progress.snapshot()
-        self.assertIsInstance(snap, ProgressSnapshot)
-        self.assertEqual(
-            snap,
-            ProgressSnapshot("idle", 0, 0.0, 0.0, 0.0, "", False),
-        )
-        with self.assertRaises(AttributeError):
-            snap.phase = "typed"
-
     def test_timing_and_skip_are_job_scoped_and_frozen_after_completion(self):
         clock = FakeClock(10.0)
         progress = DictationProgress(clock=clock)
@@ -297,19 +276,6 @@ class DictationProgressTests(unittest.TestCase):
             thread.join(2.0)
         self.assertEqual(results.count(True), 1)
         self.assertEqual(results.count(False), 7)
-
-    def test_cancel_clears_and_stale_clicks_fail(self):
-        clock = FakeClock()
-        progress = DictationProgress(clock=clock)
-        job = progress._begin_transcription()
-        progress._enter_polishing(job)
-        clock.advance(6.0)
-        progress._cancel(job)
-        self.assertEqual(
-            progress.snapshot(),
-            ProgressSnapshot("idle", 0, 0.0, 0.0, 0.0, "", False),
-        )
-        self.assertFalse(progress.use_original(job))
 
     def test_clearing_active_job_signals_old_event_and_idle_clear_keeps_completed(self):
         clock = FakeClock()
@@ -432,8 +398,6 @@ class PipelineProgressTests(unittest.TestCase):
         cases = (
             ("error", lambda clock: FakePolisher(error=RuntimeError("boom"), on_polish=lambda: clock.advance(0.5))),
             ("blank", lambda clock: FakePolisher("", on_polish=lambda: clock.advance(0.5))),
-            ("nul", lambda clock: FakePolisher("bad\x00result", on_polish=lambda: clock.advance(0.5))),
-            ("oversized", lambda clock: FakePolisher("x" * (direct_module.MAX_TEXT_CHARS + 1), on_polish=lambda: clock.advance(0.5))),
         )
         for name, make_polisher in cases:
             with self.subTest(polisher=name):

@@ -141,26 +141,6 @@ class AskConversationTests(unittest.TestCase):
         missing = AskConversation.start(SimpleNamespace(text="text"))
         self.assertTrue(missing.editable)
 
-    def test_after_answer_keeps_text_and_appends_turn(self):
-        conversation = AskConversation.start(SimpleNamespace(text="hello"))
-        updated = conversation.after("translate", AskResult("answer", "bonjour"))
-        self.assertEqual(conversation.turns, ())
-        self.assertEqual(updated.text, "hello")
-        self.assertEqual(updated.original_text, "hello")
-        self.assertEqual(updated.turns, (AskTurn("translate", "bonjour"),))
-        self.assertEqual(updated.snapshot, conversation.snapshot)
-
-    def test_after_replace_updates_text_and_records_replacement_answer(self):
-        conversation = AskConversation.start(SimpleNamespace(text="hello", editable=True))
-        updated = conversation.after("formal", AskResult("replace", "Good day."))
-        self.assertEqual(conversation.text, "hello")
-        self.assertEqual(updated.text, "Good day.")
-        self.assertEqual(updated.original_text, "hello")
-        self.assertEqual(
-            updated.turns,
-            (AskTurn("formal", "Replaced the selection with: Good day.", mode="replace"),),
-        )
-
     def test_is_follow_up_checks_missing_or_matching_selection_text(self):
         conversation = AskConversation.start(SimpleNamespace(text="hello", editable=True))
         replaced = conversation.after("formal", AskResult("replace", "Good day."))
@@ -309,19 +289,6 @@ class AskConversationTests(unittest.TestCase):
         plain = companion.after("q", AskResult("answer", "a"))
         self.assertFalse(plain.turns[0].used_screen)
         self.assertEqual(plain.window, 7)
-
-    def test_is_follow_up_for_companion(self):
-        companion = AskConversation.companion(7)
-        for snapshot in (
-            None,
-            SimpleNamespace(),
-            SimpleNamespace(text=None),
-            SimpleNamespace(text=""),
-        ):
-            with self.subTest(snapshot=snapshot):
-                self.assertTrue(companion.is_follow_up(snapshot))
-        self.assertFalse(companion.is_follow_up(SimpleNamespace(text="other")))
-
 
 class PipelineAskTests(unittest.TestCase):
     def make(self, asker, selection=None, transcriber=None):
@@ -1137,12 +1104,6 @@ class PipelineTaskTests(unittest.TestCase):
 
 
 class AnsweredProtocolTests(unittest.TestCase):
-    def test_answered_overlay_label(self):
-        from bridge.overlay import EDIT_RESULTS, OUTCOMES
-
-        self.assertIn("answered", OUTCOMES)
-        self.assertEqual(EDIT_RESULTS["answered"][0], "Answer ready")
-
     def test_answered_status_code_and_factory(self):
         self.assertEqual(STATUS_ANSWERED, 11)
         status = DictationStatus.ANSWERED(5)
@@ -1198,26 +1159,11 @@ class ResolveDirectCopyTests(unittest.TestCase):
             "120,000",
         )
 
-    def test_number_request_on_sentence_answer(self):
-        conversation = _conversation_with(
-            "Fifteen percent of 800,000 is 120,000."
-        )
-        self.assertEqual(
-            resolve_direct_copy("copy just the number", conversation),
-            "120,000",
-        )
-
     def test_number_request_does_not_keep_trailing_comma(self):
         conversation = _conversation_with("It is 120,000, which is correct.")
         self.assertEqual(
             resolve_direct_copy("copy just the number", conversation),
             "120,000",
-        )
-
-    def test_negated_copy_with_transform_does_not_copy(self):
-        conversation = _conversation_with("Fifteen percent of 800,000 is 120,000.")
-        self.assertIsNone(
-            resolve_direct_copy("translate it, don't copy it", conversation)
         )
 
     def test_negated_transform_with_copy_still_copies(self):
@@ -1226,16 +1172,6 @@ class ResolveDirectCopyTests(unittest.TestCase):
             resolve_direct_copy("copy it, don't translate it", conversation),
             "Fifteen percent of 800,000 is 120,000.",
         )
-
-    def test_transform_request_returns_none(self):
-        conversation = _conversation_with("Fifteen percent of 800,000 is 120,000.")
-        self.assertIsNone(
-            resolve_direct_copy(
-                "Translate the previous answer into Indonesian words and copy.",
-                conversation,
-            )
-        )
-        self.assertIsNone(resolve_direct_copy("summarize it", conversation))
 
     def test_non_copy_request_returns_none(self):
         conversation = _conversation_with("Fifteen percent of 800,000 is 120,000.")

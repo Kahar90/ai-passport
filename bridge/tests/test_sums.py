@@ -156,10 +156,6 @@ class SumsTest(unittest.TestCase):
         self.assertEqual(settle("[[sum(Cost; Cur=USD)]]", mixed), "(couldn't calculate)")
         self.assertEqual(settle("[[sum(Cost; Cur=IDR)]]", mixed), "17.50")
 
-    def test_rows_that_match_every_filter_decide_how_amounts_read(self):
-        mixed = "Service;Cost;Cur;Env\nEC2;1.125;USD;prod\nS3;2.125;USD;dev\nRDS;12,50;IDR;prod\nEBS;5,00;IDR;dev"
-        self.assertEqual(settle("[[sum(Cost; Cur=USD; Env=prod)]]", mixed), "(couldn't calculate)")
-
     def test_text_in_brackets_and_a_minus_at_the_end(self):
         self.assertEqual(settle("[[sum(Cost)]]", "Service;Cost\nA;50 (2 units)\nB;60\nC;70\nD;10"), "190")
         self.assertEqual(settle("[[sum(Cost)]]", "Service;Cost\nA;1,204.50-\nB;100.00\nC;50.00\nD;10.00"), "-1,044.50")

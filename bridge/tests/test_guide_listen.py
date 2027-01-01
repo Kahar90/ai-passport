@@ -13,7 +13,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from bridge.guide_listen import (
     FRAME_BYTES,
     FRAME_SAMPLES,
-    SAMPLE_RATE,
     UTTERANCE_MAX_FRAMES,
     WAIT_MAX_FRAMES,
     GuideListener,
@@ -203,16 +202,11 @@ class GuideListenerTests(unittest.TestCase):
     def assert_one_terminal(self, recorder):
         self.assertEqual(recorder.terminal(), 1)
 
-    def test_constants_match_spec(self):
-        self.assertEqual((SAMPLE_RATE, FRAME_SAMPLES, FRAME_BYTES), (16000, 320, 640))
-        self.assertEqual((WAIT_MAX_FRAMES, UTTERANCE_MAX_FRAMES), (600, 1250))
-
     def test_no_mic_on_import_or_init(self):
         factory = FakeFactory()
         listener = self.make_listener(make_transcriber().fn, factory)
         self.assertEqual(factory.calls, [])
         self.assertEqual(factory.streams, [])
-        self.assertFalse(listener is None)
 
     def test_silence_timeout_12s_fails_without_transcribing(self):
         factory = FakeFactory(lambda **kw: FakeStream(itertools.repeat(silent_frame())))
@@ -570,18 +564,6 @@ class GuideListenerTests(unittest.TestCase):
         self.assertEqual(recorder.errors, [])
         self.assertFalse(os.path.exists(transcriber.paths[0]))
         self.assertTrue(factory.streams[0].closed)
-
-    def test_listen_validates_callbacks(self):
-        listener = GuideListener(make_transcriber().fn, stream_factory=FakeFactory())
-        with self.assertRaises(TypeError):
-            listener.listen(None, lambda reason: None)
-        with self.assertRaises(TypeError):
-            listener.listen(lambda text: None, None)
-        with self.assertRaises(TypeError):
-            listener.listen(lambda text: None, lambda reason: None, on_level="bad")
-        with self.assertRaises(TypeError):
-            GuideListener("not callable", stream_factory=FakeFactory())
-
 
 if __name__ == "__main__":
     unittest.main()

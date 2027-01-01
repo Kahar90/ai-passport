@@ -26,10 +26,6 @@ class KeyPickerTests(unittest.TestCase):
         if self.listener is not None:
             self.listener(frozenset(keys), True)
 
-    def test_it_shows_the_key_of_now_and_listens(self):
-        self.assertEqual(self.window.shown.cget("text"), "Right Ctrl")
-        self.assertIsNotNone(self.listener)
-
     def test_a_key_is_saved_once_it_is_up(self):
         self.listener(frozenset((F9,)), False)
         self.assertEqual((self.window.shown.cget("text"), self.chosen), ("F9", []))

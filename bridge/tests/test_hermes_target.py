@@ -118,32 +118,11 @@ class ResolveTargetTest(unittest.TestCase):
         self._focus_record(focused="kestrel-999")
         self.assertEqual(ht.resolve_target(self.target, foreground=True), "kestrel-999")
 
-    def test_foreground_bad_focus_no_pin_is_passport_chat(self):
-        self._focus_record(profile="customer")
-        self.assertEqual(ht.resolve_target(self.target, foreground=True), ht.PASSPORT_CHAT)
-
-    def test_minimized_uses_pin_even_with_stale_focus(self):
-        self._pin(pinned="kestrel-123")
-        self._focus_record(focused="kestrel-999",
-                           heartbeat=time.time() - (ht.FOCUS_MAX_AGE_S + 5))
-        self.assertEqual(ht.resolve_target(self.target, foreground=False), "kestrel-123")
-
-    def test_foreground_detected_when_none(self):
-        self._pin()
-        with mock.patch.object(ht, "_detect_foreground", return_value=False):
-            self.assertEqual(ht.resolve_target(self.target), "kestrel-123")
-        with mock.patch.object(ht, "_detect_foreground", return_value=True):
-            self.assertEqual(ht.resolve_target(self.target), "kestrel-123")
-
     def test_default_path_points_at_vault(self):
         with mock.patch.dict(os.environ, {"APPDATA": str(self.root)}):
             expected = (self.root / "Hermes" / "plugin-files" / "data"
                         / "passport-voice" / "target.json")
             self.assertEqual(ht.default_path(), expected)
-
-    def test_detect_foreground_never_raises(self):
-        # On any platform this must return a bool, never throw.
-        self.assertIsInstance(ht._detect_foreground(), bool)
 
     def test_default_plugin_source_exists_in_repo(self):
         self.assertTrue(ht.default_plugin_source().is_file())

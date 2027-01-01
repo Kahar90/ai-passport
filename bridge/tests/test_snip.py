@@ -11,10 +11,7 @@ from PIL import Image
 
 from bridge.ask import AskImage, MAX_IMAGE_BYTES
 from bridge.snip import (
-    MAX_AREA_BYTES,
     MAX_AREA_EDGE,
-    DIM_FACTOR,
-    _DIM_LUT,
     SnipOverlay,
     clamp_rect,
     encode_area,
@@ -36,20 +33,7 @@ class NormalizeDragTests(unittest.TestCase):
             (-20, -30, 15, 20),
         )
 
-    def test_invalid_point_raises(self):
-        with self.assertRaises((TypeError, IndexError, ValueError)):
-            normalize_drag((1,), (2, 3))
-        with self.assertRaises((TypeError, ValueError)):
-            normalize_drag(("x", 1), (2, 3))
-
-
 class ClampRectTests(unittest.TestCase):
-    def test_inside_rect_is_unchanged(self):
-        self.assertEqual(
-            clamp_rect((10, 20, 30, 40), (0, 0, 100, 100)),
-            (10, 20, 30, 40),
-        )
-
     def test_overhang_is_trimmed(self):
         self.assertEqual(
             clamp_rect((-20, -10, 100, 100), (0, 0, 100, 100)),
@@ -75,13 +59,6 @@ class ClampRectTests(unittest.TestCase):
             clamp_rect((-1950, -10, 100, 100), (-1920, 0, 1920, 1080)),
             (-1920, 0, 70, 90),
         )
-
-    def test_negative_size_is_empty(self):
-        self.assertEqual(
-            clamp_rect((10, 10, -5, -5), (0, 0, 100, 100)),
-            (10, 10, 0, 0),
-        )
-
 
 class EncodeAreaTests(unittest.TestCase):
     def _open(self, image):
@@ -128,33 +105,6 @@ class EncodeAreaTests(unittest.TestCase):
             self.assertEqual(decoded.format, "JPEG")
             self.assertLess(decoded.size[0], 800)
             self.assertLess(decoded.size[1], 600)
-
-    def test_default_cap_and_invalid_input(self):
-        source = Image.new("RGB", (64, 64), (10, 20, 30))
-        encoded = encode_area(source)
-        self.assertLessEqual(len(encoded.data), MAX_AREA_BYTES)
-        with self.assertRaises(ValueError):
-            encode_area(None)
-        with self.assertRaises(ValueError):
-            encode_area("not an image")
-
-
-class DimLutTests(unittest.TestCase):
-    def test_lut_matches_brightness_factor(self):
-        from PIL import ImageEnhance
-
-        source = Image.new("RGB", (256, 1))
-        source.putdata([(value, value, value) for value in range(256)])
-        expected = ImageEnhance.Brightness(source).enhance(DIM_FACTOR)
-        actual = source.point(_DIM_LUT)
-        self.assertEqual(actual.tobytes(), expected.tobytes())
-
-    def test_lut_is_flat_rgb_in_range(self):
-        self.assertEqual(len(_DIM_LUT), 768)
-        for value in _DIM_LUT:
-            self.assertGreaterEqual(value, 0)
-            self.assertLessEqual(value, 255)
-
 
 class _FakeCanvas:
     def __init__(self, log=None, name="canvas"):

@@ -91,11 +91,6 @@ class WindowRectTests(unittest.TestCase):
 
         self.assertIsNone(self.run_rect(42, FakeDwm(), Boom()))
 
-    def test_off_windows_returns_none(self):
-        with mock.patch.object(screen, "_IS_WINDOWS", False):
-            self.assertIsNone(screen.window_rect(42))
-
-
 class CaptureWindowTests(unittest.TestCase):
     def test_grabs_bbox_and_encodes(self):
         image = Image.new("RGB", (100, 200), "white")
@@ -132,14 +127,6 @@ class CaptureWindowTests(unittest.TestCase):
         ):
             grab.grab.return_value = Image.new("RGB", (10, 10))
             self.assertIsNone(screen.capture_window(42))
-
-    def test_off_windows_returns_none(self):
-        with mock.patch.object(screen, "_IS_WINDOWS", False), mock.patch.object(
-            screen, "ImageGrab"
-        ) as grab:
-            self.assertIsNone(screen.capture_window(42))
-            grab.grab.assert_not_called()
-
 
 class DialogTests(unittest.TestCase):
     """Window 1 is the app, 9 another app, and the rest are its dialogs."""

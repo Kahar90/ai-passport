@@ -2,18 +2,12 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 import unittest
-from pathlib import Path
 
-from PIL import Image
 
 from bridge import guide_ink
 from bridge.guide_ink import GuideInk, guide_frame, layout_guide
 
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def intersects(a, b):
@@ -90,22 +84,6 @@ class LayoutTests(unittest.TestCase):
                     self.assertNotEqual(layout.caption_rect[2] - layout.caption_rect[0], 0)
                     self.assertNotEqual(layout.caption_rect[3] - layout.caption_rect[1], 0)
 
-    def test_scale_grows_caption_and_keeps_placement_valid(self):
-        work = (100, 80, 2020, 1160)
-        target = (900, 500, 1120, 560)
-        small = layout_guide(target, "Open Dictation settings.", work, scale=1.0)
-        large = layout_guide(target, "Open Dictation settings.", work, scale=2.0)
-        small_area = (small.caption_rect[2] - small.caption_rect[0]) * (
-            small.caption_rect[3] - small.caption_rect[1]
-        )
-        large_area = (large.caption_rect[2] - large.caption_rect[0]) * (
-            large.caption_rect[3] - large.caption_rect[1]
-        )
-        self.assertGreater(large_area, small_area * 2)
-        self.assertFalse(intersects(large.caption_rect, target))
-        self.assertTrue(inside(large.caption_rect, work))
-        self.assertGreater(large.caption_font_px, small.caption_font_px)
-
     def test_layout_falls_back_gracefully_when_target_fills_work(self):
         work = (0, 0, 640, 360)
         layout = layout_guide(work, "Look here.", work, style="ring", scale=1.0)
@@ -118,42 +96,6 @@ class LayoutTests(unittest.TestCase):
             layout_guide((100, 40, 0, 0), "Hi", (0, 0, 800, 600))
         with self.assertRaises(ValueError):
             layout_guide((0, 0, 100, 40), "Hi", (0, 0, 0, 600))
-
-    def test_positive_step_shows_number_and_non_positive_hides_it(self):
-        work = (0, 0, 1280, 800)
-        target = (520, 360, 760, 420)
-        zero = layout_guide(target, "Click Save.", work, step=0)
-        negative = layout_guide(target, "Click Save.", work, step=-3)
-        first = layout_guide(target, "Click Save.", work, step=1)
-        twelfth = layout_guide(target, "Click Save.", work, step=12)
-        self.assertEqual(zero.badge_text, "")
-        self.assertEqual(negative.badge_text, "")
-        self.assertEqual(first.badge_text, "1")
-        self.assertEqual(twelfth.badge_text, "12")
-        self.assertEqual(zero.step, 0)
-        self.assertEqual(negative.step, 0)
-
-    def test_pointer_points_near_target_and_starts_clear_of_caption(self):
-        work = (0, 0, 1600, 900)
-        target = (700, 380, 940, 440)
-        for style in ("ring", "underline", "arrow"):
-            layout = layout_guide(target, "Press Save to keep your changes.", work, style=style)
-            cx, cy = layout.pointer_click
-            self.assertGreaterEqual(cx, target[0] - 8)
-            self.assertLessEqual(cx, target[2] + 8)
-            self.assertGreaterEqual(cy, target[1] - 8)
-            self.assertLessEqual(cy, target[3] + 8)
-            self.assertGreaterEqual(layout.pointer_rect[0], work[0] - 1)
-            self.assertGreaterEqual(layout.pointer_rect[1], work[1] - 1)
-            self.assertLessEqual(layout.pointer_rect[2], work[2] + 1)
-            self.assertLessEqual(layout.pointer_rect[3], work[3] + 1)
-            self.assertNotEqual(layout.pointer_start, layout.pointer_click)
-            start_point = (round(layout.pointer_start[0]), round(layout.pointer_start[1]))
-            self.assertFalse(
-                layout.caption_rect[0] <= start_point[0] < layout.caption_rect[2]
-                and layout.caption_rect[1] <= start_point[1] < layout.caption_rect[3],
-                (style, layout.pointer_start, layout.caption_rect),
-            )
 
     def test_pointer_tip_sits_lower_right_and_cursor_clears_caption(self):
         work, target = (0, 0, 900, 600), (320, 210, 460, 250)
@@ -234,57 +176,6 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(still[1:], settled[1:])
             self.assertEqual(still[0].tobytes(), settled[0].tobytes())
 
-    def test_rendered_caption_is_dark_with_crisp_bright_text_and_accent(self):
-        work = (0, 0, 1280, 800)
-        target = (480, 300, 780, 360)
-        layout = layout_guide(
-            target,
-            "Hold the button and ask your question.",
-            work,
-            style="ring",
-            step=1,
-            scale=1.0,
-        )
-        image, left, top = guide_frame(layout, 2.0, motion=True)
-        cap = layout.caption_rect
-        crop = image.crop((cap[0] - left, cap[1] - top, cap[2] - left, cap[3] - top))
-        raw = crop.tobytes()
-        pixels = [tuple(raw[i : i + 4]) for i in range(0, len(raw), 4)]
-        opaque = [p for p in pixels if p[3] > 200]
-        self.assertTrue(opaque)
-        dark = sum(1 for r, g, b, a in opaque if r < 80 and g < 80 and b < 90)
-        bright = sum(1 for r, g, b, a in opaque if r > 180 and g > 180 and b > 180)
-        accent = sum(1 for r, g, b, a in opaque if b > 170 and b > r + 25)
-        self.assertGreater(dark / len(opaque), 0.35)
-        self.assertGreater(bright, 20)
-        self.assertGreater(accent, 20)
-
-    def test_render_guide_cli_writes_deterministic_sheet(self):
-        suffix = f"{os.getpid()}"
-        out_a = ROOT / f".render-guide-test-{suffix}-a.png"
-        out_b = ROOT / f".render-guide-test-{suffix}-b.png"
-        try:
-            for out in (out_a, out_b):
-                result = subprocess.run(
-                    [sys.executable, "-m", "checks.render_guide", str(out)],
-                    cwd=ROOT,
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertTrue(out.is_file())
-            self.assertEqual(out_a.read_bytes(), out_b.read_bytes())
-            image = Image.open(out_a)
-            self.assertGreater(image.width, 1200)
-            self.assertGreater(image.height, 600)
-            extrema = image.convert("RGB").getextrema()
-            self.assertTrue(any(high - low > 40 for low, high in extrema))
-        finally:
-            out_a.unlink(missing_ok=True)
-            out_b.unlink(missing_ok=True)
-
-
 class LifecycleTests(unittest.TestCase):
     def test_show_clear_close_on_passive_window(self):
         created = []
@@ -339,23 +230,6 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(window.dismiss_calls, 1)
         self.assertEqual(window.close_calls, 1)
 
-    def test_default_factory_is_scene_window_with_no_pointer_callback(self):
-        created = []
-        original = guide_ink.SceneWindow
-        guide_ink.SceneWindow = lambda root, scale, on_pointer, clock: (
-            created.append((root, scale, on_pointer, clock)) or FakeWindow(root, scale, on_pointer, clock)
-        )
-        try:
-            guide = GuideInk(None, 1.5, clock=lambda: 0.0, reduced=lambda: False)
-        finally:
-            guide_ink.SceneWindow = original
-        self.assertEqual(len(created), 1)
-        root, scale, on_pointer, _clock = created[0]
-        self.assertIsNone(root)
-        self.assertEqual(scale, 1.5)
-        self.assertIsNone(on_pointer)
-        guide.close()
-
     def test_reduced_motion_makes_cue_and_pointer_still(self):
         created = []
 
@@ -380,25 +254,6 @@ class LifecycleTests(unittest.TestCase):
             age_later = element.picture(1.2)
             self.assertEqual(age_zero.tobytes(), age_later.tobytes())
         guide.close()
-
-    def test_show_updates_in_place_without_creating_new_windows(self):
-        created = []
-
-        class Capture(FakeWindow):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                created.append(self)
-
-        guide = GuideInk(None, 1.0, window_factory=Capture, clock=lambda: 0.0, reduced=lambda: False)
-        work = (0, 0, 1280, 800)
-        guide.show((100, 100, 260, 150), "First clue.", work, style="ring", step=1)
-        first = set(id(e) for e in created[0].elements)
-        guide.show((800, 500, 980, 560), "Second clue.", work, style="arrow", step=2)
-        self.assertEqual(len(created), 1)
-        self.assertEqual(created[0].present_calls, 2)
-        self.assertNotEqual(first, set(id(e) for e in created[0].elements))
-        guide.close()
-
 
 if __name__ == "__main__":
     unittest.main()

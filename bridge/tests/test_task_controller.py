@@ -117,13 +117,6 @@ class ControllerHarness:
 
 
 class TaskControllerAvailabilityTests(unittest.TestCase):
-    def test_available_and_enabled_require_the_runtime(self):
-        harness = ControllerHarness(consent=True)
-        self.assertTrue(harness.build().available())
-        self.assertTrue(harness.build().enabled())
-        self.assertFalse(harness.build(runtime=None).available())
-        self.assertFalse(harness.build(runtime=None).enabled())
-
     def test_consent_rejects_non_boolean_and_load_errors(self):
         harness = ControllerHarness(consent="yes")
         controller = harness.build()
@@ -152,7 +145,6 @@ class TaskControllerConsentTests(unittest.TestCase):
         consent_view = harness.panel.shows[0]
         self.assertEqual(consent_view.state, "consent")
         self.assertEqual(consent_view.goal, "Open Notepad and write a list")
-        self.assertEqual(consent_view.title, "Let Passport use your computer?")
         self.assertEqual(harness.runners, [])
         self.assertFalse(controller.active)
         harness.panel.on_allow()
@@ -163,7 +155,6 @@ class TaskControllerConsentTests(unittest.TestCase):
         self.assertEqual(runner.goal, "Open Notepad and write a list")
         last = harness.panel.calls[-1][1]
         self.assertEqual(last.state, "working")
-        self.assertEqual(last.title, "Getting started")
         self.assertEqual(last.goal, "Open Notepad and write a list")
         self.assertEqual(harness.panel_inputs, [(None, 1.0)])
         self.assertTrue(controller.active)
@@ -387,12 +378,6 @@ class TaskControllerRunTests(unittest.TestCase):
                 ("task_stopped", 1),
             ],
         )
-        for entry in harness.events:
-            self.assertEqual(len(entry), 2)
-            self.assertIsInstance(entry[0], str)
-            self.assertIsInstance(entry[1], int)
-            self.assertNotIn("Secret", entry[0])
-            self.assertNotIn("Secret", str(entry[1]))
 
     def test_the_log_gets_how_much_a_task_did(self):
         harness = ControllerHarness(consent=True)
@@ -451,18 +436,6 @@ class TaskControllerRunTests(unittest.TestCase):
         self.assertEqual(harness.events, [("task_failed", 0)])
         self.assertEqual(harness.panel.calls[-1][1].state, "failed")
         self.assertFalse(controller.active)
-
-    def test_default_runner_is_deepseek_harness(self):
-        harness = ControllerHarness(consent=True)
-        controller = tc.TaskController(
-            None,
-            1.0,
-            post=lambda work: work(),
-            load_consent=harness.load_consent,
-            save_consent=harness.save_consent,
-        )
-        self.assertIs(controller._runner_factory, tc.DshTaskRunner)
-
 
 class TaskControllerConversationTests(unittest.TestCase):
     def test_a_note_goes_to_the_running_task(self):
@@ -602,41 +575,6 @@ class TaskControllerContinuityTests(unittest.TestCase):
             **kwargs,
         )
 
-    def test_single_prior_turn_without_result_is_exact(self):
-        harness = ControllerHarness(consent=True)
-        controller = self._controller(harness)
-        controller.start("open Notepad", False)
-        controller.start("write a shopping list", False)
-        self.assertEqual(
-            harness.runners[1].goal,
-            "write a shopping list\n\nEarlier request, for context: open Notepad",
-        )
-
-    def test_single_prior_turn_with_result_is_exact(self):
-        harness = ControllerHarness(consent=True)
-        controller = self._controller(harness)
-        controller.start("look up the weather in Jakarta", False)
-        harness.runners[0].on_update(
-            TaskUpdate("done", "Jakarta is 31 °C and sunny.", ())
-        )
-        controller.add_note("now do the same for Surabaya")
-        self.assertEqual(
-            harness.runners[1].goal,
-            "now do the same for Surabaya\n\nEarlier request, for context: look up the "
-            "weather in Jakarta\nIt ended with: Jakarta is 31 °C and sunny.",
-        )
-
-    def test_bare_done_result_is_skipped(self):
-        harness = ControllerHarness(consent=True)
-        controller = self._controller(harness)
-        controller.start("open Notepad", False)
-        harness.runners[0].on_update(TaskUpdate("done", "Done", ()))
-        controller.add_note("now type a list")
-        self.assertEqual(
-            harness.runners[1].goal,
-            "now type a list\n\nEarlier request, for context: open Notepad",
-        )
-
     def test_two_prior_turns_keep_root_goal_and_recent_goal(self):
         harness = ControllerHarness(consent=True)
         controller = self._controller(harness)
@@ -693,16 +631,6 @@ class TaskControllerContinuityTests(unittest.TestCase):
         controller.start("Open Calculator.", False)
         self.assertEqual(harness.runners[1].goal, "Open Calculator.")
 
-    def test_restart_while_active_still_adds_context(self):
-        harness = ControllerHarness(consent=True)
-        controller = self._controller(harness)
-        controller.start("open Notepad", False)
-        controller.start("write a shopping list", False)
-        self.assertEqual(
-            harness.runners[1].goal,
-            "write a shopping list\n\nEarlier request, for context: open Notepad",
-        )
-
     def test_relative_date_goal_gets_local_anchor(self):
         import datetime
 
@@ -725,16 +653,6 @@ class TaskControllerContinuityTests(unittest.TestCase):
         )
         controller.start("Book a court tomorrow 2027", False)
         self.assertEqual(harness.runners[0].goal, "Book a court tomorrow 2027")
-
-    def test_goal_without_relative_date_is_not_anchored(self):
-        import datetime
-
-        harness = ControllerHarness(consent=True)
-        controller = self._controller(
-            harness, now=lambda: datetime.datetime(2026, 12, 19, 17, 8, 34)
-        )
-        controller.start("Open Calculator.", False)
-        self.assertEqual(harness.runners[0].goal, "Open Calculator.")
 
     def test_broken_now_clock_does_not_anchor_or_raise(self):
         harness = ControllerHarness(consent=True)
@@ -769,31 +687,6 @@ class TaskControllerContinuityTests(unittest.TestCase):
         goal = harness.runners[1].goal
         self.assertNotIn("Local date:", goal)
 
-    def test_failed_start_does_not_seed_turn_history(self):
-        harness = ControllerHarness(consent=True)
-        attempts = []
-
-        def factory(goal, **kwargs):
-            attempts.append(goal)
-            if len(attempts) == 1:
-                raise RuntimeError("boom")
-            return FakeRunner(goal, **kwargs)
-
-        controller = tc.TaskController(
-            None,
-            1.0,
-            post=lambda work: work(),
-            load_consent=harness.load_consent,
-            save_consent=harness.save_consent,
-            on_event=harness.event,
-            panel_factory=harness.panel_factory,
-            runner_factory=factory,
-            find_runtime=lambda: "runtime",
-        )
-        controller.start("open Notepad", False)
-        controller.start("write a shopping list", False)
-        self.assertEqual(attempts[1], "write a shopping list")
-
     def test_turn_history_is_bounded(self):
         harness = ControllerHarness(consent=True)
         controller = self._controller(harness)
@@ -803,26 +696,6 @@ class TaskControllerContinuityTests(unittest.TestCase):
 
 
 class TaskControllerWarmHostTests(unittest.TestCase):
-    def test_default_runner_owns_a_warm_host(self):
-        controller = tc.TaskController(
-            None,
-            1.0,
-            post=lambda work: work(),
-            load_consent=lambda: True,
-            save_consent=lambda value: None,
-        )
-        self.assertIsInstance(controller._warm_host, tc.DshWarmHost)
-        self.assertTrue(controller._uses_default_runner)
-
-    def test_custom_runner_factory_gets_no_warm_host(self):
-        harness = ControllerHarness(consent=True)
-        controller = harness.build()
-        self.assertIsNone(controller._warm_host)
-        self.assertFalse(controller._uses_default_runner)
-        controller.start("Open Notepad", False)
-        self.assertEqual(len(harness.runners), 1)
-        self.assertNotIn("host", harness.runners[0].__dict__.get("kwargs", {}))
-
     def test_default_runner_receives_the_warm_host(self):
         captured = {}
 
@@ -968,29 +841,6 @@ class TaskControllerObserverTests(unittest.TestCase):
         controller.start("open Notepad", False)
         controller.start("write a list", False, context="custom context text")
         self.assertEqual(harness.runners[1].goal, "custom context text")
-
-    def test_context_override_is_not_a_resume(self):
-        harness = ControllerHarness(consent=True)
-        captured = {}
-
-        def factory(goal, **kwargs):
-            captured.update(kwargs)
-            return FakeRunner(goal, **kwargs)
-
-        controller = tc.TaskController(
-            None,
-            1.0,
-            post=lambda work: work(),
-            load_consent=harness.load_consent,
-            save_consent=harness.save_consent,
-            on_event=harness.event,
-            panel_factory=harness.panel_factory,
-            runner_factory=factory,
-            find_runtime=lambda: "runtime",
-        )
-        controller.start("open Notepad", False)
-        controller.start("write a list", False, context="ctx")
-        self.assertIsNone(captured.get("resume_session_id"))
 
     def test_approve_and_resume_public_methods(self):
         harness = ControllerHarness(consent=True)

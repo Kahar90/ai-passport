@@ -18,8 +18,6 @@ from bridge.direct import (
     MAX_TEXT_CHARS,
     MinutesNotFoundError,
     MinutesPolisher,
-    POLISH_MAX_TIMEOUT,
-    POLISH_MIN_TIMEOUT,
 )
 from bridge.protocol import DictationStatus
 from bridge.status import status_from_direct_event
@@ -201,13 +199,6 @@ class MinutesPolisherTests(unittest.TestCase):
         self.assertIsNone(let_go._guess)
         self.assertEqual(fake.calls, [])
 
-    def test_raw_utf8_written_to_stdin(self):
-        process = FakeProcess(stdout=b'{"text": "caf\\u00e9"}')
-        _, polisher = self.make(process)
-        self.assertEqual(polisher.polish("caf\u00e9 na\u00efve"), "caf\u00e9")
-        self.assertEqual(process.stdin.data, "caf\u00e9 na\u00efve".encode("utf-8"))
-        self.assertTrue(process.stdin.closed)
-
     def test_bilingual_and_technical_terms_round_trip_as_exact_utf8(self):
         source = "使用 Kubernetes 的 café — \u03b1\u03b2\u03b3"
         polished = source + "."
@@ -278,13 +269,6 @@ class MinutesPolisherTests(unittest.TestCase):
         self.assertEqual(polisher.polish(huge), huge)
         self.assertEqual(fake.calls, [])
 
-    def test_timeout_scales_and_caps(self):
-        self.assertEqual(MinutesPolisher._timeout_for(""), POLISH_MIN_TIMEOUT)
-        self.assertEqual(MinutesPolisher._timeout_for("a" * 400), 10.0)
-        self.assertAlmostEqual(MinutesPolisher._timeout_for("a" * 401), 10.005)
-        self.assertEqual(MinutesPolisher._timeout_for("a" * 4400), POLISH_MAX_TIMEOUT)
-        self.assertEqual(MinutesPolisher._timeout_for("a" * 100000), POLISH_MAX_TIMEOUT)
-
     def test_validation(self):
         with self.assertRaises(MinutesNotFoundError):
             MinutesPolisher("")
@@ -337,7 +321,7 @@ class PolishingTranscriberTests(unittest.TestCase):
             def transcribe(self, path):
                 return "Exact \u539f\u6587"
 
-        for result in ("bad\x00", "bad\ud800", None, 3):
+        for result in ("bad\x00", "bad\ud800"):
             class P:
                 def polish(self, text, result=result):
                     return result

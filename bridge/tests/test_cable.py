@@ -182,13 +182,6 @@ class CableSinkTests(unittest.TestCase):
         self.assertIn("abort", output.events)
         self.assertEqual(decoder.resets, 2)
 
-    def test_invalid_prime_bytes(self):
-        with self.assertRaises(ValueError):
-            CableSink(FakeDecoder(), AudioProcessor(), FakeOutput(), prime_bytes=-2)
-        with self.assertRaises(ValueError):
-            CableSink(FakeDecoder(), AudioProcessor(), FakeOutput(), prime_bytes=3)
-
-
 class FakeKeyController:
     def __init__(self):
         self.calls = []

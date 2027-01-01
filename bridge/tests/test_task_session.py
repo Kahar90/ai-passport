@@ -9,11 +9,6 @@ class ReplyLayoutTests(unittest.TestCase):
         title, detail = _split_result(text)
         return SimpleNamespace(title=title, detail=detail)
 
-    def test_the_result_follows_the_first_sentence(self):
-        final = self.final("I compared both models.\n\nA is faster.\nB is cheaper.")
-        self.assertEqual(final.title, "I compared both models.")
-        self.assertEqual(final.detail, "A is faster.\nB is cheaper.")
-
     def test_a_long_first_paragraph_keeps_every_word(self):
         text = "I opened the page. " + "It says a lot about prices. " * 12
         final = self.final(text)

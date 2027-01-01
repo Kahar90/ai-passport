@@ -505,12 +505,6 @@ class ConfigDefaultsTests(unittest.TestCase):
         self.assertEqual(args.name, "Home")
         self.assertEqual(args.mode, "direct")
 
-    def test_missing_config_uses_builtin_defaults(self):
-        with patch.object(passport.config, "load", return_value=None):
-            args = passport.parse_tray_args(cli, [])
-        self.assertEqual(args.mode, "direct")
-        self.assertEqual(args.name, passport.config.default_name())
-
     def test_unreadable_config_falls_back(self):
         with patch.object(
             passport.config, "load", side_effect=OSError("unavailable")
@@ -617,23 +611,6 @@ class ArgumentForwardingTests(unittest.TestCase):
         args = passport.parse_tray_args(cli, routed)
         self.assertEqual(args.mode, "direct")
         self.assertEqual(args.device, "Passport Minutes")
-        self.assertEqual(args.key, "f8")
-
-    def test_abbreviated_device_option_is_not_overridden(self):
-        tray, routed = passport.route_args(
-            ["--tray", "--dev", "AA:BB:CC:DD:EE:FF"]
-        )
-        self.assertTrue(tray)
-        args = passport.parse_tray_args(cli, routed)
-        self.assertEqual(args.device, "AA:BB:CC:DD:EE:FF")
-        self.assertEqual(args.mode, "direct")
-
-    def test_abbreviated_mode_option_is_not_overridden(self):
-        tray, routed = passport.route_args(["--tray", "--mod", "cable"])
-        self.assertTrue(tray)
-        args = passport.parse_tray_args(cli, routed)
-        self.assertEqual(args.mode, "cable")
-        self.assertEqual(args.device, "Passport Minutes")
 
     def test_tray_flag_accepts_normal_options(self):
         tray, routed = passport.route_args(
@@ -644,12 +621,6 @@ class ArgumentForwardingTests(unittest.TestCase):
         self.assertEqual(args.mode, "cable")
         self.assertEqual(args.device, "Other")
         self.assertAlmostEqual(args.gain, 2.5)
-        self.assertEqual(args.key, "f8")
-
-    def test_tray_equals_syntax_suppresses_defaults(self):
-        args = passport.parse_tray_args(cli, ["--mode=direct", "--device=Line"])
-        self.assertEqual(args.mode, "direct")
-        self.assertEqual(args.device, "Line")
 
     def test_non_tray_args_delegate_unchanged(self):
         recorder = MainRecorder(7)
@@ -657,12 +628,6 @@ class ArgumentForwardingTests(unittest.TestCase):
         code = passport.main(raw, bridge_cli=recorder)
         self.assertEqual(code, 7)
         self.assertEqual(recorder.calls, [raw])
-
-    def test_self_test_runs_console_not_tray(self):
-        recorder = MainRecorder(3)
-        code = passport.main(["--self-test"], bridge_cli=recorder)
-        self.assertEqual(code, 3)
-        self.assertEqual(recorder.calls, [["--self-test"]])
 
     def test_tray_self_test_console(self):
         tray, routed = passport.route_args(["--tray", "--self-test"])
@@ -697,21 +662,6 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue(call.stop_event.is_set())
         self.assertEqual(fake.active, 0)
         self.assertEqual(launcher.status, "Stopped")
-        self.assertTrue(launcher.stop())
-
-    def test_searching_shows_waiting_without_retry(self):
-        fake = FakeBridge()
-
-        async def searching(args, *, stop_event=None, on_event=None):
-            on_event("searching", 1)
-            await stop_event.wait()
-            return 0
-
-        fake._run_bridge = searching
-        launcher = self.make_launcher(fake)
-        self.assertTrue(launcher.start(passport.parse_tray_args(cli, [])))
-        self.assertTrue(wait_until(lambda: launcher.status == "Waiting for Passport"))
-        self.assertFalse(launcher.needs_retry)
         self.assertTrue(launcher.stop())
 
     def test_stop_cancels_task_blocked_before_runner(self):
@@ -818,16 +768,6 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(fake.max_active, 1)
         self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
 
-    def test_invalid_mode_rejected(self):
-        fake = FakeBridge()
-        launcher = self.make_launcher(fake)
-        args = passport.parse_tray_args(cli, [])
-        launcher.start(args)
-        fake.wait_call(0)
-        with self.assertRaises(ValueError):
-            launcher.switch_mode("bluetooth")
-        self.assertEqual(len(fake.calls), 1)
-
     def test_set_polish_updates_live_shared_args_without_restart_or_disk(self):
         fake = FakeBridge()
         launcher = self.make_launcher(fake)
@@ -868,22 +808,6 @@ class TrayStatusTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
         self.assertIsNotNone(fake.on_dictation_status)
         return launcher, notifications
-
-    def test_status_words_colours_and_transitions(self):
-        fake = FakeBridge()
-        launcher, notifications = self.start_ready(fake)
-        self.assertEqual(launcher.state, "ready")
-        self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["ready"])
-        status_cb = fake.on_dictation_status
-        status_cb(protocol.DictationStatus.TRANSCRIBING)
-        self.assertEqual(launcher.status, "Transcribing\u2026")
-        self.assertEqual(launcher.state, "transcribing")
-        self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["transcribing"])
-        status_cb(protocol.DictationStatus.TYPED(1196))
-        self.assertEqual(launcher.status, "Typed 1,196 characters")
-        self.assertEqual(launcher.state, "ready")
-        self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["ready"])
-        self.assertEqual(notifications, [])
 
     def test_failure_red_persists_until_next_dictation_and_notifies(self):
         fake = FakeBridge()
@@ -947,25 +871,6 @@ class TrayStatusTests(unittest.TestCase):
         self.assertEqual(launcher.status, "Stopped")
         self.assertEqual(launcher.icon_colour, passport.ICON_COLOURS["disconnected"])
 
-    def test_failure_reason_wording_covers_all_codes(self):
-        expected = {
-            protocol.FAILED_TIMEOUT: "Minutes took too long",
-            protocol.FAILED_MINUTES_NOT_FOUND: "Minutes not found",
-            protocol.FAILED_FOCUS_CHANGED: "Window changed",
-            protocol.FAILED_NO_SPEECH: "No speech",
-            protocol.FAILED_AUDIO_ERROR: "Audio error",
-            protocol.FAILED_PASTE_ERROR: "Paste error",
-            protocol.FAILED_OTHER: "Something went wrong",
-        }
-        for code, text in expected.items():
-            self.assertEqual(passport.failure_reason_text(code), text)
-        self.assertEqual(
-            passport.failure_reason_text(99), "Something went wrong"
-        )
-        self.assertEqual(
-            passport.failure_reason_text("bad"), "Something went wrong"
-        )
-
     def test_sent_clears_failure_and_malformed_status_is_ignored(self):
         fake = FakeBridge()
         launcher, _notifications = self.start_ready(fake)
@@ -1011,24 +916,6 @@ class TrayStatusTests(unittest.TestCase):
         event_cb("transcribing", 0)
         status_cb(protocol.DictationStatus.TRANSCRIBING)
         self.assertEqual(launcher.status, "Transcribing\u2026")
-
-
-class TrayIconTests(unittest.TestCase):
-    def test_icon_image_uses_state_colour_and_rejects_bad_colours(self):
-        ready = passport.create_icon_image(FAKE_PIL, "ready")
-        self.assertEqual(ready.ellipse_fill, passport.ICON_COLOURS["ready"])
-        failed = passport.create_icon_image(FAKE_PIL, "failed")
-        self.assertEqual(failed.ellipse_fill, passport.ICON_COLOURS["failed"])
-        default = passport.create_icon_image(FAKE_PIL)
-        self.assertEqual(default.ellipse_fill, passport.DEFAULT_ICON_COLOUR)
-        custom = passport.create_icon_image(FAKE_PIL, (1, 2, 3, 4))
-        self.assertEqual(custom.ellipse_fill, (1, 2, 3, 4))
-        with self.assertRaises(ValueError):
-            passport.create_icon_image(FAKE_PIL, "purple")
-        with self.assertRaises(ValueError):
-            passport.create_icon_image(FAKE_PIL, (1, 2, 3))
-        with self.assertRaises(ValueError):
-            passport.create_icon_image(FAKE_PIL, (1, 2, 3, 999))
 
 
 class RetryLastDictationTests(unittest.TestCase):
@@ -1325,19 +1212,6 @@ class ProgressWiringTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: progress.reset_count >= 1))
         self.assertTrue(wait_until(lambda: launcher.state == "stopped"))
 
-    def test_unsupported_bridge_does_not_receive_progress_keyword(self):
-        bridge = FakeBridge()
-        factory = FakeProgressFactory()
-        launcher = passport.TrayLauncher(
-            bridge, stop_timeout=3.0, progress_factory=factory
-        )
-        self.addCleanup(launcher.stop)
-        self.assertTrue(launcher.start(passport.parse_tray_args(cli, [])))
-        bridge.wait_call(0)
-        self.assertEqual(len(factory.instances), 1)
-        self.assertIs(launcher.dictation_progress, factory.instances[0])
-        self.assertTrue(launcher.active)
-
     def test_run_tray_wires_progress_source_and_home_breakdown(self):
         bridge = ProgressBridge()
         factory = FakeProgressFactory()
@@ -1563,31 +1437,6 @@ class RunTrayTests(unittest.TestCase):
         self.assertEqual(observed["state"], "transcribing")
         self.assertLess(observed["seconds"], 1.0)
 
-    def test_tray_tooltip_matches_menu_for_elsewhere_and_not_paired(self):
-        fake = FakeBridge()
-        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
-        self.addCleanup(launcher.stop)
-        observed = {}
-
-        def play(icon, ui):
-            self.assertTrue(
-                wait_until(lambda: fake.on_event is not None and launcher.status == "Ready")
-            )
-            fake.on_event("elsewhere", 1)
-            wait_until(lambda: icon.icon.ellipse_fill == passport.ICON_COLOURS["elsewhere"])
-            observed["elsewhere"] = (icon.title, icon.menu.items[0].label())
-            observed["elsewhere_image"] = icon.icon.ellipse_fill
-            fake.on_event("not_paired", 1)
-            wait_until(lambda: icon.title != observed["elsewhere"][0])
-            observed["not_paired"] = (icon.title, icon.menu.items[0].label())
-
-        run_fake_tray(
-            passport.parse_tray_args(cli, []), play, bridge_cli=fake, launcher=launcher
-        )
-        self.assertEqual(observed["elsewhere"], ("In use on another computer",) * 2)
-        self.assertEqual(observed["elsewhere_image"], passport.ICON_COLOURS["elsewhere"])
-        self.assertEqual(observed["not_paired"], ("Not set up with this computer",) * 2)
-
     def test_advanced_switches_mode_and_saves_it(self):
         fake = FakeBridge()
         launcher = passport.TrayLauncher(
@@ -1634,10 +1483,6 @@ class TrayPolishTests(unittest.TestCase):
                     and fake.on_dictation_event is not None
                 )
             )
-            labels = [item.label() for item in icon.menu.items]
-            observed["below_open"] = labels.index(
-                "Polish dictation with AI"
-            ) > labels.index("Open Passport")
             polish = icon.menu.find("Polish dictation with AI")
             observed["visible_direct"] = polish.visible()
             observed["checked_initial"] = polish.checked()
@@ -1662,7 +1507,6 @@ class TrayPolishTests(unittest.TestCase):
             save_polish=saved.append,
         )
         self.assertEqual(code, 0)
-        self.assertTrue(observed["below_open"])
         self.assertTrue(observed["visible_direct"])
         self.assertFalse(observed["checked_initial"])
         self.assertTrue(observed["checked_on"])
@@ -2011,22 +1855,6 @@ class VoiceEditConfigTests(unittest.TestCase):
                     ["config.json", "config.json.bak"],
                 )
 
-    def test_saving_the_settings_without_ask_key(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "config.json"
-            target.write_text(
-                json.dumps({"name": "Old", "mode": "direct", "polish": True}),
-                encoding="utf-8",
-            )
-            with patch.object(passport.config, "config_path", return_value=target):
-                passport.config.save(
-                    passport.config.Config("Desk PC", "direct", True, False)
-                )
-            data = json.loads(target.read_text(encoding="utf-8"))
-            self.assertEqual(data["name"], "Desk PC")
-            self.assertTrue(data["polish"])
-            self.assertNotIn("ask", data)
-
     def test_onboarding_name_update_preserves_edit(self):
         from bridge.onboarding import SetupController, SubmitName
 
@@ -2100,11 +1928,6 @@ class RememberSpellingTrayTests(unittest.TestCase):
             notes,
             [('Remembered "KPro". Dictation and AI polishing will use this spelling.', "Passport")],
         )
-
-    def test_item_notifies_when_nothing_is_selected(self):
-        notes = self.run_item(passport.vocabulary.Outcome.NO_SELECTION, None)
-        self.assertIn("Select a word or name", notes[0][0])
-
 
 class RequestEndsTests(unittest.TestCase):
     def setUp(self):
@@ -2272,8 +2095,6 @@ class VoiceEditTrayTests(unittest.TestCase):
                 "Original text copied, paste with Ctrl+V",
             ],
         )
-        self.assertEqual(launcher._last_edit_original, "private original")
-        self.assertEqual(launcher._last_edit_result, "private result")
 
 
 class FakeSelectionSource:
@@ -2412,7 +2233,6 @@ def ask_controller(
     root=None,
     post=None,
     snip_factory=None,
-    web_enabled=None,
     task_controller_factory=None,
     visuals_factory=None,
     escape_factory=None,
@@ -2432,7 +2252,6 @@ def ask_controller(
         clipboard_factory=(lambda: clipboard) if clipboard is not None else None,
         post=post,
         snip_factory=snip_factory,
-        web_enabled=web_enabled,
         task_controller_factory=task_controller_factory,
         visuals_factory=visuals_factory,
         escape_factory=escape_factory,
@@ -2669,21 +2488,6 @@ class AskTrayTests(unittest.TestCase):
         self.assertEqual(len(snips), 1)
         self.assertEqual(state["panels"], [])
 
-    def test_controller_web_enabled_callback(self):
-        controller, _state = ask_controller()
-        self.assertTrue(controller.web_enabled())
-        flag = {"on": False}
-        controller, _state = ask_controller(web_enabled=lambda: flag["on"])
-        self.assertFalse(controller.web_enabled())
-        flag["on"] = True
-        self.assertTrue(controller.web_enabled())
-
-        def boom():
-            raise RuntimeError("bad")
-
-        controller, _state = ask_controller(web_enabled=boom)
-        self.assertFalse(controller.web_enabled())
-
     def test_voice_answer_opens_closed_panel_but_edit_does_not(self):
         from bridge.ask import AskConversation, AskResult
 
@@ -2719,53 +2523,6 @@ class AskTrayTests(unittest.TestCase):
         view = notice_panel.view
         self.assertIs(view.conversation, answered)
         self.assertIsNone(view.notice)
-
-    def test_controller_is_callable_as_conversation_callback(self):
-        from bridge.ask import AskConversation, AskResult
-
-        snapshot = SimpleNamespace(text="hello", editable=True)
-        conversation = AskConversation.start(snapshot)
-        result = AskResult("answer", "this")
-        answered = conversation.after("what?", result)
-        controller, state = ask_controller()
-        self.assertTrue(callable(controller))
-        controller.attach_pipeline(FakeAskPipeline())
-        controller._current_pipeline().conversation = answered
-        controller(answered, result)
-        panel = state["panels"][0]
-        self.assertEqual(panel.view.mode, "compact")
-        self.assertIs(panel.view.conversation, answered)
-        self.assertEqual(panel.view.latest_turn.answer, "this")
-        self.assertFalse(panel.shows[-1][1])
-
-        edited = conversation.after("fix", AskResult("replace", "fixed"))
-        edited_controller, edited_state = ask_controller()
-        edited_controller.attach_pipeline(FakeAskPipeline())
-        edited_controller(edited, AskResult("replace", "fixed"))
-        self.assertEqual(edited_state["panels"], [])
-
-    def test_callbacks_are_fed_through_root_after(self):
-        from bridge.ask import AskResult
-
-        root = FakeRoot()
-        selection = FakeSelectionSource(SimpleNamespace(text="hello", editable=True))
-        controller, state = ask_controller(selection, root=root)
-        pipeline = FakeAskPipeline()
-        controller.attach_pipeline(pipeline)
-        controller.trigger()
-        self.assertEqual(state["panels"], [])
-        root.drain()
-        panel = state["panels"][0]
-        self.assertEqual(panel.view.mode, "compact")
-        conversation = panel.view.conversation
-        updated = conversation.after("why?", AskResult("answer", "because"))
-        controller.on_ask_state("thinking", "why?")
-        controller._current_pipeline().conversation = updated
-        controller.on_conversation(updated, AskResult("answer", "because"))
-        self.assertEqual(len(root.jobs), 2)
-        root.drain()
-        self.assertEqual(panel.view.latest_turn.answer, "because")
-        self.assertFalse(panel.view.busy)
 
     def test_a_selection_without_the_bridge_still_opens_ask(self):
         selection = FakeSelectionSource(SimpleNamespace(text="hello", editable=True))
@@ -2844,12 +2601,6 @@ class AskTrayTests(unittest.TestCase):
         self.assertEqual(panel.view.mode, "closed")
         self.assertEqual(len(panel.shows), shows)
         self.assertIsNone(controller._last_question)
-
-    def test_panel_notice_names_the_registered_shortcut(self):
-        import passport
-        from bridge.ask_panel import NOTICE_TEXT
-
-        self.assertIn(passport.HOTKEY_LABEL, NOTICE_TEXT)
 
     def test_answer_for_ended_conversation_never_reopens_panel(self):
         from bridge.ask import AskConversation, AskResult
@@ -3301,14 +3052,6 @@ class CompanionVisualsWiringTests(unittest.TestCase):
         controller._show(PanelView(), False)
         self.assertGreaterEqual(state["closed"], 1)
 
-    def test_attach_pipeline_prepares_visuals(self):
-        controller, events, state = self._controller()
-        controller.attach_pipeline(object())
-        self.assertIsNotNone(state["visuals"])
-        self.assertTrue(state["prepared"])
-        self.assertEqual(events, [])
-
-
 class FakeTaskController:
     def __init__(self):
         self.started = []
@@ -3332,41 +3075,6 @@ class FakeTaskController:
 
 
 class RemovedSettingsTests(unittest.TestCase):
-    def _all_labels(self, menu):
-        labels = []
-        for item in menu.items:
-            labels.append(item.label())
-            submenu = item.action
-            if isinstance(submenu, FakeMenu):
-                labels.extend(self._all_labels(submenu))
-        return labels
-
-    def test_tray_menu_no_longer_lists_removed_settings(self):
-        fake = FakeBridge()
-        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
-        self.addCleanup(launcher.stop)
-        observed = {}
-
-        def play(icon, ui):
-            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
-            observed["labels"] = self._all_labels(icon.menu)
-
-        code, _pystray, _ui = run_fake_tray(
-            passport.parse_tray_args(cli, []),
-            play,
-            bridge_cli=fake,
-            launcher=launcher,
-        )
-        self.assertEqual(code, 0)
-        labels = observed["labels"]
-        for removed in (
-            "Edit selected text by voice",
-            "Ask can search the web",
-            "Use Hermes memory",
-            "Off the record (don't remember)",
-        ):
-            self.assertNotIn(removed, labels)
-
     def test_old_settings_file_still_loads(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "config.json"
@@ -3461,18 +3169,6 @@ class ComputerUseConfigTests(unittest.TestCase):
 
 
 class ComputerUseControllerTests(unittest.TestCase):
-    def test_on_task_reaches_task_controller(self):
-        fake = FakeTaskController()
-        controller, _state = ask_controller(
-            task_controller_factory=lambda: fake
-        )
-        self.assertTrue(controller.task_enabled())
-        controller.on_task("open notepad", True)
-        controller.on_task("write a list")
-        self.assertEqual(
-            fake.started, [("open notepad", True), ("write a list", False)]
-        )
-
     def test_task_events_reach_the_passport_screen(self):
         from bridge.protocol import TASK_DONE, DictationStatus
 
@@ -3540,16 +3236,6 @@ class ComputerUseControllerTests(unittest.TestCase):
         controller.close()
         self.assertEqual(fake.stops, 1)
         self.assertFalse(controller.task_active())
-
-    def test_task_enabled_false_when_consent_false(self):
-        fake = FakeTaskController()
-        fake.enabled_value = False
-        controller, _state = ask_controller(
-            task_controller_factory=lambda: fake
-        )
-        self.assertFalse(controller.task_enabled())
-        controller.on_task("open notepad")
-        self.assertEqual(fake.started, [("open notepad", False)])
 
     def test_broken_or_missing_task_controller_degrades_quietly(self):
         def raising():

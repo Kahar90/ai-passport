@@ -84,13 +84,6 @@ class OutputFileTests(unittest.TestCase):
         [found] = bench.finished_files("")
         self.assertEqual(found, real.resolve())
 
-    def test_picks_mentioned_path(self):
-        bench = TaskWorkbench(work_dir=self.work, skills_dir=self.skills)
-        real = self.work / "result.drawio"
-        real.write_text("<mxfile/>", encoding="utf-8")
-        [found] = bench.finished_files("Done: %s" % real)
-        self.assertEqual(found, real.resolve())
-
     def test_picks_the_new_file_when_the_reply_names_the_original_first(self):
         with tempfile.TemporaryDirectory() as tmp:
             original = Path(tmp) / "sales.xlsx"

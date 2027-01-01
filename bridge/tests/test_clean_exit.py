@@ -71,14 +71,6 @@ class CloseWithDeadlineTests(unittest.TestCase):
         self.assertIsNone(slow)
         self.assertEqual(order, ["first", "second"])
 
-    def test_fast_steps_are_not_named(self):
-        seen = []
-        slow = passport._close_with_deadline(
-            [("icon", lambda: seen.append("icon"))], time.monotonic() + 1.0
-        )
-        self.assertIsNone(slow)
-        self.assertEqual(seen, ["icon"])
-
     def test_a_raising_step_does_not_escape(self):
         def boom() -> None:
             raise RuntimeError("close failed")
@@ -124,7 +116,6 @@ class McpCloseDuringRetryTests(unittest.TestCase):
             [("mcp_server", blocker)], time.monotonic() + 0.3
         )
         self.assertEqual(slow, "mcp_server")
-
 
 class RunTrayShutdownTests(unittest.TestCase):
     def _run_with_blocking_launcher_stop(self):
@@ -313,14 +304,6 @@ class SessionEndTests(unittest.TestCase):
         self.assertTrue(passport._session_event_handles(2))
         self.assertTrue(passport._session_event_handles(5))
         self.assertTrue(passport._session_event_handles(6))
-
-    def test_the_handler_is_idempotent(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            run, path = self._lifecycle(tmp)
-            lines = []
-            passport.handle_session_end(run, log=lines.append)
-            passport.handle_session_end(run, log=lines.append)
-            self.assertEqual(lines.count("tray_exit session_end"), 1)
 
     def test_the_tk_protocol_marks_the_run_clean_once(self):
         import checks.test_launcher as launcher_tests

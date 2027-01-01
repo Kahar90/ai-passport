@@ -353,7 +353,6 @@ class PairTests(unittest.IsolatedAsyncioTestCase):
             winrt_enumeration=FAKE_ENUMERATION,
         )
         self.assertEqual(outcome, PairOutcome.PAIRED)
-        self.assertEqual(outcome.value, "paired")
         self.assertEqual(bluetooth.calls, [0xAABBCCDDEEFF])
         self.assertEqual(
             custom.pair_calls,

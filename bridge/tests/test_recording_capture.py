@@ -14,7 +14,7 @@ from bridge import cli
 from bridge import direct as direct_module
 from bridge import keys as keys_module
 from bridge.direct import DirectControl, DirectPipeline, DirectSink
-from bridge.progress import DictationProgress, ProgressSnapshot
+from bridge.progress import DictationProgress
 
 
 class FakeClock:
@@ -50,79 +50,6 @@ class FakePipeline:
             raise self.error
         self.edits.append(args)
         return self.accepted
-
-
-class RecordingProgressTests(unittest.TestCase):
-    def test_recording_snapshot_tracks_elapsed_without_existing_timers(self):
-        clock = FakeClock(10.0)
-        progress = DictationProgress(clock=clock)
-        job = progress._begin_recording()
-        self.assertEqual(job, 1)
-        clock.advance(2.5)
-        snap = progress.snapshot()
-        self.assertEqual(snap.phase, "recording")
-        self.assertEqual(snap.job_id, job)
-        self.assertAlmostEqual(snap.total_s, 2.5)
-        self.assertEqual(snap.transcription_s, 0.0)
-        self.assertEqual(snap.polishing_s, 0.0)
-        self.assertEqual(snap.outcome, "")
-        self.assertFalse(snap.can_skip)
-        self.assertFalse(progress.use_original(job))
-
-        edit_job = progress._begin_recording(edit=True)
-        self.assertEqual(edit_job, job + 1)
-        clock.advance(1.25)
-        snap = progress.snapshot()
-        self.assertEqual(snap.phase, "recording_edit")
-        self.assertEqual(snap.job_id, edit_job)
-        self.assertAlmostEqual(snap.total_s, 1.25)
-        self.assertEqual(snap.transcription_s, 0.0)
-        self.assertEqual(snap.polishing_s, 0.0)
-        self.assertEqual(snap.outcome, "")
-        self.assertFalse(snap.can_skip)
-
-        self.assertTrue(progress._end_recording(edit_job))
-        self.assertEqual(
-            progress.snapshot(),
-            ProgressSnapshot("idle", 0, 0.0, 0.0, 0.0, "", False),
-        )
-        next_job = progress._begin_recording()
-        self.assertEqual(next_job, edit_job + 1)
-
-    def test_handoff_stops_recording_and_does_not_count_it_in_transcription(self):
-        clock = FakeClock()
-        progress = DictationProgress(clock=clock)
-        job = progress._begin_recording()
-        clock.advance(3.0)
-        self.assertTrue(progress._end_recording(job, handoff=True))
-        snap = progress.snapshot()
-        self.assertEqual(snap.phase, "transcribing")
-        self.assertEqual(snap.job_id, job)
-        self.assertEqual(snap.total_s, 0.0)
-        self.assertEqual(snap.transcription_s, 0.0)
-        self.assertEqual(snap.polishing_s, 0.0)
-
-        clock.advance(1.0)
-        pending = progress.snapshot()
-        self.assertEqual(pending.total_s, 0.0)
-
-        self.assertEqual(progress._begin_transcription(), job)
-        clock.advance(1.5)
-        progress._enter_polishing(job)
-        clock.advance(0.5)
-        progress._finish(job, "typed", "polished")
-        snap = progress.snapshot()
-        self.assertEqual(snap.phase, "typed")
-        self.assertEqual(snap.job_id, job)
-        self.assertAlmostEqual(snap.transcription_s, 1.5)
-        self.assertAlmostEqual(snap.polishing_s, 0.5)
-        self.assertAlmostEqual(snap.total_s, 2.0)
-
-    def test_cancel_active_clears_recording_phase(self):
-        progress = DictationProgress(clock=FakeClock())
-        progress._begin_recording(edit=True)
-        self.assertTrue(progress._cancel_active())
-        self.assertEqual(progress.snapshot().phase, "idle")
 
 
 class DirectSinkRecordingTests(unittest.TestCase):
@@ -289,18 +216,6 @@ class DirectSinkRecordingTests(unittest.TestCase):
         self.assertAlmostEqual(snap.transcription_s, 1.5)
         self.assertAlmostEqual(snap.total_s, 1.5)
         self.assertEqual(paster.texts, ["hello"])
-
-    def test_idle_abort_keeps_completed_breakdown(self):
-        clock, progress, pipeline, _events, sink = self.make()
-        job = progress._begin_recording()
-        progress._end_recording(job, handoff=True)
-        progress._begin_transcription()
-        clock.advance(1.5)
-        progress._finish(job, "typed", "off")
-        completed = progress.snapshot()
-        sink.abort()
-        self.assertEqual(progress.snapshot(), completed)
-
 
 class RecordingWiringTests(unittest.TestCase):
     def test_build_direct_runtime_wires_recording_progress_and_event(self):

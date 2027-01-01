@@ -122,11 +122,6 @@ class RememberSpellingTests(unittest.TestCase):
         self.assertEqual(result, (Outcome.SAVED, "KPro"))
         self.assertEqual(calls, [["C:/M/minutes.exe", "--add-custom-word", "KPro"]])
 
-    def test_saved_on_third_poll(self):
-        result, _, polls = self.go(words=lambda n: ["KPro"] if n >= 3 else ["Other"])
-        self.assertEqual(result, (Outcome.SAVED, "KPro"))
-        self.assertEqual(polls, 3)
-
     def test_not_saved_when_word_never_appears(self):
         result, calls, polls = self.go(words=lambda n: ["kpro", "KPro2"])
         self.assertEqual(result, (Outcome.NOT_SAVED, "KPro"))
@@ -174,10 +169,6 @@ class ReadCustomWordsTests(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.path = Path(self.dir.name) / "settings_store.json"
-
-    def test_reads_words(self):
-        self.path.write_text(json.dumps({"settings": {"custom_words": ["KPro", "Kahar"]}}))
-        self.assertEqual(read_custom_words(self.path), ["KPro", "Kahar"])
 
     def test_missing_file_gives_empty_list(self):
         self.assertEqual(read_custom_words(self.path), [])

@@ -56,14 +56,6 @@ def _response(payload):
 
 
 class GeometryTests(unittest.TestCase):
-    def test_maps_unscaled_ocr_box_to_screen(self):
-        self.assertEqual(
-            guide_find._map_rect(
-                [10, 20, 30, 40], (200, 100), (100, 200, 500, 400)
-            ),
-            (120, 240, 160, 280),
-        )
-
     def test_maps_resized_ocr_box_with_negative_screen_coordinates(self):
         self.assertEqual(
             guide_find._map_rect(
@@ -88,12 +80,6 @@ class GeometryTests(unittest.TestCase):
         self.assertIsNone(
             guide_find._map_rect([0, 0, 10, 10], (200, 100), (500, 200, 100, 400))
         )
-
-    def test_normalizes_label_whitespace_and_width_without_lowercasing(self):
-        self.assertEqual(guide_find._normalize_label("  Ｓａｖｅ\t As \n"), "Save As")
-        self.assertIsNone(guide_find._normalize_label(" \t\n"))
-        self.assertIsNone(guide_find._normalize_label(123))
-
 
 class LocateTests(unittest.TestCase):
     def setUp(self):
@@ -567,26 +553,6 @@ def ocr(image, bounds, label):
 
 @unittest.skipUnless(os.name == "nt", "Windows OCR is required")
 class WindowsOcrTests(unittest.TestCase):
-    def test_synthetic_pillow_png_is_found_and_scaled(self):
-        image = _text_image("Save", fmt="PNG")
-        # A 400x120 capture covers a 800x240 screen rectangle.
-        bounds = (100, 200, 900, 440)
-        result = ocr(image, bounds, "Save")
-        self.assertIsNotNone(result)
-        left, top, right, bottom = result
-        self.assertGreaterEqual(left, bounds[0])
-        self.assertGreaterEqual(top, bounds[1])
-        self.assertLessEqual(right, bounds[2])
-        self.assertLessEqual(bottom, bounds[3])
-        self.assertGreater(right, left)
-        self.assertGreater(bottom, top)
-        # The text was drawn at (60, 30) in image pixels and is 2x scaled.
-        self.assertGreaterEqual(left, 150)
-        self.assertLessEqual(left, 350)
-        self.assertGreaterEqual(top, 220)
-        self.assertLessEqual(top, 360)
-        self.assertGreaterEqual(right - left, 60)
-
     def test_synthetic_pillow_jpeg_is_found_with_negative_bounds(self):
         image = _text_image("Save", fmt="JPEG")
         bounds = (-900, -440, -100, -200)

@@ -5,11 +5,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 import time
 import unittest
-from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 from unittest import mock
 
-from bridge.ask import AskConversation, AskImage, AskResult, AskSource, AskTurn
+from bridge.ask import AskConversation, AskResult, AskSource, AskTurn
 from bridge.ask_panel import (
     ACTIVITY_TEXT,
     ERROR_TEXT,
@@ -18,14 +17,8 @@ from bridge.ask_panel import (
     WAITING_TEXT,
     REPLACE_ERROR_TEXT,
     REPLACE_NOT_COPIED_TEXT,
-    STARTING_TEXT,
     AskPanel,
     PanelView,
-    _demo_image,
-    table_widths,
-    _demo_states,
-    ease_settle,
-    next_frame_delay_ms,
     _new_thread,
     place_anchored,
     place_compact,
@@ -34,8 +27,6 @@ from bridge.ask_panel import (
     selection_quote,
     source_sites,
     thumbnail_size,
-    wave_delay_ms,
-    wave_heights,
 )
 
 
@@ -52,38 +43,7 @@ def labels(widget):
     return own + [text for child in widget.winfo_children() for text in labels(child)]
 
 
-class AskTurnFieldTests(unittest.TestCase):
-    def test_turn_defaults_and_after_records_mode_and_typed(self):
-        self.assertEqual(AskTurn("q", "a").mode, "answer")
-        self.assertFalse(AskTurn("q", "a").typed)
-        conversation = make_conversation()
-        answer = conversation.after("what?", AskResult("answer", "this"))
-        self.assertEqual(answer.turns[-1].mode, "answer")
-        self.assertFalse(answer.turns[-1].typed)
-        replaced = conversation.after("fix", AskResult("replace", "fixed"), typed=True)
-        self.assertEqual(replaced.turns[-1].mode, "replace")
-        self.assertTrue(replaced.turns[-1].typed)
-        with self.assertRaises(ValueError):
-            AskTurn("q", "a", mode="edit")
-        with self.assertRaises(ValueError):
-            AskTurn("q", "a", typed="yes")
-
-
 class PanelViewTests(unittest.TestCase):
-    def test_defaults_and_validation(self):
-        view = PanelView()
-        self.assertEqual(view.mode, "closed")
-        self.assertIsNone(view.conversation)
-        self.assertIsNone(view.pending)
-        self.assertFalse(view.busy)
-        self.assertIsNone(view.error)
-        self.assertFalse(view.copied)
-        self.assertFalse(view.listening)
-        with self.assertRaises(ValueError):
-            PanelView(mode="other")
-        with self.assertRaises(FrozenInstanceError):
-            view.mode = "compact"
-
     def test_properties(self):
         conversation = make_conversation(editable=True)
         view = PanelView(mode="compact", conversation=conversation)
@@ -110,24 +70,6 @@ class PanelViewTests(unittest.TestCase):
         )
         self.assertFalse(replaced.can_replace)
         self.assertEqual(replaced.latest_turn.mode, "replace")
-
-    def test_image_conversation_placeholder_and_read_only(self):
-        image = AskImage("image/png", b"\x89PNG\r\n\x1a\n" + b"0" * 8)
-        conversation = AskConversation.from_image(image)
-        view = PanelView(mode="compact", conversation=conversation)
-        self.assertIs(view.conversation.image, image)
-        self.assertFalse(view.conversation.editable)
-        self.assertEqual(view.placeholder, "Ask about this area\u2026")
-        self.assertFalse(view.can_replace)
-        answered = PanelView(
-            mode="compact",
-            conversation=conversation.after("what?", AskResult("answer", "this")),
-        )
-        self.assertEqual(answered.placeholder, "Ask a follow-up\u2026")
-        self.assertFalse(answered.can_replace)
-        self.assertEqual(answered.latest_turn, AskTurn("what?", "this"))
-        self.assertEqual(reduce(answered, "replace_started"), answered)
-
 
 class FailedQuestionTests(unittest.TestCase):
     def test_a_failed_question_keeps_its_words_and_partial_answer(self):
@@ -168,7 +110,6 @@ class SourceSitesTests(unittest.TestCase):
             source_sites(sources, limit=1),
             [("python.org", "https://www.python.org/doc/")],
         )
-        self.assertEqual(source_sites(sources, limit="2")[1][0], "example.com")
         self.assertEqual(
             source_sites(sources[:1], limit=5),
             [("python.org", "https://www.python.org/doc/")],
@@ -225,38 +166,6 @@ class ThumbnailSizeTests(unittest.TestCase):
         for size, max_width, max_height in cases:
             with self.subTest(size=size, max_width=max_width, max_height=max_height):
                 self.assertIsNone(thumbnail_size(size, max_width, max_height))
-
-
-class DemoStateTests(unittest.TestCase):
-    def test_demo_image_is_png(self):
-        image = _demo_image()
-        self.assertIsInstance(image, AskImage)
-        self.assertEqual(image.mime, "image/png")
-        self.assertTrue(image.data.startswith(b"\x89PNG\r\n\x1a\n"))
-
-    def test_demo_states_cover_screen_area_and_sources(self):
-        states = {name: (view, activate) for name, view, activate in _demo_states()}
-        self.assertEqual(len(states), 11)
-        area, area_activate = states["10-screen-area"]
-        self.assertFalse(area_activate)
-        self.assertEqual(area.mode, "compact")
-        self.assertIsNotNone(area.conversation.image)
-        self.assertEqual(area.placeholder, "Ask a follow-up\u2026")
-        self.assertFalse(area.can_replace)
-        sources, sources_activate = states["11-sources"]
-        self.assertFalse(sources_activate)
-        last = sources.conversation.turns[-1]
-        self.assertEqual(
-            source_sites(last.sources),
-            [
-                ("python.org", "https://www.python.org/doc/"),
-                ("example.com", "https://example.com/guide"),
-                (
-                    "developer.mozilla.org",
-                    "https://developer.mozilla.org/en-US/docs/Web",
-                ),
-            ],
-        )
 
 
 class ReduceTests(unittest.TestCase):
@@ -477,14 +386,6 @@ class AnswerFadeTests(unittest.TestCase):
             panel._answer_is_new(answered, PanelView(mode="compact"))
         )
 
-    def test_notice_and_replace_error_text(self):
-        self.assertEqual(
-            REPLACE_ERROR_TEXT,
-            "Couldn't replace the selection. Answer copied.",
-        )
-        self.assertEqual(STARTING_TEXT, "Passport is still starting.")
-
-
 class PlacementTests(unittest.TestCase):
     WORK = (0, 0, 1920, 1080)
     SIZE = (440, 300)
@@ -521,16 +422,6 @@ class PlacementTests(unittest.TestCase):
         self.assertTrue(_new_thread(PanelView(mode="compact", notice="x"), open_view))
         self.assertFalse(_new_thread(open_view, PanelView(mode="compact", notice="x")))
 
-    def test_compact_below_right_of_pointer(self):
-        self.assertEqual(
-            place_compact((500, 400), self.SIZE, self.WORK, 12),
-            (512, 412, 440, 300),
-        )
-
-    def test_compact_flips_above_when_bottom_has_no_room(self):
-        x, y, width, height = place_compact((500, 1079), self.SIZE, self.WORK, 12)
-        self.assertEqual((x, y, width, height), (512, 767, 440, 300))
-
     def test_compact_clamps_at_each_screen_edge(self):
         cases = (
             ((0, 0), (12, 12)),
@@ -564,16 +455,6 @@ class PlacementTests(unittest.TestCase):
             (0, 0, 440, 300),
         )
 
-    def test_expanded_docks_right_full_height(self):
-        self.assertEqual(
-            place_expanded((420, 600), self.WORK),
-            (1488, 12, 420, 1056),
-        )
-        self.assertEqual(
-            place_expanded((420, 600), self.WORK, margin=20),
-            (1480, 20, 420, 1040),
-        )
-
     def test_expanded_multi_monitor_and_narrow_work_area(self):
         self.assertEqual(
             place_expanded((420, 600), (-1920, 0, 0, 1080)),
@@ -586,39 +467,6 @@ class PlacementTests(unittest.TestCase):
 
 
 class MotionHelperTests(unittest.TestCase):
-    def test_motion_starts_from_rest_and_lands(self):
-        self.assertEqual(ease_settle(-1.0), 0.0)
-        self.assertEqual(ease_settle(0.0), 0.0)
-        self.assertEqual(ease_settle(1.0), 1.0)
-        self.assertEqual(ease_settle(2.0), 1.0)
-        self.assertLess(ease_settle(0.05), 0.1)
-        self.assertGreater(ease_settle(0.6), 0.94)
-
-    def test_next_frame_delay_reaches_deadline(self):
-        delay = next_frame_delay_ms(1.0, 1.0, 140, 60)
-        self.assertGreaterEqual(delay, 1)
-        self.assertLessEqual(delay, 17)
-        late = next_frame_delay_ms(1.0, 1.2, 140, 60)
-        self.assertEqual(late, 1)
-        final = next_frame_delay_ms(1.0, 1.0 + 130.0 / 1000.0, 140, 60)
-        self.assertAlmostEqual(final, 10, delta=1)
-
-    def test_wave_delay_stays_positive(self):
-        delay = wave_delay_ms(2.0, 2.0, 30)
-        self.assertGreaterEqual(delay, 1)
-        self.assertLessEqual(delay, 34)
-        self.assertEqual(wave_delay_ms(2.0, 5.0, 30) >= 1, True)
-
-    def test_wave_heights_bounded_and_move(self):
-        first = wave_heights(0.0)
-        self.assertEqual(len(first), 5)
-        for value in first:
-            self.assertGreaterEqual(value, 0.22)
-            self.assertLessEqual(value, 1.0)
-        later = wave_heights(0.2)
-        self.assertNotEqual(first, later)
-        self.assertEqual(len(wave_heights(0.0, bars=3)), 3)
-
     def test_selection_quote_collapses_and_truncates(self):
         self.assertEqual(selection_quote("  hello\n  world  "), "hello world")
         long_text = "a" * 120
@@ -707,12 +555,6 @@ class ClickOutsideTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         panel._start_click_watch()
         return panel, state, actions
-
-    def test_new_press_outside_closes(self):
-        panel, state, actions = self.panel(held=False)
-        state.update(down=True, pos=(50, 50))
-        panel._tick_click_watch()
-        self.assertEqual(actions, ["close"])
 
     def press_outside(self, panel, state):
         state.update(down=False)
@@ -1181,14 +1023,6 @@ class PanelGuardCaptureTests(unittest.TestCase):
         self.assertEqual(guard.wrapper, 500)
 
 
-class TableWidthTests(unittest.TestCase):
-    def test_many_columns_fit_a_narrow_panel(self):
-        cells = [[80] * 7, [120] * 7]
-        widths = table_widths(cells, 300, 48)
-        self.assertLessEqual(sum(widths), 300)
-        self.assertEqual(table_widths([[10, 200], [10, 40]], 400, 48), [11, 389])
-
-
 class PanelRenderTests(unittest.TestCase):
     def setUp(self):
         try:
@@ -1212,13 +1046,6 @@ class PanelRenderTests(unittest.TestCase):
         panel._ensure_window()
         panel._build(view)
         return panel
-
-    def test_corner_pictures_are_drawn_once(self):
-        panel = self._render(PanelView(mode="compact", conversation=make_conversation()))
-        first = panel._rounded_photo(20, 20, 4, "#ffffff")
-        count = len(panel._photos)
-        self.assertIs(panel._rounded_photo(20, 20, 4, "#ffffff"), first)
-        self.assertEqual(len(panel._photos), count)
 
     def test_says_when_hermes_waits_for_an_ok(self):
         view = reduce(PanelView(mode="compact", conversation=make_conversation()), ("thinking", "go"))

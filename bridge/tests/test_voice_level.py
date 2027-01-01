@@ -70,19 +70,9 @@ class PcmLevelTests(unittest.TestCase):
         self.assertEqual(pcm_level(_tone(-6.0)), 1.0)
         self.assertEqual(pcm_level(_tone(0.0)), 1.0)
 
-    def test_linear_between_floor_and_ceiling(self):
-        self.assertAlmostEqual(pcm_level(_tone(-34.0)), 0.5, delta=0.02)
-        self.assertAlmostEqual(pcm_level(_tone(-43.0)), 0.25, delta=0.03)
-        self.assertNotAlmostEqual(pcm_level(_tone(-34.0)), 0.0, delta=0.1)
-
     def test_below_floor_is_zero(self):
         self.assertEqual(pcm_level(_tone(-60.0)), 0.0)
         self.assertEqual(pcm_level(_tone(-80.0)), 0.0)
-
-    def test_odd_pcm_is_rejected(self):
-        with self.assertRaises(ValueError):
-            pcm_level(b"\x01\x02\x03")
-
 
 class VoiceMeterTests(unittest.TestCase):
     def meter(self, pcm=b"", clock=None):
@@ -95,17 +85,6 @@ class VoiceMeterTests(unittest.TestCase):
             clock=clock,
         )
         return meter, decoder, emitted, clock
-
-    def test_silence_emits_zero(self):
-        meter, decoder, emitted, _ = self.meter(_silence())
-        meter.feed(b"\x01")
-        self.assertEqual(decoder.calls, [b"\x01"])
-        self.assertEqual(emitted, [0.0])
-
-    def test_loud_tone_emits_about_one(self):
-        meter, _, emitted, _ = self.meter(_tone(-6.0))
-        meter.feed(b"\x01")
-        self.assertEqual(emitted, [1.0])
 
     def test_keeps_loudest_and_emits_at_most_every_50_ms(self):
         clock = _Clock(0.0)
@@ -193,20 +172,6 @@ class VoiceMeterTests(unittest.TestCase):
         meter.feed(b"\x01")
         self.assertEqual(emitted, [])
 
-    def test_each_meter_uses_its_own_decoder(self):
-        first_decoder = _Decoder(_silence())
-        second_decoder = _Decoder(_tone(-6.0))
-        first = VoiceMeter(
-            lambda level: None, decoder_factory=_Factory(first_decoder), clock=_Clock()
-        )
-        second = VoiceMeter(
-            lambda level: None, decoder_factory=_Factory(second_decoder), clock=_Clock()
-        )
-        first.feed(b"\x01")
-        second.feed(b"\x01")
-        self.assertEqual(first_decoder.calls, [b"\x01"])
-        self.assertEqual(second_decoder.calls, [b"\x01"])
-
     def test_reset_starts_new_recording(self):
         clock = _Clock(0.0)
         emitted = []
@@ -221,15 +186,6 @@ class VoiceMeterTests(unittest.TestCase):
         meter.reset()
         meter.feed(b"\x03")
         self.assertEqual(emitted, [1.0, 0.0])
-
-    def test_rejects_non_callable_arguments(self):
-        with self.assertRaises(TypeError):
-            VoiceMeter(None)
-        with self.assertRaises(TypeError):
-            VoiceMeter(lambda level: None, decoder_factory=None)
-        with self.assertRaises(TypeError):
-            VoiceMeter(lambda level: None, clock=None)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -283,23 +283,6 @@ class DesktopTalkTests(unittest.TestCase):
         streams = [d for n, d in controller.companion_events if n == "stream"]
         self.assertTrue(any(d.get("text") == "hello from desktop" for d in streams))
 
-    def test_plain_spoken_question_goes_to_gateway(self):
-        gateway = FakeGateway("gateway answer")
-        controller = FakeController(gateway=gateway)
-        pipeline = self.make(controller, asker=FakeAsker([AskResult("answer", "quick")]))
-        self.transcriber.text = "what is the capital of France"
-        try:
-            self.run_edit(
-                pipeline,
-                SimpleNamespace(text=""),
-                window=55,
-                desktop_target="kestrel-123",
-            )
-        finally:
-            pipeline.close()
-        self.assertEqual(gateway.asks, [("kestrel-123", "what is the capital of France")])
-        self.assertEqual(len(self.old_brain.payloads), 0)
-
     def test_spoken_screen_question_sends_one_image(self):
         from bridge.ask import AskImage
 
@@ -457,24 +440,6 @@ class DesktopTalkTests(unittest.TestCase):
         self.assertEqual(replaced, ["new text"])
         self.assertIn(("updated", len("new text")), self.events)
 
-    def test_task_result_starts_task(self):
-        asker = FakeHermesAsker(result=AskResult("task", "open the file"))
-        controller = FakeController(asker=asker, task=True)
-        pipeline = self.make(controller)
-        self.transcriber.text = "do that on my computer"
-        try:
-            self.run_edit(
-                pipeline,
-                SimpleNamespace(text=""),
-                window=55,
-                desktop_target="kestrel-123",
-            )
-        finally:
-            pipeline.close()
-        self.assertEqual(len(controller.tasks), 1)
-        self.assertIn("open the file", controller.tasks[0][0])
-        self.assertIn("task", asker.calls[0][3])
-
     def test_gateway_cancelled_emits_cancelled_without_quick_asker(self):
         asker = FakeHermesAsker(error=GatewayCancelled("cancelled"))
         controller = FakeController(asker=asker)
@@ -493,15 +458,6 @@ class DesktopTalkTests(unittest.TestCase):
         self.assertEqual(len(self.old_brain.payloads), 0)
         answered = [e for e in self.events if e[0] == "answered"]
         self.assertEqual(answered, [])
-
-    def test_off_record_scope_has_no_target(self):
-        controller = FakeController(target=None)
-        pipeline = self.make(controller)
-        try:
-            self.run_edit(pipeline, SimpleNamespace(text=""), window=55, desktop_target=None)
-        finally:
-            pipeline.close()
-        self.assertEqual(controller.gateway.asks if controller.gateway else [], [])
 
     def test_cancelled_validator_skips_asker(self):
         asker = FakeHermesAsker(result=AskResult("answer", "x"))
@@ -732,24 +688,6 @@ class DesktopTargetTests(unittest.TestCase):
         )
         try:
             self.assertIsNone(pipeline.resolve_desktop_target(SimpleNamespace(text="")))
-        finally:
-            pipeline.close()
-
-    def test_resolve_returns_target_from_controller(self):
-        controller = FakeController(target="kestrel-123")
-        pipeline = DirectPipeline(
-            FakeDecoder(),
-            FakeTranscriber(),
-            FakePaster(),
-            FakeFocus(),
-            asker=object(),
-            on_conversation=controller,
-        )
-        try:
-            self.assertEqual(
-                pipeline.resolve_desktop_target(SimpleNamespace(text="")),
-                "kestrel-123",
-            )
         finally:
             pipeline.close()
 

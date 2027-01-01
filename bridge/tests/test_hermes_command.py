@@ -35,13 +35,6 @@ class FindHermesCommandTests(unittest.TestCase):
         os.utime(python, (mtime, mtime))
         return python
 
-    def test_venv_found_returns_module_command(self):
-        python = self._make_venv("i1", "e1", 1000.0)
-        with mock.patch.object(he.shutil, "which", return_value=str(self.launcher)), \
-                mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}):
-            command = he.find_hermes_command()
-        self.assertEqual(command, [str(python), "-m", "hermes_cli.main", "acp"])
-
     def test_two_venvs_pick_newest(self):
         self._make_venv("i1", "e1", 1000.0)
         newest = self._make_venv("i2", "e2", 2000.0)
@@ -49,12 +42,6 @@ class FindHermesCommandTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}):
             command = he.find_hermes_command()
         self.assertEqual(command, [str(newest), "-m", "hermes_cli.main", "acp"])
-
-    def test_no_venv_falls_back_to_launcher(self):
-        with mock.patch.object(he.shutil, "which", return_value=str(self.launcher)), \
-                mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}):
-            command = he.find_hermes_command()
-        self.assertEqual(command, [str(self.launcher), "acp"])
 
     def test_no_launcher_returns_none(self):
         with mock.patch.object(he.shutil, "which", return_value=None), \

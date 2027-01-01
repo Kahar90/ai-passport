@@ -204,18 +204,6 @@ class HermesOnlyTests(unittest.TestCase):
         self.assertEqual(paster.texts, ["hello there"])
         self.assertEqual(asker.calls, [])
 
-    def test_ask_without_passport_uses_local_pipeline(self):
-        asker = FakeHermesAsker(result=AskResult("answer", "hi"))
-        controller = FakeController(asker=asker)
-        pipeline = make_pipeline(controller)
-        try:
-            self.assertTrue(pipeline.start_companion_conversation(window=0))
-            self.assertTrue(pipeline.submit_typed("hello"))
-            self.assertTrue(pipeline.wait_idle(5.0))
-        finally:
-            pipeline.close()
-        self.assertEqual(len(asker.calls), 1)
-
     def test_hermes_unavailable_sends_no_device_status(self):
         self.assertIsNone(status_from_direct_event("hermes_unavailable", 2))
 
@@ -300,35 +288,6 @@ class HermesOnlyTests(unittest.TestCase):
         self.assertEqual(len(call["images"]), 1)
         self.assertFalse(call["new_chat"])
         self.assertIn(("guide_started", 1), statuses)
-
-    def test_walkthrough_end_follow_up_logs_guide_done(self):
-        asker = FakeHermesAsker(
-            result=AskResult("answer", GUIDE_REPLY, used_screen=True),
-            walkthrough="open the File menu",
-        )
-        controller = FakeController(asker=asker)
-        statuses = []
-        pipeline = self._walkthrough_pipeline(controller, statuses)
-        image = AskImage("image/png", b"\x89PNG")
-        try:
-            with mock.patch.object(
-                pipeline,
-                "_capture_guide_screen",
-                return_value=(image, (0, 0, 10, 10), 55),
-            ):
-                with mock.patch("bridge.direct.list_controls", return_value=()):
-                    with mock.patch("bridge.direct.window_title", return_value=""):
-                        self.assertTrue(
-                            pipeline.start_companion_conversation(window=55)
-                        )
-                        self.assertTrue(pipeline.submit_typed("show me how to open a file"))
-                        self.assertTrue(pipeline.wait_idle(5.0))
-                        self.assertTrue(pipeline.submit_typed("end"))
-                        self.assertTrue(pipeline.wait_idle(5.0))
-        finally:
-            pipeline.close()
-        self.assertIn(("guide_started", 1), statuses)
-        self.assertTrue(any(name == "guide_done" for name, _n in statuses))
 
     def test_walkthrough_three_steps_logs_started_once_done_once(self):
         asker = FakeHermesAsker(

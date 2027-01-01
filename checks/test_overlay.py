@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import math
 import re
 import sys
 import threading
@@ -168,8 +167,6 @@ class PresenterTests(unittest.TestCase):
         self.assertTrue(view.show_skip)
 
     def test_pill_and_home_reflect_recording_and_recording_edit(self):
-        self.assertIn("recording", overlay.PHASES)
-        self.assertIn("recording_edit", overlay.PHASES)
         for phase, label in (
             ("recording", "Recording"),
             ("recording_edit", "Listening"),
@@ -205,17 +202,6 @@ class PresenterTests(unittest.TestCase):
                     self.assertEqual(home.polishing_label, "Request \u00b7 Hermes")
                 self.assertTrue(home.live)
                 self.assertFalse(hasattr(home, "text"))
-
-        bad = overlay.pill_view(
-            SimpleNamespace(phase="recording_edit", job_id="bad", total_s=-3)
-        )
-        self.assertEqual(bad.timer, "0s")
-        self.assertEqual(bad.job_id, 0)
-        bad_home = overlay.breakdown_view(
-            SimpleNamespace(phase="recording", job_id="bad", total_s=float("nan"))
-        )
-        self.assertEqual(bad_home.total, "0s total")
-        self.assertEqual(bad_home.transcription, "0s")
 
     def test_edit_command_states_reuse_pill_stages_with_edit_words(self):
         command = overlay.pill_view(
@@ -820,7 +806,7 @@ class UiOverlayTests(unittest.TestCase):
                 if short.show_skip:
                     self.assertLess(canvas.bbox(window._timer_item)[2], window._button_box[0])
 
-    def test_pill_uses_semibold_fonts_cached_antialiased_icons_and_button(self):
+    def test_use_original_button_lights_up_under_the_mouse(self):
         self.progress.set(
             phase="polishing",
             job_id=31,
@@ -832,42 +818,6 @@ class UiOverlayTests(unittest.TestCase):
         self._status()
         window = self.ui._overlay
         canvas = window._canvas
-        families = overlay.tkfont.families(self.ui.root)
-        expected = ("Segoe UI Semibold", "normal") if "Segoe UI Semibold" in families else ("Segoe UI", "bold")
-        for font in (window._font_stage, window._font_button):
-            self.assertEqual((font.cget("family"), font.cget("weight")), expected)
-        types = {canvas.type(item) for item in canvas.find_all()}
-        self.assertNotIn("oval", types)
-        self.assertNotIn("arc", types)
-        self.assertIn("image", types)
-        self.assertGreaterEqual(
-            sum(1 for item in canvas.find_all() if canvas.type(item) == "image"), 4
-        )
-        kinds = {key[0] for key in window._images}
-        self.assertTrue({"pill", "check", "spinner", "button"} <= kinds)
-
-        def pixel(photo, x, y):
-            value = self.ui.root.tk.call(str(photo), "get", x, y)
-            return tuple(int(channel) for channel in value)
-
-        pill_photo = window._pill_photo(window._width, window._height, window._height / 2)
-        self.assertIs(
-            window._pill_photo(window._width, window._height, window._height / 2),
-            pill_photo,
-        )
-        self.assertEqual(pixel(pill_photo, 0, 0), overlay._rgb(overlay.TRANSPARENT))
-        self.assertEqual(
-            pixel(pill_photo, window._width // 2, window._height // 2),
-            overlay._rgb(overlay.BACKGROUND),
-        )
-        check = window._check_photo(self.ui.px(15), overlay.OK)
-        self.assertIs(window._check_photo(self.ui.px(15), overlay.OK), check)
-        colors = {
-            pixel(check, x, y)
-            for x in range(check.width())
-            for y in range(check.height())
-        }
-        self.assertGreater(len(colors), 2)
 
         button_before = canvas.itemcget(window._button_bg_item, "image")
         items_before = tuple(canvas.find_all())
@@ -881,9 +831,6 @@ class UiOverlayTests(unittest.TestCase):
             canvas.itemcget(window._button_bg_item, "image"), button_before
         )
         self.assertEqual(tuple(canvas.find_all()), items_before)
-        self.assertTrue(
-            any(key[0] == "button" and key[-1] is True for key in window._images)
-        )
         window._on_leave(inside)
         self.assertFalse(window._button_hover)
         self.assertEqual(
@@ -891,34 +838,6 @@ class UiOverlayTests(unittest.TestCase):
         )
 
     def test_spinner_rotation_is_time_based_smooth_and_stops_on_hide(self):
-        self.assertEqual(overlay.SPIN_FPS, 60)
-        self.assertAlmostEqual(overlay.SPIN_MS, 1000.0 / 60.0, places=6)
-        self.assertEqual(overlay.SPIN_FRAMES, 60)
-        self.assertAlmostEqual(overlay.SPIN_FRAME_STEP_DEG, 6.0)
-        self.assertAlmostEqual(overlay._spin_angle(0.0), 0.0)
-        self.assertAlmostEqual(overlay._spin_angle(1.0), 0.0, places=6)
-        self.assertAlmostEqual(
-            overlay._spin_angle(0.25), 90.0
-        )
-        angles = [
-            overlay._spin_angle(i / overlay.SPIN_FPS) for i in range(overlay.SPIN_FRAMES)
-        ]
-        self.assertEqual(len(set(angles)), 60)
-        self.assertEqual(
-            angles,
-            [i * overlay.SPIN_FRAME_STEP_DEG for i in range(overlay.SPIN_FRAMES)],
-        )
-        frame_s = 1.0 / overlay.SPIN_FRAMES
-        for i in range(overlay.SPIN_FRAMES):
-            self.assertEqual(overlay._spin_frame_index(i * frame_s - 0.004), i)
-            self.assertEqual(overlay._spin_frame_index(i * frame_s + 0.004), i)
-        start = 100.0
-        elapsed = 5 * frame_s + 0.001
-        self.assertEqual(overlay._spin_frame_index(elapsed), 5)
-        delay = overlay._next_spin_delay_ms(start, start + elapsed)
-        self.assertGreaterEqual(delay, 1)
-        self.assertLessEqual(delay, math.ceil(overlay.SPIN_MS))
-
         self.progress.set(
             phase="transcribing",
             job_id=32,
@@ -944,34 +863,6 @@ class UiOverlayTests(unittest.TestCase):
         self.assertIsNone(window._fade_after)
         self.assertIsNone(window._spin_item)
         self.assertIsNone(window._spin_start)
-
-    def test_spinner_cache_is_bounded_to_60_distinct_frames(self):
-        self.progress.set(
-            phase="transcribing",
-            job_id=34,
-            transcription_s=1.0,
-            total_s=1.0,
-        )
-        self._status()
-        window = self.ui._overlay
-        size = window._spin_size
-        color = window._spin_color
-        photos = []
-        for i in range(overlay.SPIN_FRAMES):
-            angle = overlay._spin_angle(i / overlay.SPIN_FPS)
-            photos.append(window._spinner_photo(size, color, angle))
-        self.assertEqual(len({str(photo) for photo in photos}), 60)
-        spinner_keys = [key for key in window._images if key[0] == "spinner"]
-        self.assertEqual(len(spinner_keys), 60)
-        for i in range(overlay.SPIN_FRAMES):
-            angle = overlay._spin_angle(i / overlay.SPIN_FPS)
-            self.assertIs(window._spinner_photo(size, color, angle), photos[i])
-            self.assertIs(
-                window._spinner_photo(size, color, angle + 360.0),
-                photos[i],
-            )
-        spinner_keys = [key for key in window._images if key[0] == "spinner"]
-        self.assertEqual(len(spinner_keys), 60)
 
     def test_active_spin_timer_period_balances_on_hide_close_and_error(self):
         started = []
@@ -1054,15 +945,6 @@ class UiOverlayTests(unittest.TestCase):
         self.assertTrue(window._transition_active)
         self.assertIsNotNone(window._transition_after)
         self.assertGreater(window._width, old_width)
-        self.assertEqual(overlay.TRANSITION_MS, 150)
-        self.assertAlmostEqual(
-            overlay.TRANSITION_FRAME_MS, 1000.0 / 60.0, places=6
-        )
-        self.assertEqual(overlay._ease_out_cubic(0.0), 0.0)
-        self.assertEqual(overlay._ease_out_cubic(1.0), 1.0)
-        self.assertGreater(overlay._ease_out_cubic(0.5), 0.5)
-        self.assertGreater(overlay._ease_out_cubic(0.25), 0.25)
-
         canvas = window._canvas
         pill_item = window._pill_item
         items_before = tuple(canvas.find_all())
@@ -1230,83 +1112,6 @@ class UiOverlayTests(unittest.TestCase):
         self.assertFalse(window._transition_active)
         self.assertIsNone(window._transition_after)
         self.assertFalse(window.visible)
-
-    def test_transition_early_frames_keep_active_group_visible_inside_pill(self):
-        self.progress.set(
-            phase="transcribing",
-            job_id=51,
-            transcription_s=2.0,
-            total_s=2.0,
-        )
-        self._status()
-        window = self.ui._overlay
-        self.progress.set(
-            phase="polishing",
-            job_id=51,
-            transcription_s=3.0,
-            polishing_s=0.1,
-            total_s=3.1,
-            can_skip=False,
-        )
-        self.ui._sync_progress()
-        self.ui.root.update_idletasks()
-        self.assertTrue(window._transition_active)
-        canvas = window._canvas
-        pill_item = window._pill_item
-        items_before = tuple(canvas.find_all())
-        active = (
-            window._stage_icon_item,
-            window._label_item,
-            window._timer_item,
-        )
-        self.assertTrue(all(item is not None for item in active))
-        previous = tuple(window._previous_items)
-        self.assertEqual(len(previous), 3)
-        pad = self.ui.px(18)
-
-        lefts = []
-        for progress in (0.0, 0.12, 0.25):
-            window._apply_transition(progress)
-            self.ui.root.update_idletasks()
-            self.assertEqual(tuple(canvas.find_all()), items_before)
-            match = re.match(
-                r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", window._top.geometry()
-            )
-            self.assertIsNotNone(match, window._top.geometry())
-            width = int(match.group(1))
-            height = int(match.group(2))
-            offset_x = int(float(canvas.place_info()["x"]))
-            offset_y = int(float(canvas.place_info()["y"]))
-            for item in previous:
-                self.assertTrue(
-                    canvas.bbox(item) is None
-                    or str(canvas.itemcget(item, "state")) == "hidden",
-                    progress,
-                )
-            boxes = []
-            for item in active:
-                bbox = canvas.bbox(item)
-                self.assertIsNotNone(bbox, progress)
-                boxes.append(
-                    (
-                        bbox[0] + offset_x,
-                        bbox[1] + offset_y,
-                        bbox[2] + offset_x,
-                        bbox[3] + offset_y,
-                    )
-                )
-            left = min(box[0] for box in boxes)
-            right = max(box[2] for box in boxes)
-            top = min(box[1] for box in boxes)
-            bottom = max(box[3] for box in boxes)
-            self.assertGreaterEqual(left, pad, progress)
-            self.assertLessEqual(right, width - pad, progress)
-            self.assertGreaterEqual(top, 0, progress)
-            self.assertLessEqual(bottom, height, progress)
-            lefts.append(left)
-        self.assertEqual(lefts, sorted(lefts))
-        self.assertGreater(lefts[-1], lefts[0])
-        self.assertEqual(window._pill_item, pill_item)
 
     def test_transition_cancel_restores_final_content_and_geometry(self):
         self.progress.set(

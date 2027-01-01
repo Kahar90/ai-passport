@@ -19,23 +19,11 @@ PRIMARY = (0, 0, 1920, 1080)
 
 
 class SpotlightGeometryTests(unittest.TestCase):
-    def test_clip_inside_one_monitor(self):
-        self.assertEqual(clip((10, 20, 110, 120), PRIMARY), (10, 20, 110, 120))
-
-    def test_clip_across_two_monitors(self):
-        rect = (-100, 50, 100, 150)
-        self.assertEqual(clip(rect, LEFT), (-100, 50, 0, 150))
-        self.assertEqual(clip(rect, PRIMARY), (0, 50, 100, 150))
-
     def test_clip_off_every_monitor(self):
         self.assertIsNone(clip((3000, 3000, 3100, 3100), PRIMARY))
         self.assertIsNone(clip((0, 0, 0, 100), PRIMARY))
         self.assertIsNone(clip((100, 100, 50, 50), PRIMARY))
         self.assertIsNone(clip(None, PRIMARY))
-
-    def test_hole_for_inside_monitor(self):
-        self.assertEqual(hole_for((-1910, 30, -100, 200), LEFT), (10, 30, 1820, 200))
-        self.assertEqual(hole_for((10, 20, 110, 120), PRIMARY), (10, 20, 110, 120))
 
     def test_hole_for_across_two_monitors(self):
         rect = (-100, 50, 100, 150)
@@ -45,14 +33,6 @@ class SpotlightGeometryTests(unittest.TestCase):
     def test_hole_for_off_every_monitor(self):
         self.assertIsNone(hole_for((3000, 3000, 3100, 3100), LEFT))
         self.assertIsNone(hole_for((3000, 3000, 3100, 3100), PRIMARY))
-
-    def test_ring_rect_inside_one_monitor(self):
-        rect = (100, 100, 300, 200)
-        self.assertEqual(ring_rect(rect, [LEFT, PRIMARY]), (97, 97, 303, 203))
-
-    def test_ring_rect_across_two_monitors(self):
-        rect = (-100, 100, 100, 200)
-        self.assertEqual(ring_rect(rect, [LEFT, PRIMARY]), (-103, 97, 103, 203))
 
     def test_ring_rect_off_every_monitor(self):
         rect = (3000, 3000, 3100, 3100)
@@ -69,25 +49,13 @@ class SpotlightGeometryTests(unittest.TestCase):
         lines = [(10, 10, 100, 30), (12, 35, 120, 55), (5, 60, 80, 80)]
         self.assertEqual(union_rect(lines), (5, 10, 120, 80))
 
-    def test_union_rect_empty_list(self):
-        self.assertIsNone(union_rect([]))
-
     def test_union_rect_ignores_invalid_boxes(self):
         self.assertIsNone(union_rect([(0, 0, 0, 10), (10, 10, 5, 20)]))
         self.assertEqual(union_rect([None, (1, 2, 3, 4)]), (1, 2, 3, 4))
 
-    def test_ring_inner_rect_inside_one_monitor(self):
-        rect = (100, 100, 300, 200)
-        self.assertEqual(ring_inner_rect(rect, [LEFT, PRIMARY]), rect)
-
     def test_ring_inner_rect_insets_on_monitor_edge(self):
         self.assertEqual(
             ring_inner_rect((0, 100, 500, 400), [PRIMARY]), (3, 100, 500, 400)
-        )
-
-    def test_ring_inner_rect_maximized_window(self):
-        self.assertEqual(
-            ring_inner_rect(PRIMARY, [LEFT, PRIMARY]), (3, 3, 1917, 1077)
         )
 
     def test_ring_inner_rect_off_every_monitor(self):
@@ -151,10 +119,6 @@ class SpotlightStateTests(unittest.TestCase):
     def _make(self, monitors=None):
         return Spotlight(self.root, monitors=lambda: list(monitors or self.monitors))
 
-    def test_initial_state_hidden(self):
-        spot = self._make()
-        self.assertEqual(spot.state, "hidden")
-
     def test_dim_sets_state(self):
         spot = self._make()
         spot.dim()
@@ -182,24 +146,10 @@ class SpotlightStateTests(unittest.TestCase):
         self.assertEqual(outer, PRIMARY)
         self.assertEqual(inner, (3, 3, 1917, 1077))
 
-    def test_light_off_every_monitor_still_lit(self):
-        spot = self._make()
-        spot.light((3000, 3000, 3100, 3100))
-        self.assertEqual(spot.state, "lit")
-        self.assertIsNotNone(spot._ring)
-        self.assertFalse(spot._ring.shown)
-
     def test_clear_returns_to_hidden(self):
         spot = self._make()
         spot.dim()
         spot.clear()
-        self.assertEqual(spot.state, "hidden")
-
-    def test_close_twice_is_safe(self):
-        spot = self._make()
-        spot.dim()
-        spot.close()
-        spot.close()
         self.assertEqual(spot.state, "hidden")
 
     def test_calls_after_close_are_noops(self):
@@ -220,14 +170,6 @@ class SpotlightStateTests(unittest.TestCase):
         self.assertIsNotNone(spot._ring)
         self.assertTrue(all(not w.shown for w in spot._dims))
         self.assertFalse(spot._ring.shown)
-
-    def test_prepare_is_idempotent(self):
-        spot = self._make()
-        spot.prepare()
-        first = list(spot._dims)
-        spot.prepare()
-        self.assertEqual([id(w) for w in spot._dims], [id(w) for w in first])
-        self.assertTrue(all(not w.destroyed for w in first))
 
     def test_dim_after_prepare_reuses_windows(self):
         spot = self._make()

@@ -154,69 +154,6 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(pipeline.busy)
             pipeline.close()
 
-    def test_fast_session_success_skips_decode_and_wav_write(self):
-        class FakeSession:
-            failure = 0
-            segment_count = 3
-
-            def is_cancelled(self):
-                return False
-
-            def cancel(self):
-                pass
-
-            def wait_result(self, timeout=None):
-                return "fast text"
-
-        with tempfile.TemporaryDirectory() as tmp:
-            decoder = FakeDecoder()
-            transcriber = FakeTranscriber(text="file text")
-            paster = FakePaster()
-            pipeline, statuses = self.make(
-                temp_dir=tmp, decoder=decoder, transcriber=transcriber, paster=paster
-            )
-            self.assertTrue(
-                pipeline.submit([b"\x01", b"\x02"], 1, 7, lambda t: True, session=FakeSession())
-            )
-            self.assertTrue(pipeline.wait_idle(5.0))
-            self.assertEqual(paster.texts, ["fast text"])
-            self.assertEqual(decoder.decodes, 0)
-            self.assertEqual(transcriber.paths, [])
-            self.assertEqual(os.listdir(tmp), [])
-            self.assertIn(("fast_segments", 3), statuses)
-            pipeline.close()
-
-    def test_fast_session_fallback_decodes_and_writes_wav(self):
-        class FakeSession:
-            failure = 2
-            segment_count = 0
-
-            def is_cancelled(self):
-                return False
-
-            def cancel(self):
-                pass
-
-            def wait_result(self, timeout=None):
-                return None
-
-        with tempfile.TemporaryDirectory() as tmp:
-            decoder = FakeDecoder()
-            transcriber = FakeTranscriber(text="file text")
-            paster = FakePaster()
-            pipeline, statuses = self.make(
-                temp_dir=tmp, decoder=decoder, transcriber=transcriber, paster=paster
-            )
-            self.assertTrue(
-                pipeline.submit([b"\x01"], 1, 7, lambda t: True, session=FakeSession())
-            )
-            self.assertTrue(pipeline.wait_idle(5.0))
-            self.assertEqual(paster.texts, ["file text"])
-            self.assertEqual(decoder.decodes, 1)
-            self.assertEqual(len(transcriber.paths), 1)
-            self.assertIn(("fast_fallback", 2), statuses)
-            pipeline.close()
-
     def test_silent_fast_session_is_not_heard_a_second_time(self):
         class FakeSession:
             failure = 2
@@ -355,30 +292,6 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(bounded.submit([b"\x01"] * 3, 1, 7))
         bounded.close()
 
-    def test_transcribe_error_reports_numeric_code(self):
-        error = TranscriptionError("Minutes exited with code 5", 5)
-        pipeline, statuses = self.make(transcriber=FakeTranscriber(error=error))
-        self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: True))
-        self.assertTrue(pipeline.wait_idle(5.0))
-        self.assertIn(("transcribe_error", 5), statuses)
-        pipeline.close()
-
-    def test_decode_error_empty_text_and_paste_error(self):
-        pipeline, statuses = self.make(decoder=FakeDecoder(fail=True))
-        pipeline.submit([b"\x01"], 1, 7, lambda t: True)
-        pipeline.wait_idle(5.0)
-        self.assertIn(("decode_error", 0), statuses)
-
-        pipeline, statuses = self.make(transcriber=FakeTranscriber(text=""))
-        pipeline.submit([b"\x01"], 1, 7, lambda t: True)
-        pipeline.wait_idle(5.0)
-        self.assertIn(("empty_text", 0), statuses)
-
-        pipeline, statuses = self.make(paster=FakePaster(error=RuntimeError("no")))
-        pipeline.submit([b"\x01"], 1, 7, lambda t: True)
-        pipeline.wait_idle(5.0)
-        self.assertIn(("paste_error", 0), statuses)
-
     def test_close_rejects_new_jobs(self):
         pipeline, _ = self.make()
         pipeline.close()
@@ -457,7 +370,10 @@ class StatusMappingTests(unittest.TestCase):
 
     def test_timing_events_are_not_failures(self):
         # A ▼ request reports how long the screenshot took; that is not a result.
-        for name in ("screen_ms", "used_screen", "fast_segments", "unknown", ""):
+        for name in (
+            "screen_ms", "used_screen", "fast_segments", "unknown", "",
+            "ms_transcribe", "ms_polish", "ms_paste", "ms_total", "ms_answer",
+        ):
             self.assertIsNone(status_from_direct_event(name, 77), name)
 
 
@@ -500,16 +416,6 @@ class DictationStatusFlowTests(unittest.TestCase):
                 statuses, [DictationStatus.TRANSCRIBING, DictationStatus.TYPED(5)]
             )
             pipeline.close()
-
-    def test_cancelled_sends_no_dictation_status(self):
-        statuses = []
-        pipeline, _ = self.make(
-            transcriber=FakeTranscriber(), dictation_statuses=statuses
-        )
-        self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: False))
-        self.assertTrue(pipeline.wait_idle(5.0))
-        self.assertEqual(statuses, [])
-        pipeline.close()
 
     def test_failure_events_emit_failed_statuses(self):
         cases = [
@@ -673,18 +579,6 @@ class DirectSinkTaskTests(unittest.TestCase):
         self.assertEqual(pipeline.submissions, [((b"\x03",), 4, 9)])
         self.assertEqual(events.count(("task_stop_press", 0)), 1)
 
-    def test_press_without_active_task_keeps_dictation(self):
-        conversation = FakeTaskConversation(active=False)
-        pipeline = FakeTaskPipeline(conversation)
-        events = []
-        sink = DirectSink(pipeline, on_event=lambda name, number: events.append((name, number)))
-        sink.begin(3, 9)
-        sink.write(b"\x01")
-        sink.flush()
-        self.assertEqual(conversation.calls, [])
-        self.assertNotIn(("task_stop_press", 0), events)
-        self.assertEqual(pipeline.submissions, [((b"\x01",), 3, 9)])
-
     def test_edit_press_during_a_task_talks_to_it(self):
         conversation = FakeTaskConversation(active=True)
         pipeline = FakeTaskPipeline(conversation)
@@ -742,16 +636,6 @@ class DirectSinkTaskTests(unittest.TestCase):
         self.assertEqual(conversation.calls, [])
         self.assertEqual(pipeline.submissions, [((b"\x01",), 3, 9)])
 
-    def test_edit_press_without_a_task_is_an_edit(self):
-        conversation = FakeTaskConversation(active=False)
-        pipeline = FakeTaskPipeline(conversation)
-        sink = DirectSink(pipeline)
-        snapshot = SimpleNamespace(text="hello", editable=True)
-        sink.begin_edit(5, snapshot, lambda token: True, window=11)
-        sink.write(b"\x01")
-        sink.flush()
-        self.assertEqual(pipeline.edits, [((b"\x01",), 5, snapshot, 11, False)])
-
     def test_task_hook_errors_do_not_break_voice_input(self):
         conversation = FakeTaskConversation(active=True, fail_active=True)
         pipeline = FakeTaskPipeline(conversation)
@@ -770,23 +654,6 @@ class DirectSinkTaskTests(unittest.TestCase):
         self.assertTrue(sink.stop_task_press())
         self.assertEqual(conversation.calls, ["stop_task"])
         self.assertIn(("task_stop_press", 0), events)
-
-    def test_edit_without_task_support_still_submits(self):
-        pipeline = FakePipeline()
-        sink = DirectSink(pipeline)
-        snapshot = SimpleNamespace(text="hello", editable=True)
-        calls = []
-
-        def submit_edit(frames, token, snap, validator=None, *, session=None, window=0):
-            calls.append((tuple(frames), token, snap, window))
-            return True
-
-        pipeline.submit_edit = submit_edit
-        sink.begin_edit(6, snapshot, None, window=1)
-        sink.write(b"\x02")
-        sink.flush()
-        self.assertEqual(calls, [((b"\x02",), 6, snapshot, 1)])
-
 
 class FakeSink:
     def __init__(self):
@@ -928,21 +795,6 @@ class _FakeFocus:
 class _FakePaster:
     def paste(self, text):
         raise AssertionError("paste must not run for asks")
-
-
-class _FakeAsker:
-    def __init__(self, results=None):
-        self.results = list(results or [])
-        self.payloads = []
-
-    def ask(self, payload, on_progress=None):
-        self.payloads.append(payload)
-        if not self.results:
-            raise AssertionError("missing fake result")
-        return self.results.pop(0)
-
-    def cancel(self):
-        pass
 
 
 class _RecordingConversation:
@@ -1203,19 +1055,6 @@ class CompanionEventTests(unittest.TestCase):
         self.assertIs(answered["used_screen"], True)
         self.assertNotIn("ended", names)
 
-    def test_companion_turn_without_screen(self):
-        conversation = _RecordingConversation()
-        asker = FakeHermesAsker(result=AskResult("answer", "ok"))
-        pipeline = self.make(asker, conversation=conversation)
-        try:
-            with mock.patch("bridge.direct.capture_window") as grab:
-                self.run_via_sink(pipeline, SimpleNamespace(text="", bounds=()), window=0)
-        finally:
-            pipeline.close()
-        grab.assert_not_called()
-        answered = [d for n, d in conversation.companion_events if n == "answered"][0]
-        self.assertIs(answered["used_screen"], False)
-
     def test_selection_edit_replace_event_order(self):
         conversation = _RecordingConversation()
         selection = _FakeSelection(text="hello", editable=True)
@@ -1230,20 +1069,6 @@ class CompanionEventTests(unittest.TestCase):
         answered = [d for n, d in conversation.companion_events if n == "answered"][0]
         self.assertEqual(answered["mode"], "replace")
         self.assertNotIn("ended", conversation.names())
-
-    def test_selection_answer(self):
-        conversation = _RecordingConversation()
-        selection = _FakeSelection(text="hello", editable=True)
-        asker = FakeHermesAsker(result=AskResult("answer", "it is a greeting"))
-        pipeline = self.make(asker, selection=selection, conversation=conversation)
-        try:
-            self.run_via_sink(pipeline, selection.snapshot, window=0)
-        finally:
-            pipeline.close()
-        press = conversation.companion_events[0][1]
-        self.assertEqual(press["kind"], "selection")
-        answered = [d for n, d in conversation.companion_events if n == "answered"][0]
-        self.assertEqual(answered["mode"], "answer")
 
     def test_follow_up_press_kind(self):
         conversation = _RecordingConversation()

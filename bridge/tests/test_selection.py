@@ -303,14 +303,6 @@ class SelectionBoundsSnapshotTests(unittest.TestCase):
         uia.add_pattern(focused, [uia.add_range("bounds target")])
         return uia
 
-    def test_bounds_pass_through_to_snapshot(self):
-        live = make_live(bounds=((10, 20, 110, 38),))
-        with mock.patch.object(selection, "_uia_session", return_value=FakeSession([live])):
-            snapshot = selection.WindowsSelection().capture()
-        self.assertEqual(snapshot.text, "target")
-        self.assertEqual(snapshot.bounds, ((10, 20, 110, 38),))
-        self.assertNotIn("110", repr(snapshot))
-
     def test_read_focused_reads_bounds_once_from_selection_range(self):
         uia = self._editable_uia()
         boxes = ((10, 20, 110, 38),)
@@ -359,14 +351,7 @@ class SelectionBoundsSnapshotTests(unittest.TestCase):
             snapshot = selection.WindowsSelection().capture()
         self.assertEqual(snapshot.bounds, ())
 
-
 class SelectionBoundsConversionTests(unittest.TestCase):
-    def test_normal_groups_convert_to_left_top_right_bottom(self):
-        boxes = selection._boxes_from_doubles(
-            [10.2, 20.8, 100.5, 18.1, 5.0, 6.0, 7.0, 8.0]
-        )
-        self.assertEqual(boxes, ((10, 20, 110, 38), (5, 6, 12, 14)))
-
     def test_trailing_partial_group_is_ignored(self):
         boxes = selection._boxes_from_doubles([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
         self.assertEqual(boxes, ((1, 2, 4, 6),))

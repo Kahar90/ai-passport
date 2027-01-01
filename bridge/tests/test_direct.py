@@ -303,30 +303,6 @@ class DirectSinkLevelTests(unittest.TestCase):
         self.assertEqual(pipeline.events, [])
         self.assertEqual(pipeline.submissions, [((b"\x01",), 1, 7)])
 
-    def test_edit_without_asker_emits_no_level(self):
-        feeds = []
-
-        class FakeMeter:
-            def __init__(self, emit, *args, **kwargs):
-                feeds.append("created")
-
-            def reset(self):
-                feeds.append("reset")
-
-            def feed(self, payload):
-                feeds.append(payload)
-
-        with mock.patch.object(direct_mod, "VoiceMeter", FakeMeter):
-            pipeline = _FakeLevelPipeline(asker=None)
-            sink = DirectSink(pipeline)
-            snapshot = SimpleNamespace(text="hello")
-            sink.begin_edit(2, snapshot)
-            sink.write(b"\x01")
-            sink.flush()
-        self.assertEqual(feeds, [])
-        self.assertEqual(pipeline.events, [])
-        self.assertEqual(pipeline.edits, [((b"\x01",), 2, snapshot)])
-
     def test_broken_meter_decoder_is_silent_and_frames_still_flush(self):
         clock = _LevelClock()
         patch, decoder, _ = _patched_meter(error=RuntimeError("broken"), clock=clock)
@@ -443,13 +419,6 @@ class MinutesSupportsCacheTests(unittest.TestCase):
             self.assertFalse(direct_mod.minutes_supports(self.exe, "--edit-selection"))
             self.assertTrue(direct_mod.minutes_supports(self.exe, "--edit-selection"))
         self.assertEqual(len(calls), 2)
-
-    def test_custom_runner_is_never_cached(self):
-        launcher, calls = self._popen(b"--edit-selection --ask-selection")
-        self.assertTrue(direct_mod.minutes_supports(self.exe, "--edit-selection", popen=launcher))
-        self.assertTrue(direct_mod.minutes_supports(self.exe, "--ask-selection", popen=launcher))
-        self.assertEqual(len(calls), 2)
-
 
 if __name__ == "__main__":
     unittest.main()

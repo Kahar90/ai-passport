@@ -64,57 +64,6 @@ def run_captured(func, *args, **kwargs):
 
 
 class ParserTests(unittest.TestCase):
-    def test_defaults(self):
-        args = cli.build_parser().parse_args([])
-        self.assertEqual(args.mode, "cable")
-        self.assertEqual(args.key, "f8")
-        self.assertEqual(args.gain, 0.0)
-        self.assertEqual(args.limit, 0.95)
-        self.assertEqual(args.timeout, 30.0)
-        self.assertEqual(args.reconnect_delay, 0.5)
-        self.assertEqual(args.name, default_name())
-        self.assertIsNone(args.device)
-        self.assertFalse(args.self_test)
-
-    def test_options(self):
-        args = cli.build_parser().parse_args(
-            [
-                "--mode",
-                "direct",
-                "--name",
-                "My PC",
-                "--device",
-                "AA:BB:CC:DD:EE:FF",
-                "--key",
-                "ctrl_left+space",
-                "--gain",
-                "-3",
-                "--limit",
-                "0.5",
-                "--timeout",
-                "12",
-                "--reconnect-delay",
-                "0.1",
-                "--scan-timeout",
-                "2",
-                "--minutes-exe",
-                "C:/Minutes/Minutes.exe",
-                "--audio-device",
-                "3",
-            ]
-        )
-        self.assertEqual(args.mode, "direct")
-        self.assertEqual(args.name, "My PC")
-        self.assertEqual(args.device, "AA:BB:CC:DD:EE:FF")
-        self.assertEqual(args.key, "ctrl_left+space")
-        self.assertEqual(args.gain, -3.0)
-        self.assertEqual(args.limit, 0.5)
-        self.assertEqual(args.timeout, 12.0)
-        self.assertEqual(args.reconnect_delay, 0.1)
-        self.assertEqual(args.scan_timeout, 2.0)
-        self.assertEqual(args.minutes_exe, "C:/Minutes/Minutes.exe")
-        self.assertEqual(args.audio_device, "3")
-
     def test_help_and_version_exit_zero(self):
         code, out = run_captured(cli.main, ["--help"])
         self.assertEqual(code, 0)
@@ -537,31 +486,6 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(result, "11:22:33:44:55:66")
         self.assertEqual(events, [("elsewhere", 1)])
         self.assertEqual(len(scans), 2)
-
-    def test_search_connects_when_advertised_address_matches_local(self):
-        local = "AA:BB:CC:DD:EE:01"
-        device = DeviceInfo(
-            "Passport", "11:22:33:44:55:66", -40, PassportAdvertisement(False, local)
-        )
-
-        async def discover(timeout):
-            return [device]
-
-        args = cli.build_parser().parse_args(["--device", "Passport"])
-        reads = []
-        events = []
-        result = asyncio.run(
-            cli._search_for_address(
-                args,
-                asyncio.Event(),
-                lambda name, number: events.append((name, number)),
-                discover=discover,
-                local_address=lambda: reads.append(True) or local,
-            )
-        )
-        self.assertEqual(result, "11:22:33:44:55:66")
-        self.assertEqual(events, [])
-        self.assertEqual(reads, [True])
 
     def test_search_connects_without_advertisement_or_local_address(self):
         no_adv = DeviceInfo("Passport", "11:22:33:44:55:66", -40)

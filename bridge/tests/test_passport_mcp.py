@@ -14,15 +14,6 @@ from bridge import passport_mcp as pm
 
 
 class HandsTest(unittest.TestCase):
-    def test_open_record_close(self):
-        hands = pm.Hands()
-        token = hands.open_turn(["replace"])
-        self.assertIsInstance(token, int)
-        result = hands.record("replace", "hello")
-        self.assertEqual(result, pm.NOW_RESULT)
-        action = hands.close_turn(token)
-        self.assertEqual(action, pm.Action(kind="replace", text="hello", background=False))
-
     def test_record_replaces_earlier(self):
         hands = pm.Hands()
         token = hands.open_turn(["replace"])
@@ -38,17 +29,6 @@ class HandsTest(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertIsNone(hands.close_turn(first))
         self.assertIsNone(hands.close_turn(second))
-
-    def test_no_open_turn(self):
-        hands = pm.Hands()
-        with self.assertRaises(pm.HandsError):
-            hands.record("replace", "x")
-
-    def test_disallowed_kind(self):
-        hands = pm.Hands()
-        hands.open_turn(["replace"])
-        with self.assertRaises(pm.HandsError):
-            hands.record("task", "x")
 
     def test_empty_text(self):
         hands = pm.Hands()

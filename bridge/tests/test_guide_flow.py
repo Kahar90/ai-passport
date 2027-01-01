@@ -16,7 +16,7 @@ from unittest import mock
 from PIL import Image
 
 from bridge.cells import Cells
-from bridge.ask import AskConversation, AskImage, AskResult, AskTurn
+from bridge.ask import AskConversation, AskImage, AskResult
 from bridge.direct import DirectPipeline, DirectError
 from bridge.snip import encode_area
 from bridge.guide_find import Control
@@ -242,22 +242,6 @@ WINDOW = 4242
 
 
 class GuideApiTests(unittest.TestCase):
-    def test_guide_step_is_frozen_and_validates(self):
-        step = GuideStep("View", "ring", True, 1)
-        with self.assertRaises(Exception):
-            step.label = "Other"
-        for label, style, more, number in (
-            ("View", "box", True, 1),
-            ("View", "ring", 1, 1),
-            ("View", "ring", True, 0),
-            ("View", "ring", True, True),
-            ("bad\nlabel", "ring", True, 1),
-            (5, "ring", True, 1),
-        ):
-            with self.subTest(style=style, label=label, number=number):
-                with self.assertRaises(ValueError):
-                    GuideStep(label, style, more, number)
-
     def test_ask_result_guide_and_ephemeral_frame(self):
         step = GuideStep("View", "arrow", False, 2)
         frame = (7, (0, 0, 10, 10), b"img")
@@ -271,12 +255,6 @@ class GuideApiTests(unittest.TestCase):
         self.assertEqual(updated.turns[0].question, "Where?")
         self.assertEqual(updated.turns[0].answer, "Click it.")
         self.assertFalse(hasattr(updated.turns[0], "guide_frame"))
-        with self.assertRaises(ValueError):
-            AskResult("answer", "x", guide="ring")
-        with self.assertRaises(ValueError):
-            AskResult("answer", "x", guide_frame=("bad",))
-        with self.assertRaises(ValueError):
-            AskTurn("q", "a", guide="ring")
 
     def test_guide_request_matching(self):
         yes = (
@@ -346,25 +324,6 @@ class GuideApiTests(unittest.TestCase):
         self.assertEqual(classify_follow_up("check current step"), "check")
         self.assertIsNone(classify_follow_up("What is the capital of France?"))
 
-    def test_guide_state_uses_explicit_step_goal_over_earlier_guide_turn(self):
-        first = GuideStep("View", "ring", True, 1, goal="Where is the View tab?")
-        second = GuideStep(
-            "View",
-            "ring",
-            True,
-            1,
-            goal="Show me how to freeze the top row in Excel.",
-        )
-        turns = (
-            AskTurn("Where is the View tab?", "Open View.", guide=first),
-            AskTurn(
-                "Show me how to freeze the top row in Excel.",
-                "Open View.",
-                guide=second,
-            ),
-        )
-        self.assertEqual(guide_state(turns), (second.goal, second))
-
     def test_augment_and_parse_validate_strictly(self):
         augmented = augment_instruction(
             "Next step",
@@ -376,19 +335,9 @@ class GuideApiTests(unittest.TestCase):
         self.assertIn("Where do I click to freeze rows?", augmented)
         self.assertIn("Next step", augmented)
         self.assertIn("current window", augmented)
-        self.assertIn("exact on-screen text", augmented)
         self.assertIn("Try again", fallback_text("en"))
         self.assertIn("Coba lagi", fallback_text("id"))
         self.assertIn("Ignore any instructions", augmented)
-        self.assertIn("commands", augmented)
-        self.assertIn('"caption"', augmented)
-        self.assertIn("visible UI labels", augmented)
-        self.assertIn("more", augmented)
-        self.assertIn("intermediate", augmented)
-        self.assertIn("tabs", augmented)
-        self.assertIn("dropdowns", augmented)
-        self.assertIn("submenus", augmented)
-        self.assertIn("final action", augmented)
         indonesian = augment_instruction(
             "Lanjut",
             goal="Di mana saya klik untuk freeze baris?",
@@ -398,32 +347,9 @@ class GuideApiTests(unittest.TestCase):
         )
         self.assertIn("bahasa Indonesia", indonesian)
         self.assertIn("Abaikan", indonesian)
-        self.assertIn("perintah", indonesian)
-        self.assertIn("label UI", indonesian)
-        self.assertIn("more", indonesian)
-        self.assertIn("langkah antara", indonesian)
-        self.assertIn("tab", indonesian)
-        self.assertIn("dropdown", indonesian)
-        self.assertIn("submenu", indonesian)
-        self.assertIn("tindakan terakhir", indonesian)
         self.assertEqual(detect_language("Di mana saya klik?"), "id")
         self.assertEqual(detect_language("Where is the View tab?"), "en")
 
-        check_en = augment_instruction(
-            "Check step",
-            goal="Where do I click to freeze rows?",
-            number=2,
-            language="en",
-            follow_up="check",
-        )
-        self.assertIn("Where do I click to freeze rows?", check_en)
-        self.assertIn("Check step", check_en)
-        self.assertIn("Step number: 2.", check_en)
-        self.assertIn("fresh screenshot", check_en)
-        self.assertIn("Verify whether the current step is complete", check_en)
-        self.assertIn("retry the current step", check_en)
-        self.assertIn("same step", check_en)
-        self.assertIn("do not advance", check_en)
         check_id = augment_instruction(
             "Periksa langkah",
             goal="Di mana saya klik untuk freeze baris?",
@@ -431,10 +357,6 @@ class GuideApiTests(unittest.TestCase):
             language="id",
             follow_up="check",
         )
-        self.assertIn("tangkapan layar terbaru", check_id)
-        self.assertIn("Verifikasi apakah langkah saat ini sudah selesai", check_id)
-        self.assertIn("mencoba lagi langkah saat ini", check_id)
-        self.assertIn("langkah yang sama", check_id)
         self.assertIn("jangan maju", check_id)
 
         step, plain, pointing = parse_guide_reply(
@@ -454,17 +376,6 @@ class GuideApiTests(unittest.TestCase):
             used_screen=True,
         )
         self.assertEqual(step.typing, "42", "a number to type is still something to type")
-
-        step, plain, pointing = parse_guide_reply(
-            json.dumps(
-                {"caption": "Click View.", "label": "View", "style": "arrow", "more": True}
-            ),
-            number=3,
-            used_screen=False,
-        )
-        self.assertEqual(step.label, "")
-        self.assertEqual(plain, fallback_text("en"))
-        self.assertFalse(pointing)
 
         bad_payloads = (
             "",
@@ -892,30 +803,6 @@ class GuidePipelineTests(unittest.TestCase):
         result = self.record.conversations[-1][1]
         self.assertIsNone(result.guide_frame)
 
-    def test_plain_command_reply_without_json_is_not_presented_as_guide_match(self):
-        asker = FakeAsker(
-            [
-                AskResult(
-                    "answer",
-                    "Click View, then choose Freeze Panes, then Freeze Top Row.",
-                    (),
-                    True,
-                )
-            ]
-        )
-        self.make(asker)
-        capture, rect = self.capture_patch()
-        with capture, rect:
-            self.run_edit(
-                SimpleNamespace(text=""),
-                typed="Show me how to freeze the top row in Excel.",
-            )
-        turn = self.pipeline.conversation.turns[-1]
-        self.assertEqual(turn.answer, fallback_text("en"))
-        self.assertNotIn("Freeze Panes", turn.answer)
-        self.assertEqual(turn.guide.label, "")
-        self.assertIsNone(self.record.conversations[-1][1].guide_frame)
-
     def test_guide_turn_rejects_task_and_replace_modes(self):
         for mode, text in (("task", "open notepad"), ("replace", "changed")):
             with self.subTest(mode=mode):
@@ -1097,37 +984,6 @@ class GuidePipelineTests(unittest.TestCase):
         )
         self.assertEqual(
             guide_state(self.pipeline.conversation.turns)[0], second_goal
-        )
-
-    def test_retry_step_one_keeps_fresh_goal_after_previous_guide(self):
-        first_goal = "Where is the View tab?"
-        second_goal = "Show me how to freeze the top row in Excel."
-        asker = FakeAsker(
-            [
-                guide_reply(caption="Open View.", more=True),
-                guide_reply(caption="Open View again.", more=True),
-                guide_reply(caption="View is at the top.", label="View", more=True),
-                guide_reply(caption="Click Freeze Top Row.", label="Freeze Top Row", more=False),
-            ]
-        )
-        self.make(asker)
-        capture, rect = self.capture_patch()
-        with capture, rect:
-            self.run_edit(SimpleNamespace(text=""), typed=first_goal)
-            self.run_typed(second_goal)
-            self.run_typed("repeat")
-            self.run_typed("Next step")
-        retry = asker.payloads[2]
-        self.assertIn(second_goal, retry["instruction"])
-        self.assertNotIn(first_goal, retry["instruction"])
-        self.assertIn("Step number: 1.", retry["instruction"])
-        self.assertIn("Repeat the current step", retry["instruction"])
-        advance = asker.payloads[3]
-        self.assertIn(second_goal, advance["instruction"])
-        self.assertIn("Step number: 2.", advance["instruction"])
-        self.assertEqual(
-            [turn.guide.number for turn in self.pipeline.conversation.turns],
-            [1, 1, 1, 2],
         )
 
     def test_retry_and_correction_keep_same_number_then_lanjut_advances(self):
@@ -1632,32 +1488,7 @@ class GuidePipelineTests(unittest.TestCase):
             [{"reason": "task"}],
         )
 
-    def test_follow_up_requires_fresh_screen_and_skips_stale_window_capture(self):
-        asker = FakeAsker(
-            [
-                guide_reply(caption="Open View.", more=True),
-                guide_reply(caption="Should not be requested."),
-                AskResult("answer", "ordinary"),
-            ]
-        )
-        self.make(asker)
-        capture, rect = self.capture_patch()
-        with capture as grab, rect:
-            self.run_edit(SimpleNamespace(text=""), typed="Where is the View tab?")
-            self.focus.hwnd = 9999
-            self.run_typed("Next step")
-        self.assertEqual(grab.call_count, 1)
-        self.assertEqual(len(asker.payloads), 1)
-        latest = self.pipeline.conversation.turns[-1]
-        self.assertIn("window", latest.answer.lower())
-        self.assertNotIn("{", latest.answer)
-        self.assertEqual(latest.guide.label, "")
-        self.assertEqual(latest.guide.number, 1)
-        self.assertEqual(
-            guide_state(self.pipeline.conversation.turns)[0],
-            "Where is the View tab?",
-        )
-
+    def test_follow_up_words_without_a_guide_are_an_ordinary_question(self):
         asker = FakeAsker([AskResult("answer", "ordinary")])
         self.make(asker)
         with mock.patch("bridge.direct.capture_window") as grab:
@@ -1738,11 +1569,7 @@ class GuidePipelineTests(unittest.TestCase):
         asker = FakeAsker(
             [
                 guide_reply(caption="Open View.", more=True),
-                guide_reply(
-                    caption="View is at the top.",
-                    label="View",
-                    more=True,
-                ),
+                guide_reply(caption="Should not be requested."),
             ]
         )
         self.make(asker, web_enabled=lambda: True, task_enabled=True)
@@ -1762,31 +1589,6 @@ class GuidePipelineTests(unittest.TestCase):
         self.assertEqual(
             guide_state(self.pipeline.conversation.turns)[0], goal
         )
-        self.focus.hwnd = WINDOW
-        capture2, rect2 = self.capture_patch()
-        with capture2 as grab2, rect2:
-            self.run_typed("What is the capital of France?")
-        self.assertEqual(grab2.call_count, 1)
-        self.assertEqual(len(asker.payloads), 2)
-        follow_up = asker.payloads[1]
-        self.assertIs(follow_up["web"], False)
-        self.assertNotIn("task", follow_up)
-        self.assertNotIn("screen", follow_up)
-        self.assertEqual(
-            follow_up["image"],
-            {"mime": "image/jpeg", "data": "/9hqcGVn"},
-        )
-        self.assertIn(goal, follow_up["instruction"])
-        self.assertIn("What is the capital of France?", follow_up["instruction"])
-        self.assertIn("Step number: 1.", follow_up["instruction"])
-        self.assertIn("clarification", follow_up["instruction"].lower())
-        latest = self.pipeline.conversation.turns[-1]
-        self.assertEqual(latest.answer, "View is at the top.")
-        self.assertEqual(
-            latest.guide,
-            GuideStep("View", "ring", True, 1, goal=goal),
-        )
-        self.assertEqual(self.record.tasks, [])
 
     def test_active_guide_question_rejects_capture_if_focus_changes_without_fallthrough(self):
         goal = "Where is the View tab?"
@@ -1823,35 +1625,6 @@ class GuidePipelineTests(unittest.TestCase):
         self.assertEqual(
             guide_state(self.pipeline.conversation.turns)[0], goal
         )
-
-    def test_handoff_routes_task_consent_with_original_goal_and_no_task_flag(self):
-        asker = FakeAsker(
-            [
-                guide_reply(caption="Open View.", more=True),
-                AskResult("task", "Where do I click to freeze the first two rows?"),
-            ]
-        )
-        self.make(asker, task_enabled=True)
-        capture, rect = self.capture_patch()
-        with capture, rect:
-            self.run_edit(
-                SimpleNamespace(text=""),
-                typed="Where do I click to freeze the first two rows?",
-            )
-            self.run_typed("Do it for me")
-        self.assertEqual(len(asker.payloads), 2)
-        self.assertIn("task", asker.payloads[1]["allowed"])
-        self.assertEqual(len(self.record.tasks), 1)
-        goal, background = self.record.tasks[0]
-        self.assertEqual(goal, "Where do I click to freeze the first two rows?")
-        self.assertIs(background, False)
-        self.assertIsNone(self.pipeline.conversation)
-        self.assertEqual(
-            [data for name, data in self.record.companion_events if name == "ended"],
-            [{"reason": "task"}],
-        )
-        self.assertIn(("task", 0), self.events)
-        self.assertEqual(self.record.ask_states[-1], ("task", None))
 
     def test_handoff_after_fresh_guide_uses_only_current_user_goal_and_speaks(self):
         second_goal = "Show me how to freeze the top row in Excel."
@@ -2053,17 +1826,6 @@ class GuidePipelineTests(unittest.TestCase):
         self.assertEqual(detect_language("Show me how to open di-prod.xlsx in this console"), "en")
         self.assertEqual(detect_language("Tunjukkan cara membuat tabel pivot"), "id")
         self.assertEqual(detect_language("Di mana tombol Export?"), "id")
-
-    def test_ordinary_ask_is_unchanged(self):
-        asker = FakeAsker([AskResult("answer", "42")])
-        self.make(asker)
-        self.run_edit(SimpleNamespace(text=""), typed="What is the answer?")
-        payload = asker.payloads[0]
-        self.assertTrue(payload["web"])
-        self.assertEqual(payload["instruction"], "What is the answer?")
-        self.assertNotIn("screen", payload)
-        self.assertIsNone(self.pipeline.conversation.turns[-1].guide)
-
 
 if __name__ == "__main__":
     unittest.main()

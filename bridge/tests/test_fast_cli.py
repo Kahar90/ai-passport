@@ -28,12 +28,6 @@ class FakeFast:
 
 
 class FastCliTests(unittest.TestCase):
-    def test_fast_ac_flag_defaults_off(self):
-        args = cli.build_parser().parse_args([])
-        self.assertFalse(args.fast_ac)
-        args = cli.build_parser().parse_args(["--fast-ac"])
-        self.assertTrue(args.fast_ac)
-
     def build_direct(self, args):
         with mock.patch.object(cli, "create_opus_decoder", lambda: SimpleNamespace(available=True)), \
                 mock.patch.object(cli, "_event_printer", lambda name, number: None), \

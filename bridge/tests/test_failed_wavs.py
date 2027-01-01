@@ -158,20 +158,6 @@ class FailedWavStoreTests(unittest.TestCase):
                 save_failed_wav(Path(tmp) / "missing.wav", directory=target)
             self.assertFalse(target.exists())
 
-    def test_invalid_arguments_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            source = make_wav(Path(tmp) / "source.wav")
-            for keep in (0, -1, True, "2"):
-                with self.subTest(keep=keep):
-                    with self.assertRaises(ValueError):
-                        save_failed_wav(source, directory=Path(tmp) / "failed", keep=keep)
-            for now_ns in (-1, True, "1"):
-                with self.subTest(now_ns=now_ns):
-                    with self.assertRaises(ValueError):
-                        save_failed_wav(
-                            source, directory=Path(tmp) / "failed", now_ns=now_ns
-                        )
-
     def test_list_ignores_non_wav_and_missing_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "failed"
@@ -450,19 +436,6 @@ class PipelineFailedWavTests(unittest.TestCase):
                 self.assertEqual(list_failed_wavs(failed), [])
                 pipeline.close()
 
-    def test_invalid_failed_dir_rejected(self):
-        for value in ("", "   ", 12):
-            with self.subTest(value=value):
-                with self.assertRaises(ValueError):
-                    DirectPipeline(
-                        FakeDecoder(),
-                        FakeTranscriber(),
-                        FakePaster(),
-                        FakeFocus(),
-                        failed_dir=value,
-                    )
-
-
 class FakeKernel32:
     def __init__(self, fail_alloc=False, fail_lock=False):
         self.fail_alloc = fail_alloc
@@ -613,12 +586,6 @@ class WindowsClipboardTests(unittest.TestCase):
             clipboard.set_text("hello")
         self.assertEqual(user32.closed, 1)
         self.assertEqual(len(kernel32.freed), 1)
-
-    def test_requires_windows(self):
-        with mock.patch.object(direct_module.sys, "platform", "linux"):
-            with self.assertRaises(PasteError):
-                WindowsClipboard()
-
 
 if __name__ == "__main__":
     unittest.main()

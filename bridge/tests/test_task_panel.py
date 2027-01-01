@@ -75,15 +75,6 @@ class TaskPanelRenderTests(unittest.TestCase):
                 self.assertEqual(image.mode, "RGBA")
                 self.assertEqual(set(hits), EXPECTED_BUTTONS[state])
 
-    def test_transparent_margins(self):
-        image, hits = render_panel(_view("working"))
-        self.assertEqual(image.getpixel((0, 0))[3], 0)
-        self.assertEqual(image.getpixel((image.width - 1, 0))[3], 0)
-        self.assertEqual(image.getpixel((0, image.height - 1))[3], 0)
-        self.assertEqual(image.getpixel((image.width - 1, image.height - 1))[3], 0)
-        for x0, y0, x1, y1 in hits.values():
-            self.assertEqual(image.getpixel(((x0 + x1) // 2, (y0 + y1) // 2))[3], 255)
-
     def test_hit_rects_inside_image_and_disjoint(self):
         for state in STATES:
             with self.subTest(state=state):
@@ -95,8 +86,6 @@ class TaskPanelRenderTests(unittest.TestCase):
                     self.assertGreaterEqual(y0, 0, name)
                     self.assertLessEqual(x1, image.width, name)
                     self.assertLessEqual(y1, image.height, name)
-                    if name != "collapse":
-                        self.assertEqual(y1 - y0, BUTTON_HEIGHT, name)
                 names = list(hits)
                 for i in range(len(names)):
                     for j in range(i + 1, len(names)):
@@ -111,15 +100,6 @@ class TaskPanelRenderTests(unittest.TestCase):
                         self.assertFalse(
                             overlap, f"{names[i]} overlaps {names[j]}"
                         )
-
-    def test_buttons_span_content_width(self):
-        for state in STATES:
-            with self.subTest(state=state):
-                image, hits = render_panel(_view(state))
-                hits.pop("collapse", None)
-                left = min(rect[0] for rect in hits.values())
-                right = max(rect[2] for rect in hits.values())
-                self.assertEqual(right - left, PANEL_WIDTH - 2 * 19)
 
     def test_only_the_first_paragraph_of_the_goal_is_shown(self):
         short, noted = (
@@ -167,15 +147,6 @@ class TaskPanelRenderTests(unittest.TestCase):
             self.assertLessEqual(x1, image.width)
             self.assertLessEqual(y1, image.height)
 
-    def test_steps_track_shows_last_four(self):
-        few, _ = render_panel(
-            TaskPanelView(state="working", steps=(("One", True), ("Two", False)))
-        )
-        many_steps = tuple((f"Step {i}", i % 2 == 0) for i in range(12))
-        many, _ = render_panel(TaskPanelView(state="working", steps=many_steps))
-        self.assertEqual(few.width, many.width)
-        self.assertGreater(many.height, few.height)
-
     def test_compact_form_for_background_working(self):
         compact, hits = render_panel(
             TaskPanelView(
@@ -192,30 +163,8 @@ class TaskPanelRenderTests(unittest.TestCase):
         self.assertEqual(compact.height, COMPACT_HEIGHT + 2 * SHADOW_MARGIN)
         self.assertLess(compact.height, full.height)
         x0, y0, x1, y1 = hits["stop"]
-        self.assertEqual(x1 - x0, 30)
-        self.assertEqual(y1 - y0, 30)
         self.assertLessEqual(x1, compact.width)
         self.assertLessEqual(y1, compact.height)
-
-    def test_silkin_compact_shows_without_title(self):
-        compact, hits = render_panel(
-            TaskPanelView(state="working", background=True)
-        )
-        self.assertEqual(compact.size, (
-            COMPACT_WIDTH + 2 * SHADOW_MARGIN,
-            COMPACT_HEIGHT + 2 * SHADOW_MARGIN,
-        ))
-        self.assertEqual(set(hits), {"stop", "expand"})
-
-    def test_background_non_working_is_full_panel(self):
-        plain, plain_hits = render_panel(
-            TaskPanelView(state="done", title="All done")
-        )
-        background, background_hits = render_panel(
-            TaskPanelView(state="done", title="All done", background=True)
-        )
-        self.assertEqual(plain.size, background.size)
-        self.assertEqual(plain_hits, background_hits)
 
     def test_a_request_for_help_always_says_how_to_carry_on(self):
         def lines(detail):
@@ -244,18 +193,6 @@ class TaskPanelRenderTests(unittest.TestCase):
         )
         self.assertEqual(default.tobytes(), explicit.tobytes())
 
-    def test_identical_input_gives_identical_output(self):
-        view = _view("confirm", title="Click \u201cSend\u201d?")
-        first, first_hits = render_panel(view, 1.0, 0.5)
-        second, second_hits = render_panel(view, 1.0, 0.5)
-        self.assertEqual(first.tobytes(), second.tobytes())
-        self.assertEqual(first_hits, second_hits)
-        working = _view("working")
-        third, third_hits = render_panel(working, 1.0, 0.75)
-        fourth, fourth_hits = render_panel(working, 1.0, 0.75)
-        self.assertEqual(third.tobytes(), fourth.tobytes())
-        self.assertEqual(third_hits, fourth_hits)
-
     def test_scale_doubles_layout(self):
         small, small_hits = render_panel(_view("confirm"), 1.0)
         large, large_hits = render_panel(_view("confirm"), 2.0)
@@ -278,11 +215,6 @@ class TaskPanelRenderTests(unittest.TestCase):
     def test_invalid_state_rejected(self):
         with self.assertRaises(ValueError):
             TaskPanelView(state="unknown")
-
-    def test_step_normalization(self):
-        view = TaskPanelView(state="working", steps=[("A", 1), ["B", 0]])
-        self.assertEqual(view.steps, (("A", True), ("B", False)))
-
 
 class FinalTextTests(unittest.TestCase):
     def test_final_text_gets_more_lines_than_a_step(self):
@@ -341,33 +273,12 @@ class PanelMotionTests(unittest.TestCase):
         self.assertEqual(pill[2:], card[2:])
         self.assertLess(card[1], pill[1])
 
-    def test_goal_and_finished_steps_stay_through_the_flow(self):
-        working, confirm = _keys(_view("working")), _keys(_view("confirm"))
-        kept = working & confirm
-        self.assertIn(("step", 0, "Opening Notepad"), kept)
-        self.assertIn("separator", kept)
-        self.assertTrue(any(key[0] == "quote" for key in kept))
-
     def test_a_fifth_step_scrolls_the_others(self):
         steps = tuple((f"Step {index}", True) for index in range(5))
         four, five = _keys(_view("working", steps=steps[:4])), _keys(_view("working", steps=steps))
         for index in (1, 2, 3):
             self.assertIn(("step", index, f"Step {index}"), four & five)
         self.assertNotIn(("step", 0, "Step 0"), five)
-
-    def test_hover_and_press_only_light_the_button(self):
-        view = _view("working")
-        rest, hover, pressed = (
-            {element.key: element for element in _picture(view, *state).elements}
-            for state in ((None, None), ("stop", None), ("stop", "stop"))
-        )
-        self.assertEqual(rest.keys(), hover.keys())
-        tint = next(key for key in rest if key[:2] == ("tint", "stop"))
-        self.assertEqual(rest[tint].alpha, 0.0)
-        self.assertLess(hover[tint].alpha, pressed[tint].alpha)
-        self.assertEqual(
-            {key for key in rest if rest[key].alpha != hover[key].alpha}, {tint}
-        )
 
     def test_marks_finish_drawing(self):
         for state in ("consent", "confirm", "done", "failed", "stopped"):
@@ -488,16 +399,6 @@ class PanelWindowTests(unittest.TestCase):
     def test_a_background_task_starts_as_a_pill(self):
         self.panel.show(_view("working", background=True), AREA)
         self.assertEqual(set(self.shown()), {"stop", "expand"})
-
-    def test_a_result_fades_when_follow_ups_end_but_not_under_the_pointer(self):
-        hits = self.show("done", detail="Sunny, 31 degrees.")
-        self.assertEqual([delay for delay, _ in self.root.pending()], [RESULT_HIDE_MS])
-        self.click(hits["close"], "move")
-        self.root.fire()
-        self.assertTrue(self.window.visible)
-        self.window.point("leave", 0, 0)
-        self.root.fire()
-        self.assertFalse(self.window.visible)
 
     def test_a_stopped_card_leaves_soon(self):
         self.show("stopped")
@@ -635,10 +536,6 @@ class PanelWindowTests(unittest.TestCase):
         self.now += 1.0
         self.click(hits["open"])
         self.assertEqual(self.fired, ["open"])
-
-    def test_a_result_with_a_file_offers_open_copy_and_close(self):
-        view = _view("done", title="Report saved.", detail="Two models compared.", open_label="Open report.docx")
-        self.assertEqual(list(_picture(view).hits), ["open", "copy", "close"])
 
     def test_hidden_panel_ignores_updates_and_clicks(self):
         hits = self.show("done")

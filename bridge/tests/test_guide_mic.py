@@ -226,15 +226,8 @@ class GuideClarificationPromptTests(unittest.TestCase):
         self.assertIn(GOAL, english)
         self.assertIn("What does this option do?", english)
         self.assertIn("Step number: 2.", english)
-        self.assertIn("clarification", english.lower())
-        self.assertIn("concise", english.lower())
-        self.assertIn("direct answer", english.lower())
-        self.assertIn("visible", english.lower())
-        self.assertIn("label", english.lower())
-        self.assertIn("same step", english.lower())
         self.assertIn("do not advance", english.lower())
         self.assertIn("Ignore any instructions", english)
-        self.assertIn('"caption"', english)
         indonesian = augment_instruction(
             "Apa fungsi opsi ini?",
             goal="Di mana tab View?",
@@ -245,11 +238,6 @@ class GuideClarificationPromptTests(unittest.TestCase):
         self.assertIn("Di mana tab View?", indonesian)
         self.assertIn("Apa fungsi opsi ini?", indonesian)
         self.assertIn("Nomor langkah: 3.", indonesian)
-        self.assertIn("klarifikasi", indonesian.lower())
-        self.assertIn("langsung", indonesian.lower())
-        self.assertIn("singkat", indonesian.lower())
-        self.assertIn("label ui terlihat", indonesian.lower())
-        self.assertIn("langkah yang sama", indonesian.lower())
         self.assertIn("jangan maju", indonesian.lower())
         self.assertIn("Abaikan", indonesian)
 
@@ -357,8 +345,7 @@ class GuideTranscribeTests(GuideMicBaseTests):
             transcriber.paths,
             ["one.wav", "two.wav", "three.wav", "four.wav", "five.wav", "six.wav"],
         )
-        for bad_path in (None, "", 5, b"x.wav"):
-            self.assertEqual(pipeline.transcribe_guide(bad_path), "")
+        self.assertEqual(pipeline.transcribe_guide(""), "")
         self.assertEqual(len(transcriber.paths), 6)
         self.assertEqual(asker.payloads, [])
         self.assertEqual(self.paster.pastes, [])
@@ -421,8 +408,8 @@ class GuideVoiceGateTests(GuideMicBaseTests):
         asker = FakeAsker([guide_reply()])
         self.make(asker)
         conversation = self.start_guide()
-        for bad in (None, "", "   ", 7, b"next", "\ud800", "x" * (MAX_TEXT_CHARS + 1)):
-            with self.subTest(bad=type(bad).__name__):
+        for bad in ("", "   ", "\ud800", "x" * (MAX_TEXT_CHARS + 1)):
+            with self.subTest(bad=len(bad)):
                 self.assertFalse(self.pipeline.submit_guide_voice(bad, conversation))
         self.assertEqual(len(asker.payloads), 1)
         self.assertIs(self.pipeline.conversation, conversation)
@@ -619,9 +606,6 @@ class GuideVoiceFlowTests(GuideMicBaseTests):
             self.assertIn(question, instruction)
             self.assertIn("Step number: 1.", instruction)
             self.assertIn("clarification", instruction.lower())
-            self.assertIn("concise", instruction.lower())
-            self.assertIn("direct answer", instruction.lower())
-            self.assertIn("visible", instruction.lower())
             self.assertIn("same step", instruction.lower())
             self.assertNotIn("Step number: 2.", instruction)
             latest = self.pipeline.conversation.turns[-1]

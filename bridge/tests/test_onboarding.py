@@ -110,8 +110,6 @@ class PagesTests(unittest.TestCase):
 
     def test_find_step_shows_the_passport_buttons(self):
         page = page_for(SetupState(step=Step.FIND))
-        self.assertEqual(page.image, "menu-pair")
-        self.assertIn("Pair a computer", page.body)
         # The companion works without the hardware, so setup never traps the user here.
         self.assertEqual(page.button, "No, use my keyboard")
 

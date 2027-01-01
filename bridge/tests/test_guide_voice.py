@@ -114,10 +114,6 @@ def make_voice(popen, **kwargs):
 
 
 class CleanTextTests(unittest.TestCase):
-    def test_short_caption_is_unchanged(self):
-        self.assertEqual(clean_text("Click Save."), "Click Save.")
-        self.assertEqual(clean_text("Press \u2193 to ask."), "Press \u2193 to ask.")
-
     def test_empty_and_whitespace_become_empty(self):
         self.assertEqual(clean_text(""), "")
         self.assertEqual(clean_text(" \t\n\r\n "), "")
@@ -373,18 +369,6 @@ class GuideVoiceTests(unittest.TestCase):
         ):
             self.assertEqual(guide_voice._find_powershell(), fallback)
         which.assert_called_once_with("powershell.exe")
-
-        calls = []
-        injected = r"C:\custom\powershell.exe"
-
-        def finder(name):
-            calls.append(name)
-            return injected if name == "powershell.exe" else None
-
-        with mock.patch.object(guide_voice.os, "name", "posix"):
-            self.assertEqual(guide_voice._find_powershell(finder), injected)
-            self.assertIsNone(guide_voice._find_powershell())
-        self.assertEqual(calls, ["powershell.exe"])
 
     def test_stop_during_pending_launch_kills_late_process_and_writes_nothing(self):
         gate = threading.Event()

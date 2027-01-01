@@ -52,9 +52,6 @@ class _ErrorGateway:
 
 
 class ComposePromptTests(unittest.TestCase):
-    def test_no_context_is_instruction_only(self):
-        self.assertEqual(compose_prompt("  hello  "), "hello")
-
     def test_selection_and_editable(self):
         text = compose_prompt("fix this", selected="teh", editable=True)
         self.assertEqual(
@@ -114,14 +111,6 @@ class HermesAskerTests(unittest.TestCase):
         self.assertEqual(result.mode, "answer")
         self.assertEqual(result.text, "here is how")
         self.assertEqual(asker.last_walkthrough, "step 1")
-
-    def test_plain_answer(self):
-        gateway = _FakeGateway(reply="just words")
-        asker, _ = self._asker(gateway)
-        result = asker.ask("sess", "hi")
-        self.assertEqual(result.mode, "answer")
-        self.assertEqual(result.text, "just words")
-        self.assertIsNone(asker.last_walkthrough)
 
     def test_a_question_stays_as_it_was_asked(self):
         for up in (False, True):

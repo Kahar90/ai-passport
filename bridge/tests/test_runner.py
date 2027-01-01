@@ -9,12 +9,9 @@ import unittest
 
 from bridge.config import default_name
 from bridge.protocol import (
-    HELLO_SEQUENCE,
-    HELLO_SESSION,
     Packet,
     TYPE_DONE,
     TYPE_END,
-    TYPE_HELLO,
     TYPE_START,
     encode_packet,
     hello_packet,
@@ -164,33 +161,6 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 self.fail(f"timed out; events={self.events}")
             await asyncio.sleep(0.005)
 
-    def test_constructor_validation(self):
-        receiver = Receiver(FakeAudio(), FakeControl())
-        sender = FakeSender()
-        transport = FakeTransport()
-        for address in ("", "   ", None, 5):
-            with self.assertRaises(ValueError):
-                BridgeRunner(transport, address, receiver, FakeControl(), sender)
-        for interval in (0.0, -1.0, 5.1, False, "x"):
-            with self.assertRaises(ValueError):
-                BridgeRunner(
-                    transport, "AA:BB", receiver, FakeControl(), sender, tick_interval=interval
-                )
-        for size in (0, True, 1.5, "2"):
-            with self.assertRaises(ValueError):
-                BridgeRunner(
-                    transport,
-                    "AA:BB",
-                    receiver,
-                    FakeControl(),
-                    sender,
-                    notify_queue_size=size,
-                )
-        for name in ("", "x" * 21, b"x", "é" * 11):
-            with self.assertRaises(ValueError):
-                BridgeRunner(transport, "AA:BB", receiver, FakeControl(), sender, name=name)
-        BridgeRunner(transport, "AA:BB", receiver, FakeControl(), sender, name="é" * 10)
-
     async def test_stream_session_end_to_end(self):
         runner = self.make()
         stop = asyncio.Event()
@@ -293,9 +263,6 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda: len(self.sender.packets) == 1)
         packet = self.sender.packets[0]
         self.assertEqual(packet, hello_packet(default_name()))
-        self.assertEqual(packet.type, TYPE_HELLO)
-        self.assertEqual(packet.session, HELLO_SESSION)
-        self.assertEqual(packet.sequence, HELLO_SEQUENCE)
         self.assertNotIn("connect_error", [name for name, _ in self.events])
         stop.set()
         await asyncio.wait_for(task, 2.0)

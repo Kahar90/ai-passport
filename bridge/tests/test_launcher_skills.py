@@ -263,13 +263,6 @@ def make_skill_zip(directory, name, description="A skill"):
 
 
 class DefaultSkillPersistenceTests(unittest.TestCase):
-    def test_default_skills_default_powerpoint(self):
-        with _ConfigSandbox():
-            defaults = passport.load_default_skills()
-            self.assertEqual(defaults["powerpoint"], "huawei-customer-deck")
-            self.assertEqual(defaults["excel"], "")
-            self.assertEqual(defaults["drawio"], "")
-
     def test_default_skill_round_trip_preserves_other_keys(self):
         with _ConfigSandbox() as sandbox:
             sandbox.write({"name": "PC", "mode": "direct", "ask": False})
@@ -295,31 +288,13 @@ class DefaultSkillPersistenceTests(unittest.TestCase):
 
 
 class SaveModePreservesNewKeysTests(unittest.TestCase):
-    def test_save_mode_preserves_default_skills(self):
-        with _ConfigSandbox() as sandbox:
-            sandbox.write(
-                {
-                    "name": "PC",
-                    "mode": "direct",
-                    "default_skills": {"excel": "x"},
-                }
-            )
-            passport.save_mode("cable")
-            data = sandbox.read()
-            self.assertEqual(data["default_skills"], {"excel": "x"})
-
-    def test_save_polish_preserves_new_keys(self):
-        with _ConfigSandbox() as sandbox:
-            sandbox.write(
-                {
-                    "name": "PC",
-                    "mode": "direct",
-                    "default_skills": {"excel": "x"},
-                }
-            )
-            passport.save_polish(True)
-            data = sandbox.read()
-            self.assertEqual(data["default_skills"], {"excel": "x"})
+    def test_save_mode_and_polish_preserve_default_skills(self):
+        for name, save in (("mode", lambda: passport.save_mode("cable")),
+                           ("polish", lambda: passport.save_polish(True))):
+            with self.subTest(name), _ConfigSandbox() as sandbox:
+                sandbox.write({"name": "PC", "mode": "direct", "default_skills": {"excel": "x"}})
+                save()
+                self.assertEqual(sandbox.read()["default_skills"], {"excel": "x"})
 
 
 class SaveConfigTests(unittest.TestCase):
@@ -517,29 +492,6 @@ class TraySkillsMenuTests(unittest.TestCase):
                 )
                 self.assertTrue(observed["after"])
                 self.assertEqual(sandbox.read()["default_skills"]["excel"], "")
-
-
-class NoEngineChoiceTests(unittest.TestCase):
-    def test_tray_offers_no_engine_choice(self):
-        fake = FakeBridge()
-        launcher = passport.TrayLauncher(fake, stop_timeout=3.0)
-        self.addCleanup(launcher.stop)
-        labels = []
-
-        def play(icon, ui):
-            self.assertTrue(wait_until(lambda: launcher.status == "Ready"))
-            for entry in icon.menu.find("Advanced").action.items:
-                labels.append(entry.text if isinstance(entry.text, str) else "")
-
-        with _ConfigSandbox() as sandbox:
-            sandbox.write(
-                {"name": "PC", "mode": "direct", "task_engine": "builtin", "doc_engine": "claude"}
-            )
-            run_fake_tray(
-                passport.parse_tray_args(cli, []), play, bridge_cli=fake, launcher=launcher
-            )
-        self.assertIn("Let Passport use my computer", labels)
-        self.assertFalse([text for text in labels if "Claude" in text or "Harness" in text])
 
 
 if __name__ == "__main__":

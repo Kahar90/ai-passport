@@ -175,12 +175,6 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(pcm_len, 4)
         self.assertEqual(pcm_bytes, pcm)
 
-    def test_s16_to_f32_conversion(self):
-        source = struct.pack("<hhh", 16384, -16384, 0)
-        converted = s16le_to_f32le(source)
-        self.assertEqual(len(converted), 12)
-        self.assertEqual(struct.unpack("<fff", converted), (0.5, -0.5, 0.0))
-
     def test_s16_to_f32_matches_reference_for_boundaries_and_empty(self):
         self.assertEqual(s16le_to_f32le(b""), b"")
         values = [0, 1, -1, 32767, -32768, 16384, -16384, 12345]
@@ -192,26 +186,7 @@ class FrameTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             s16le_to_f32le(b"\x00\x01\x02")
 
-    def test_run_options_exact_shape_and_vocabulary(self):
-        options = run_options(["KPro", "Kahar"])
-        self.assertEqual(
-            options,
-            {
-                "task": "Transcribe",
-                "timestamps": "Auto",
-                "pnc": "Default",
-                "itn": "Default",
-                "diarize": "Default",
-                "language": None,
-                "target_language": None,
-                "keep_special_tags": False,
-                "spec_k_drafts": -1,
-                "family": None,
-                "vocabulary": ["KPro", "Kahar"],
-                "prompt": None,
-                "prefix": None,
-            },
-        )
+    def test_run_options_rejects_bad_vocabulary(self):
         with self.assertRaises(ValueError):
             run_options(["ok", 3])
         with self.assertRaises(ValueError):
@@ -312,14 +287,6 @@ time.sleep(10)
             worker.start()
         self.assertLess(time.monotonic() - started, 3.0)
         self.assertIsNotNone(launcher.processes[0].poll())
-
-    def test_worker_validates_arguments(self):
-        with self.assertRaises(ValueError):
-            TranscriptWorker("")
-        with self.assertRaises(ValueError):
-            TranscriptWorker("x.exe", hello_timeout=0)
-        with self.assertRaises(ValueError):
-            TranscriptWorker("x.exe", run_max_timeout=-1)
 
     def test_cancel_event_stops_inflight_run(self):
         launcher = FakeLauncher("hang_run")

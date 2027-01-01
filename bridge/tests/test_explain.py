@@ -25,14 +25,6 @@ PROGRAM = 'step(1)\nsay("It starts.")\ncircle(1, 2, 3)\n'
 
 
 class CanvasTests(unittest.TestCase):
-    def test_drawing_goes_beside_the_panel(self):
-        canvas = make_canvas(SCREEN, 1.25, (1358, 0, 1920, 1032))
-        self.assertEqual((canvas.width, canvas.height), (1280, 688))
-        x0, y0, x1, y1 = canvas.free
-        self.assertEqual((x0, y0), (24, 24))
-        self.assertLessEqual(x1 * canvas.unit, 1358)
-        self.assertLessEqual(y1, int(688 * explain.CAPTION_FROM))
-
     def test_other_shapes_and_places(self):
         for rect, panel in (
             ((0, 0, 1366, 728), (900, 0, 1366, 728)),

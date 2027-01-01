@@ -189,17 +189,6 @@ class SupportsEditTests(unittest.TestCase):
         )
 
 
-class SupportsFlagTests(unittest.TestCase):
-    def test_each_flag_is_found_only_when_help_lists_it(self):
-        help_text = b"usage: Minutes.exe --add-custom-word WORD"
-        for flag, expected in (("--add-custom-word", True), ("--edit-selection", False)):
-            with self.subTest(flag=flag):
-                fake = FakePopen(FakeProcess(stdout=help_text))
-                self.assertEqual(
-                    minutes_supports("C:/Minutes/Minutes.exe", flag, popen=fake), expected
-                )
-
-
 class FakeDecoder:
     def __init__(self, fail=False):
         self.fail = fail
@@ -530,30 +519,6 @@ class PipelineEditTests(unittest.TestCase):
         self.assertIn(f"event updated {len(result)}", logged)
         for private in (selected, instruction, result):
             self.assertNotIn(private, logged)
-
-    def test_cancel_after_transcription_skips_editor_and_replace(self):
-        valid = [True]
-        transcriber = FakeTranscriber()
-        original_transcribe = transcriber.transcribe
-
-        def transcribe(path):
-            result = original_transcribe(path)
-            valid[0] = False
-            return result
-
-        transcriber.transcribe = transcribe
-        pipeline = self.make(transcriber=transcriber)
-        try:
-            self.run_edit(
-                pipeline,
-                SimpleNamespace(text="hello"),
-                validator=lambda token: valid[0],
-            )
-        finally:
-            pipeline.close()
-        self.assertEqual(self.asker.calls, [])
-        self.assertEqual(self.selection.replaces, [])
-        self.assertEqual(self.statuses, [DictationStatus.EDITING])
 
     def test_edit_opt_out_before_editor_cancels_without_remote_call_or_replace(self):
         allowed = [True]

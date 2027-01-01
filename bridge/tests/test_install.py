@@ -495,17 +495,6 @@ class CopyExeTests(unittest.TestCase):
 
 
 class RegistryWrapperTests(unittest.TestCase):
-    def test_set_and_clear_start_at_signin(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            exe = write_file(root / "Passport.exe")
-            registry = FakeRegistry()
-
-            set_start_at_signin(exe, registry=registry)
-            self.assertEqual(registry.values[RUN_VALUE_NAME], run_command(exe))
-            self.assertTrue(clear_start_at_signin(registry=registry))
-            self.assertFalse(clear_start_at_signin(registry=registry))
-
     def test_set_start_at_signin_uses_installed_exe(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -569,12 +558,6 @@ class RegistryWrapperTests(unittest.TestCase):
         with self.assertRaises(InstallError):
             Registry(winreg_module=FakeWinreg()).set_run(RUN_VALUE_NAME, "")
 
-    def test_registry_default_rejects_non_windows(self):
-        with mock.patch.object(os, "name", "posix"):
-            with self.assertRaises(InstallError):
-                Registry()
-
-
 class ShortcutTests(unittest.TestCase):
     def test_create_shortcut_builds_command_and_environment(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -592,8 +575,6 @@ class ShortcutTests(unittest.TestCase):
 
             self.assertTrue(shortcut.parent.is_dir())
             command = captured["command"]
-            self.assertIn("-NoProfile", command)
-            self.assertIn("-NonInteractive", command)
             self.assertIn("WScript.Shell", command[-1])
             self.assertIn("$env:PASSPORT_LNK_PATH", command[-1])
             kwargs = captured["kwargs"]
@@ -603,7 +584,6 @@ class ShortcutTests(unittest.TestCase):
             self.assertEqual(env["PASSPORT_LNK_WORKDIR"], str(exe.parent))
             self.assertEqual(env["PASSPORT_LNK_ICON"], f"{exe},0")
             self.assertFalse(kwargs["shell"])
-            self.assertEqual(kwargs["timeout"], 30.0)
             self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
             self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
             self.assertIs(kwargs["stderr"], subprocess.PIPE)

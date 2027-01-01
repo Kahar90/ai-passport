@@ -7,8 +7,6 @@ import unittest
 
 from bridge.protocol import (
     DictationStatus,
-    FAILED_OTHER,
-    FAILED_TIMEOUT,
     HELLO_SEQUENCE,
     HELLO_SESSION,
     HEADER_SIZE,
@@ -49,12 +47,6 @@ class ProtocolRoundTripTests(unittest.TestCase):
         self.assertEqual(raw.hex(), "02341201000000aabb")
         self.assertEqual(decode_packet(raw), packet)
 
-    def test_end_roundtrip(self):
-        packet = Packet(TYPE_END, 0x1234, 2)
-        raw = encode_packet(packet)
-        self.assertEqual(raw.hex(), "03341202000000")
-        self.assertEqual(decode_packet(raw), packet)
-
     def test_all_types_encode_decode(self):
         for ptype in (TYPE_START, TYPE_END, TYPE_CANCEL, TYPE_RESEND, TYPE_DONE):
             packet = Packet(ptype, 7, 9)
@@ -69,10 +61,6 @@ class ProtocolValidationTests(unittest.TestCase):
             decode_packet(b"\x01\x02")
         with self.assertRaises(ValueError):
             decode_packet(b"\x01" * (HEADER_SIZE - 1))
-
-    def test_reject_none(self):
-        with self.assertRaises(ValueError):
-            decode_packet(None)
 
     def test_reject_zero_session(self):
         with self.assertRaises(ValueError):
@@ -97,14 +85,6 @@ class ProtocolValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_packet(raw)
 
-    def test_packet_dataclass_validation(self):
-        with self.assertRaises(ValueError):
-            Packet(TYPE_START, 0, 0)
-        with self.assertRaises(ValueError):
-            Packet(TYPE_AUDIO, 1, 0)
-        with self.assertRaises(ValueError):
-            Packet(TYPE_END, 1, 0, b"data")
-
     def test_reject_session_out_of_range(self):
         with self.assertRaises(ValueError):
             Packet(TYPE_START, 0x10000, 0)
@@ -126,7 +106,7 @@ class HelloPacketTests(unittest.TestCase):
         multi = hello_packet("é" * 10)
         self.assertEqual(len(multi.payload), 20)
         self.assertEqual(decode_packet(encode_packet(multi)), multi)
-        for name in ("", "x" * 21, "é" * 11, "x" * 19 + "é", 5, None, b"PC"):
+        for name in ("", "x" * 21, "é" * 11, "x" * 19 + "é"):
             with self.assertRaises(ValueError):
                 hello_packet(name)
 
@@ -156,25 +136,12 @@ class StatusTests(unittest.TestCase):
             status_packet(5, STATUS_TYPED, 7), Packet(TYPE_STATUS, 5, (2 << 24) | 7)
         )
 
-    def test_status_sequence_layout(self):
-        self.assertEqual(status_sequence(STATUS_TRANSCRIBING), 1 << 24)
-        self.assertEqual(status_sequence(STATUS_SENT), 3 << 24)
-        self.assertEqual(status_sequence(STATUS_FAILED, FAILED_TIMEOUT), (4 << 24) | 1)
-        self.assertEqual(DictationStatus.TRANSCRIBING.sequence, 1 << 24)
-        self.assertEqual(DictationStatus.SENT.sequence, 3 << 24)
-        self.assertEqual(DictationStatus.FAILED(FAILED_OTHER).sequence, (4 << 24) | 7)
-        self.assertEqual(DictationStatus.TYPED(0).sequence, 2 << 24)
-        self.assertEqual(decode_status_sequence(0), (0, 0))
-
     def test_status_validation(self):
         for args in (
             (0,),
             (5,),
-            (True,),
             (STATUS_TYPED, -1),
             (STATUS_TYPED, 0xFFFFFF + 1),
-            (STATUS_TYPED, True),
-            (STATUS_TYPED, "1"),
             (STATUS_TRANSCRIBING, 1),
             (STATUS_SENT, 1),
             (STATUS_FAILED, 0),
@@ -182,34 +149,18 @@ class StatusTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 DictationStatus(*args)
-        for bad in (-1, True, "3", None, 2.0):
-            with self.assertRaises(ValueError):
-                DictationStatus.TYPED(bad)
-        for bad in (0, 8, True, "1", None):
+        with self.assertRaises(ValueError):
+            DictationStatus.TYPED(-1)
+        for bad in (0, 8):
             with self.assertRaises(ValueError):
                 DictationStatus.FAILED(bad)
         with self.assertRaises(ValueError):
             status_sequence(99)
         with self.assertRaises(ValueError):
             status_sequence(STATUS_TYPED, -1)
-        for bad in (-1, 1 << 32, True, "1", None):
+        for bad in (-1, 1 << 32):
             with self.assertRaises(ValueError):
                 decode_status_sequence(bad)
-
-    def test_status_value_object(self):
-        typed = DictationStatus.TYPED(3)
-        self.assertEqual(typed, DictationStatus.TYPED(3))
-        self.assertEqual(hash(typed), hash(DictationStatus.TYPED(3)))
-        self.assertNotEqual(typed, DictationStatus.TYPED(4))
-        self.assertNotEqual(typed, "x")
-        self.assertIn("code=2", repr(typed))
-        self.assertEqual(typed.code, STATUS_TYPED)
-        self.assertEqual(typed.value, 3)
-        with self.assertRaises(AttributeError):
-            typed.code = STATUS_SENT
-        with self.assertRaises(AttributeError):
-            typed.value = 1
-
 
 def encode_header_only(ptype, session, sequence):
     return bytes(

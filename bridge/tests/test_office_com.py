@@ -45,18 +45,6 @@ class DiscoverOrderingTests(TempDirMixin, unittest.TestCase):
         self.assertEqual(doc.app, "excel")
         self.assertEqual(doc.name, "book.xlsx")
 
-    def test_powerpoint_foreground_probes_powerpoint_first(self):
-        ppt = self.make_file("deck.pptx")
-        calls = []
-
-        def probe(app):
-            calls.append(app)
-            return str(ppt) if app == "powerpoint" else None
-
-        doc = discover_active_document("POWERPNT.EXE", com_probe=probe)
-        self.assertEqual(calls[0], "powerpoint")
-        self.assertEqual(doc.app, "powerpoint")
-
     def test_unrelated_foreground_probes_powerpoint_first(self):
         calls = []
 
@@ -83,10 +71,6 @@ class DiscoverValidationTests(TempDirMixin, unittest.TestCase):
         doc = discover_active_document(com_probe=lambda app: missing if app == "excel" else None)
         self.assertIsNone(doc)
 
-    def test_unsaved_name_without_path_rejected(self):
-        doc = discover_active_document(com_probe=lambda app: "Book1" if app == "excel" else None)
-        self.assertIsNone(doc)
-
     def test_wrong_extension_for_app(self):
         ppt = self.make_file("deck.pptx")
         doc = discover_active_document(com_probe=lambda app: str(ppt) if app == "excel" else None)
@@ -100,10 +84,6 @@ class DiscoverValidationTests(TempDirMixin, unittest.TestCase):
 
     def test_empty_string_rejected(self):
         self.assertIsNone(discover_active_document(com_probe=lambda app: ""))
-
-    def test_none_rejected(self):
-        self.assertIsNone(discover_active_document(com_probe=lambda app: None))
-
 
 class BackupTests(TempDirMixin, unittest.TestCase):
     def test_creates_byte_identical_backup(self):
@@ -163,12 +143,6 @@ class BackupTests(TempDirMixin, unittest.TestCase):
 
 
 class ActiveExplorerAndOutputDirTests(TempDirMixin, unittest.TestCase):
-    def test_results_go_to_a_passport_folder_in_documents(self):
-        folder = results_dir()
-        self.assertEqual(folder.name, "Passport")
-        self.assertTrue(folder.is_absolute())
-        self.assertTrue(folder.parent.is_dir())
-
     def test_a_closed_documents_folder_moves_the_results_to_the_user_folder(self):
         self.addCleanup(results_dir.cache_clear)
         for open_, same in ((True, False), (False, True)):

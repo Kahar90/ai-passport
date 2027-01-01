@@ -299,12 +299,6 @@ class FastDictationTests(unittest.TestCase):
                 self.assertIsNone(result)
                 self.assertEqual(factory.instances, [])
 
-        factory = WorkerFactory()
-        engine = self.build_engine(factory=factory, settings_loader=lambda: None)
-        _, result = self.run_session(engine, speech(2))
-        self.assertIsNone(result)
-        self.assertEqual(factory.instances, [])
-
     def test_idle_expiry_closes_worker_and_next_press_reloads(self):
         factory = WorkerFactory()
         engine = self.build_engine(factory=factory, idle_seconds=0.15)

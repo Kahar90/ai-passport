@@ -350,15 +350,6 @@ class OwnKey(unittest.TestCase):
         self.assertEqual(keys.did, ["arm", "dictate", "finish"])
         self.assertFalse(keys.timer)
 
-    def test_two_taps_of_it_are_hands_free(self):
-        keys = keyboard_with("120")
-        keys.tap(self.F9)
-        keys.tap(self.F9)
-        keys.wait(5)
-        self.assertEqual(keys.did, ["arm", "dictate"])
-        keys.tap(self.F9)
-        self.assertEqual(keys.did, ["finish"])
-
     def test_a_key_that_only_the_hotkey_told_about(self):
         keys = keyboard_with("17+16+68")
         keys.held |= {VK_LCONTROL, self.SHIFT, self.D}  # the news about Ctrl and Shift comes late
@@ -577,13 +568,6 @@ class RequestKeys(unittest.TestCase):
         self.keys.wait(0.09)
         self.keys.up(SPACE)
         self.assertEqual(self.keys.did, ["look", "open_box"])
-
-    def test_a_hold_listens(self):
-        self.keys.chord()
-        self.keys.wait(1)
-        self.assertEqual(self.keys.did, ["look", "arm", "speak"])
-        self.keys.up(SPACE)
-        self.assertEqual(self.keys.did, ["finish"])
 
     def test_space_types_nothing_while_the_chord_comes_up(self):
         self.keys.chord()

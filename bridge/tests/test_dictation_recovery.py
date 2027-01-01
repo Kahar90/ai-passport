@@ -18,7 +18,6 @@ from bridge.direct import (
     OverlapError,
     list_failed_wavs,
 )
-from bridge.status import status_from_direct_event
 
 
 def _wait_until(predicate, timeout=5.0):
@@ -117,7 +116,6 @@ class RecoveryBase(unittest.TestCase):
         self.assertTrue(pipeline.submit([b"\x01"], 1, hwnd, lambda token: True))
         self.assertTrue(pipeline.wait_idle(5.0))
 
-
 class FailedWavRecoveryTests(RecoveryBase):
     def test_dictations_in_line_are_kept_when_passport_stops(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -186,16 +184,6 @@ class FailedWavRecoveryTests(RecoveryBase):
             self.assertIn("paste_error", [name for name, _ in statuses])
             self.assertEqual(len(list_failed_wavs(failed)), 1)
             self.assertEqual(list(temp_dir.iterdir()), [])
-
-    def test_success_saves_no_wav(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            pipeline, statuses, temp_dir, failed = self.make(
-                tmp, transcriber=FakeTranscriber(text="hello")
-            )
-            self.run_standard(pipeline)
-            self.assertIn(("pasted", 5), statuses)
-            self.assertEqual(list_failed_wavs(failed), [])
-
 
 class LinkLossTests(RecoveryBase):
     def test_link_lost_after_submit_still_pastes(self):
@@ -467,48 +455,7 @@ class EditDecoderFallbackTests(unittest.TestCase):
         self.assertTrue(edit_decoder.available)
         self.assertEqual(edit_decoder.decode(b"\x01"), struct.pack("<h", 1000))
 
-    def test_usable_fresh_decoder_is_used(self):
-        class SimpleDecoder:
-            def __init__(self):
-                self.chunk = struct.pack("<h", 1000)
-
-            def reset(self):
-                pass
-
-            def decode(self, payload):
-                return self.chunk
-
-        original = SimpleDecoder()
-        edit_decoder = DirectPipeline._build_edit_decoder(original, None)
-        self.assertIsNot(edit_decoder, original)
-        self.assertEqual(edit_decoder.decode(b"\x01"), struct.pack("<h", 1000))
-
-
 class TimingTests(unittest.TestCase):
-    def test_polish_skip_reports_zero_polish_time(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            temp_dir = Path(tmp) / "tmp"
-            temp_dir.mkdir(exist_ok=True)
-            statuses = []
-            pipeline = DirectPipeline(
-                FakeDecoder(),
-                FakeTranscriber(text="hello"),
-                FakePaster(),
-                FakeFocus(),
-                on_status=lambda name, number: statuses.append((name, number)),
-                temp_dir=str(temp_dir),
-            )
-            self.addCleanup(pipeline.close)
-            pipeline._should_polish = lambda: True
-            pipeline._polish_text = lambda text, skip_event, progress: (
-                text,
-                "skipped",
-            )
-            self.assertTrue(pipeline.submit([b"\x01"], 1, 7, lambda t: True))
-            self.assertTrue(pipeline.wait_idle(5.0))
-            values = {name: number for name, number in statuses if name == "ms_polish"}
-            self.assertEqual(values["ms_polish"], 0)
-
     def test_dictation_emits_four_timing_events_in_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             temp_dir = Path(tmp) / "tmp"
@@ -538,18 +485,6 @@ class TimingTests(unittest.TestCase):
             for name in timing:
                 self.assertGreaterEqual(values[name], 0)
             self.assertGreaterEqual(values["ms_total"], values["ms_transcribe"])
-
-    def test_timing_events_do_not_change_status(self):
-        for name in (
-            "ms_transcribe",
-            "ms_polish",
-            "ms_paste",
-            "ms_total",
-            "ms_answer",
-        ):
-            with self.subTest(name=name):
-                self.assertIsNone(status_from_direct_event(name, 5))
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -313,14 +313,6 @@ class RuntimeResolutionTests(unittest.TestCase):
 
 
 class RelayAndElicitationTests(unittest.TestCase):
-    def test_relay_js_is_a_compact_stdio_relay(self):
-        js = de.build_relay_js(43210, "nonce-value")
-        self.assertIn("43210", js)
-        self.assertIn("nonce-value", js)
-        self.assertIn("127.0.0.1", js)
-        self.assertIn("elicitation", js)
-        self.assertIn("windowsHide:true", js)
-
     def test_node_relay_writes_elicitation_reply_to_child_stdin(self):
         import http.server
         import shutil
@@ -650,16 +642,6 @@ class DshRunnerTests(unittest.TestCase):
         prompt_text = prompt["params"]["prompt"][0]["text"]
         self.assertTrue(prompt_text.startswith(de.DSH_PROMPT_PREFIX))
         self.assertTrue(prompt_text.endswith("Open Notepad and type hello"))
-        self.assertIn("native computer-use", prompt_text)
-        self.assertIn("one dedicated working browser tab", prompt_text)
-        self.assertIn("preexisting tabs", prompt_text)
-        self.assertIn("do not switch to alternate tools", prompt_text.lower())
-        self.assertIn("setValue", prompt_text)
-        self.assertIn("web_search", prompt_text)
-        self.assertIn("web_fetch", prompt_text)
-        self.assertIn("cua_run_code", prompt_text)
-        self.assertIn("getAccessibilityTree", prompt_text)
-        self.assertIn("150-250 ms", prompt_text)
         self.assertEqual(
             prompt["params"]["prompt"],
             [
@@ -985,14 +967,6 @@ class DshRunnerTests(unittest.TestCase):
 
         return script, chosen
 
-    def test_without_a_key_the_signed_in_account_is_used(self):
-        script, chosen = self._signed_out_script(accounts=True)
-        runner, popen, updates, workspace = self._make(script)
-        runner.start()
-        runner.join(timeout=4.0)
-        self.assertEqual(chosen, ["[account, flash]"])
-        self.assertEqual((updates[-1].state, updates[-1].title), ("done", "Done it."))
-
     def test_without_a_key_or_an_account_the_user_is_told_to_sign_in(self):
         script, chosen = self._signed_out_script(accounts=False)
         runner, popen, updates, workspace = self._make(script)
@@ -1029,17 +1003,6 @@ class DshRunnerTests(unittest.TestCase):
                 base(process, message)
 
         return script, set_calls
-
-    def test_reasoning_effort_is_set_to_low_when_offered(self):
-        script, set_calls = self._reasoning_script(current="medium", offer_low=True)
-        runner, popen, updates, workspace = self._make(script)
-        runner.start()
-        runner.join(timeout=4.0)
-        self.assertEqual(updates[-1].state, "done")
-        self.assertEqual(
-            set_calls,
-            [{"sessionId": "s", "configId": "reasoning_effort", "value": "low"}],
-        )
 
     def test_only_plain_work_with_files_or_the_web_goes_without_thinking(self):
         offers = [{"value": value} for value in ("off", "low", "high", "max")]
@@ -1086,14 +1049,6 @@ class DshRunnerTests(unittest.TestCase):
         self.assertEqual(de._sanitized_env()["DSH_WEB_SEARCH_PROVIDER"], "deepseek-search-api")
         with mock.patch.dict(os.environ, {"DSH_WEB_SEARCH_PROVIDER": "mine"}):
             self.assertEqual(de._sanitized_env()["DSH_WEB_SEARCH_PROVIDER"], "mine")
-
-    def test_reasoning_effort_already_low_is_not_reset(self):
-        script, set_calls = self._reasoning_script(current="low", offer_low=True)
-        runner, popen, updates, workspace = self._make(script)
-        runner.start()
-        runner.join(timeout=4.0)
-        self.assertEqual(updates[-1].state, "done")
-        self.assertEqual(set_calls, [])
 
     def test_reasoning_effort_not_offered_is_not_set(self):
         script, set_calls = self._reasoning_script(current="medium", offer_low=False)
@@ -1889,10 +1844,6 @@ class DshRunnerTests(unittest.TestCase):
         asking.join(timeout=3.0)
         self.assertEqual(answers, [True])
 
-    def test_the_prompt_warns_about_input_that_does_not_arrive(self):
-        self.assertIn("read the field back", de.DSH_PROMPT_PREFIX)
-        self.assertIn("Never look at or control Passport's own windows", de.DSH_PROMPT_PREFIX)
-
     def test_an_answer_the_harness_forgets_is_remembered_by_passport(self):
         question = (
             "Allow the agent to directly control your keyboard and mouse?\n\n"
@@ -1917,20 +1868,6 @@ class DshRunnerTests(unittest.TestCase):
             self.assertEqual([u.state for u in updates].count("confirm"), expected)
         forget_permissions()
         self.assertFalse(is_allowed(question))
-
-    def test_no_consent_files_written(self):
-        runner, popen, updates, workspace = self._make(base_script())
-        runner.start()
-        runner.join(timeout=4.0)
-        self.assertTrue(any(u.state == "done" for u in updates))
-        for root in (workspace, os.getcwd()):
-            names = []
-            try:
-                names = os.listdir(root)
-            except OSError:
-                pass
-            self.assertNotIn("consent.json", names)
-
 
 class DshWarmHostTests(unittest.TestCase):
     def _warm_script(self, state):

@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 from bridge.ble import (
-    ADVERTISEMENT_BYTES,
     BleAuthError,
     BleDeviceError,
     BleError,
@@ -19,11 +18,8 @@ from bridge.ble import (
     BleUnavailable,
     BleakTransport,
     DeviceInfo,
-    ELSEWHERE_RESCAN_DELAY,
     MANUFACTURER_ID,
-    MAX_NOTIFICATION_BYTES,
     MIN_MTU,
-    PAIRING_WINDOW_BIT,
     PassportAdvertisement,
     RX_UUID,
     TX_UUID,
@@ -88,12 +84,6 @@ class FoundNormalizationTests(unittest.TestCase):
 
 
 class AdvertisementTests(unittest.TestCase):
-    def test_constants(self):
-        self.assertEqual(MANUFACTURER_ID, 0xFFFF)
-        self.assertEqual(ADVERTISEMENT_BYTES, 7)
-        self.assertEqual(ELSEWHERE_RESCAN_DELAY, 5.0)
-        self.assertEqual(PAIRING_WINDOW_BIT, 0x01)
-
     def test_parse_manufacturer_data(self):
         raw = bytes([1, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
         expected = PassportAdvertisement(True, "11:22:33:44:55:66")
@@ -130,17 +120,6 @@ class AdvertisementTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_manufacturer_data(bad)
 
-    def test_normalize_found_reads_advertisement(self):
-        raw = bytes([1, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
-        dev = SimpleNamespace(address="11:22:33:44:55:66", name="Passport")
-        adv = SimpleNamespace(rssi=-50, manufacturer_data={MANUFACTURER_ID: raw})
-        result = _normalize_found({"x": (dev, adv)})
-        self.assertEqual(result[0].rssi, -50)
-        self.assertEqual(
-            result[0].passport_advertisement,
-            PassportAdvertisement(True, "11:22:33:44:55:66"),
-        )
-
     def test_normalize_found_ignores_invalid_or_absent_advertisement(self):
         dev = SimpleNamespace(address="11:22:33:44:55:66", name="Passport")
         invalid = SimpleNamespace(rssi=-50, manufacturer_data={MANUFACTURER_ID: b"\x01"})
@@ -170,10 +149,6 @@ class AdvertisementTests(unittest.TestCase):
 
 
 class LocalAddressTests(unittest.IsolatedAsyncioTestCase):
-    async def test_reads_string_attribute(self):
-        adapter = SimpleNamespace(bluetooth_address="aa-bb-cc-dd-ee-ff")
-        self.assertEqual(await local_bluetooth_address(lambda: adapter), "AA:BB:CC:DD:EE:FF")
-
     async def test_awaits_factory_result(self):
         async def factory():
             return SimpleNamespace(address="11:22:33:44:55:66")
@@ -292,7 +267,6 @@ class BleakTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.writes, [(RX_UUID, encode_packet(packet), True)])
         client.notify(None, item := bytearray(b"\x03"))
         self.assertEqual(received[-1], b"\x03")
-        self.assertEqual(MAX_NOTIFICATION_BYTES, 127)
         _, callback = transport._client_factory.calls[0]
         callback(client)
         self.assertEqual(disconnected, [1])

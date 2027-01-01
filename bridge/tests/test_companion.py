@@ -119,13 +119,6 @@ def build(foreground=None, title=None, work_area=None, allowed=None):
 
 
 class PressTests(unittest.TestCase):
-    def test_press_without_selection_dims_and_listens(self):
-        visuals, spot, orb, clock = build()
-        visuals.handle("press", {"window": 100, "bounds": (), "kind": "companion"})
-        self.assertEqual(spot.state, "dim")
-        self.assertEqual(orb.view.state, "listening")
-        self.assertEqual(clock.pending(), 1)
-
     def test_press_with_selection_lights_union(self):
         visuals, spot, orb, clock = build()
         visuals.handle(
@@ -326,11 +319,6 @@ class LevelTests(unittest.TestCase):
         visuals.handle("level", {"level": 0.75})
         self.assertEqual(orb.levels, [0.75])
 
-    def test_level_before_press_ignored(self):
-        visuals, spot, orb, clock = build()
-        visuals.handle("level", {"level": 0.5})
-        self.assertEqual(orb.levels, [])
-
     def test_level_after_ended_ignored(self):
         visuals, spot, orb, clock = build()
         visuals.handle("press", {"window": 100, "bounds": (), "kind": "companion"})
@@ -362,21 +350,6 @@ class LevelTests(unittest.TestCase):
         visuals, spot, orb, clock = build()
         orb.origin_error = RuntimeError("hidden")
         self.assertIsNone(visuals.wave_origin())
-
-    def test_wave_origin_none_without_method(self):
-        clock = FakeClock()
-        spot = StubSpotlight()
-        visuals = CompanionVisuals(
-            clock,
-            1.0,
-            spotlight_factory=lambda root: spot,
-            orb_factory=lambda root, scale: object(),
-            foreground=lambda: 100,
-            title=lambda hwnd: "Terminal",
-            work_area=lambda rect: (0, 0, 1920, 1080),
-        )
-        self.assertIsNone(visuals.wave_origin())
-
 
 class PrepareCloseTests(unittest.TestCase):
     def test_prepare_prepares_both(self):

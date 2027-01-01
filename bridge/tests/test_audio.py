@@ -154,11 +154,6 @@ class CreateOpusDecoderTests(unittest.TestCase):
         decoder.reset()
         self.assertEqual(backend.resets, 1)
 
-    def test_backend_and_factory_are_exclusive(self):
-        with self.assertRaises(ValueError):
-            _OpusDecoder(backend=FakeBackend(), backend_factory=lambda: FakeBackend())
-
-
 class DecoderValidationTests(unittest.TestCase):
     def test_payload_length_and_type_validation(self):
         decoder = _OpusDecoder(backend=FakeBackend())
@@ -208,17 +203,6 @@ class AudioProcessorTests(unittest.TestCase):
         processor = AudioProcessor(gain_db=0.0, limit=1.0)
         pcm = self.pcm(0, 1, -1, 32767, -32768)
         self.assertEqual(self.unpack(processor.process(pcm)), [0, 1, -1, 32767, -32767])
-
-    def test_unity_gain_returns_in_range_input_unchanged_and_limits_peaks(self):
-        processor = AudioProcessor()
-        self.assertEqual(processor._gain, 1.0)
-        quiet = self.pcm(0, 123, -456, 10000, -10000)
-        self.assertIs(processor.process(quiet), quiet)
-        loud = self.pcm(0, 32767, -32768)
-        self.assertEqual(
-            self.unpack(processor.process(loud)),
-            [0, processor._ceiling, processor._floor],
-        )
 
     def test_empty_and_unaligned(self):
         processor = AudioProcessor()

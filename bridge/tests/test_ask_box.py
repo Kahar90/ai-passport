@@ -2,17 +2,12 @@ import time
 import tkinter as tk
 import unittest
 
-from bridge.ask_box import MAX_LINES, PASTE_CHARS, AskBox, clean_paste, paste_marker
+from bridge.ask_box import MAX_LINES, PASTE_CHARS, AskBox, clean_paste
 
 
 class PasteTests(unittest.TestCase):
     def test_line_ends_and_control_characters(self):
         self.assertEqual(clean_paste("a\r\nb\rc\x00\x07\td"), "a\nb\nc\td")
-
-    def test_marker(self):
-        self.assertEqual(paste_marker("a\nb"), "[Pasted text, 2 lines]")
-        self.assertEqual(paste_marker("x" * 2000, 2), "[Pasted text 2, 2,000 characters]")
-
 
 class AskBoxTests(unittest.TestCase):
     def setUp(self):

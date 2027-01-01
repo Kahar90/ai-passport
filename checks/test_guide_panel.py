@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sys
-import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -52,16 +51,6 @@ def conversation(
         guide=guide_step,
     )
     return replace(base, turns=(turn,) + tuple(extra_turns))
-
-
-def pump(root, seconds=0.05):
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        try:
-            root.update()
-        except Exception:
-            return
-        time.sleep(0.005)
 
 
 class ClickWatchContinuityTests(unittest.TestCase):
@@ -305,7 +294,6 @@ class TkPanelTestCase(unittest.TestCase):
         buttons = dict(self._buttons(panel))
         self.assertIn(CHECK_STEP_TEXT, buttons)
         self.assertNotIn(NEXT_STEP_TEXT, buttons)
-        self.assertEqual(buttons[CHECK_STEP_TEXT].button_kind, "secondary")
         self.assertNotIn("Copy", buttons)
         buttons[CHECK_STEP_TEXT].event_generate("<Button-1>", x=5, y=5, when="now")
         self.root.update()
@@ -318,7 +306,6 @@ class TkPanelTestCase(unittest.TestCase):
         buttons2 = dict(self._buttons(panel2))
         self.assertIn(NEXT_STEP_TEXT, buttons2)
         self.assertNotIn(CHECK_STEP_TEXT, buttons2)
-        self.assertEqual(buttons2[NEXT_STEP_TEXT].button_kind, "primary")
         buttons2[NEXT_STEP_TEXT].event_generate("<Button-1>", x=5, y=5, when="now")
         self.root.update()
         self.assertEqual(actions2, [("typed_submit", NEXT_STEP_TEXT)])

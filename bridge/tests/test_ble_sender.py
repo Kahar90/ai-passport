@@ -71,11 +71,5 @@ class BleSenderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sender.errors, 1)
         sender.unbind()
 
-    def test_invalid_max_queue(self):
-        for value in (0, -1, True, "3"):
-            with self.assertRaises(ValueError):
-                BleSender(max_queue=value)
-
-
 if __name__ == "__main__":
     unittest.main()

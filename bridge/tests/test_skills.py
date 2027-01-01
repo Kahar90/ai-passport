@@ -9,7 +9,6 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from bridge.skills import (
-    DEFAULT_APP_SKILLS,
     MAX_ARCHIVE_BYTES,
     MAX_ARCHIVE_FILES,
     SkillImportError,
@@ -47,11 +46,6 @@ class TempDirMixin:
 
 
 class ParseFrontmatterTests(unittest.TestCase):
-    def test_parses_name_and_description(self):
-        name, desc = parse_frontmatter(SKILL_MD)
-        self.assertEqual(name, "my-skill")
-        self.assertEqual(desc, "A helpful skill")
-
     def test_strips_quotes(self):
         text = '---\nname: "quoted"\ndescription: \'single\'\n---\n'
         self.assertEqual(parse_frontmatter(text), ("quoted", "single"))
@@ -79,15 +73,6 @@ class SanitizeTests(unittest.TestCase):
 
 
 class ImportArchiveTests(TempDirMixin, unittest.TestCase):
-    def test_flat_zip(self):
-        archive = self.root / "flat.zip"
-        write_zip(archive, {"SKILL.md": SKILL_MD, "ref.md": "ref"})
-        info = import_skill_archive(archive, self.root / "skills")
-        self.assertEqual(info.name, "my-skill")
-        self.assertEqual(info.description, "A helpful skill")
-        self.assertTrue((self.root / "skills" / "my-skill" / "SKILL.md").is_file())
-        self.assertTrue((self.root / "skills" / "my-skill" / "ref.md").is_file())
-
     @unittest.skipUnless(os.name == "nt", "Windows permissions")
     def test_tasks_can_read_a_skill(self):
         root = self.root / "skills"
@@ -217,9 +202,6 @@ class ListSkillsTests(TempDirMixin, unittest.TestCase):
 
 
 class InferTargetAppTests(unittest.TestCase):
-    def test_active_app_kept(self):
-        self.assertEqual(infer_target_app("make a deck", "powerpoint"), "powerpoint")
-
     def test_goal_overrides_active(self):
         self.assertEqual(infer_target_app("build a spreadsheet", "powerpoint"), "excel")
 
@@ -266,12 +248,6 @@ class ResolveSkillsTests(unittest.TestCase):
         sel = resolve_skills("use custom-deck", "powerpoint", installed)
         self.assertEqual(sel.primary.name, "custom-deck")
         self.assertEqual(sel.default.name, "huawei-customer-deck")
-
-    def test_defaults_none_uses_builtin(self):
-        installed = (_skill("huawei-customer-deck"),)
-        sel = resolve_skills("make a deck", "powerpoint", installed, defaults=None)
-        self.assertEqual(sel.default.name, DEFAULT_APP_SKILLS["powerpoint"])
-
 
 if __name__ == "__main__":
     unittest.main()

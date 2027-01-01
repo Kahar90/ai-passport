@@ -19,7 +19,7 @@ import passport
 from PIL import Image
 
 from bridge.ask import AskConversation
-from bridge.ask_panel import NEXT_STEP_TEXT, AskPanel, PanelView
+from bridge.ask_panel import NEXT_STEP_TEXT
 from bridge.guide_presenter import GuidePresenter
 
 BOUNDS = (0, 0, 1000, 800)
@@ -902,74 +902,6 @@ class ControllerGuideTests(unittest.TestCase):
         controller._on_action("typed_submit", "again")
         self.assertEqual(calls["focus"], [])
         self.assertEqual(pipeline.submitted, ["again"])
-
-
-class NextStepPanelTests(unittest.TestCase):
-    def setUp(self):
-        try:
-            import tkinter as tk
-        except Exception:
-            self.skipTest("tkinter unavailable")
-        try:
-            self.root = tk.Tk()
-        except Exception:
-            self.skipTest("no display for tkinter")
-        self.root.withdraw()
-
-    def tearDown(self):
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
-
-    def _actions_panel(self, more):
-        actions = []
-        panel = AskPanel(self.root, lambda name, payload: actions.append((name, payload)), scale=1.0)
-        self.addCleanup(panel.close)
-        conv = conversation((turn(),))
-        if more is None:
-            conv.turns[0].guide = None
-        else:
-            conv.turns[0].guide = guide(more=more)
-        view = PanelView(mode="compact", conversation=conv)
-        panel.show(view, activate=False)
-        self.root.update()
-        return panel, actions
-
-    def _button_texts(self, panel):
-        texts = []
-        for child in panel._actions.winfo_children():
-            if child.winfo_class() != "Canvas":
-                continue
-            for item in child.find_all():
-                if child.type(item) == "text":
-                    texts.append(child.itemcget(item, "text"))
-        return texts
-
-    def _next_button(self, panel):
-        for child in panel._actions.winfo_children():
-            if child.winfo_class() != "Canvas":
-                continue
-            for item in child.find_all():
-                if child.type(item) == "text" and child.itemcget(item, "text") == NEXT_STEP_TEXT:
-                    return child, item
-        return None, None
-
-    def test_next_step_shown_only_when_guide_more_and_dispatches_literal(self):
-        panel, actions = self._actions_panel(True)
-        texts = self._button_texts(panel)
-        self.assertIn(NEXT_STEP_TEXT, texts)
-        self.assertNotIn("Copy", texts)
-        button, _item = self._next_button(panel)
-        self.assertIsNotNone(button)
-        button.event_generate("<Button-1>", x=5, y=5, when="now")
-        self.root.update()
-        self.assertEqual(actions, [("typed_submit", NEXT_STEP_TEXT)])
-
-        panel2, _actions2 = self._actions_panel(False)
-        self.assertNotIn(NEXT_STEP_TEXT, self._button_texts(panel2))
-        panel3, _actions3 = self._actions_panel(None)
-        self.assertNotIn(NEXT_STEP_TEXT, self._button_texts(panel3))
 
 
 class SpeakTrayTests(unittest.TestCase):

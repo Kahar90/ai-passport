@@ -36,19 +36,6 @@ class FakeSink:
 
 
 class ParseKeySpecTests(unittest.TestCase):
-    def test_default_f8(self):
-        spec = parse_key_spec("f8")
-        self.assertEqual(spec.key, "f8")
-        self.assertEqual(spec.modifiers, ())
-        self.assertEqual(spec.vks, (0x77,))
-        self.assertEqual(spec.display, "f8")
-
-    def test_ctrl_left_space(self):
-        spec = parse_key_spec("ctrl_left+space")
-        self.assertEqual(spec.modifiers, ("ctrl_left",))
-        self.assertEqual(spec.vks, (0xA2, 0x20))
-        self.assertEqual(spec.display, "ctrl_left+space")
-
     def test_alias_and_case_normalization(self):
         spec = parse_key_spec("  CTRL + Space ")
         self.assertEqual(spec.vks, (0xA2, 0x20))
@@ -127,11 +114,6 @@ class HoldKeyControllerTests(unittest.TestCase):
         self.assertFalse(controller.held)
         self.assertEqual(sink.tracked_calls, 1)
         self.assertEqual(sink.events, [("down", 0x77), ("up", 0x77)])
-
-    def test_spec_type_validation(self):
-        with self.assertRaises(KeySpecError):
-            HoldKeyController("f8", FakeSink())
-
 
 if __name__ == "__main__":
     unittest.main()

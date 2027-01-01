@@ -101,56 +101,8 @@ class _FakeRunner:
         return True
 
 
-CHROME_USER_TREE = (
-    "window_id=500 pid=40 elements=16 snapshot_id=s1 ui_tree_revision=1\n"
-    'element_token for row [N] = s1:N (row [1] is "s1:1")\n'
-    "\n"
-    '- Window "Inbox - Google Chrome"\n'
-    '  - Pane "Google Chrome"\n'
-    '      - [73] Button "Close" [actions=[invoke]]\n'
-    '        - [70] Button "Back" [actions=[invoke]]\n'
-    '        - [71] Button "Reload" [actions=[invoke]]\n'
-    '          - [5] Edit "Address and search bar" [value="mail.example.com" actions=[set_value]]\n'
-    '        - [10] Document "Inbox" [value="https://mail.example.com" actions=[set_value,scroll]]\n'
-    '            - [51] Edit "Search" [actions=[set_value]]\n'
-    '                - [91] TabItem "Inbox" [selected=true actions=[select]]\n'
-    '                - [92] TabItem "Draft" [selected=false actions=[select]]\n'
-    '          - [93] Button "New tab" [actions=[invoke]]'
-)
 
-CHROME_TASK_TAB_TREE = (
-    "window_id=500 pid=40 elements=16 snapshot_id=s2 ui_tree_revision=2\n"
-    'element_token for row [N] = s2:N (row [1] is "s2:1")\n'
-    "\n"
-    '- Window "HEAD Speed Pro Search - Google Chrome"\n'
-    '  - Pane "Google Chrome"\n'
-    '      - [73] Button "Close" [actions=[invoke]]\n'
-    '        - [70] Button "Back" [actions=[invoke]]\n'
-    '        - [71] Button "Reload" [actions=[invoke]]\n'
-    '          - [5] Edit "Address and search bar" [value="example.com/search" actions=[set_value]]\n'
-    '        - [10] Document "HEAD Speed Pro Search" [value="https://example.com/search" actions=[set_value,scroll]]\n'
-    '            - [51] Hyperlink "Used HEAD Speed Pro Listing 1" [actions=[invoke]]\n'
-    '                - [91] TabItem "Inbox" [selected=false actions=[select]]\n'
-    '                - [92] TabItem "Draft" [selected=false actions=[select]]\n'
-    '                - [95] TabItem "HEAD Speed Pro Search" [selected=true actions=[select]]\n'
-    '          - [93] Button "New tab" [actions=[invoke]]'
-)
 
-CHROME_BACK_ON_USER_TAB_TREE = (
-    "window_id=500 pid=40 elements=16 snapshot_id=s3 ui_tree_revision=3\n"
-    'element_token for row [N] = s3:N (row [1] is "s3:1")\n'
-    "\n"
-    '- Window "Inbox - Google Chrome"\n'
-    '  - Pane "Google Chrome"\n'
-    '      - [73] Button "Close" [actions=[invoke]]\n'
-    '        - [70] Button "Back" [actions=[invoke]]\n'
-    '          - [5] Edit "Address and search bar" [value="mail.example.com" actions=[set_value]]\n'
-    '        - [10] Document "Inbox" [value="https://mail.example.com" actions=[set_value,scroll]]\n'
-    '                - [91] TabItem "Inbox" [selected=true actions=[select]]\n'
-    '                - [92] TabItem "Draft" [selected=false actions=[select]]\n'
-    '                - [95] TabItem "HEAD Speed Pro Search" [selected=false actions=[select]]\n'
-    '          - [93] Button "New tab" [actions=[invoke]]'
-)
 
 
 class RoutingContinuityAndCopyRegressionTests(unittest.TestCase):

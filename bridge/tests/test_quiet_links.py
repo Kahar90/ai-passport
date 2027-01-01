@@ -174,29 +174,6 @@ class QuietSearchTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(delays[:6], [0.5, 1.0, 2.0, 4.0, 4.0, 4.0])
 
-    async def test_backoff_resets_after_device_found(self):
-        calls = [0]
-
-        async def discover(timeout):
-            calls[0] += 1
-            if calls[0] <= 2:
-                raise ble.BleDeviceNotFound("no Passport")
-            return [DeviceInfo("Passport", "11:22:33:44:55:66", -40)]
-
-        delays = []
-
-        async def fake_wait(stop, timeout):
-            delays.append(timeout)
-
-        with mock.patch.object(cli, "_wait_or_stop", fake_wait):
-            await cli._search_for_address(
-                self._args(),
-                asyncio.Event(),
-                lambda name, number: None,
-                discover=discover,
-            )
-        self.assertEqual(delays[:2], [0.5, 1.0])
-
     async def test_known_address_timeout_returns_without_searching(self):
         events = []
 

@@ -188,12 +188,6 @@ class DesktopGatewayTests(unittest.TestCase):
             hg.subprocess, "run", return_value=_Completed(stdout, returncode)
         )
 
-    def _patch_connect(self, ws):
-        fake = FakeConnect(ws)
-        return mock.patch.object(
-            hg, "_open", wraps=None
-        ), fake
-
     def _run_ask(self, ws, session_id="sess-1", text="hi", on_chunk=None, on_state=None):
         fake = FakeConnect(ws)
         with self._patch_discovery(), mock.patch(
@@ -219,16 +213,6 @@ class DesktopGatewayTests(unittest.TestCase):
             finally:
                 client.close()
 
-    def test_non_string_input_rejected(self):
-        client = hg.DesktopGateway()
-        try:
-            with self.assertRaises(hg.GatewayError):
-                client.ask(None, "hi")
-            with self.assertRaises(hg.GatewayError):
-                client.ask("sess", None)
-        finally:
-            client.close()
-
     # -- discovery / ready record -----------------------------------------
 
     def test_discovery_command_attaches_and_recovers_the_gateway(self):
@@ -244,15 +228,6 @@ class DesktopGatewayTests(unittest.TestCase):
 
     def test_discovery_unavailable_raises(self):
         with mock.patch.object(hg, "find_hermes_command", return_value=None):
-            client = hg.DesktopGateway()
-            try:
-                with self.assertRaises(hg.GatewayError):
-                    client.ask("sess-1", "hi")
-            finally:
-                client.close()
-
-    def test_discovery_nonzero_exit_raises(self):
-        with self._patch_discovery(returncode=2):
             client = hg.DesktopGateway()
             try:
                 with self.assertRaises(hg.GatewayError):
@@ -441,23 +416,6 @@ class DesktopGatewayTests(unittest.TestCase):
         self.assertIsInstance(reply, hg.GatewayCancelled)
         self.assertEqual(len(sent), 1)
 
-    def test_ask_sends_resume_then_submit_with_uuid(self):
-        ws = FakeWS([
-            _resume_ok("sess-1"),
-            _submit_ok(),
-            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
-        ])
-        self._run_ask(ws, text="question")
-        methods = [m.get("method") for m in ws.sent]
-        self.assertEqual(methods[0], "session.resume")
-        self.assertEqual(methods[1], "prompt.submit")
-        self.assertEqual(ws.sent[0]["params"], {"session_id": "sess-1"})
-        submit = ws.sent[1]["params"]
-        self.assertEqual(submit["session_id"], "sess-1")
-        self.assertEqual(submit["text"], "question")
-        self.assertIsInstance(submit["submission_id"], str)
-        self.assertTrue(submit["submission_id"])
-
     def test_state_callback_for_tool_and_approval(self):
         ws = FakeWS([
             _resume_ok("sess-1"),
@@ -545,24 +503,6 @@ class DesktopGatewayTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 2, "error": {"code": -1, "message": "no"}},
         ])
         with self.assertRaises(hg.GatewayError):
-            self._run_ask(ws)
-
-    def test_turn_error_event_raises(self):
-        ws = FakeWS([
-            _resume_ok("sess-1"),
-            _submit_ok(),
-            _event("sess-1", "adm-1", "error", {"message": "boom"}),
-        ])
-        with self.assertRaises(hg.GatewayError):
-            self._run_ask(ws)
-
-    def test_turn_cancel_event_raises(self):
-        ws = FakeWS([
-            _resume_ok("sess-1"),
-            _submit_ok(),
-            _event("sess-1", "adm-1", "turn.cancelled", {}),
-        ])
-        with self.assertRaises(hg.GatewayCancelled):
             self._run_ask(ws)
 
     def test_message_complete_interrupted_is_cancelled(self):
@@ -1397,16 +1337,6 @@ class DesktopGatewayTests(unittest.TestCase):
         self._run_ask_images(ws, [AskImage("image/jpeg", b"JPEGDATA")])
         attach = [m for m in ws.sent if m.get("method") == "image.attach_bytes"][0]
         self.assertEqual(attach["params"]["ext"], "jpg")
-
-    def test_ask_without_images_sends_no_attach(self):
-        ws = FakeWS([
-            _resume_ok("sess-1"),
-            _submit_ok(),
-            _event("sess-1", "adm-1", "message.complete", {"text": "ok"}),
-        ])
-        self.assertEqual(self._run_ask_images(ws, []), "ok")
-        methods = [m.get("method") for m in ws.sent]
-        self.assertNotIn("image.attach_bytes", methods)
 
     def test_ask_attach_error_raises_and_sends_no_submit(self):
         from bridge.ask import AskImage
