@@ -48,7 +48,6 @@ SILK_STRANDS = 17
 
 _SPI_GETCLIENTAREAANIMATION = 0x1042
 
-_LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
 
 
 def _finite(value: float, fallback: float) -> float:

@@ -17,7 +17,6 @@ from .overlay import (
     FADE_MS,
     _WindowGuard,
     _ease_out_cubic,
-    enable_dpi_awareness,
 )
 
 Rect = Tuple[int, int, int, int]
@@ -754,88 +753,3 @@ def _primary_work_area() -> Rect:
     except Exception:
         pass
     return _primary_monitor()
-
-
-def _demo() -> None:
-    enable_dpi_awareness()
-    root = tk.Tk()
-    root.withdraw()
-    spot = Spotlight(root)
-
-    def _light_center() -> None:
-        primary = _primary_monitor()
-        cx = (primary[0] + primary[2]) // 2
-        cy = (primary[1] + primary[3]) // 2
-        rect = (cx - 400, cy - 45, cx + 400, cy + 45)
-        spot.light(rect)
-        root.after(1500, _light_work_area)
-
-    def _light_work_area() -> None:
-        area = _primary_work_area()
-        spot.light(area)
-        root.after(1500, _finish)
-
-    def _finish() -> None:
-        spot.clear()
-        root.after(int(FADE_MS) + 200, _quit)
-
-    def _quit() -> None:
-        spot.close()
-        root.destroy()
-
-    spot.dim()
-    root.after(1500, _light_center)
-    root.mainloop()
-
-
-def _measure() -> None:
-    import json
-
-    enable_dpi_awareness()
-    root = tk.Tk()
-    root.withdraw()
-    cold_ms: List[float] = []
-    warm_ms: List[float] = []
-    focus_changes = 0
-
-    def _timed(spot: "Spotlight") -> float:
-        nonlocal focus_changes
-        before = _user32.GetForegroundWindow() if _IS_WINDOWS else 0
-        start = time.perf_counter()
-        spot.dim()
-        try:
-            _dwmapi.DwmFlush()
-        except Exception:
-            pass
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        after = _user32.GetForegroundWindow() if _IS_WINDOWS else 0
-        if before != after:
-            focus_changes += 1
-        return round(elapsed_ms, 2)
-
-    for _ in range(10):
-        spot = Spotlight(root)
-        cold_ms.append(_timed(spot))
-        spot.close()
-
-    for _ in range(10):
-        spot = Spotlight(root)
-        spot.prepare()
-        warm_ms.append(_timed(spot))
-        spot.close()
-
-    root.destroy()
-    print(json.dumps({
-        "cold_ms": cold_ms,
-        "warm_ms": warm_ms,
-        "focus_changes": focus_changes,
-    }))
-
-
-if __name__ == "__main__":
-    import sys as _sys
-
-    if "--demo" in _sys.argv:
-        _demo()
-    elif "--measure" in _sys.argv:
-        _measure()

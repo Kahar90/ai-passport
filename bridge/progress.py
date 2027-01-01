@@ -46,7 +46,6 @@ class ProgressSnapshot(NamedTuple):
 
 
 # Convenient alias for callers that prefer the full name.
-DictationProgressSnapshot = ProgressSnapshot
 
 
 class DictationProgress:
@@ -398,7 +397,6 @@ class DictationProgress:
 
 __all__ = [
     "DictationProgress",
-    "DictationProgressSnapshot",
     "OUTCOMES",
     "ProgressSnapshot",
     "SKIP_AFTER_SECONDS",

@@ -12,7 +12,6 @@ import math
 import re
 import sys
 import time
-import tkinter as tk
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Callable, List, Optional, Tuple
@@ -21,17 +20,13 @@ from PIL import Image, ImageDraw
 
 from .layered import SceneWindow
 from .motion import SWAP
-from .overlay import FADE_MS, _rgb, enable_dpi_awareness
+from .overlay import _rgb
 from .silk import (
-    FIXED_FRAME,
     INK,
     LABEL,
     SilkVoice,
     WaveOrigin,
-    reduced_motion,
-    silk_image,
     text_font,
-    working_wave,
 )
 from .stage import FOREVER, Element, Plate, picture_element
 
@@ -197,25 +192,6 @@ def _normalize_scale(scale: Any) -> float:
     if factor <= 0.0:
         factor = 1.0
     return min(factor, 8.0)
-
-
-def orb_frame(view: OrbView, scale: float = 1.0, t: float = 0.0) -> Image.Image:
-    """One off-screen Silk frame for ``view`` at time ``t`` seconds."""
-
-    factor = _normalize_scale(scale)
-    seconds = _finite_float(t, 0.0)
-    width = max(1, int(round(SILK_WIDTH * factor)))
-    height = max(1, int(round(SILK_HEIGHT * factor)))
-    if reduced_motion():
-        level, phase = FIXED_FRAME
-    elif view.state == "listening":
-        level = view.level
-        phase = 1.2 * seconds
-    elif view.state in ("thinking", "looking"):
-        level, phase = working_wave(seconds)
-    else:
-        level, phase = 0.0, 0.0
-    return silk_image(width, height, level, phase)
 
 
 def _advance(font: Any, text: str) -> float:
@@ -619,56 +595,3 @@ def _primary_work_area() -> Tuple[int, int, int, int]:
         except Exception:
             pass
     return (0, 0, 1920, 1080)
-
-
-def _demo() -> None:
-    enable_dpi_awareness()
-    root = tk.Tk()
-    root.withdraw()
-    orb = Orb(root)
-    work_area = _primary_work_area()
-    words = "what is this error in the terminal".split()
-    state: dict = {"i": 0, "phase": "listen"}
-
-    def listen_tick() -> None:
-        if state["phase"] != "listen":
-            return
-        i = state["i"]
-        if i < len(words):
-            text = " ".join(words[: i + 1])
-            orb.update(OrbView(state="listening", transcript=text, live=True))
-            state["i"] = i + 1
-            root.after(300, listen_tick)
-        else:
-            state["phase"] = "think"
-            orb.update(
-                OrbView(state="thinking", transcript=" ".join(words), live=False)
-            )
-            root.after(1500, look_phase)
-
-    def look_phase() -> None:
-        if state["phase"] != "think":
-            return
-        state["phase"] = "look"
-        orb.update(
-            OrbView(
-                state="looking",
-                transcript=" ".join(words),
-                live=False,
-                label="Looking at Terminal\u2026",
-            )
-        )
-        root.after(1500, finish)
-
-    def finish() -> None:
-        orb.hide()
-        root.after(FADE_MS + 100, root.destroy)
-
-    orb.show(OrbView(state="listening", transcript="", live=True), work_area)
-    root.after(50, listen_tick)
-    root.mainloop()
-
-
-if __name__ == "__main__":
-    if "--demo" in sys.argv:
-        _demo()

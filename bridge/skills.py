@@ -21,7 +21,6 @@ APP_LABELS = {"powerpoint": "PowerPoint", "excel": "Excel", "drawio": "draw.io"}
 DEFAULT_APP_SKILLS = {"powerpoint": "huawei-customer-deck", "excel": "", "drawio": ""}
 MAX_ARCHIVE_FILES = 2000
 MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
-MAX_SKILL_FILE_CHARS = 30000
 
 _SLUG_RE = re.compile(r"[A-Za-z0-9._-]+")
 
@@ -371,7 +370,6 @@ __all__ = [
     "DEFAULT_APP_SKILLS",
     "MAX_ARCHIVE_BYTES",
     "MAX_ARCHIVE_FILES",
-    "MAX_SKILL_FILE_CHARS",
     "SKILL_APPS",
     "SkillImportError",
     "SkillInfo",

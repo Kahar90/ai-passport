@@ -11,10 +11,8 @@ from urllib.parse import urlsplit
 from . import sums
 from .guide import GuideStep
 
-MAX_ASK_HISTORY = 12
 MAX_TEXT_CHARS = 200000
 MAX_IMAGE_BYTES = 3 * 1024 * 1024
-MAX_ASK_SOURCES = 5
 IMAGE_MIMES = ("image/jpeg", "image/png")
 _COUNT_WORDS = re.compile(
     r"\b(how (?:much|many)|total|sum|add up|average|costs?|price|percent|calculate|convert|"
@@ -558,8 +556,6 @@ __all__ = [
     "AskSource",
     "AskTurn",
     "IMAGE_MIMES",
-    "MAX_ASK_HISTORY",
-    "MAX_ASK_SOURCES",
     "MAX_IMAGE_BYTES",
     "MAX_TEXT_CHARS",
     "about_selection",

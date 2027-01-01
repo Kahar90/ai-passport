@@ -18,7 +18,6 @@ from .direct import CREATE_NO_WINDOW
 
 EXCEL_EXTENSIONS = frozenset({".xlsx", ".xlsm", ".xls"})
 POWERPOINT_EXTENSIONS = frozenset({".pptx", ".pptm", ".ppt"})
-OFFICE_APPS = ("excel", "powerpoint")
 
 _PROG_IDS = {
     "excel": "Excel.Application",
@@ -410,7 +409,6 @@ def results_dir() -> Path:
 
 __all__ = [
     "EXCEL_EXTENSIONS",
-    "OFFICE_APPS",
     "POWERPOINT_EXTENSIONS",
     "ActiveDocument",
     "ExcelBackup",

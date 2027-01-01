@@ -388,6 +388,16 @@ numbers, never the user's words. It's safe to read and quote.
   key picker finishes a press that began in it, whatever is in front.
 - Raw Input has one target window per process for the keyboard. A second `RegisterRawInputDevices`
   call for it takes the dictation key away from `bridge/keyboard.py`.
+- The speech engine is Passport's own copy of Minutes, in `DictationEngine` next to the installed
+  Passport.exe. `build.ps1` packs that copy and nothing looks for a separate Minutes app. The source
+  is the private repository `Kahar90/minutes`, tag `v0.9.11-minutes.1`. Its settings are still in
+  `%APPDATA%\com.local.minutes`, and the speech models in `%USERPROFILE%\.cache\huggingface`.
+- Before you delete a method that looks unused, run the tests. `DirectPipeline` calls
+  `_enter_polishing` and `_enter_thinking` by name, and hides the error when one is missing.
+- A test earns its place when it fails for a bug that the user would notice. Don't test constants,
+  colours, exact wording, private attributes, or arguments that no caller passes.
+- Many tests that fail at once usually means the wrong Python. Use one that has every package of
+  `bridge/requirements.txt`. The `.venv` of the repository gets them from `build.ps1`.
 - Run the tests with `python checks/run_all.py`: all of them in about 30 seconds. It runs a file
   that fails once more alone, because tests that need the keyboard focus fail when others run at
   the same time. It also sets `PASSPORT_BLOCK_KEYS=1`. Set that yourself when you run one file. A

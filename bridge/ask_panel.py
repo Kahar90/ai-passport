@@ -5,9 +5,7 @@ from __future__ import annotations
 import ctypes
 import io
 import math
-import os
 import re
-import sys
 import threading
 import time
 import tkinter as tk
@@ -21,9 +19,6 @@ from urllib.parse import urlsplit
 from .ask import (
     AnswerBlock,
     AskConversation,
-    AskImage,
-    AskResult,
-    AskSource,
     AskTurn,
     answer_blocks,
     answer_spans,
@@ -43,7 +38,6 @@ from .overlay import (
     _rgb,
     _user32,
     _work_area,
-    enable_dpi_awareness,
 )
 from .doing import for_how_long
 from .veil import Veil
@@ -4186,209 +4180,6 @@ class AskPanel:
         self._on_action("close", None)
 
 
-SAMPLE_SELECTION = (
-    "When several requests arrive for the same key, the first starts a fetch. "
-    "The others wait for its result. Once the fetch ends, we remove the entry."
-)
-SAMPLE_EDITABLE = "hey team the deploy is delayed cause the db migration failed again"
-
-
-def _demo_conversation(
-    text: str,
-    editable: bool,
-    turns: Tuple[Tuple[str, str, str, bool], ...] = (),
-) -> AskConversation:
-    from types import SimpleNamespace
-
-    conversation = AskConversation.start(
-        SimpleNamespace(text=text, editable=editable)
-    )
-    for question, answer, mode, typed in turns:
-        conversation = conversation.after(
-            question, AskResult(mode, answer), typed=typed
-        )
-    return conversation
-
-
-def _demo_image() -> AskImage:
-    from PIL import Image, ImageDraw
-
-    picture = Image.new("RGB", (360, 220), "#22334d")
-    draw = ImageDraw.Draw(picture)
-    draw.rectangle((24, 28, 180, 92), fill="#638cfb")
-    draw.ellipse((210, 40, 320, 150), fill="#6be3b6")
-    draw.line((30, 170, 330, 170), fill="#edf2fa", width=6)
-    buffer = io.BytesIO()
-    picture.save(buffer, format="PNG")
-    return AskImage("image/png", buffer.getvalue())
-
-
-def _demo_states() -> List[Tuple[str, PanelView, bool]]:
-    first_question = "Is this the same as caching?"
-    first_answer = (
-        "This is singleflight. It shares a fetch while it is running. "
-        "A cache keeps the result for later. The giveaway is: we remove the entry."
-    )
-    second_question = "What if the fetch hangs?"
-    second_answer = (
-        "Callers without a timeout can get stuck. Give the shared fetch a "
-        "deadline, let each caller stop waiting on its own, and clear the entry "
-        "on failure so the next request can retry."
-    )
-    one_turn = _demo_conversation(
-        SAMPLE_SELECTION, False, ((first_question, first_answer, "answer", False),)
-    )
-    two_turns = _demo_conversation(
-        SAMPLE_SELECTION,
-        False,
-        (
-            (first_question, first_answer, "answer", False),
-            (second_question, second_answer, "answer", True),
-        ),
-    )
-    translate_question = "Translate this into Indonesian."
-    translate_answer = "Hai tim, deploy tertunda karena migrasi db gagal lagi."
-    editable_turn = _demo_conversation(
-        SAMPLE_EDITABLE,
-        True,
-        ((translate_question, translate_answer, "answer", True),),
-    )
-    empty_editable = _demo_conversation(SAMPLE_EDITABLE, True)
-    area_conversation = AskConversation.from_image(_demo_image()).after(
-        "What is shown here?",
-        AskResult(
-            "answer",
-            "A blue bar, a green circle, and a line below them.",
-        ),
-        typed=True,
-    )
-    demo_sources = (
-        AskSource("Python", "https://www.python.org/doc/"),
-        AskSource("Example", "https://example.com/guide"),
-        AskSource("MDN", "https://developer.mozilla.org/en-US/docs/Web"),
-    )
-    sourced_conversation = _demo_conversation(
-        SAMPLE_SELECTION,
-        False,
-        ((first_question, first_answer, "answer", False),),
-    ).after(
-        "Where can I read more?",
-        AskResult("answer", second_answer, sources=demo_sources),
-        typed=True,
-    )
-    return [
-        (
-            "01-thinking",
-            PanelView(
-                mode="compact",
-                conversation=_demo_conversation(SAMPLE_SELECTION, False),
-                pending=first_question,
-                busy=True,
-            ),
-            False,
-        ),
-        ("02-answer", PanelView(mode="compact", conversation=one_turn), False),
-        (
-            "03-typed-followup",
-            PanelView(
-                mode="compact",
-                conversation=one_turn,
-                pending=second_question,
-                busy=True,
-            ),
-            False,
-        ),
-        ("04-followup-answer", PanelView(mode="compact", conversation=two_turns), False),
-        ("05-expanded", PanelView(mode="expanded", conversation=two_turns), False),
-        ("06-editable", PanelView(mode="compact", conversation=editable_turn), False),
-        (
-            "07-failed",
-            PanelView(
-                mode="compact", conversation=editable_turn, error=ERROR_TEXT
-            ),
-            False,
-        ),
-        (
-            "08-hotkey-empty",
-            PanelView(mode="compact", conversation=empty_editable),
-            True,
-        ),
-        (
-            "09-no-selection",
-            PanelView(mode="compact", notice=NOTICE_TEXT),
-            False,
-        ),
-        (
-            "10-screen-area",
-            PanelView(mode="compact", conversation=area_conversation),
-            False,
-        ),
-        (
-            "11-sources",
-            PanelView(mode="compact", conversation=sourced_conversation),
-            False,
-        ),
-    ]
-
-
-def _pump(root: tk.Tk, milliseconds: int) -> None:
-    end = time.monotonic() + max(0, milliseconds) / 1000.0
-    while time.monotonic() < end:
-        try:
-            root.update()
-        except tk.TclError:
-            return
-        time.sleep(0.01)
-
-
-def run_demo(shots_dir: Optional[str] = None) -> None:
-    enable_dpi_awareness()
-    root = tk.Tk()
-    root.withdraw()
-    panel = AskPanel(root, lambda _name, _payload=None: None)
-    if shots_dir:
-        os.makedirs(shots_dir, exist_ok=True)
-    try:
-        for name, view, activate in _demo_states():
-            panel.show(view, activate=bool(activate))
-            _pump(root, 750)
-            if shots_dir:
-                rect = panel.bounds()
-                if rect:
-                    from PIL import ImageGrab
-
-                    x, y, width, height = rect
-                    image = ImageGrab.grab(
-                        bbox=(x, y, x + width, y + height),
-                        all_screens=True,
-                    )
-                    image.save(os.path.join(shots_dir, f"{name}.png"))
-            panel.show(PanelView())
-            _pump(root, 250)
-    finally:
-        panel.close()
-        try:
-            root.destroy()
-        except Exception:
-            pass
-
-
-def main(argv: Optional[List[str]] = None) -> int:
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Ask Passport answer panel demo")
-    parser.add_argument("--demo", action="store_true")
-    parser.add_argument("--shots", metavar="DIR")
-    args = parser.parse_args(argv)
-    if args.demo:
-        run_demo(args.shots)
-        return 0
-    parser.print_help()
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
 
 
 __all__ = [
