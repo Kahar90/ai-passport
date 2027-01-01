@@ -387,8 +387,8 @@ numbers, never the user's words. It's safe to read and quote.
   engine works on 5 seconds of silence right after it loads (`FIRST_SILENCE`). Time a dictation only
   after that, and expect it again after every engine build.
 - Programs that start from a folder with a **Low** integrity label find no graphics card on a hidden
-  desktop (`icacls` shows the label). A sandbox once labelled this repository. `engine\build.ps1`
-  gives its output the normal label.
+  desktop (`icacls` shows the label), and Python there hangs as soon as it needs a temporary file. A
+  sandbox once labelled this repository. Both build scripts give their own folders the normal label.
 - C++ writes its source paths into the engine. `engine\build.ps1` cuts the user's folder off them,
   and `packaging/engine_archive.py` refuses an engine that still names it.
 - Before you delete a method that looks unused, run the tests. `DirectPipeline` calls

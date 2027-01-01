@@ -23,6 +23,9 @@ if (-not (Test-Path -LiteralPath $python)) {
         throw 'Failed to create the repository .venv'
     }
 }
+# In a repository that a sandbox marked as low trust, Python may not write temporary files, and pip
+# tries that forever.
+icacls $venv /setintegritylevel '(OI)(CI)M' /q | Out-Null
 
 & $python -m pip install --disable-pip-version-check --quiet -r $requirements
 if ($LASTEXITCODE -ne 0) {
